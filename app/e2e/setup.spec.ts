@@ -1,4 +1,4 @@
-// Первый запуск: окно настройки после экрана входа. Настоящую установку не запускаем: сломанный путь останавливает её до npm.
+// Первый запуск: локальное окно настройки. Настоящую установку не запускаем: сломанный путь останавливает её до npm.
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
@@ -19,9 +19,8 @@ test.afterEach(async () => {
   expect(errors, 'необработанные ошибки страницы').toEqual([]);
 });
 
-test('после пропуска входа открывается окно настройки, а «Готово» ведёт к первому проекту и задаче', async () => {
+test('при первом запуске открывается окно настройки, а «Готово» ведёт к первому проекту и задаче', async () => {
   await start({ authPrompted: false });
-  await l.page.getByRole('button', { name: 'Пропустить' }).click();
 
   const dialog = l.page.getByRole('dialog', { name: 'Подготовим окружение' });
   await expect(dialog).toBeVisible();
@@ -136,23 +135,12 @@ test('«Сообщить о проблеме» рядом с настройка�
   await l.page.getByRole('button', { name: 'Сообщить о проблеме' }).click();
   await expect.poll(() => l.app.evaluate(() => (globalThis as unknown as { opened: string[] }).opened.length)).toBe(1);
   const url = new URL(await l.app.evaluate(() => (globalThis as unknown as { opened: string[] }).opened[0]));
-  expect(`${url.origin}${url.pathname}`).toBe('https://github.com/PurpleSchool/purpleflow/issues/new');
+  expect(`${url.origin}${url.pathname}`).toBe('https://github.com/GoodGame563/purpleflow/issues/new');
   const body = url.searchParams.get('body')!;
   expect(body).toMatch(/- PurpleFlow: \d+\.\d+\.\d+/);
   expect(body).toMatch(/- claude: 2\.0\.0/);
   // Ни путей, ни папки профиля в отчёте.
   expect(body).not.toContain(box.root);
-});
-
-test('без входа слева от формы — баннер стартового баланса, его кнопка переключает форму на регистрацию', async () => {
-  await start({ onboarded: true });
-  await l.page.getByRole('button', { name: 'Настройки' }).click();
-  await expect(l.page.getByRole('heading', { name: 'Вход в PurpleSchool' })).toBeVisible();
-  const banner = l.page.getByRole('region', { name: 'Стартовый баланс' });
-  await expect(banner).toContainText('500 000');
-  if (process.env.PF_SHOT) await l.page.locator('.acc-signin').screenshot({ path: process.env.PF_SHOT });
-  await banner.getByRole('button', { name: 'Зарегистрироваться' }).click();
-  await expect(l.page.getByRole('heading', { name: 'Регистрация в PurpleSchool' })).toBeVisible();
 });
 
 test('«Новый проект» с главной: мастер — папка, сканирование начинается само, «Открыть чат» подключает проект', async () => {

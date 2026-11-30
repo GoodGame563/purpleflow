@@ -12,7 +12,7 @@ renderer (React)  ──window.purpleflow──▶  preload  ──IPC──▶ 
 
 - **renderer** — интерфейс. Окно работает с `sandbox` и `contextIsolation`, без Node. К main оно обращается только через `src/renderer/src/lib/api.ts`.
 - **preload** — мост `window.purpleflow`. Методы ядра в него попадают из реестра `CORE_METHODS` (`app/src/shared/ipc.ts`).
-- **main** — окно, уведомления, настройки и аккаунт PurpleSchool. Ключи хранятся через `safeStorage` и в окно не уходят. Вызовы ядра main пересылает в utilityProcess.
+- **main** — окно, уведомления, настройки. Ключи хранятся через `safeStorage` и в окно не уходят. Вызовы ядра main пересылает в utilityProcess.
 - **core-host** — ядро в отдельном процессе, чтобы окно не подвисало от агентов и git. Вызывает только методы из реестра.
 
 ## Ядро: слои

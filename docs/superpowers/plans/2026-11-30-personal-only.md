@@ -32,7 +32,7 @@ Files: `app/src/renderer/**`; consumes compatibility fields from Task 1 but neve
 
 - [ ] Remove account/balance/trial components, imports, account navigation and image-generation offers.
 - [ ] Keep native CLI model selection and onboarding with tools/models/app settings.
-- [ ] Verify `rg -n -i 'purpleschool|purplecode|школ' app/src/renderer` yields no matches; typecheck, inspect diff and commit.
+- [ ] Verify `rg -n -i '<retired-provider>' app/src/renderer` yields no matches; typecheck, inspect diff and commit.
 
 ### Task 3: Installer
 
