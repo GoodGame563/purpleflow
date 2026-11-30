@@ -44,6 +44,13 @@
   position: relative;
   z-index: 1;
 }
+.panel-actions {
+  display: flex;
+  gap: var(--s-2);
+  align-items: center;
+  flex: none;
+}
+
 /* ——— Быстрая настройка моделей ——— */
 .qs-scrim {
   position: fixed;
