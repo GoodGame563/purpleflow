@@ -1,6 +1,7 @@
 import http from 'node:http';
+import path from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { expect, test } from '@playwright/test';
+import { _electron as electron, expect, test } from '@playwright/test';
 import type { PurpleFlowBridge } from '../src/shared/ipc';
 import { launch, makeSandbox, quit } from './harness';
 
@@ -71,6 +72,37 @@ test('personal build: fresh profile opens local tool setup without a sign-in gat
     expect(l.errors).toEqual([]);
   } finally {
     await quit(l);
+    box.cleanup();
+  }
+});
+
+test('personal installer exposes tool selection without account or provider configuration', async () => {
+  const box = makeSandbox();
+  const app = await electron.launch({
+    cwd: path.resolve(__dirname, '../../installer'),
+    args: [...(process.platform === 'linux' ? ['--no-sandbox'] : []), '.'],
+    env: { ...process.env, HARNESS_INSTALLER_USER_DATA: box.profile },
+  });
+  const page = await app.firstWindow();
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  try {
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().forEach((window) => window.hide()));
+    await expect(page.getByRole('heading', { name: 'Установщик Harness', exact: true })).toBeVisible();
+    await expect(page.locator('input[data-tool]')).toHaveCount(8);
+    await expect(page.getByRole('button', { name: 'Проверить снова', exact: true })).toBeEnabled();
+    const checkbox = page.locator('input[data-tool="harness"]');
+    await checkbox.uncheck();
+    await expect(checkbox).not.toBeChecked();
+    await checkbox.check();
+    const keys = await page.evaluate(() => Object.keys((window as unknown as { installer: object }).installer));
+    expect(keys).not.toContain('account');
+    expect(keys).not.toContain('connect');
+    await expect(page.getByRole('button', { name: /Войти|Зарегистрироваться/ })).toHaveCount(0);
+    await page.screenshot({ path: test.info().outputPath('personal-installer.png') });
+    expect(errors).toEqual([]);
+  } finally {
+    await app.close();
     box.cleanup();
   }
 });
