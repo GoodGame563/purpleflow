@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { Kernel } from './kernel.js';
 import { listOpencodeModels, listAgyModels } from './services/connection.js';
 import { checkMcp, searchMcp } from './services/mcpstore.js';
+import { searchSkills } from './services/skillstore.js';
 import type { CoreSettings } from './types.js';
 import { personalEnv, personalProxy, retiredConfigError, retiredEndpoint } from './retired-provider.js';
 import { claudeEnv, runClaude } from './agents/claude.js';
@@ -144,6 +145,14 @@ test('MCP health and registry paths never fetch retired hosts or forward their s
   });
   process.env.PURPLEFLOW_MCP_REGISTRY_URL = legacy;
   await assert.rejects(searchMcp('design'), /адрес реестра MCP недоступен/);
+  const previousSkills = process.env.PURPLEFLOW_SKILLS_SEARCH_URL;
+  t.after(() => {
+    if (previousSkills === undefined) delete process.env.PURPLEFLOW_SKILLS_SEARCH_URL;
+    else process.env.PURPLEFLOW_SKILLS_SEARCH_URL = previousSkills;
+  });
+  process.env.PURPLEFLOW_SKILLS_SEARCH_URL = legacy;
+  await assert.rejects(searchSkills('design'), /Адрес каталога скиллов недоступен/);
+  assert.deepEqual(personalEnv({ PURPLEFLOW_MEDIA_MCP_URL: legacy, PURPLEFLOW_MEDIA_KEY: 'old-secret' }), {});
   assert.equal(requests, 0);
 });
 

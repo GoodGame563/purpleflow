@@ -31,8 +31,8 @@ test('personal build: stale account and environment flags cannot enable removed 
   try {
     await l.page.getByRole('button', { name: 'Настройки', exact: true }).click();
     await expect(l.page.getByRole('heading', { name: 'Инструменты', exact: true })).toBeVisible();
-    await expect(l.page.getByRole('button', { name: 'Аккаунт', exact: true })).toHaveCount(0);
-    await expect(l.page.getByRole('button', { name: 'Расход', exact: true })).toHaveCount(0);
+    await expect(l.page.getByRole('tab', { name: 'Аккаунт', exact: true })).toHaveCount(0);
+    await expect(l.page.getByRole('tab', { name: 'Расход', exact: true })).toHaveCount(0);
     const result = await l.page.evaluate(async () => {
       const b = (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow;
       const settings = await b.settings.get();

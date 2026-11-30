@@ -40,7 +40,11 @@ export function personalProxy(proxy: CoreSettings['proxy'] | undefined): CoreSet
 export function personalEnv(input: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env = { ...input };
   for (const name of Object.keys(env)) {
-    if (/^PURPLEFLOW_(ACCOUNT|API_URL|PROXY_URL|CODEX_PROXY_URL|MEDIA_KEY|OPENAI_API_KEY|ERROR_REPORTS|USAGE_EVENTS)(_|$)/i.test(name))
+    if (
+      /^PURPLEFLOW_(ACCOUNT|API_URL|PROXY_URL|CODEX_PROXY_URL|MEDIA_KEY|MEDIA_MCP_URL|OPENAI_API_KEY|ERROR_REPORTS|USAGE_EVENTS)(_|$)/i.test(
+        name,
+      )
+    )
       delete env[name];
   }
   const groups = [

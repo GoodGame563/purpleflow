@@ -5,11 +5,12 @@ import path from 'node:path';
 import type { Kernel } from '../kernel.js';
 import { enabledAgents } from '../model/settings.js';
 import { run } from '../proc.js';
+import { explicitProxyUrl } from '../retired-provider.js';
 import type { AgentKind, ChatSkill, SkillHit } from '../types.js';
 import { listChatSkills } from './chat.js';
 
 /** Каталог skills.sh; PURPLEFLOW_SKILLS_SEARCH_URL — свой адрес (e2e без сети). */
-const SEARCH_URL = process.env.PURPLEFLOW_SKILLS_SEARCH_URL || 'https://skills.sh/api/search';
+const searchUrl = () => explicitProxyUrl(process.env.PURPLEFLOW_SKILLS_SEARCH_URL || 'https://skills.sh/api/search');
 /** Имена агентов в `skills` CLI. */
 const CLI_AGENT: Record<AgentKind, string> = { claude: 'claude-code', codex: 'codex', opencode: 'opencode', agy: 'antigravity-cli' };
 const SOURCE = /^[\w.-]+\/[\w.-]+$/;
@@ -19,7 +20,9 @@ const NAME = /^[\w.:-]+$/;
 export async function searchSkills(query: string): Promise<SkillHit[]> {
   const q = query.trim();
   if (q.length < 2) return [];
-  const res = await fetch(`${SEARCH_URL}?${new URLSearchParams({ q })}`, { signal: AbortSignal.timeout(10_000) });
+  const url = searchUrl();
+  if (!url) throw new Error('Адрес каталога скиллов недоступен в персональной сборке.');
+  const res = await fetch(`${url}?${new URLSearchParams({ q })}`, { signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`Каталог скиллов не ответил (HTTP ${res.status})`);
   const data = (await res.json()) as { skills?: Record<string, unknown>[] };
   return (data.skills ?? [])
