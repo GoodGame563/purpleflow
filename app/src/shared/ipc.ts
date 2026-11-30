@@ -4,7 +4,8 @@ import type { CoreApi, AgentKind, Efforts, Models, CoreEvent, Role, ToolName } f
 import type { UpdateState } from './update';
 import type { ProxyModels } from './models';
 import type { Release } from './releases';
-import type { SetupFailReason, SetupStep } from './usage-events';
+type SetupStep = 'welcome' | 'login' | 'register' | 'key' | 'settings' | 'check' | 'project' | 'project_added' | 'project_skipped';
+type SetupFailReason = 'auth' | 'network' | 'key' | 'tools' | 'check' | 'project' | 'unknown';
 
 export type { ChangeDocs, CoreApi } from '@purpleflow/core';
 
@@ -13,7 +14,7 @@ export interface PublicSettings {
   toolPaths: Partial<Record<ToolName, string>>;
   /** enabled — ключ подставляется агентам; выключенный ключ хранится, но не используется. */
   proxy: { baseUrl: string; codexBaseUrl: string; hasKey: boolean; enabled: boolean };
-  /** MCP PurpleSchool для картинок, видео и озвучки в чате (нужны вход и ключ). */
+  /** Compatibility field; media generation is unavailable. */
   media: { enabled: boolean };
   models: Models;
   efforts: Efforts;
@@ -30,12 +31,12 @@ export interface PublicSettings {
   sound: boolean;
   claudeAuth: 'login' | 'env';
   userConfig: boolean;
-  /** Сборка с аккаунтом PurpleSchool; false — PURPLEFLOW_ACCOUNT=off, вход и расход скрыты. */
+  /** Compatibility field; always false in personal builds. */
   accountEnabled: boolean;
-  /** Вход в PurpleSchool: null — не вошли. Токен в окно не передаётся. */
+  /** Compatibility field; always null. */
   account: { email: string; name: string; /** Аватар data URL; пусто — фото в профиле нет. */ photo: string } | null;
   authPrompted: boolean;
-  /** Отчёты об ошибках и статистика использования — один выключатель. */
+  /** Compatibility field; always false. */
   diagnostics: boolean;
   /** Файл настроек сейчас не читается (например, нет доступа): показаны значения по умолчанию, сохранить нельзя. */
   unreadable: boolean;
@@ -63,7 +64,7 @@ export interface SettingsPatch {
   diagnostics?: boolean;
 }
 
-/** Ответ запросов к PurpleSchool: ошибки — понятным текстом, а не исключением IPC. */
+/** Local compatibility result; account requests return an unavailable message. */
 export type AccountResult<T = null> =
   | { ok: true; data: T }
   | {
@@ -115,7 +116,7 @@ export interface InitialBalance {
   grant: InitialBalanceGrant | null;
 }
 export type TrialModel = InitialBalance['offer']['models'][number];
-/** Модель картинок MCP PurpleSchool; price — цена картинки 1K в кредитах, если сервер её отдал. */
+/** Модель картинок MCP провайдера; price — цена картинки 1K в кредитах, если сервер её отдал. */
 export interface MediaModel {
   id: string;
   price?: number;
@@ -149,7 +150,7 @@ export interface AccountApi {
   register(p: { name: string; email: string; password: string; mailing: boolean }): Promise<AccountResult>;
   restore(email: string): Promise<AccountResult<string>>;
   logout(): Promise<void>;
-  /** Обновить имя и аватар из профиля PurpleSchool. */
+  /** Обновить имя и аватар из профиля провайдера. */
   profile(): Promise<AccountResult>;
   keys(): Promise<AccountResult<{ items: AccountKey[]; limit: number }>>;
   createKey(): Promise<AccountResult>;
@@ -168,7 +169,7 @@ export interface AccountApi {
   claimInitialBalance(): Promise<AccountResult<InitialBalanceGrant>>;
   /** На балансе только пробные токены и нет подписки — модели программы; иначе null. */
   trialModels(): Promise<AccountResult<TrialModel[] | null>>;
-  /** Модели картинок MCP PurpleSchool по ключу аккаунта (для настроек). */
+  /** Модели картинок MCP провайдера по ключу аккаунта (для настроек). */
   mediaModels(): Promise<AccountResult<{ models: MediaModel[]; default: string | null }>>;
   /** Есть ли непробный баланс (подписка или пакет): картинки рисуются только за него. */
   paidBalance(): Promise<AccountResult<boolean>>;
@@ -309,7 +310,7 @@ export interface PurpleFlowBridge {
     /** Файл настроек снова прочитался после ошибки — настройки нужно перечитать. */
     onRecovered(fn: () => void): () => void;
   };
-  /** Модели AI-прокси PurpleSchool; null — список недоступен (нет сети и кэша или сборка без аккаунта). */
+  /** Compatibility endpoint; always resolves to null. */
   proxyModels(): Promise<ProxyModels | null>;
   /** Выбор папки; title — заголовок диалога. */
   pickFolder(title?: string): Promise<string | null>;
@@ -342,7 +343,7 @@ export interface PurpleFlowBridge {
   onPreviewNewTab(fn: (fromId: number, url: string) => void): () => void;
   /** Браузер чата: вкладка (webview) готова — мост отдаёт её агенту; возвращает её id в CDP. */
   chatWebTab(chatId: string, webContentsId: number, reqId?: string): Promise<string | null>;
-  /** Картинка из ответа MCP PurpleSchool по https-ссылке — байтами (CSP окна не пускает внешние картинки). */
+  /** Compatibility endpoint; remote media downloads are unavailable. */
   mediaFetch(url: string): Promise<{ mime: string; data: Uint8Array } | null>;
   /** Сохранить картинку из чата через системный диалог; путь к файлу или null — отменили. */
   mediaSave(data: Uint8Array, name: string): Promise<string | null>;

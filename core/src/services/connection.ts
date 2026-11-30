@@ -1,3 +1,4 @@
+import { retiredConfigError } from '../retired-provider.js';
 // Проверка подключения агентов с текущими настройками прокси и моделей.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -28,7 +29,7 @@ export async function testConnection(k: Kernel): Promise<ConnectionCheck[]> {
     agy: found.agy.path!,
   };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'purpleflow-check-'));
-  const proxy = s.proxy.baseUrl ? s.proxy : undefined;
+  const proxy = s.proxy.baseUrl || s.proxy.codexBaseUrl ? s.proxy : undefined;
   const prompt = 'Это проверка подключения. Ответь ровно одним словом: готово';
   const one = async (agent: AgentKind): Promise<ConnectionCheck> => {
     const t0 = Date.now();
@@ -103,6 +104,8 @@ export async function listOpencodeModels(k: Kernel, dir?: string): Promise<strin
   if (!(await k.hasTool('opencode'))) return [];
   const bin = (await k.tools(['opencode'])).opencode;
   const cwd = dir && fs.existsSync(dir) ? path.resolve(dir) : os.homedir();
+  const blocked = retiredConfigError('opencode', { env: k.opts.env, cwd });
+  if (blocked) throw new Error(blocked);
   const key = `${bin}\0${cwd}`;
   const hit = modelsCache.get(key);
   if (hit && Date.now() - hit.at < 60_000) return hit.list;
@@ -137,6 +140,8 @@ export async function listAgyModels(k: Kernel): Promise<string[]> {
   // С AI-прокси agy ходит в модели прокси (их список приходит из прокси), а `agy models` требует входа в Google.
   if (k.opts.getSettings().proxy.baseUrl || !(await k.hasTool('agy'))) return [];
   const bin = (await k.tools(['agy'])).agy;
+  const blocked = retiredConfigError('agy', { env: k.opts.env, cwd: os.homedir() });
+  if (blocked) throw new Error(blocked);
   const key = `${bin}\0agy`;
   const hit = modelsCache.get(key);
   if (hit && Date.now() - hit.at < 60_000) return hit.list;

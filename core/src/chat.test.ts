@@ -904,31 +904,21 @@ test(
   },
 );
 
-test('чат: картинки — MCP PurpleSchool у claude и правило в промпте; без них просьба нарисовать даёт карточку входа', async () => {
+test('чат: старые media-настройки не подключают MCP, промпт картинок или карточку входа', async () => {
   const calls: AgentRunOptions[] = [];
   const claude = async (o: AgentRunOptions) => {
     calls.push(o);
     return { ok: true, text: 'ок', usage: emptyUsage() };
   };
-  const media = { url: 'https://app.purpleschool.ru/api-v2/mcp', key: 'ppk_x' };
-  const on = makeCore({ claude }, { settings: { media } });
-  const c = await on.createChat({ agent: 'claude' });
-  await on.sendChat(c.id, 'нарисуй иконку оплаты');
-  await untilIdle(on, c.id);
-  assert.deepEqual(calls.at(-1)!.media, media);
-  assert.match(calls.at(-1)!.systemPrompt ?? '', /## Картинки/);
-
-  // Не вошёл в PurpleSchool: сервера нет, под ответом на просьбу нарисовать — карточка входа; на другое — нет.
-  const off = makeCore({ claude }, { settings: { mediaOffer: 'signup' } });
-  const d = await off.createChat({ agent: 'claude' });
-  await off.sendChat(d.id, 'Нарисуй кота для обложки');
-  await untilIdle(off, d.id);
+  const media = { url: 'https://retired.example/mcp', key: 'retired-secret' };
+  const core = makeCore({ claude }, { settings: { media, mediaOffer: 'signup' } });
+  const chat = await core.createChat({ agent: 'claude' });
+  await core.sendChat(chat.id, 'нарисуй иконку оплаты');
+  await untilIdle(core, chat.id);
   assert.equal(calls.at(-1)!.media, undefined);
-  const offers = async () => ((await off.getChat(d.id))!.chat.messages.at(-1)!.parts ?? []).filter((p) => p.kind === 'offer');
-  assert.deepEqual(await offers(), [{ kind: 'offer', offer: 'signup' }]);
-  await off.sendChat(d.id, 'поправь опечатку в README');
-  await untilIdle(off, d.id);
-  assert.deepEqual(await offers(), []);
+  assert.doesNotMatch(calls.at(-1)!.systemPrompt ?? '', /## Картинки/);
+  const parts = (await core.getChat(chat.id))!.chat.messages.at(-1)!.parts ?? [];
+  assert.equal(parts.filter((p) => p.kind === 'offer').length, 0);
 });
 
 test('wantsImage: просьбы нарисовать — да, обычные задачи — нет', () => {

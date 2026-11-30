@@ -43,7 +43,7 @@ export interface ChatToolPart {
   sandboxDenied?: boolean;
   /** Шаги субагента, запущенного этим вызовом. */
   sub?: ChatSubStep[];
-  /** Картинки, которые нарисовал MCP PurpleSchool (generate_image, get_image_task): ссылки на оригиналы — окно показывает их в ответе. */
+  /** Compatibility references from old chat history; no remote images are downloaded. */
   images?: string[];
 }
 
@@ -61,10 +61,7 @@ export type ChatPart =
   | ChatPermissionPart
   | ChatOfferPart;
 
-/**
- * Карточка-предложение под ответом: картинку не нарисовать без подписки (subscribe), без входа в PurpleSchool (signup)
- * или с выключенными картинками в настройках (enable).
- */
+/** Read-only compatibility for old chat history; no new offers are generated. */
 export interface ChatOfferPart {
   kind: 'offer';
   offer: 'subscribe' | 'signup' | 'enable';

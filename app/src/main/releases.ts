@@ -12,7 +12,7 @@ const TTL_MS = 60 * 60_000;
 const TIMEOUT_MS = 10_000;
 /** Сколько выпусков без заметок дополнять коммитами: у GitHub 60 запросов в час без токена. */
 const FILL_LIMIT = 6;
-const file = () => path.join(app.getPath('userData'), 'releases.json');
+const file = () => path.join(app.getPath('userData'), 'personal-releases-v1.json');
 
 export interface ReleasesResult {
   releases: Release[];
@@ -25,7 +25,7 @@ let inflight: Promise<ReleasesResult> | null = null;
 
 const getJson = async (url: string): Promise<unknown> => {
   const res = await net.fetch(url, {
-    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'PurpleFlow' },
+    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Harness' },
     signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`GitHub ответил ${res.status}`);

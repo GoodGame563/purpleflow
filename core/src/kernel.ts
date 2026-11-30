@@ -1,6 +1,7 @@
 // Ядро прогона: общее состояние и инфраструктура, на которую опираются стадии и сервисы —
 // события, run.json, лог, попытки стадий, поиск инструментов и запуск агентов.
 // Доменной логики здесь нет: она в engine.ts, stages/ и services/.
+import { personalEnv, personalProxy } from './retired-provider.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import { runClaude } from './agents/claude.js';
@@ -64,7 +65,17 @@ export class Kernel {
   pumping = false;
   engine!: EngineHooks;
 
-  constructor(readonly opts: CoreOptions) {
+  readonly opts: CoreOptions;
+
+  constructor(opts: CoreOptions) {
+    this.opts = {
+      ...opts,
+      env: personalEnv(opts.env),
+      getSettings: () => {
+        const settings = opts.getSettings();
+        return { ...settings, proxy: personalProxy(settings.proxy), media: undefined, mediaOffer: undefined };
+      },
+    };
     this.store = new RunStore(opts.dataDir);
     setTraceFile(path.join(opts.dataDir, 'core.log'));
     this.prompts = new Prompts(opts.promptsDir);

@@ -1,6 +1,6 @@
 // Состояние обновления: main получает события electron-updater, окно рисует предложение обновиться.
 
-export const RELEASES_URL = 'https://github.com/PurpleSchool/purpleflow/releases/latest';
+export const RELEASES_URL = 'https://github.com/GoodGame563/purpleflow/releases/latest';
 
 export type UpdateState =
   | { kind: 'idle' }

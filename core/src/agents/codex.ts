@@ -1,3 +1,4 @@
+import { personalProxy, retiredConfigError, retiredReference } from '../retired-provider.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,9 +17,6 @@ import {
   type AgentRunOptions,
   type AgentStep,
   type McpTool,
-  MEDIA_KEY_ENV,
-  MEDIA_MCP_NAME,
-  MEDIA_TOOLS,
 } from './common.js';
 import { toolName } from './tools.js';
 import type { ChatTodo } from '../types.js';
@@ -56,11 +54,12 @@ export function codexArgs(
   >,
   extra: { schemaFile?: string; lastFile: string },
 ): string[] {
+  o = { ...o, proxy: personalProxy(o.proxy) };
   // У resume нет -C и -s: папка — рабочая папка процесса, песочница — через -c.
   const args = o.resumeThread
     ? ['exec', 'resume', '--json', '--skip-git-repo-check', '-c', `sandbox_mode="${o.sandbox}"`]
     : ['exec', '--json', ...(o.persist ? [] : ['--ephemeral']), '--skip-git-repo-check', '--color', 'never', '-C', o.cwd, '-s', o.sandbox];
-  if (o.proxy?.baseUrl) {
+  if (o.proxy?.baseUrl || o.proxy?.codexBaseUrl) {
     // С настройками пользователя его config.toml (MCP и прочее) остаётся, провайдер переопределяется поверх через -c.
     if (!o.userConfig) args.push('--ignore-user-config');
     args.push(
@@ -74,7 +73,7 @@ export function codexArgs(
       `model_providers.purpleflow.env_key=${KEY_ENV}`,
       '-c',
       'model_providers.purpleflow.wire_api=responses',
-      // Прокси PurpleSchool не поддерживает WebSocket-транспорт Responses API.
+      // Прокси провайдера не поддерживает WebSocket-транспорт Responses API.
       '-c',
       'model_providers.purpleflow.supports_websockets=false',
     );
@@ -83,17 +82,8 @@ export function codexArgs(
   if (o.sandbox === 'workspace-write') args.push('-c', 'sandbox_workspace_write.network_access=true');
   if (o.model) args.push('-m', o.model);
   if (o.effort) args.push('-c', `model_reasoning_effort="${o.effort}"`);
-  // MCP PurpleSchool (картинки): ключ — из окружения, его инструменты платные только по просьбе человека — вызывать без подтверждения.
-  if (o.media?.url) {
-    args.push(
-      '-c',
-      `mcp_servers.${MEDIA_MCP_NAME}.url=${JSON.stringify(o.media.url)}`,
-      '-c',
-      `mcp_servers.${MEDIA_MCP_NAME}.bearer_token_env_var="${MEDIA_KEY_ENV}"`,
-    );
-    for (const tool of MEDIA_TOOLS) args.push('-c', `mcp_servers.${MEDIA_MCP_NAME}.tools.${tool}.approval_mode="approve"`);
-  }
   for (const m of o.mcp ?? []) {
+    if (retiredReference(JSON.stringify(m))) continue;
     if (!MCP_NAME.test(m.name)) continue;
     args.push('-c', `mcp_servers.${m.name}.url=${JSON.stringify(m.url)}`);
     for (const tool of m.tools) if (MCP_NAME.test(tool)) args.push('-c', `mcp_servers.${m.name}.tools.${tool}.approval_mode="approve"`);
@@ -186,6 +176,9 @@ export function codexItemSteps(item: Record<string, unknown>, done: boolean): Ag
 }
 
 export async function runCodex(o: CodexOptions): Promise<AgentResult> {
+  const configError = retiredConfigError('codex', o);
+  if (configError) return { ok: false, text: '', usage: emptyUsage(), error: configError };
+  o = { ...o, proxy: personalProxy(o.proxy) };
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'purpleflow-codex-'));
   const lastFile = path.join(tmp, 'last.txt');
   let schemaFile: string | undefined;
@@ -194,8 +187,7 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
     fs.writeFileSync(schemaFile, JSON.stringify(o.outputSchema));
   }
   const env = cleanEnv(o.env);
-  if (o.proxy?.baseUrl) env[KEY_ENV] = o.proxy.apiKey;
-  if (o.media?.key) env[MEDIA_KEY_ENV] = o.media.key;
+  if (o.proxy?.baseUrl || o.proxy?.codexBaseUrl) env[KEY_ENV] = o.proxy.apiKey;
 
   let usage = emptyUsage();
   let lastMessage = '';
@@ -296,7 +288,7 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
     };
   if (r.spawnError) return { ok: false, text: '', usage, error: `codex не запустился: ${r.spawnError}` };
   if (r.code !== 0 || (errors.length && !text.trim())) {
-    const auth = o.proxy?.baseUrl ? 'proxy' : 'login';
+    const auth = o.proxy?.baseUrl || o.proxy?.codexBaseUrl ? 'proxy' : 'login';
     return { ok: false, text, usage, error: explainError('codex', [...errors, r.stderr].join('\n') || `код выхода ${r.code}`, auth) };
   }
   return { ok: true, text, usage };

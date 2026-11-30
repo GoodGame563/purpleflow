@@ -1,3 +1,4 @@
+import { personalProxy, retiredConfigError, retiredReference } from '../retired-provider.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
@@ -23,7 +24,7 @@ import { toolName, toolView } from './tools.js';
  * Antigravity CLI через ACP (Agent Client Protocol): `agy acp` — JSON-RPC по stdin/stdout.
  *
  * Почему не `agy -p`: в headless-режиме вход только через аккаунт Google (с проверкой региона), а ACP
- * принимает ключ Gemini API — с ним и GOOGLE_GEMINI_BASE_URL agy ходит в AI-прокси PurpleSchool.
+ * принимает ключ Gemini API — с ним и GOOGLE_GEMINI_BASE_URL agy обращается к настроенному прокси.
  * И второе: перед действием agy спрашивает разрешение у клиента (session/request_permission), поэтому
  * «только чтение» и «Правки» решает PurpleFlow на каждый вызов, а не промпт.
  */
@@ -95,6 +96,7 @@ export function agyModelId(model: string | undefined, effort: string | undefined
 
 /** Аргументы `agy acp`. Права не снимаются: на каждый вызов agy спросит клиента. */
 export function agyArgs(o: Pick<AgyOptions, 'addDirs' | 'proxy'>): string[] {
+  o = { ...o, proxy: personalProxy(o.proxy) };
   const args = ['acp', '--disable-telemetry'];
   if (o.proxy?.baseUrl) args.push('--app-data-dir', AGY_PROXY_DATA_DIR);
   for (const d of o.addDirs ?? []) args.push('--add-dir', d);
@@ -103,6 +105,7 @@ export function agyArgs(o: Pick<AgyOptions, 'addDirs' | 'proxy'>): string[] {
 
 /** Окружение: ключ прокси — только в переменных процесса, не в аргументах и не на диске. */
 export function agyEnv(o: Pick<AgyOptions, 'env' | 'proxy'>): NodeJS.ProcessEnv {
+  o = { ...o, proxy: personalProxy(o.proxy) };
   const env = cleanEnv(o.env);
   if (o.proxy?.baseUrl) {
     env.GEMINI_API_KEY = o.proxy.apiKey;
@@ -349,12 +352,12 @@ export function agyError(raw: string, proxy: boolean, model?: string): string {
   const name = model ? `«${model.replace(EFFORT_SUFFIX, '')}»` : '';
   if (proxy) {
     if (/gemini model is unavailable|not_found|\b404\b/.test(t))
-      return `agy: модели${name ? ` ${name}` : ''} нет в AI-прокси PurpleSchool. Выберите другую модель Gemini из списка, например ${AGY_PROXY_DEFAULT_MODEL}.`;
+      return `agy: модели${name ? ` ${name}` : ''} нет в настроенном прокси. Выберите другую модель Gemini из списка, например ${AGY_PROXY_DEFAULT_MODEL}.`;
     // Прокси не смог получить ответ у провайдера модели и прячет подробности: дело не в запросе, а в самой модели сейчас.
     if (/api route gemini request failed|provider request failed|upstream_error|\b50[0-4]\b/.test(t))
-      return `agy: провайдер модели ${name || 'Gemini'} сейчас отвечает ошибкой на стороне AI-прокси PurpleSchool. Выберите другую модель, например ${AGY_PROXY_DEFAULT_MODEL}, или повторите позже.`;
+      return `agy: провайдер модели ${name || 'Gemini'} сейчас отвечает ошибкой на стороне настроенного прокси. Выберите другую модель, например ${AGY_PROXY_DEFAULT_MODEL}, или повторите позже.`;
     if (/\b401\b|\b403\b|api key not valid|invalid api key|unauthenticated|permission_denied/.test(t))
-      return 'agy: прокси PurpleSchool отклонил ключ. Выберите действующий ключ в настройках, во вкладке «Аккаунт».';
+      return 'agy: прокси отклонил ключ. Проверьте адрес и ключ провайдера.';
   }
   if (
     /eligibility check failed|not eligible for antigravity|not (currently )?available in your (location|country|region)|unsupported (region|country)/.test(
@@ -363,9 +366,9 @@ export function agyError(raw: string, proxy: boolean, model?: string): string {
   )
     return proxy
       ? 'agy: Antigravity отклонил запуск по региону.'
-      : 'agy: аккаунт Google не прошёл проверку региона Antigravity. Подключите AI-прокси PurpleSchool в настройках — с ним вход в Google не нужен.';
+      : 'agy: аккаунт Google не прошёл проверку региона Antigravity. Проверьте регион и авторизацию Google.';
   if (/authentication required|auth_required|not logged in|not signed in|login required|reauth|-32000/.test(t))
-    return 'agy: нужен вход. Подключите AI-прокси PurpleSchool в настройках или выполните в терминале «agy» и войдите в аккаунт Google.';
+    return 'agy: нужен вход. Выполните в терминале «agy» и войдите в аккаунт Google.';
   if (/unknown command "?acp|unknown subcommand/.test(t))
     return 'agy: эта версия не поддерживает ACP. Обновите Antigravity CLI (agy update).';
   if (/quota|rate.?limit|resource_exhausted|\b429\b/.test(t)) return 'agy: исчерпан лимит запросов к модели. Повторите позже.';
@@ -424,9 +427,13 @@ class Rpc {
 }
 
 /** Доп. MCP-серверы для ACP (session/new, session/resume): http без заголовков — адрес уже подписан. */
-export const acpMcp = (list: AgyOptions['mcp']) => (list ?? []).map((m) => ({ type: 'http', name: m.name, url: m.url, headers: [] }));
+export const acpMcp = (list: AgyOptions['mcp']) =>
+  (list ?? []).filter((m) => !retiredReference(JSON.stringify(m))).map((m) => ({ type: 'http', name: m.name, url: m.url, headers: [] }));
 
 export async function runAgy(o: AgyOptions): Promise<AgentResult> {
+  const configError = retiredConfigError('agy', o);
+  if (configError) return { ok: false, text: '', usage: emptyUsage(), error: configError };
+  o = { ...o, proxy: personalProxy(o.proxy) };
   const env = agyEnv(o);
   const proxy = Boolean(o.proxy?.baseUrl);
   const mode = agyMode(o);
@@ -621,7 +628,7 @@ export async function runAgy(o: AgyOptions): Promise<AgentResult> {
       if (model) await r.request('session/set_model', { sessionId, modelId: model });
       out(
         c.dim(
-          `● agy · ${model ?? 'модель по умолчанию'}${proxy ? ' · AI-прокси PurpleSchool' : ''}${mode === 'readOnly' ? ' · только чтение' : mode === 'limited' ? ' · правки в проекте' : ''}`,
+          `● agy · ${model ?? 'модель по умолчанию'}${proxy ? ' · настроенном прокси' : ''}${mode === 'readOnly' ? ' · только чтение' : mode === 'limited' ? ' · правки в проекте' : ''}`,
         ) + '\n',
       );
       step(defined({ kind: 'meta' as const, model, cwd: o.cwd }));

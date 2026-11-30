@@ -161,7 +161,7 @@ test('explainError: типовые сбои и запасной вариант',
   assert.match(explainError('claude', 'Invalid API key', 'login'), /не авторизован/);
   assert.match(explainError('claude', 'HTTP 401', 'env'), /ключ из окружения/);
   assert.match(explainError('claude', 'unauthorized', 'proxy'), /отклонил ключ/);
-  assert.match(explainError('claude', 'credit balance is too low'), /кредиты/);
+  assert.match(explainError('claude', 'credit balance is too low'), /баланс или квота/);
   assert.match(explainError('claude', 'Error 429 Too Many Requests'), /лимит/);
   assert.match(explainError('claude', 'model gpt-x not found'), /модель недоступна/);
   assert.match(explainError('claude', 'getaddrinfo ENOTFOUND'), /соединения/);
@@ -643,7 +643,7 @@ test('runCodex: сбои — turn.failed без ответа, ненулевой
   assert.match(missing.error ?? '', /не запустился/);
 });
 
-test('runCodex: без прокси сбой авторизации не сваливается на прокси PurpleSchool', unix, async (t) => {
+test('runCodex: без прокси сбой авторизации объясняет вход CLI', unix, async (t) => {
   const cli = fakeCli(t, [], { code: 1, stderr: '401 Unauthorized' });
   const own = await runCodex(codexOpts(cli.bin, cli.dir).opts);
   assert.doesNotMatch(own.error ?? '', /прокси/);
@@ -661,24 +661,14 @@ test('claudeInput: на Windows системный промпт — в stdin, в
   assert.deepEqual(claudeInput({ prompt: 'задача' }, 'win32'), { prompt: 'задача', systemPrompt: undefined });
 });
 
-test('MCP PurpleSchool для картинок: адрес — в аргументах claude и codex, ключ — только в окружении', () => {
-  const media = { url: 'https://app.purpleschool.ru/api-v2/mcp', key: 'ppk_secret' };
-  const args = claudeArgs({ media });
-  const cfg = JSON.parse(args[args.indexOf('--mcp-config') + 1]);
-  assert.deepEqual(cfg.mcpServers.purpleschool, {
-    type: 'http',
-    url: media.url,
-    headers: { Authorization: 'Bearer ${PURPLEFLOW_MEDIA_KEY}' },
-  });
-  assert.ok(!args.join(' ').includes('ppk_secret'), 'ключ не в аргументах — их видно в списке процессов');
-  assert.equal(claudeEnv({ env: {}, media }).PURPLEFLOW_MEDIA_KEY, 'ppk_secret');
-  assert.ok(!claudeArgs({}).includes('--mcp-config'));
-
+test('старые media-настройки не подключают MCP и не передают ключ агентам', () => {
+  const media = { url: 'https://retired.example/mcp', key: 'retired-secret' };
+  assert.ok(!claudeArgs({ media }).includes('--mcp-config'));
+  assert.equal(claudeEnv({ env: {}, media }).PURPLEFLOW_MEDIA_KEY, undefined);
   const cx = codexArgs({ cwd: '/w', sandbox: 'read-only', media }, { lastFile: '/l' }).join(' ');
-  assert.match(cx, /mcp_servers\.purpleschool\.url="https:\/\/app\.purpleschool\.ru\/api-v2\/mcp"/);
-  assert.match(cx, /mcp_servers\.purpleschool\.bearer_token_env_var="PURPLEFLOW_MEDIA_KEY"/);
-  assert.match(cx, /mcp_servers\.purpleschool\.tools\.generate_image\.approval_mode="approve"/);
-  assert.ok(!cx.includes('ppk_secret'));
+  assert.ok(!cx.includes('mcp_servers'));
+  assert.ok(!cx.includes(media.url));
+  assert.ok(!cx.includes(media.key));
 });
 
 test('MCP дизайна у всех агентов чата: claude — в --mcp-config и запрет правки макета, codex — -c без подтверждений, agy — ACP, opencode — конфиг', async () => {

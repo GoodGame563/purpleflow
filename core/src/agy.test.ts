@@ -112,10 +112,7 @@ const tmp = (t: { after: (fn: () => void) => void }) => {
 
 test('agyProxyBase: Gemini API прокси — рядом с адресом Anthropic', () => {
   const p = (baseUrl: string) => agyProxyBase({ baseUrl, apiKey: 'k' });
-  assert.equal(
-    p('https://app.purpleschool.ru/api-v2/public/ai-proxy/anthropic'),
-    'https://app.purpleschool.ru/api-v2/public/ai-proxy/gemini',
-  );
+  assert.equal(p('https://custom.example/api-v2/public/ai-proxy/anthropic'), 'https://custom.example/api-v2/public/ai-proxy/gemini');
   assert.equal(p('https://x.test/ai-proxy/anthropic/'), 'https://x.test/ai-proxy/gemini');
   assert.equal(p('https://x.test/ai-proxy/openai/v1'), 'https://x.test/ai-proxy/gemini');
 });
@@ -202,7 +199,7 @@ test('agyToolInput: аргументы agy переводятся в имена 
 });
 
 test('agyError: прокси, вход, регион и лимиты — понятными фразами', () => {
-  assert.match(agyError('Error 404, Message: Gemini model is unavailable', true), /нет в AI-прокси/);
+  assert.match(agyError('Error 404, Message: Gemini model is unavailable', true), /нет в настроенном прокси/);
   assert.match(agyError('Error 401 API key not valid', true), /отклонил ключ/);
   // Прокси не получил ответа у провайдера модели — понятная фраза с именем модели, а не сырой текст.
   const upstream = agyError(
@@ -213,9 +210,9 @@ test('agyError: прокси, вход, регион и лимиты — пон�
   assert.match(upstream, /провайдер модели «gemini-4-argon» сейчас отвечает ошибкой/);
   assert.match(upstream, /gemini-3\.8-flash/);
   assert.match(agyError('Error 404 Gemini model is unavailable', true, 'gemini-4-neon'), /модели «gemini-4-neon» нет/);
-  assert.match(agyError('Authentication required (-32000)', false), /Подключите AI-прокси/);
+  assert.match(agyError('Authentication required (-32000)', false), /Выполните в терминале/);
   const region = agyError('eligibility check failed', false);
-  assert.match(region, /AI-прокси PurpleSchool/);
+  assert.match(region, /регион и авторизацию Google/);
   assert.doesNotMatch(region, /сеть|VPN/i);
   assert.match(agyError('RESOURCE_EXHAUSTED 429', false), /лимит/);
 });
@@ -355,7 +352,7 @@ test('runAgy: ошибка модели из потока и ошибка вхо
   });
   const r1 = await runAgy(opts(a.bin, cwd, { proxy }));
   assert.equal(r1.ok, false);
-  assert.match(r1.error ?? '', /нет в AI-прокси/);
+  assert.match(r1.error ?? '', /нет в настроенном прокси/);
   const b = fakeAgy(t, { failOn: 'session/new' });
   const r2 = await runAgy(opts(b.bin, cwd));
   assert.equal(r2.ok, false);

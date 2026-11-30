@@ -14,3 +14,4 @@ export { stagesOf } from './modes.js';
 export * from './route.js';
 export { detectForge, parseRemote } from './forge.js';
 export { setDesignBridge } from './designbridge.js';
+export { explicitProxyUrl, personalProxy, personalEnv, retiredEndpoint } from './retired-provider.js';

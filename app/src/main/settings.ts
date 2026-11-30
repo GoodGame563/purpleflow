@@ -1,18 +1,16 @@
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { app, safeStorage } from 'electron';
 import { enabledAgents, type AgentKind, type CoreSettings, type Efforts, type Role } from '@purpleflow/core';
 import type { PublicSettings, SettingsPatch } from '../shared/ipc';
 import { DEFAULT_THEME, themeOf, type WindowTheme } from '../shared/themes';
-import { diagnosticsFrom } from './diagnostics';
-import { ACCOUNT_ENABLED, DEFAULT_PROXY, MEDIA_MCP_URL } from './provider';
+import { cleanStoredProxy, patchStoredProxy } from './proxy-policy';
 
 interface StoredSettings {
   toolPaths: CoreSettings['toolPaths'];
   /** enabled: false — ключ сохранён, но агенты работают по своим подпискам. */
   proxy: { baseUrl: string; codexBaseUrl: string; apiKeyEnc: string; enabled: boolean };
-  /** MCP PurpleSchool для картинок, видео и озвучки в чате — по ключу аккаунта. */
+  /** Legacy field; always disabled. */
   media: { enabled: boolean };
   models: CoreSettings['models'];
   /** Уровень рассуждений по ролям; нет — как в CLI. */
@@ -35,16 +33,13 @@ interface StoredSettings {
   claudeAuth: 'login' | 'env';
   /** Подключать агентам настройки пользователя: MCP, скиллы, плагины. */
   userConfig: boolean;
-  /** Вход в аккаунт PurpleSchool: токен — только зашифрованным, email, имя и фото (data URL) — для подписи в интерфейсе. */
+  /** Legacy field; credentials are discarded on load. */
   account: { tokenEnc: string; email: string; name: string; photo: string };
-  /** Экран входа при первом запуске уже показан: вошли или нажали «Пропустить». */
+  /** Legacy field retained for old settings files. */
   authPrompted: boolean;
-  /**
-   * Отправлять разработчикам очищенные отчёты об ошибках и статистику шагов (при входе через PurpleSchool — вместе с аккаунтом).
-   * Один выключатель: без статистики не понять, на каком шаге и как часто случается ошибка.
-   */
+  /** Legacy field; always disabled. */
   diagnostics: boolean;
-  /** Случайный идентификатор установки для статистики, с аккаунтом не связан. */
+  /** Legacy identifier; discarded on load. */
   usageInstallId: string;
   /** Версия, чьё «Что нового» пользователь уже видел: выросла — после обновления показываем новое сами. */
   seenVersion: string;
@@ -52,9 +47,8 @@ interface StoredSettings {
 
 const DEFAULTS: StoredSettings = {
   toolPaths: {},
-  proxy: { baseUrl: '', codexBaseUrl: '', apiKeyEnc: '', enabled: true },
-  // Генерация платная, но только по прямой просьбе в чате — подключён сразу, чтобы возможность была видна.
-  media: { enabled: true },
+  proxy: { baseUrl: '', codexBaseUrl: '', apiKeyEnc: '', enabled: false },
+  media: { enabled: false },
   models: { planner: 'opus', executor: 'sonnet', reviewer: '', visual: '', manager: '', scan: '' },
   efforts: {},
   agents: { planner: 'claude', executor: 'claude', reviewer: 'codex' },
@@ -71,7 +65,7 @@ const DEFAULTS: StoredSettings = {
   userConfig: true,
   account: { tokenEnc: '', email: '', name: '', photo: '' },
   authPrompted: false,
-  diagnostics: true,
+  diagnostics: false,
   usageInstallId: '',
   seenVersion: '',
 };
@@ -113,20 +107,21 @@ function load(): StoredSettings {
     return cache;
   }
 
-  const { errorReports, usageEvents, ...rest } = raw;
+  const { errorReports: _errorReports, usageEvents: _usageEvents, ...rest } = raw;
   cache = {
     ...DEFAULTS,
     ...rest,
-    proxy: { ...DEFAULTS.proxy, ...raw.proxy },
-    media: { ...DEFAULTS.media, ...raw.media },
-    account: { ...DEFAULTS.account, ...raw.account },
+    proxy: cleanStoredProxy(raw.proxy),
+    media: { enabled: false },
+    account: { ...DEFAULTS.account },
     models: { ...DEFAULTS.models, ...raw.models },
     efforts: { ...raw.efforts },
     agents: { ...DEFAULTS.agents, ...raw.agents },
     toolPaths: { ...raw.toolPaths },
     enabledAgents: enabledAgents({ enabledAgents: raw.enabledAgents }),
     windowTheme: themeOf(raw.windowTheme).id,
-    diagnostics: diagnosticsFrom({ ...raw, errorReports, usageEvents }),
+    diagnostics: false,
+    usageInstallId: '',
   };
   return cache;
 }
@@ -152,7 +147,7 @@ function persist(s: StoredSettings) {
   fs.renameSync(tmp, file());
 }
 
-/** Ключ прокси и токен аккаунта хранятся только зашифрованными через safeStorage (Keychain / DPAPI / libsecret). */
+/** Ключ собственного прокси хранится только зашифрованным через safeStorage (Keychain / DPAPI / libsecret). */
 function decryptKey(enc: string): string {
   if (!enc) return '';
   try {
@@ -180,74 +175,13 @@ export function setSeenVersion(v: string) {
   persist({ ...structuredClone(load()), seenVersion: v });
 }
 
-/** Токен аккаунта PurpleSchool — только для main: в окно он не уходит. */
-export function accountToken(): string {
-  return decryptKey(loadIfReadable()?.account.tokenEnc ?? '');
-}
-
-export function setAccount(a: { token: string; email: string; name?: string } | null) {
-  const s = structuredClone(load());
-  s.account = a ? { tokenEnc: encryptKey(a.token), email: a.email, name: a.name ?? '', photo: '' } : { ...DEFAULTS.account };
-  if (a) s.authPrompted = true;
-  persist(s);
-}
-
-/** Имя и фото из профиля PurpleSchool; пока вход не выполнен — не сохраняем. */
-export function setAccountProfile(p: { name?: string; photo?: string }) {
-  const s = structuredClone(load());
-  if (!s.account.tokenEnc) return;
-  if (p.name) s.account.name = p.name;
-  if (p.photo !== undefined) s.account.photo = p.photo;
-  persist(s);
-}
-
-/** Текущий ключ прокси — чтобы отметить его в списке ключей аккаунта. */
-export function proxyKey(): string {
-  return decryptKey(loadIfReadable()?.proxy.apiKeyEnc ?? '');
-}
-
-export function setProxyKey(key: string) {
-  const s = structuredClone(load());
-  s.proxy.apiKeyEnc = encryptKey(key);
-  s.proxy.enabled = true;
-  persist(s);
-}
-
-/** До конца первой настройки пользователь ещё не видел предупреждения — ничего не отправляем. */
-export function errorReportsAllowed(): boolean {
-  const s = loadIfReadable();
-  return Boolean(s?.onboarded && s.diagnostics);
-}
-
-/**
- * Статистика шагов идёт и до конца настройки: экран входа сразу предупреждает о ней, а без этих событий не видно,
- * где люди бросают настройку. Только installId, версия, ОС и имя шага; выключатель — на вкладке «Приложение».
- */
-export function usageEventsAllowed(): boolean {
-  return loadIfReadable()?.diagnostics ?? false;
-}
-
-/** Первый запуск на этой машине: настройка не пройдена и статистика ещё не заводила installId. */
-export function usageFirstLaunch(): boolean {
-  const s = loadIfReadable();
-  return Boolean(s && !s.onboarded && !s.usageInstallId);
-}
-
-export function usageInstallId(): string {
-  const s = load();
-  if (s.usageInstallId) return s.usageInstallId;
-  const next = { ...s, usageInstallId: randomUUID() };
-  persist(next);
-  return next.usageInstallId;
-}
-
 export function publicSettings(): PublicSettings {
   const stored = loadIfReadable();
   const s = stored ?? DEFAULTS;
   return {
     toolPaths: s.toolPaths,
     proxy: { baseUrl: s.proxy.baseUrl, codexBaseUrl: s.proxy.codexBaseUrl, hasKey: Boolean(s.proxy.apiKeyEnc), enabled: s.proxy.enabled },
-    media: { enabled: s.media.enabled },
+    media: { enabled: false },
     models: s.models,
     efforts: s.efforts,
     agents: s.agents,
@@ -262,37 +196,25 @@ export function publicSettings(): PublicSettings {
     sound: s.sound,
     claudeAuth: s.claudeAuth,
     userConfig: s.userConfig,
-    accountEnabled: ACCOUNT_ENABLED,
-    account: ACCOUNT_ENABLED && s.account.tokenEnc ? { email: s.account.email, name: s.account.name, photo: s.account.photo } : null,
+    accountEnabled: false,
+    account: null,
     authPrompted: s.authPrompted,
-    diagnostics: stored?.diagnostics ?? false,
+    diagnostics: false,
     unreadable: !stored,
   };
 }
 
-/** MCP картинок: включён, вход в PurpleSchool выполнен и ключ аккаунта есть (работает и без «Работать через PurpleSchool»). */
-function mediaMcp(s: StoredSettings): CoreSettings['media'] {
-  if (!ACCOUNT_ENABLED || !s.media.enabled || !s.account.tokenEnc) return undefined;
-  const key = decryptKey(s.proxy.apiKeyEnc);
-  return key ? { url: MEDIA_MCP_URL, key } : undefined;
-}
-
-/** Картинок нет — что предложить в чате на просьбу нарисовать: вход в PurpleSchool или включение в настройках. */
-function mediaOffer(s: StoredSettings): CoreSettings['mediaOffer'] {
-  if (!ACCOUNT_ENABLED) return undefined;
-  if (!s.account.tokenEnc) return 'signup';
-  return s.media.enabled ? undefined : 'enable';
-}
-
 export function coreSettings(): CoreSettings {
   const s = loadIfReadable() ?? DEFAULTS;
-  const apiKey = s.proxy.enabled ? decryptKey(s.proxy.apiKeyEnc) : '';
+  const saved = cleanStoredProxy(s.proxy);
+  const key = saved.enabled ? decryptKey(saved.apiKeyEnc) : '';
+  const apiKey = key.startsWith('ppk_') ? '' : key;
   return {
     toolPaths: s.toolPaths,
     // Есть включённый ключ — агенты идут через AI-прокси; нет или выключен — через собственный вход claude и codex.
     proxy: {
-      baseUrl: apiKey ? s.proxy.baseUrl.trim() || DEFAULT_PROXY.claude : '',
-      codexBaseUrl: s.proxy.codexBaseUrl.trim() || DEFAULT_PROXY.codex,
+      baseUrl: apiKey ? saved.baseUrl : '',
+      codexBaseUrl: apiKey ? saved.codexBaseUrl : '',
       apiKey,
     },
     models: s.models,
@@ -301,8 +223,6 @@ export function coreSettings(): CoreSettings {
     enabledAgents: s.enabledAgents,
     claudeAuth: s.claudeAuth,
     userConfig: s.userConfig,
-    media: mediaMcp(s),
-    mediaOffer: mediaOffer(s),
     agentTimeoutMin: s.agentTimeoutMin,
     testTimeoutMin: s.testTimeoutMin,
     maxParallel: s.maxParallel,
@@ -328,13 +248,7 @@ export function updateSettings(patch: SettingsPatch): PublicSettings {
       s.models[slot] = '';
     }
   }
-  if (patch.proxy) {
-    if (patch.proxy.baseUrl !== undefined) s.proxy.baseUrl = patch.proxy.baseUrl;
-    if (patch.proxy.codexBaseUrl !== undefined) s.proxy.codexBaseUrl = patch.proxy.codexBaseUrl;
-    if (patch.proxy.apiKey !== undefined) s.proxy.apiKeyEnc = encryptKey(patch.proxy.apiKey);
-    if (patch.proxy.enabled !== undefined) s.proxy.enabled = patch.proxy.enabled;
-  }
-  if (patch.media?.enabled !== undefined) s.media.enabled = patch.media.enabled;
+  if (patch.proxy) s.proxy = patchStoredProxy(s.proxy, patch.proxy, encryptKey);
   if (patch.agentTimeoutMin !== undefined) s.agentTimeoutMin = patch.agentTimeoutMin;
   if (patch.testTimeoutMin !== undefined) s.testTimeoutMin = patch.testTimeoutMin;
   if (patch.maxParallel !== undefined) s.maxParallel = patch.maxParallel;
@@ -346,7 +260,10 @@ export function updateSettings(patch: SettingsPatch): PublicSettings {
   if (patch.claudeAuth !== undefined) s.claudeAuth = patch.claudeAuth;
   if (patch.userConfig !== undefined) s.userConfig = patch.userConfig;
   if (patch.authPrompted !== undefined) s.authPrompted = patch.authPrompted;
-  if (patch.diagnostics !== undefined) s.diagnostics = patch.diagnostics;
+  s.media = { enabled: false };
+  s.account = { ...DEFAULTS.account };
+  s.diagnostics = false;
+  s.usageInstallId = '';
   persist(s);
   return publicSettings();
 }

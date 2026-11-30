@@ -8,7 +8,7 @@ export type Tiers = Record<Tier, string>;
 export type Slot = Role | 'visual' | 'manager' | 'scan';
 
 /**
- * Модели по уровням. Имена — те, что принимает и CLI, и AI-прокси PurpleSchool:
+ * Модели по уровням. Имена — те, что принимает и CLI, и AI-прокси провайдера:
  * у claude алиасы CLI, у codex — линейка gpt-6 ступень в ступень: haiku → luna, sonnet → terra, opus → sol, Fable → astra.
  */
 export const TIERS: Record<AgentKind, Record<Tier, string>> = {
@@ -16,7 +16,7 @@ export const TIERS: Record<AgentKind, Record<Tier, string>> = {
   codex: { low: 'gpt-6-luna', mid: 'gpt-6.1-terra', high: 'gpt-6-sol', max: 'gpt-6-astra' },
   // У opencode ступени выбирает человек из моделей своих провайдеров (opencodeTiers); с AI-прокси по умолчанию — линейка прокси.
   opencode: { low: '', mid: '', high: '', max: '' },
-  // Модели agy, которые есть и в AI-прокси PurpleSchool, и в аккаунте Google; суффикс — уровень рассуждений.
+  // Модели agy, которые есть и в AI-прокси провайдера, и в аккаунте Google; суффикс — уровень рассуждений.
   // gemini-4-argon убран: провайдер в прокси отвечает на него ошибкой — вернуть, когда починят.
   agy: { low: 'gemini-3.8-flash-low', mid: 'gemini-3.8-flash-medium', high: 'gemini-3.8-flash-high', max: 'gemini-3.8-flash-high' },
 };
@@ -69,7 +69,7 @@ export function presetOf(agents: Partial<Record<Role, AgentKind>>, models: Parti
   const main = agents.executor;
   if (!main || main === 'opencode' || agents.planner !== main || agents.reviewer !== main) return 'custom';
   const roles: Role[] = ['planner', 'executor', 'reviewer'];
-  // Пробный режим PurpleSchool: те же модели с префиксом прокси.
+  // Пробный режим провайдера: те же модели с префиксом прокси.
   const bare = (m: string | undefined) => (m ?? '').trim().replace(/^purpleflow\//, '');
   const found = (['economy', 'optimal', 'max'] as PresetId[]).find((id) => {
     const want = presetFromTiers(main, id, TIERS[main]).models;

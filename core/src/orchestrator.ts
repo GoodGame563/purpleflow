@@ -72,7 +72,7 @@ export class Orchestrator implements CoreApi {
     const k = new Kernel(opts);
     k.engine = { drive: (run) => engine.drive(k, run), halt: (id) => engine.halt(k, id) };
     this.kernel = k;
-    this.harness = new HarnessService(opts.dataDir, opts.env);
+    this.harness = new HarnessService(opts.dataDir, k.opts.env);
   }
 
   getHarnessWorkflow(projectPath: string) {

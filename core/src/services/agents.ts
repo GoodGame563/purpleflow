@@ -77,7 +77,7 @@ async function serviceOn(k: Kernel, agent: AgentKind, model: string | undefined,
     idleTimeoutMs: o.idleTimeoutMs,
     group: o.group,
     onOutput: o.onOutput ?? (() => {}),
-    proxy: s.proxy.baseUrl ? s.proxy : undefined,
+    proxy: s.proxy.baseUrl || s.proxy.codexBaseUrl ? s.proxy : undefined,
     userConfig: o.userConfig,
   };
   const images = o.images?.filter((f) => fs.existsSync(f)) ?? [];
@@ -276,7 +276,7 @@ export function agentBase(k: Kernel, run: RunFile, bin: string, openspecBin?: st
     idleTimeoutMs: Math.max(1, s.agentTimeoutMin) * 60_000,
     group: run.id,
     onOutput: (text: string) => k.log(run, text, false),
-    proxy: s.proxy.baseUrl ? s.proxy : undefined,
+    proxy: s.proxy.baseUrl || s.proxy.codexBaseUrl ? s.proxy : undefined,
     claudeAuth: s.claudeAuth,
     userConfig: s.userConfig ?? true,
     addDirs: agentDirs(k, run),

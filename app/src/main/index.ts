@@ -18,49 +18,33 @@ import {
   type MenuItemConstructorOptions,
   type UtilityProcess,
 } from 'electron';
-import type { CoreCommand, CoreEvent, RunFile } from '@purpleflow/core';
+import type { CoreEvent } from '@purpleflow/core';
 import type { CoreMethod, HostMessage, HostRequest, SettingsPatch } from '../shared/ipc';
 import { themeOf } from '../shared/themes';
 import { coreSettings, publicSettings, seenVersion, setSeenVersion, settingsReadable, updateSettings } from './settings';
 import { releases } from './releases';
 import { bugReportUrl } from '../shared/bugReport';
-import * as account from './account';
-import { proxyModels } from './models';
+import { account } from './account';
+import { existingProfile } from './profile';
 import { cancelDownload, dictationStatus, downloadModel, fakeMicFromEnv, micAccess, removeModel, transcribe } from './dictation';
 import { isSamePage, isWebUrl } from '../shared/urls';
 import type { UpdateState } from '../shared/update';
-import { errorReportingActive, initErrorReporting } from './error-reporting';
 import { chatWebBridge, registerChatTab, startChatWeb } from './chatweb';
 import { designBridge, flushDesigns, registerDesignIpc, startDesignMcp } from './design';
-import { fetchMedia, mediaModels } from './media';
 import { killAllTerminals, killTerminal, openTerminal, resizeTerminal, writeTerminal } from './terminal';
 import { ignoreClosedOutput } from './stdio';
-import {
-  flushUsageEvents,
-  recordRunStart,
-  recordSetup,
-  recordUsage,
-  recordUsageCommand,
-  recordUsageEvent,
-  startUsageEvents,
-  syncUsageEvents,
-  usageRecording,
-} from './usage-events';
 import { checkForUpdatesNow, downloadUpdate, installUpdate, reportInstallFailure, startUpdater, updateState } from './updater';
 
 // Отдельный профиль для тестов и разработки.
 if (process.env.PURPLEFLOW_USER_DATA) app.setPath('userData', path.resolve(process.env.PURPLEFLOW_USER_DATA));
 else {
-  // До переименования в PurpleFlow профиль жил в «PS Flow»: там настройки, история и worktree прогонов — остаёмся в нём.
-  const legacy = path.join(app.getPath('appData'), 'PS Flow');
-  if (fs.existsSync(legacy)) app.setPath('userData', legacy);
+  const legacy = existingProfile(app.getPath('appData'));
+  if (legacy) app.setPath('userData', legacy);
 }
 // e2e: микрофон из файла (PURPLEFLOW_FAKE_MIC) — до старта Chromium.
 fakeMicFromEnv();
 
-// После выбора профиля: настройка отчётов лежит в нём.
 ignoreClosedOutput();
-initErrorReporting();
 
 // Один экземпляр на профиль: второй при старте принял бы живые процессы прогонов первого за брошенные и убил их.
 const primary = app.requestSingleInstanceLock();
@@ -160,8 +144,8 @@ let restartWait: Promise<void> | null = null;
 function startHost(): CoreHost {
   if (host) return host;
   const startedAt = Date.now();
-  const proc = utilityProcess.fork(path.join(__dirname, 'coreHost.js'), errorReportingActive() ? ['--report-errors'] : [], {
-    serviceName: 'PurpleFlow Core',
+  const proc = utilityProcess.fork(path.join(__dirname, 'coreHost.js'), [], {
+    serviceName: 'Harness Core',
     stdio: 'inherit',
   });
   let markReady!: () => void;
@@ -207,7 +191,6 @@ function startHost(): CoreHost {
       if (startupFailed) return;
       win?.webContents.send('core:event', m.event);
       attention(m.event);
-      recordUsageEvent(m.event);
     } else if (m.kind === 'reply') {
       const p = current.pending.get(m.id);
       if (!p) return;
@@ -413,29 +396,10 @@ const handle = (channel: string, fn: (e: IpcMainInvokeEvent, ...args: never[]) =
     return fn(e, ...(args as never[]));
   });
 
-const getRun = (id: string) => callHost('getRun', [id]).catch(() => null) as Promise<RunFile | null>;
-
-handle('core:call', async (_e, method: CoreMethod, args: unknown[]) => {
-  const cmd = method === 'dispatch' ? (args[0] as CoreCommand) : null;
-  // На каких воротах стоял прогон — узнаём до решения: после него прогон уже ушёл дальше.
-  const gate = cmd && cmd.type.startsWith('gate.') && 'runId' in cmd && usageRecording() ? (await getRun(cmd.runId))?.next : undefined;
-  const result = await callHost(method, args);
-  // После успеха: отклонённая команда в статистику не попадает.
-  if (cmd) {
-    recordUsageCommand(cmd, { gate });
-    // Агент, модель и пресет — по самому прогону: ядро могло пересадить роль с выключенного CLI.
-    if (cmd.type === 'run.start' && usageRecording())
-      void getRun((result as { runId: string }).runId).then((run) => run && recordRunStart(run, Boolean(coreSettings().proxy.baseUrl)));
-  }
-  return result;
-});
-// Шаги настройки из окна: проверку шага и причины делает usageFromSetup.
-ipcMain.on('usage:setup', (e, step: unknown, reason: unknown) => {
-  if (e.sender === win?.webContents) recordSetup(step, reason);
-});
+handle('core:call', (_e, method: CoreMethod, args: unknown[]) => callHost(method, args));
 handle('settings:get', () => publicSettings());
 ipcMain.on('app:error-reports:get', (e) => {
-  e.returnValue = errorReportingActive();
+  e.returnValue = false;
 });
 ipcMain.on('app:material:get', (e) => {
   e.returnValue = material;
@@ -444,15 +408,12 @@ ipcMain.on('app:theme:get', (e) => {
   e.returnValue = publicSettings().windowTheme;
 });
 handle('settings:set', (_e, patch: SettingsPatch) => {
-  const firstSetup = patch.onboarded === true && !publicSettings().onboarded;
   const s = updateSettings(patch);
-  syncUsageEvents();
-  if (firstSetup) recordUsage('setup_completed');
   if ((patch.windowGlass !== undefined || patch.windowTheme !== undefined) && win) applyMaterial(win, materialFor(s.windowGlass));
   host?.process.postMessage({ kind: 'settings', settings: coreSettings() } satisfies HostRequest);
   return s;
 });
-// Аккаунт PurpleSchool. После смены ключа прокси ядро получает новые настройки.
+// Смена настроек ядра и восстановление нечитаемого профиля.
 const pushSettings = () => host?.process.postMessage({ kind: 'settings', settings: coreSettings() } satisfies HostRequest);
 
 // Файл настроек не прочитался (нет доступа и т.п.): ядро и окно получили значения по умолчанию.
@@ -485,7 +446,7 @@ handle('account:restore', (_e, email: unknown) => account.restore(str(email)));
 handle('account:logout', () => account.logout());
 handle('account:profile', () => account.profile());
 handle('account:keys', () => account.keys());
-handle('models:list', () => proxyModels());
+handle('models:list', () => null);
 handle('account:createKey', async () => {
   const r = await account.createKey();
   if (r.ok) pushSettings();
@@ -507,9 +468,9 @@ handle('account:requestEmailCode', () => account.requestEmailCode());
 handle('account:confirmEmailCode', (_e, code: unknown) => account.confirmEmailCode(str(code).trim()));
 handle('account:claimInitialBalance', () => account.claimInitialBalance());
 handle('account:trialModels', () => account.trialModels());
-handle('account:mediaModels', () => mediaModels());
+handle('account:mediaModels', () => account.mediaModels());
 handle('account:paidBalance', () => account.paidBalance());
-handle('media:fetch', (_e, url: string) => (typeof url === 'string' ? fetchMedia(url) : null));
+handle('media:fetch', () => null);
 // Картинка из чата — в файл: человек выбирает, куда сохранить (по умолчанию «Загрузки»). Пишем только то, что он выбрал.
 handle('media:save', async (_e, o: { data: Uint8Array; name: string }) => {
   if (!(o?.data instanceof Uint8Array) || typeof o.name !== 'string') return null;
@@ -730,7 +691,7 @@ app.on('before-quit', (e) => {
   e.preventDefault();
   quitting = true;
   flushDesigns();
-  void Promise.allSettled([stopHost(), flushUsageEvents()]).then(() => app.quit());
+  void Promise.allSettled([stopHost()]).then(() => app.quit());
 });
 
 // Некоторые установщики запрашивают выход асинхронно.
@@ -793,7 +754,7 @@ handle('update:install', async () => {
     reportInstallFailure(update.version, message);
   };
   try {
-    await Promise.all([stopHost(), flushUsageEvents()]);
+    await Promise.all([stopHost()]);
     const current = updateState();
     // Пока останавливалось ядро, состояние обновления сменилось. Не молчим: сбой фоновой проверки окно уже показывает,
     // остальное сообщаем сами.
@@ -815,7 +776,7 @@ handle('notify:test', () => {
   if (s.sound) win?.webContents.send('app:chime');
   if (s.notify && !HIDDEN && Notification.isSupported())
     new Notification({
-      title: 'PurpleFlow',
+      title: 'Harness',
       body: 'Так будут выглядеть уведомления, когда прогону нужно ваше внимание.',
       silent: true,
     }).show();
@@ -839,7 +800,6 @@ app.whenReady().then(async () => {
   setupMenu();
   createWindow();
   startUpdater(onUpdateState);
-  startUsageEvents();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
