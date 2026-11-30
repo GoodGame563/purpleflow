@@ -7,6 +7,10 @@ export function redactDiagnostics(text: string, env: NodeJS.ProcessEnv = process
     .sort((a, b) => b.length - a.length);
   for (const secret of secrets) clean = clean.split(secret).join('<secret>');
   return clean
+    .replace(
+      /\b((?:Authorization|[\w-]*(?:api[_-]?key|token|secret|password|passwd|credential)[\w-]*)["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/gi,
+      (_match, prefix: string, value: string) => `${prefix}${value[0]}<secret>${value[0]}`,
+    )
     .replace(/\bAuthorization(["']?\s*[:=]\s*["']?)(?:Bearer\s+|Basic\s+)?[^\s'"`,;]+/gi, 'Authorization$1<secret>')
     .replace(/\bBearer\s+[^\s'"`,;]+/gi, 'Bearer <secret>')
     .replace(/\b(?:sk|pk|rk)-[\w-]{8,}/g, '<secret>')

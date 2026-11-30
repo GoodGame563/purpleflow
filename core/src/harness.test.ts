@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -10,6 +12,9 @@ import { killGroup } from './proc.js';
 import type { CoreSettings } from './types.js';
 import { HarnessService, defaultHarnessWorkflow, validateHarnessWorkflow } from './harness.js';
 import type { HarnessEvidence, HarnessRun, HarnessWorkflow } from './model/harness.js';
+
+const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
+const tsxCli = createRequire(import.meta.url).resolve('tsx/cli');
 
 function fixture(t: TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-harness-'));
@@ -196,7 +201,7 @@ test('Harness desktop API returns its durable ID while the actual program is sti
   const { project, data } = fixture(t);
   const core = new Orchestrator({
     dataDir: data,
-    promptsDir: path.resolve('core/prompts'),
+    promptsDir: path.join(repositoryRoot, 'core/prompts'),
     env: process.env,
     getSettings: () => ({}) as CoreSettings,
   });
@@ -229,7 +234,7 @@ test('Harness CLI still waits for early-started programs and returns their full 
   const { project, data } = fixture(t);
   const cli = (input: object) =>
     JSON.parse(
-      execFileSync(process.execPath, [path.resolve('node_modules/tsx/dist/cli.mjs'), path.resolve('scripts/harness-run.ts')], {
+      execFileSync(process.execPath, [tsxCli, path.join(repositoryRoot, 'scripts/harness-run.ts')], {
         input: JSON.stringify({ ...input, dataDir: data }),
         encoding: 'utf8',
         timeout: 15000,
@@ -279,14 +284,22 @@ test('Harness actor independence is symmetric and established candidates bind la
 
 test('Harness redacts secrets from live events, final stdout/stderr and persisted state across split chunks', async (t) => {
   const { project, data } = fixture(t);
-  const env = { ...process.env, AUDIT_API_KEY: 'ENV_ONLY_PRIVATE_MARKER', AUDIT_PAYLOAD: 'FAKE_AUDIT_MARKER' };
+  const env = {
+    ...process.env,
+    AUDIT_API_KEY: 'ENV_ONLY_PRIVATE_MARKER',
+    AUDIT_PAYLOAD: 'FAKE_AUDIT_MARKER',
+    AUDIT_PHRASE: 'long pass phrase, suffix with "escaped quotes" and final tail',
+  };
   const service = new HarnessService(data, env);
   // Markers come from the environment, never from the stored workflow script itself.
   const workflow = program(`
     const p=process.env.AUDIT_PAYLOAD;
     process.stdout.write('Authorization: Bearer '+p.slice(0,5));
     setTimeout(()=>{process.stdout.write(p.slice(5)+'\\napi_key='+p+'\\nplain '+process.env.AUDIT_API_KEY+'\\n');
-      process.stderr.write('token='+p+'\\npassword="'+p+'"\\nBearer '+p+'\\n');},60);
+      process.stderr.write('token='+p+'\\npassword="'+p+'"\\nBearer '+p+'\\n');
+      console.log(JSON.stringify({password:process.env.AUDIT_PHRASE,api_key:process.env.AUDIT_PHRASE}));
+      console.error(JSON.stringify({token:process.env.AUDIT_PHRASE}));
+      console.log("password='"+process.env.AUDIT_PHRASE+"' trailing ordinary output");},60);
   `);
   const run = await trustedStart(service, project, 'Redact diagnostics', workflow);
   assert.equal(run.status, 'passed');
@@ -298,6 +311,7 @@ test('Harness redacts secrets from live events, final stdout/stderr and persiste
     fs.readFileSync(path.join(data, 'harness', 'runs', `${run.id}.json`), 'utf8'),
   ]) {
     assert.doesNotMatch(value, /FAKE_AUDIT_MARKER|ENV_ONLY_PRIVATE_MARKER/);
+    assert.doesNotMatch(value, /long pass phrase|suffix with|escaped quotes|final tail/);
   }
   assert.match(output.stdout!, /<secret>/);
   assert.match(output.stderr!, /<secret>/);
