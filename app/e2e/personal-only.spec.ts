@@ -76,6 +76,22 @@ test('personal build: fresh profile opens local tool setup without a sign-in gat
   }
 });
 
+test('personal build rejects an external development update feed before using it', async () => {
+  const box = makeSandbox();
+  const l = await launch(box, { PURPLEFLOW_UPDATE_URL: 'https://example.invalid/untrusted-updates/' });
+  try {
+    const state = await l.page.evaluate(() => (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.update.state());
+    expect(state).toEqual({
+      kind: 'check-failed',
+      message: 'Тестовая лента обновлений допускается только на этом компьютере.',
+    });
+    expect(l.errors).toEqual([]);
+  } finally {
+    await quit(l);
+    box.cleanup();
+  }
+});
+
 test('personal installer exposes tool selection without account or provider configuration', async () => {
   const box = makeSandbox();
   const app = await electron.launch({
