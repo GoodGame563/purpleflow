@@ -1,0 +1,2521 @@
+/* ——— Сессия «Дизайн»: выбор макета и редактор (фреймы и слои · холст · чат) ——— */
+
+/* Выбор файла для новой сессии */
+.design-pick {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-5);
+  max-width: 920px;
+  margin: 0 auto;
+  padding: var(--page-top) var(--page-x) var(--s-10);
+  overflow-y: auto;
+}
+.design-pick-head {
+  display: flex;
+  gap: var(--s-4);
+  align-items: center;
+}
+.design-pick-head h1 {
+  margin: 0 0 4px;
+  font-size: var(--fs-28);
+  font-weight: 400;
+}
+.design-pick-head p {
+  margin: 0;
+}
+.design-pick-icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+  background: var(--bg-3);
+  color: var(--text-2);
+}
+.design-pick-actions {
+  display: flex;
+  gap: var(--s-2);
+}
+.design-pick-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+  padding: var(--s-5) var(--s-6);
+}
+.design-pick-bar {
+  display: flex;
+  gap: var(--s-3);
+  align-items: center;
+}
+.design-pick-bar h3 {
+  flex: 1;
+  margin: 0;
+  font-size: var(--fs-14);
+  font-weight: 500;
+}
+.dd.design-pick-project {
+  height: 32px;
+  font-size: var(--fs-12);
+}
+.design-pick-search {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--text-4);
+}
+.design-pick-search input {
+  width: 160px;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--text-1);
+  font-size: var(--fs-12);
+}
+.design-files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.design-files button {
+  display: flex;
+  gap: var(--s-3);
+  align-items: center;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 10px;
+  color: var(--text-3);
+  text-align: left;
+}
+.design-files button:hover:not(:disabled) {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.design-file-name {
+  color: var(--text-1);
+  font-size: var(--fs-13);
+  white-space: nowrap;
+}
+.design-file-dir {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-12);
+}
+.design-file-when {
+  flex: none;
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Редактор */
+.design-editor {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.design-title {
+  min-width: 6ch;
+  max-width: 40%;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  outline: none;
+  background: transparent;
+  color: var(--text-1);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  transition: background 0.15s var(--ease);
+}
+.design-title:hover {
+  background: var(--bg-4);
+}
+.design-title:focus {
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+.design-file-chip {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  min-width: 0;
+  max-width: 260px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--r-pill);
+  color: var(--text-4);
+  font-size: var(--fs-12);
+  transition:
+    background 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+.design-file-chip:hover {
+  background: var(--bg-4);
+  color: var(--text-2);
+}
+.design-file-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.design-more {
+  position: relative;
+}
+.design-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 300px;
+  padding: 6px;
+  border-radius: 14px;
+  background: var(--pop-bg);
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    0 20px 48px -16px rgba(0, 0, 0, 0.8);
+  transform-origin: top right;
+  animation: popIn 0.2s var(--ease-soft) both;
+}
+.design-menu > button,
+.design-menu-info {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 9px;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  text-align: left;
+}
+.design-menu svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--text-3);
+}
+.design-menu > button:hover {
+  background: var(--bg-5);
+  color: var(--text-1);
+}
+.design-menu > button.is-danger,
+.design-menu > button.is-danger svg {
+  color: var(--err);
+}
+.design-menu span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.design-menu small {
+  overflow: hidden;
+  color: var(--text-4);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.design-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line-2);
+}
+.design-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  /* Свёрнутая панель — колонка 0px (её ширину ставит редактор), холст занимает её место. */
+  grid-template-columns: var(--design-layers-col, 240px) minmax(0, 1fr) var(--design-props-col, 288px);
+  transition: grid-template-columns 0.4s var(--ease-soft);
+}
+.design-layers-wrap {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.design-layers-wrap > .design-layers {
+  width: var(--design-layers-w, 240px);
+  height: 100%;
+  transition:
+    opacity 0.25s var(--ease),
+    transform 0.4s var(--ease-soft);
+}
+.design-body.is-layers-hidden .design-layers {
+  opacity: 0;
+  transform: translateX(-32px);
+}
+/* Пока тянут ручку — ширина следует за мышью без запаздывания. */
+body.is-pane-resizing .design-body,
+body.is-pane-resizing .design-tabs {
+  transition: none;
+}
+
+/* Фреймы и слои */
+.design-layers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  padding: var(--s-3);
+  overflow-y: auto;
+  box-shadow: inset -1px 0 0 var(--line);
+}
+.design-layers .design-pick-search input {
+  width: 100%;
+}
+.design-layers h4 {
+  margin: var(--s-2) 6px 0;
+  color: var(--text-3);
+  font-size: 11px;
+  font-weight: 500;
+}
+.design-frames,
+.design-tree,
+.design-tree ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.design-layer {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  text-align: left;
+}
+.design-layer:hover,
+.design-layer-row.is-on .design-layer {
+  color: var(--text-1);
+}
+.design-frame-name,
+.design-layer-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.design-frame-size,
+.design-layer-type {
+  flex: none;
+  color: var(--text-4);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Холст */
+.design-center {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.design-zoom {
+  min-width: 46px;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.design-note {
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+.design-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+.design-canvas {
+  display: block;
+  cursor: default;
+  touch-action: none;
+}
+.design-canvas.is-panning {
+  cursor: grabbing;
+}
+.design-missing {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  align-items: center;
+  justify-content: center;
+  color: var(--text-2);
+  text-align: center;
+}
+.design-missing p {
+  max-width: 420px;
+  margin: 0 0 var(--s-2);
+  overflow-wrap: anywhere;
+}
+.design-swatch {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 6px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  vertical-align: -2px;
+}
+
+/* Вкладка «Макеты» проекта: строка с кнопками */
+.design-file-row {
+  display: flex;
+  gap: var(--s-3);
+  align-items: center;
+  padding: 6px 6px 6px 12px;
+  border-radius: 10px;
+  color: var(--text-3);
+}
+.design-file-row:hover {
+  background: var(--bg-4);
+}
+.design-file-row .btn {
+  height: 30px;
+}
+
+/* Под ответом агента с правками макета — «Отменить правки макета» */
+.design-turn {
+  display: flex;
+  gap: var(--s-3);
+  align-items: center;
+  margin-top: calc(var(--s-6) * -1 + var(--s-2));
+}
+
+/* Правка на месте: текст блока и поля инспектора */
+.design-text-edit {
+  position: absolute;
+  z-index: 5;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  outline: 2px solid #b2a5f5;
+  background: rgba(20, 20, 22, 0.92);
+  color: #fff;
+  font-family: inherit;
+  line-height: 1.2;
+  resize: none;
+}
+
+/* Превью макета в списках */
+.design-thumb {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 40px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--bg-inset, rgba(0, 0, 0, 0.16));
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--text-4);
+}
+.design-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top left;
+}
+
+/* Дерево фреймов и слоёв: стрелка раскрытия, строка — выбор */
+.design-layer-row {
+  display: flex;
+  align-items: center;
+  border-radius: 8px;
+}
+.design-layer-row:hover {
+  background: var(--bg-4);
+}
+.design-layer-row.is-on {
+  background: var(--bg-5);
+}
+.design-layer-row .design-layer {
+  flex: 1;
+  min-width: 0;
+  padding-left: 2px;
+  background: none !important;
+}
+.design-layer-chev {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 22px;
+  color: var(--text-4);
+}
+.design-layer-chev svg {
+  transition: transform 0.15s var(--ease);
+}
+.design-layer-chev.is-open svg {
+  transform: rotate(90deg);
+}
+button.design-layer-chev:hover {
+  color: var(--text-1);
+}
+
+/* Дерево слева: ручка ширины по правому краю */
+.design-layers {
+  position: relative;
+  overflow-x: hidden;
+}
+.design-layer-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  color: var(--text-4);
+}
+.design-layer-row.is-on .design-layer-icon {
+  color: var(--text-2);
+}
+.design-layer {
+  align-items: center;
+}
+
+/* ——— Ручка ширины панели: капсула на краю, как у панели навигации ——— */
+.pane-resize {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 6;
+  width: 12px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.pane-resize.is-right {
+  right: 0;
+}
+.pane-resize.is-left {
+  left: 0;
+}
+.pane-resize::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  width: 4px;
+  height: 40px;
+  border-radius: 4px;
+  transform: translateY(-50%);
+  background: transparent;
+  transition:
+    background 0.2s var(--ease),
+    height 0.25s var(--ease),
+    box-shadow 0.2s var(--ease);
+}
+.pane-resize.is-right::after {
+  right: 2px;
+}
+.pane-resize.is-left::after {
+  left: 2px;
+}
+.pane-resize:hover::after,
+.pane-resize:active::after {
+  height: 64px;
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-wash);
+}
+body.is-pane-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+body.is-pane-resizing iframe,
+body.is-pane-resizing webview {
+  pointer-events: none;
+}
+body.is-scrubbing {
+  cursor: ew-resize;
+  user-select: none;
+}
+
+/* Дерево слева: прокручивается список, ручка ширины стоит на месте. */
+.design-layers {
+  position: relative;
+  overflow: hidden;
+}
+/* Поиск и заголовок не сжимаются, когда дерево длинное: прокручивается только оно. */
+.design-layers > * {
+  flex: none;
+}
+.design-layers > .design-tree,
+.design-side-pane > .design-tree {
+  flex: 1;
+  min-height: 0;
+  margin-right: -6px;
+  padding-right: 6px;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+.design-tree ul {
+  animation: treeOpen 0.22s var(--ease-soft);
+}
+@keyframes treeOpen {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+.design-layer-chev svg {
+  transition: transform 0.2s var(--ease);
+}
+
+/* ——— Масштаб и вид — плавающая таблетка в левом нижнем углу холста ——— */
+.design-center {
+  container-type: inline-size;
+  overflow: hidden;
+}
+.design-dock {
+  position: absolute;
+  left: var(--s-4);
+  bottom: var(--s-4);
+  z-index: 4;
+  display: flex;
+  gap: 2px;
+  align-items: center;
+  padding: 3px;
+  border-radius: var(--r-pill);
+  background: var(--pop-bg);
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    0 10px 24px -12px rgba(0, 0, 0, 0.6);
+  animation: rise 0.35s var(--ease-soft) both;
+}
+/* Узкий холст — таблетка уходит наверх, чтобы не спорить с чатом. */
+@container (width < 1000px) {
+  .design-dock {
+    top: var(--s-4);
+    bottom: auto;
+  }
+}
+.design-dock button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  color: var(--text-3);
+  transition:
+    background 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+.design-dock button:hover {
+  background: var(--bg-5);
+  color: var(--text-1);
+}
+.design-dock .design-zoom {
+  min-width: 44px;
+  font-size: 11.5px;
+}
+.design-dock-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--line-2);
+}
+.design-props-open {
+  position: absolute;
+  top: var(--s-4);
+  right: var(--s-4);
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--pop-bg);
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    0 10px 24px -12px rgba(0, 0, 0, 0.6);
+  color: var(--text-3);
+  animation: popIn 0.3s var(--ease-soft) both;
+}
+.design-props-open.is-left {
+  right: auto;
+  left: var(--s-4);
+}
+.design-props-open:hover {
+  color: var(--text-1);
+}
+.design-toast {
+  position: absolute;
+  top: var(--s-4);
+  left: 50%;
+  z-index: 6;
+  max-width: 70%;
+  overflow: hidden;
+  padding: 6px 14px;
+  border-radius: var(--r-pill);
+  background: var(--pop-bg);
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    0 10px 24px -12px rgba(0, 0, 0, 0.6);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  animation: toastIn 0.3s var(--ease-soft) both;
+}
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -8px);
+  }
+}
+@keyframes popIn {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+}
+
+.design-side-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  animation: paneIn 0.25s var(--ease-soft);
+}
+.design-side-pane[hidden] {
+  display: none;
+}
+@keyframes paneIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+.design-side-pane > * {
+  flex: none;
+}
+.design-side-pane > .design-tree {
+  flex: 1;
+}
+/* Чат во вкладке: тот же экран чата, без шапки, по ширине панели. */
+.design-side-chat {
+  margin: 0 calc(-1 * var(--s-3)) calc(-1 * var(--s-3));
+}
+.design-side-chat > .chat-screen {
+  flex: 1;
+  min-height: 0;
+}
+.design-side-chat .chat-feed {
+  padding: var(--s-3) var(--s-3) 150px;
+}
+.design-side-chat .chat-compose-wrap {
+  max-width: none;
+  padding: 0 8px 8px;
+}
+.design-side-chat .chat-empty {
+  display: none;
+}
+/* Ответ агента над холстом, пока чат не на виду. */
+.design-chat-bar {
+  position: absolute;
+  left: 50%;
+  bottom: var(--s-4);
+  z-index: 5;
+  display: flex;
+  width: min(560px, calc(100% - 2 * var(--s-4)));
+  transform: translateX(-50%);
+}
+/* Всплывашка с ответом агента: сама прячется, на наведении — ждёт. */
+.design-bubble {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 8px 14px;
+  border-radius: 16px;
+  background: var(--pop-bg);
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    0 18px 40px -20px rgba(0, 0, 0, 0.8);
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  line-height: 1.45;
+  transform-origin: bottom center;
+  animation: bubbleIn 0.35s var(--ease-soft) both;
+}
+.design-bubble.is-error {
+  color: var(--err);
+}
+@keyframes bubbleIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+}
+.design-bubble-text {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.design-bubble-text > span:last-child {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  white-space: pre-line;
+}
+.design-bubble-actions {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  justify-content: flex-end;
+}
+.design-bubble-actions button {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--r-pill);
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  transition:
+    background 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+.design-bubble-actions button:hover {
+  background: var(--bg-5);
+  color: var(--text-1);
+}
+.design-bubble-actions .design-bubble-close {
+  width: 24px;
+  padding: 0;
+  justify-content: center;
+}
+.design-bubble .design-note {
+  margin: 0;
+  max-width: none;
+  white-space: normal;
+}
+
+/* ——— Свойства справа ——— */
+.design-props {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  box-shadow: inset 1px 0 0 var(--line);
+}
+.design-inspector {
+  width: var(--design-props-w, 288px);
+  height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding-bottom: var(--s-5);
+  transition:
+    opacity 0.25s var(--ease),
+    transform 0.4s var(--ease-soft);
+}
+.design-body.is-props-hidden .design-inspector {
+  opacity: 0;
+  transform: translateX(32px);
+}
+.insp-head {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-height: 52px;
+  padding: 10px 10px 10px 16px;
+  box-shadow: inset 0 -1px 0 var(--line);
+}
+.insp-head > .design-layer-icon {
+  width: 18px;
+  color: var(--text-2);
+}
+.insp-title {
+  flex: 1;
+  font-size: var(--fs-13);
+}
+.insp-icon-btn {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--text-3);
+  transition:
+    background 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+.insp-icon-btn:hover {
+  background: var(--bg-5);
+  color: var(--text-1);
+}
+.insp-empty {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+  align-items: center;
+  padding: var(--s-8) var(--s-5);
+  color: var(--text-4);
+  text-align: center;
+  animation: rise 0.35s var(--ease-soft) both;
+}
+.insp-empty p {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  line-height: 1.5;
+}
+.insp-badge {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin: 12px 16px 0;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--accent-wash);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+.insp-badge svg {
+  flex: none;
+  color: var(--accent);
+}
+
+.insp-section {
+  box-shadow: inset 0 -1px 0 var(--line);
+}
+.insp-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 14px 16px 10px;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  font-weight: 500;
+}
+.insp-section-head svg {
+  color: var(--text-4);
+  transform: rotate(-90deg);
+  transition:
+    transform 0.25s var(--ease),
+    color 0.15s var(--ease);
+}
+.insp-section-head:hover svg {
+  color: var(--text-2);
+}
+.insp-section.is-open .insp-section-head svg {
+  transform: none;
+}
+/* Раскрытие секции — плавно по высоте (0fr → 1fr). */
+.insp-section-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.3s var(--ease-soft);
+}
+.insp-section.is-open .insp-section-body {
+  grid-template-rows: 1fr;
+}
+.insp-section-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  overflow: hidden;
+  padding: 0 16px;
+  opacity: 0;
+  transition:
+    opacity 0.2s var(--ease),
+    padding 0.3s var(--ease-soft);
+}
+.insp-section.is-open .insp-section-inner {
+  padding-bottom: 16px;
+  opacity: 1;
+}
+.insp-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+/* Поле: значок слева (у чисел — ручка, тянешь — меняется), значение, единица. */
+.insp-input {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 9px;
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--line);
+  transition:
+    box-shadow 0.15s var(--ease),
+    background 0.15s var(--ease);
+}
+.insp-input:hover {
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+.insp-input:focus-within {
+  box-shadow:
+    inset 0 0 0 1px var(--accent-line),
+    0 0 0 3px var(--accent-wash);
+}
+.insp-input input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-1);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+.insp-input.is-disabled {
+  opacity: 0.55;
+}
+.insp-glyph {
+  flex: none;
+  display: grid;
+  place-items: center;
+  min-width: 14px;
+  color: var(--text-4);
+  font-size: 11px;
+  font-weight: 500;
+  transition: color 0.15s var(--ease);
+}
+.insp-glyph.is-scrub {
+  cursor: ew-resize;
+  touch-action: none;
+}
+.insp-input:hover .insp-glyph,
+.insp-input:focus-within .insp-glyph {
+  color: var(--text-2);
+}
+.insp-suffix {
+  flex: none;
+  color: var(--text-4);
+  font-size: 11px;
+}
+.insp-name {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
+.insp-name input {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  outline: none;
+  background: transparent;
+  color: var(--text-1);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  transition: background 0.15s var(--ease);
+}
+.insp-name input:hover {
+  background: var(--bg-4);
+}
+.insp-name input:focus {
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+}
+.insp-textarea {
+  width: 100%;
+  min-height: 64px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 9px;
+  outline: none;
+  resize: vertical;
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--text-1);
+  font: inherit;
+  font-size: var(--fs-12);
+  line-height: 1.5;
+}
+.insp-textarea:focus {
+  box-shadow:
+    inset 0 0 0 1px var(--accent-line),
+    0 0 0 3px var(--accent-wash);
+}
+.insp-select {
+  width: 100%;
+  min-width: 0;
+  height: 32px;
+}
+
+/* Ряд значков-вариантов: подложка выбранного плавно переезжает. */
+.insp-seg {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(var(--n), 1fr);
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.insp-seg-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: calc((100% - 6px) / var(--n));
+  border-radius: 7px;
+  background: var(--bg-5);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transform: translateX(calc(100% * var(--i)));
+  transition: transform 0.3s var(--ease-soft);
+}
+.insp-seg button {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 26px;
+  color: var(--text-3);
+  transition: color 0.15s var(--ease);
+}
+.insp-seg button:hover,
+.insp-seg button.is-on {
+  color: var(--text-1);
+}
+
+/* Цвет: образец открывает выбор цвета. */
+.insp-color {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.insp-color .insp-input {
+  flex: 1;
+}
+.insp-swatch {
+  position: relative;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  overflow: hidden;
+  border-radius: 5px;
+  box-shadow: inset 0 0 0 1px var(--line-3);
+  cursor: pointer;
+}
+.insp-swatch input[type='color'] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.insp-add {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  align-self: flex-start;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  transition:
+    background 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+.insp-add:hover {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.insp-image {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  height: 32px;
+  padding: 0 4px 0 10px;
+  border-radius: 9px;
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.insp-image-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.insp-note {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+.insp-export {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.insp-export .btn {
+  height: 32px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .design-body,
+  .design-inspector,
+  .insp-section-body,
+  .insp-seg-thumb {
+    transition: none;
+  }
+}
+
+/* ——— Агент за работой: перелив по блоку и курсор рисуются своим слоем прямо над рисунком холста ——— */
+.design-agent-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+/* Пока агент работает — вместо всплывашки светится само поле ввода: по рамке бежит фиолетовый перелив. */
+@property --compose-spin {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+.design-compose .chat-compose.is-pill {
+  position: relative;
+}
+.design-compose.is-working .chat-compose.is-pill::before {
+  content: '';
+  position: absolute;
+  inset: -1.5px;
+  z-index: 1;
+  padding: 1.5px;
+  border-radius: inherit;
+  background: conic-gradient(from var(--compose-spin), #8a74ee, #d8b4fe, #6d5ae6, #c084fc, #8a74ee);
+  /* Только рамка: середина вырезана. */
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: composeSpin 2.4s linear infinite;
+  pointer-events: none;
+}
+.design-compose.is-working .chat-compose.is-pill {
+  box-shadow:
+    0 0 22px -2px rgba(138, 116, 238, 0.55),
+    0 22px 56px -18px rgba(0, 0, 0, 0.9);
+  transition: box-shadow 0.4s var(--ease);
+}
+@keyframes composeSpin {
+  to {
+    --compose-spin: 360deg;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .design-compose.is-working .chat-compose.is-pill::before {
+    animation: none;
+  }
+}
+
+/* ——— Холст на весь экран, панели — карточками поверх него: полоса значков, панель рядом, свойства справа ——— */
+.design-body {
+  position: relative;
+  display: block;
+  padding: 0;
+}
+.design-center {
+  position: absolute;
+  inset: 0;
+}
+.design-tabs,
+.design-layers-wrap > .design-layers,
+.design-props > .design-inspector {
+  /* Поверх холста — непрозрачно (у карточек темы фон бывает полупрозрачным). */
+  background: var(--pop-bg);
+  /* Своё появление — переходом: анимация карточки держала бы непрозрачность и мешала скрыть панель. */
+  animation: none;
+  box-shadow:
+    var(--highlight),
+    0 0 0 1px var(--line-2),
+    0 22px 56px -24px rgba(0, 0, 0, 0.75);
+}
+/* Вкладки над левой панелью: «Слои» и «Чат», подложка выбранной переезжает. */
+.design-tabs {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 7;
+  display: flex;
+  gap: 2px;
+  align-items: center;
+  width: 276px;
+  height: 40px;
+  padding: 4px;
+  border-radius: var(--r-pill);
+  transition: width 0.4s var(--ease-soft);
+}
+.design-body:not(.is-layers-hidden) .design-tabs {
+  width: var(--design-layers-w, 300px);
+}
+.design-tabs-seg {
+  position: relative;
+  display: grid;
+  flex: 1;
+  grid-template-columns: repeat(3, 1fr);
+  height: 100%;
+}
+.design-tabs-thumb {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: calc(100% / 3);
+  border-radius: var(--r-pill);
+  background: var(--bg-5);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  transform: translateX(calc(100% * var(--i)));
+  transition:
+    transform 0.35s var(--ease-soft),
+    opacity 0.2s var(--ease);
+}
+.design-tabs-thumb[data-off] {
+  opacity: 0;
+}
+.design-tabs-seg button {
+  position: relative;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  border-radius: var(--r-pill);
+  color: var(--text-3);
+  font-size: var(--fs-13);
+  transition: color 0.15s var(--ease);
+}
+.design-tabs-seg button:hover,
+.design-tabs-seg button.is-on {
+  color: var(--text-1);
+}
+.design-tabs-seg button > span:not(.tab-live) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.design-tabs-seg .design-tab-count {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+.design-tabs-close {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--text-3);
+  transition:
+    width 0.3s var(--ease-soft),
+    opacity 0.2s var(--ease),
+    background 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+.design-tabs-close:hover {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.design-body.is-layers-hidden .design-tabs-close {
+  width: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+.design-layers-wrap {
+  position: absolute;
+  top: 60px;
+  bottom: 12px;
+  left: 12px;
+  z-index: 6;
+  width: var(--design-layers-w, 300px);
+  overflow: visible;
+}
+.design-body.is-layers-hidden .design-layers-wrap,
+.design-body.is-props-hidden .design-props {
+  pointer-events: none;
+}
+.design-layers-wrap > .design-layers {
+  padding: var(--s-3);
+}
+.design-body.is-layers-hidden .design-layers {
+  opacity: 0;
+  transform: translateY(-8px) scale(0.98);
+}
+.design-props {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  bottom: 12px;
+  z-index: 6;
+  width: var(--design-props-w, 288px);
+  overflow: visible;
+  box-shadow: none;
+}
+.design-props > .design-inspector {
+  border-radius: 26px;
+}
+.design-body.is-props-hidden .design-inspector {
+  transform: translateX(16px) scale(0.98);
+}
+/* Плавающее над холстом — в его видимой части, между панелями. */
+.design-dock {
+  left: var(--inset-left, 16px);
+  transition: left 0.4s var(--ease-soft);
+}
+.design-props-open {
+  right: 12px;
+  top: 12px;
+}
+.design-chat-bar {
+  left: var(--inset-left, 16px);
+  right: var(--inset-right, 16px);
+  width: auto;
+  justify-content: center;
+  transform: none;
+  transition:
+    left 0.4s var(--ease-soft),
+    right 0.4s var(--ease-soft);
+}
+.design-chat-bar > .design-bubble {
+  max-width: 560px;
+}
+
+/* ——— Поле ввода чата одной строкой внизу холста ——— */
+.design-compose {
+  position: absolute;
+  left: var(--inset-left, 16px);
+  right: var(--inset-right, 16px);
+  bottom: 12px;
+  z-index: 5;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  transition:
+    left 0.4s var(--ease-soft),
+    right 0.4s var(--ease-soft);
+}
+.design-compose > .chat-screen {
+  flex: 0 1 720px;
+  min-width: 0;
+  height: auto;
+  pointer-events: auto;
+}
+.design-compose .chat-body {
+  flex: none;
+  height: auto;
+}
+.design-compose .chat-main {
+  height: auto;
+}
+.design-compose .chat-main > .chat-compose-wrap {
+  position: static;
+  max-width: none;
+  padding: 0;
+}
+.chat-compose.is-pill {
+  flex-direction: row;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  padding: 6px 6px 6px 8px;
+  border-radius: 26px;
+  background: var(--pop-bg);
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    0 22px 56px -24px rgba(0, 0, 0, 0.85);
+}
+.chat-compose.is-pill > :not(.chat-compose-row):not(.chat-compose-bar) {
+  flex-basis: 100%;
+}
+.chat-compose.is-pill .chat-compose-row {
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  padding: 0;
+}
+.chat-compose.is-pill .chat-compose-bar {
+  flex: none;
+}
+/* Режим — только значком: подпись в подсказке. */
+.chat-compose.is-pill .chat-mode .dd-value,
+.chat-compose.is-pill .chat-mode .dd-chev {
+  display: none;
+}
+.chat-compose.is-pill .chat-mode {
+  padding: 0 8px;
+}
+.compose-plus {
+  position: relative;
+  flex: none;
+}
+.compose-plus-btn {
+  width: 36px !important;
+  height: 36px !important;
+  border-radius: 50%;
+  transition:
+    transform 0.25s var(--ease-soft),
+    background 0.15s var(--ease);
+}
+.compose-plus-btn.is-open {
+  background: var(--bg-5);
+  color: var(--text-1);
+  transform: rotate(45deg);
+}
+.compose-plus-menu {
+  position: absolute;
+  bottom: calc(100% + 12px);
+  left: -2px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 260px;
+  padding: 6px;
+  border-radius: 14px;
+  background: var(--pop-bg);
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    0 20px 48px -16px rgba(0, 0, 0, 0.8);
+  transform-origin: bottom left;
+  animation: popIn 0.2s var(--ease-soft) both;
+}
+.compose-plus-menu > button {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  width: 100%;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  text-align: left;
+}
+.compose-plus-menu > button:hover:not(:disabled) {
+  background: var(--bg-5);
+  color: var(--text-1);
+}
+.compose-plus-menu > button svg {
+  color: var(--text-3);
+}
+.compose-plus-menu small {
+  margin-left: auto;
+  padding-left: 12px;
+  white-space: nowrap;
+  color: var(--text-4);
+  font-size: 11px;
+}
+.compose-plus-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line-2);
+}
+.compose-plus-head {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 6px 10px 4px;
+  color: var(--text-4);
+  font-size: 11.5px;
+}
+.compose-plus-dot {
+  width: 7px;
+  height: 7px;
+  margin: 0 3px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px var(--text-4);
+}
+.compose-plus-menu > button.is-on .compose-plus-dot {
+  background: var(--accent);
+  box-shadow: none;
+}
+/* Ответ агента — над полем ввода. */
+.design-chat-bar {
+  bottom: 84px;
+}
+/* Лента в панели «Чат» — без своего поля ввода: оно внизу холста. */
+.design-side-chat .chat-feed {
+  padding-bottom: var(--s-4);
+}
+.design-side-chat .chat-compose-wrap[hidden],
+.design-compose .chat-list[hidden] {
+  display: none;
+}
+
+/* Масштаб — наверху видимой части холста: низ занят полем ввода. */
+.design-dock {
+  top: 12px;
+  bottom: auto;
+}
+.chat-compose.is-pill textarea::placeholder {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* ——— Верхняя панель — таблеткой по центру над холстом; поле чата — по центру внизу, поверх боковых панелей ——— */
+.design-dock {
+  top: 12px;
+  bottom: auto;
+  left: 50%;
+  z-index: 8;
+  max-width: calc(100% - 24px);
+  /* translate, а не transform: анимация появления задаёт transform и сбила бы центровку. */
+  transform: none;
+  translate: -50% 0;
+  transition: none;
+}
+@container (width < 1000px) {
+  .design-dock {
+    top: 12px;
+  }
+}
+.design-dock .design-title {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  font-size: var(--fs-13);
+}
+.design-dock .design-file-chip {
+  max-width: 200px;
+}
+.design-dock .design-more .insp-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+}
+.design-dock,
+.design-tabs,
+.design-layers-wrap,
+.design-props,
+.design-compose,
+.design-chat-bar {
+  -webkit-app-region: no-drag;
+}
+.design-compose {
+  left: 50%;
+  right: auto;
+  z-index: 8;
+  width: min(680px, calc(100% - 24px));
+  transform: translateX(-50%);
+  transition: none;
+}
+.design-compose > .chat-screen {
+  flex: 1;
+}
+.design-chat-bar {
+  left: 50%;
+  right: auto;
+  z-index: 8;
+  width: min(560px, calc(100% - 24px));
+  transform: translateX(-50%);
+  transition: none;
+}
+
+/* Кнопки таблетки — круглые значки; файл и пункты меню — обычной шириной. */
+.design-dock .design-file-chip {
+  display: inline-flex;
+  width: auto;
+  height: 24px;
+  border-radius: var(--r-pill);
+}
+.design-dock .design-menu > button {
+  display: flex;
+  width: 100%;
+  height: auto;
+  place-items: initial;
+  border-radius: 9px;
+}
+
+.design-dock .design-title {
+  max-width: 320px;
+}
+
+/* Поле поверх панелей — заметной рамкой, чтобы не сливалось с карточкой под ним. */
+.chat-compose.is-pill {
+  box-shadow:
+    0 0 0 1px var(--line-3),
+    0 22px 56px -18px rgba(0, 0, 0, 0.9);
+}
+
+/* Верхняя таблетка — по центру видимой части холста, между панелями: не наезжает на их шапки. */
+.design-dock {
+  left: var(--dock-left, 12px);
+  right: var(--inset-right, 12px);
+  width: max-content;
+  max-width: calc(100% - var(--dock-left, 12px) - var(--inset-right, 12px));
+  margin: 0 auto;
+  translate: none;
+  transition:
+    left 0.4s var(--ease-soft),
+    right 0.4s var(--ease-soft);
+}
+.design-dock .design-title {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+/* ——— Вкладка «Система»: токены, темы, стили текста ——— */
+.design-side-system {
+  overflow-y: auto;
+}
+.ds-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-4);
+  padding: 2px 2px var(--s-4);
+}
+.ds-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ds-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 28px;
+}
+.ds-group-head h4 {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  font-weight: 500;
+}
+.ds-note {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  line-height: 1.45;
+}
+.ds-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ds-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'name uses'
+    'values del';
+  gap: 4px 6px;
+  align-items: center;
+  padding: 6px 6px 6px 8px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--line);
+  animation: popIn 0.25s var(--ease-soft) both;
+}
+.ds-name,
+.ds-name-edit {
+  grid-area: name;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-1);
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: var(--fs-12);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ds-name:hover {
+  color: var(--accent);
+}
+.ds-name-edit {
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--bg-3);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+.ds-uses {
+  grid-area: uses;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+.ds-values {
+  grid-area: values;
+  display: flex;
+  gap: 4px;
+  min-width: 0;
+}
+.ds-values > * {
+  flex: 1;
+  min-width: 0;
+}
+.ds-del,
+.ds-confirm {
+  grid-area: del;
+}
+.ds-del {
+  opacity: 0;
+  transition: opacity 0.15s var(--ease);
+}
+.ds-row:hover .ds-del,
+.ds-del:focus-visible {
+  opacity: 1;
+}
+.ds-confirm {
+  display: flex;
+  gap: 2px;
+  align-items: center;
+}
+.ds-link {
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+.ds-link:hover {
+  color: var(--text-1);
+}
+.ds-link.is-danger {
+  color: var(--err);
+}
+.ds-theme {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.ds-chip {
+  padding: 3px 10px;
+  border-radius: var(--r-pill);
+  background: var(--bg-4);
+  font-size: var(--fs-12);
+}
+.ds-style {
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  grid-template-areas: 'sample name uses';
+}
+.ds-style-sample {
+  grid-area: sample;
+  color: var(--text-1);
+  line-height: 1;
+  text-align: center;
+}
+.ds-style-name {
+  grid-area: name;
+  overflow: hidden;
+  font-size: var(--fs-13);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ——— Привязка поля к токену: ◇ у поля, чип токена, выбор из списка ——— */
+.insp-bind {
+  position: relative;
+  min-width: 0;
+}
+.insp-bind > :first-child {
+  width: 100%;
+}
+.insp-bind-btn {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--text-3);
+  opacity: 0;
+  transform: translateY(-50%);
+  transition:
+    opacity 0.15s var(--ease),
+    background 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+.insp-bind:hover .insp-bind-btn,
+.insp-bind-btn:focus-visible {
+  opacity: 1;
+}
+.insp-bind-btn:hover {
+  background: var(--bg-4);
+  color: var(--accent);
+}
+.insp-token {
+  display: flex;
+  gap: 2px;
+  align-items: center;
+}
+.insp-token-chip {
+  display: flex;
+  flex: 1;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--text-1);
+  font-family: var(--mono, ui-monospace, monospace);
+  font-size: var(--fs-12);
+  animation: popIn 0.2s var(--ease-soft) both;
+}
+.insp-token-chip > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.insp-token-chip svg {
+  flex: none;
+  color: var(--accent);
+}
+.insp-token-swatch {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.15);
+}
+.insp-picker {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: max(220px, 100%);
+  max-height: 320px;
+  padding: 8px;
+  border-radius: 12px;
+  background: var(--pop-bg);
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    0 18px 40px -14px rgba(0, 0, 0, 0.75);
+  transform-origin: top right;
+  animation: popIn 0.18s var(--ease-soft) both;
+}
+.insp-picker-search {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: var(--fs-12);
+}
+.insp-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.insp-picker-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  text-align: left;
+}
+.insp-picker-row:hover,
+.insp-picker-row.is-on {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.insp-picker-row svg {
+  flex: none;
+  color: var(--accent);
+}
+.insp-picker-name {
+  flex: 1;
+  overflow: hidden;
+  font-family: var(--mono, ui-monospace, monospace);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.insp-picker-val {
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+/* У цвета справа своя кнопка «Убрать» — ◇ левее неё. */
+.insp-bind:has(.insp-color > .insp-icon-btn) .insp-bind-btn {
+  right: 38px;
+}
+/* «Отвязать» — поверх чипа справа, на наведении: в узкой ячейке чипу нужна вся ширина. */
+.insp-token {
+  position: relative;
+}
+.insp-token > .insp-icon-btn {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--pop-bg);
+  opacity: 0;
+  transform: translateY(-50%);
+  transition: opacity 0.15s var(--ease);
+}
+.insp-token:hover > .insp-icon-btn,
+.insp-token > .insp-icon-btn:focus-visible {
+  opacity: 1;
+}
+/* Списки слева прокручиваются выше поля чата, которое лежит поверх панели. */
+.design-side-system .ds-panel {
+  padding-bottom: 84px;
+}
+.ds-theme-cols {
+  display: flex;
+  gap: 4px;
+  padding: 0 6px 0 8px;
+}
+.ds-theme-cols span {
+  flex: 1;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+/* Общая система — карточка сверху вкладки «Система». */
+.ds-lib {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-1));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+.ds-lib.is-empty {
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.ds-lib > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--accent);
+}
+.ds-lib > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.ds-lib strong {
+  font-size: var(--fs-13);
+  font-weight: 500;
+}
+.ds-lib span {
+  overflow: hidden;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  line-height: 1.45;
+  text-overflow: ellipsis;
+}
+.ds-lib .insp-add {
+  align-self: flex-start;
+  margin-top: 2px;
+  padding-left: 0;
+}
+.ds-local-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: var(--s-2);
+  padding-top: var(--s-3);
+  border-top: 1px solid var(--line);
+}
+.ds-local-head h4 {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  font-weight: 500;
+}
+/* Кнопка в шапке секции («+» у заливок и эффектов) — рядом со стрелкой сворачивания. */
+.insp-section-top {
+  position: relative;
+}
+.insp-section-action {
+  position: absolute;
+  top: 7px;
+  right: 38px;
+  display: flex;
+  gap: 2px;
+}
+
+/* ——— Свойства: режим размера, выравнивание в родителе, углы, слои заливки, эффекты, экспорт ——— */
+.insp-size-row {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+.insp-caption {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+.insp-align {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.insp-align-group {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.insp-align-group button {
+  display: grid;
+  place-items: center;
+  height: 26px;
+  border-radius: 7px;
+  color: var(--text-3);
+  transition:
+    background 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+.insp-align-group button:hover:not(:disabled) {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.insp-with-btn,
+.insp-corners {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.insp-with-btn > :first-child,
+.insp-corners > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.insp-corners {
+  align-items: flex-start;
+}
+.insp-icon-btn.is-on {
+  background: var(--bg-4);
+  color: var(--accent);
+}
+.insp-check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  cursor: pointer;
+}
+.insp-check input {
+  accent-color: var(--accent);
+}
+.insp-grid.is-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.insp-paints,
+.insp-effects {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.insp-paint {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 76px auto auto;
+  gap: 4px;
+  align-items: center;
+  animation: popIn 0.2s var(--ease-soft) both;
+}
+.insp-paint.is-off > :first-child,
+.insp-effect.is-off > :not(.insp-effect-head) {
+  opacity: 0.45;
+}
+.insp-paint-kind {
+  overflow: hidden;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  line-height: 32px;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.insp-effect {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--line);
+  animation: popIn 0.2s var(--ease-soft) both;
+}
+.insp-effect-head {
+  display: flex;
+  gap: 2px;
+  align-items: center;
+}
+.insp-effect-head span {
+  flex: 1;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+.insp-add-menu {
+  position: relative;
+}
+.insp-menu {
+  width: 180px;
+  max-height: none;
+}
+.insp-export-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.insp-seg-text {
+  font-size: var(--fs-12);
+  font-weight: 500;
+}
+/* Градиент в списке заливок: образец-кнопка, под строкой — редактор (вид, угол, точки). */
+.insp-paint-kind.is-grad {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.insp-paint-kind.is-grad:hover,
+.insp-paint-kind.is-open {
+  box-shadow: inset 0 0 0 1px var(--line-3);
+  color: var(--text-1);
+}
+.insp-grad-swatch {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.15);
+}
+.insp-grad {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--line);
+  animation: popIn 0.2s var(--ease-soft) both;
+}
+.insp-stop {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 72px auto;
+  gap: 4px;
+  align-items: center;
+}
+
+/* ——— «Проверка» во вкладке «Система» ——— */
+.ds-lint {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ds-lint.is-on {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.ds-lint-scope {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ds-ellipsis {
+  overflow: hidden;
+  max-width: 100%;
+  padding: 0 6px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ds-lint-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ds-lint-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+.ds-lint-sec-head .ds-link {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  color: var(--accent);
+}
+.ds-lint-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 8px;
+  align-items: center;
+  padding: 4px 6px;
+  border-radius: 8px;
+  animation: popIn 0.2s var(--ease-soft) both;
+}
+.ds-lint-row:hover {
+  background: var(--bg-3);
+}
+.ds-lint-main {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  color: var(--text-1);
+  font-size: var(--fs-12);
+  text-align: left;
+}
+.ds-lint-main > svg {
+  flex: none;
+  color: var(--accent);
+}
+.ds-lint-chev {
+  color: var(--text-4) !important;
+  transition: transform 0.2s var(--ease);
+}
+.ds-lint-main[aria-expanded='true'] .ds-lint-chev {
+  transform: rotate(90deg);
+}
+.ds-lint-num {
+  min-width: 24px;
+  font-variant-numeric: tabular-nums;
+}
+.ds-lint-arrow {
+  color: var(--text-4);
+}
+.ds-lint-token {
+  overflow: hidden;
+  font-family: var(--mono, ui-monospace, monospace);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ds-lint-main .ds-uses {
+  margin-left: auto;
+  white-space: nowrap;
+}
+.ds-lint-nodes {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 2px 0 4px 18px;
+  padding: 0;
+  list-style: none;
+}
+.ds-lint-nodes button {
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  background: var(--bg-4);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+.ds-lint-nodes button:hover {
+  color: var(--text-1);
+}
+/* Строка проверки — в две линии: «значение → токен» во всю ширину, под ней — где и сколько, и «Привязать». */
+.ds-lint-row > .ds-lint-main:not(.is-static) {
+  grid-column: 1 / -1;
+}
+.ds-lint-meta {
+  padding-left: 18px;
+}
+.ds-lint-token {
+  flex: 1;
+  min-width: 0;
+}
+.ds-lint .insp-add {
+  text-align: left;
+}
+.ds-lib .insp-add {
+  text-align: left;
+}
+/* Явная сетка строки проверки: у .ds-uses своя grid-area из списка токенов — здесь она не нужна. */
+.ds-lint-row {
+  grid-template-areas:
+    'main main'
+    'meta act';
+}
+.ds-lint-row > .ds-lint-main {
+  grid-area: main;
+}
+.ds-lint-row > .ds-lint-meta {
+  grid-area: meta;
+  margin: 0;
+}
+.ds-lint-row > .ds-lint-act {
+  grid-area: act;
+}
+.ds-lint-row > .ds-lint-nodes {
+  grid-column: 1 / -1;
+  grid-row: 3;
+}
+.ds-lint-row.is-raw {
+  grid-template-areas: 'main act';
+}
+.ds-lint-row.is-raw > :last-child {
+  grid-area: act;
+}
+.ds-lint-main .ds-uses {
+  grid-area: auto;
+}
+/* «Токены для кода» во вкладке «Система» */
+.ds-export {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ds-export .insp-add {
+  align-self: flex-start;
+  padding-left: 0;
+}
+.ds-export-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  animation: popIn 0.2s var(--ease-soft) both;
+}
+.ds-chip.is-btn {
+  color: var(--text-2);
+  transition:
+    background 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+.ds-chip.is-btn:hover {
+  background: var(--bg-5);
+  color: var(--text-1);
+}
+
+/* ——— Вкладка «Макет» в чате: холст макета для вёрстки, выделил блок — указатель в чат ——— */
+.chat-design {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0 var(--s-4) var(--s-3);
+  outline: none;
+}
+.chat-design-pick {
+  margin: 0 var(--s-4);
+}
+.chat-design-bar {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  align-items: center;
+  padding: 0 0 8px;
+}
+.chat-design-bar .insp-select {
+  max-width: 220px;
+}
+.chat-design-canvas {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  border-radius: 12px;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.chat-design-canvas > .design-stage {
+  flex: 1;
+}
+.chat-design-foot {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  align-items: center;
+  min-height: 48px;
+  padding: 8px 2px 0;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+.chat-design-foot.is-on {
+  animation: rise 0.25s var(--ease-soft) both;
+}
+.chat-design-sel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-1);
+  font-size: var(--fs-13);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-design-sel strong {
+  font-weight: 500;
+}
+.chat-design-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 8px 4px;
+  color: var(--text-2);
+}
+.chat-design-pick > svg {
+  color: var(--accent);
+}
+.chat-design-pick p {
+  margin: 0;
+  font-size: var(--fs-13);
+  line-height: 1.5;
+}
+.chat-design-pick .design-files {
+  width: 100%;
+}
+.chat-design-pick-actions {
+  display: flex;
+  gap: 6px;
+}

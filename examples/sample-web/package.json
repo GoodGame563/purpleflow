@@ -1,0 +1,11 @@
+{
+  "name": "purpleflow-sample-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Маленькое веб-приложение для проверки визуальной стадии PurpleFlow: без зависимостей.",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  }
+}

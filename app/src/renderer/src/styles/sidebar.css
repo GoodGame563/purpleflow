@@ -1,0 +1,765 @@
+/* ——— Левая панель: новая задача, прогоны по дням, настройки ——— */
+:root {
+  --side-w: 264px;
+}
+.main {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+}
+.main-drag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 24px;
+  z-index: 5;
+}
+.side {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  /* Своего тона нет — та же основа, что у окна; от ленты отделяет только линия. */
+  background: transparent;
+  box-shadow: inset -1px 0 0 var(--line);
+}
+.side-top {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  height: 60px;
+  padding: 0 var(--s-3) 0 var(--s-4);
+}
+.os-darwin .side-top {
+  padding-left: 88px;
+}
+.side-brand {
+  display: flex;
+  padding: 4px 6px;
+  margin-left: -6px;
+  border-radius: 8px;
+  color: var(--text-1);
+  transition: background 0.2s var(--ease);
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-weight: 500;
+  font-size: 14px;
+  letter-spacing: -0.015em;
+  white-space: nowrap;
+}
+.side-icon {
+  position: relative;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  color: var(--text-3);
+  transition:
+    background 0.2s var(--ease),
+    color 0.2s var(--ease);
+}
+.side-icon:hover {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.side-badge {
+  position: absolute;
+  top: 1px;
+  right: 0;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--wait);
+  color: #1a1405;
+  font: 600 10px/15px var(--font-ui);
+  text-align: center;
+}
+.side-new {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  margin: var(--s-2) var(--s-3) 2px;
+  padding: 0 var(--s-4);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  transition:
+    background 0.2s var(--ease),
+    color 0.2s var(--ease);
+}
+.side-new:hover {
+  background: var(--bg-3);
+  color: var(--text-1);
+}
+.side-new.is-on {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.side-brand:hover {
+  background: var(--bg-4);
+}
+/* «Создать» — широкая таблетка, «Проекты» — круг справа: та же сетка, что у фильтра и поиска ниже. */
+.side-actions {
+  position: relative;
+  flex: none;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin: var(--s-2) var(--s-3) var(--s-2);
+}
+.side-actions .side-create {
+  position: static;
+  flex: none;
+}
+.side-actions .side-create.side-create-new {
+  flex: 1;
+  min-width: 0;
+}
+.side-actions .side-create-new .side-new {
+  width: 100%;
+  height: 34px;
+  margin: 0;
+  padding: 0 12px 0 14px;
+  gap: 8px;
+  border-radius: var(--r-pill);
+  background: var(--bg-2);
+  color: var(--text-1);
+}
+.side-actions .side-create-new .side-new:hover,
+.side-actions .side-create-new .side-new.is-on {
+  background: var(--bg-4);
+}
+.side-new-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+.side-actions .side-create-menu {
+  left: 0;
+  right: 0;
+}
+/* «Все · Чаты · Задачи» над историей. */
+.side-filter {
+  flex: none;
+  display: flex;
+  padding: 0 var(--s-3) var(--s-3);
+}
+.side-filter .tabs {
+  flex: 1;
+  margin: 0;
+  min-width: 0;
+}
+.side-filter .tabs {
+  gap: 0;
+  padding: 3px;
+}
+.side-filter .tab {
+  flex: 1;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 var(--s-2);
+  font-size: var(--fs-12);
+}
+.side-filter .tab-badge.is-wait {
+  background: var(--wait);
+  color: var(--bg-0);
+}
+.side-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 var(--s-2) var(--s-4);
+}
+.side-empty {
+  margin: var(--s-4) var(--s-3);
+  color: var(--text-4);
+  font-size: var(--fs-12);
+  line-height: 1.55;
+}
+.side-loading {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  margin: var(--s-4) var(--s-3) var(--s-2);
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+.side-loading .spinner {
+  width: 12px;
+  height: 12px;
+}
+.side-skel {
+  height: 58px;
+  margin: 4px var(--s-2);
+  border-radius: var(--r-m);
+  background: var(--bg-3);
+  animation: breathe 1.4s var(--ease) infinite both;
+}
+.side-group + .side-group {
+  margin-top: var(--s-4);
+}
+.side-group h4 {
+  margin: 0;
+  padding: var(--s-2) var(--s-3) 6px;
+  color: var(--text-4);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+/* Заголовок группы; у первого справа — «По дате / По проектам». */
+.side-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  min-width: 0;
+  padding: var(--s-2) var(--s-3) 6px;
+}
+/* Отступы — у строки заголовка, чтобы подпись и переключатель стояли на одной линии. */
+.side-group .side-group-head h4 {
+  padding: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dd.side-group-by {
+  flex: none;
+  height: 22px;
+  padding: 0 6px 0 8px;
+  gap: 4px;
+  margin: -4px -6px -4px 0;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+}
+.dd.side-group-by:focus-visible {
+  box-shadow: none;
+  color: var(--text-1);
+}
+.dd.side-group-by:hover:not(:disabled),
+.dd.side-group-by.is-open {
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-1);
+}
+.dd.side-group-by .dd-icon {
+  color: inherit;
+}
+.side-more {
+  height: 1px;
+}
+.side-group.is-attention h4 {
+  color: var(--wait);
+}
+.side-run {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px var(--s-3);
+  border-radius: 10px;
+  text-align: left;
+  transition: background 0.2s var(--ease);
+}
+.side-run:hover:not(:disabled) {
+  background: var(--bg-3);
+}
+.side-run.is-on {
+  background: var(--bg-4);
+}
+.side-run:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.side-run-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.side-run-title {
+  /* Названия читаются в полную силу, приглушены только подписи под ними. */
+  color: var(--text-1);
+  font-size: var(--fs-13);
+  line-height: 1.35;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.side-run.is-on .side-run-title,
+.side-run:hover .side-run-title {
+  color: var(--text-1);
+}
+.side-run-sub {
+  color: var(--text-3);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.side-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--text-4);
+}
+.side-run.st-finished .side-dot {
+  background: var(--ok);
+}
+.side-run.st-waiting .side-dot {
+  background: var(--wait);
+  box-shadow: 0 0 0 3px var(--wait-wash);
+}
+.side-run.st-stopped .side-dot {
+  background: var(--err);
+}
+.side-run.st-cancelled .side-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--text-4);
+}
+.side-run.st-running .side-dot {
+  width: 10px;
+  height: 10px;
+  margin-top: 5px;
+  background: transparent;
+  border: 1.5px solid rgba(255, 255, 255, 0.14);
+  border-top-color: var(--text-1);
+  animation: spin 0.9s linear infinite;
+}
+.side-bottom {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  padding: var(--s-3);
+  box-shadow: inset 0 1px 0 var(--line);
+}
+.side-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 var(--s-3);
+  border-radius: 10px;
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  transition:
+    background 0.2s var(--ease),
+    color 0.2s var(--ease);
+}
+.side-link:hover {
+  background: var(--bg-3);
+  color: var(--text-1);
+}
+.side-link.is-on {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.side-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 0;
+  padding: 0 2px;
+}
+.side-tools .tool-chip {
+  height: 22px;
+  padding: 0 8px;
+}
+
+/* Свёрнутая панель: две кнопки у кнопок окна, контент сдвигается вниз */
+/* Свёрнутая панель — узкая колонка иконок слева. */
+.app.is-collapsed {
+  grid-template-columns: 60px minmax(0, 1fr);
+}
+.side-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-height: 0;
+  padding: 14px 0 var(--s-4);
+  background: rgba(255, 255, 255, 0.018);
+  box-shadow: inset -1px 0 0 var(--line);
+  overflow: hidden;
+}
+/* macOS: кнопки окна шире колонки. Сверху — чистая полоса заголовка без фона и границы колонки,
+   кнопки стоят на общем фоне окна; колонка начинается под ними. */
+.os-darwin .side-rail {
+  position: relative;
+  isolation: isolate;
+  padding-top: 56px;
+  background: none;
+  box-shadow: none;
+}
+.os-darwin .side-rail::before {
+  content: '';
+  position: absolute;
+  inset: 48px 0 0;
+  z-index: -1;
+  border-top-right-radius: 14px;
+  background: rgba(255, 255, 255, 0.018);
+  box-shadow:
+    inset -1px 0 0 var(--line),
+    inset 0 1px 0 var(--line);
+}
+.side-rail-btn {
+  position: relative;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+}
+.side-rail-btn.is-on {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.side-rail-sep {
+  flex: none;
+  width: 20px;
+  height: 1px;
+  margin: 2px 0;
+  background: var(--line);
+}
+.side-rail-btn .side-rail-dot {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  margin: 0;
+}
+
+/* Windows и Linux: кнопки окна поверх правого верхнего угла */
+.os-win32 .main,
+.os-linux .main {
+  padding-top: 20px;
+}
+.os-win32 .screen > .topbar,
+.os-linux .screen > .topbar {
+  padding-right: 150px;
+}
+.side-group h4,
+.side-run-sub {
+  color: var(--text-3);
+}
+.side-tools .tool-chip {
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+/* Зона перетаскивания окна идёт в разметке после кнопок свёрнутой панели и иначе перекрыла бы их — оставляем им место. */
+.app.is-collapsed .main-drag {
+  left: 96px;
+}
+.os-darwin.app.is-collapsed .main-drag {
+  left: 170px;
+}
+.verdict.is-warn .verdict-mark {
+  color: var(--wait);
+  background: var(--wait-wash);
+}
+.verdict.is-warn p + p {
+  margin-top: 6px;
+}
+.cmd-field .textarea {
+  min-height: 76px;
+  font-size: var(--fs-13);
+}
+.role-warn {
+  margin: 0 !important;
+  min-height: 0 !important;
+  color: var(--wait) !important;
+}
+
+/* «Как начать?» — пока нет ни одного проекта */
+.side-link.side-start {
+  background: var(--accent-wash);
+  color: var(--accent-hi);
+  box-shadow: inset 0 0 0 1px var(--line-on);
+}
+.side-link.side-start:hover {
+  background: rgba(138, 116, 238, 0.16);
+  color: var(--text-1);
+}
+.side-start-icon {
+  color: var(--accent-hi);
+}
+.side-whatsnew {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+.side-whatsnew > .side-link {
+  flex: 1;
+  min-width: 0;
+  justify-content: flex-start;
+  white-space: nowrap;
+}
+.side-whatsnew .btn {
+  height: 28px;
+  padding: 0 10px;
+  font-size: var(--fs-12);
+}
+.side-dot {
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-wash);
+}
+.side-dot.is-err {
+  background: var(--err);
+  box-shadow: 0 0 0 3px var(--err-wash);
+}
+.side-settings {
+  display: flex;
+  align-items: center;
+  gap: var(--s-1);
+}
+.side-settings > .side-link {
+  flex: 1;
+  min-width: 0;
+}
+.side-bug {
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  color: var(--text-3);
+  transition:
+    background 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+.side-bug:hover,
+.side-bug:focus-visible {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+/* Подсказка над кнопкой, прижата к её правому краю — не выходит за сайдбар. */
+.side-tip {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 10;
+  width: max-content;
+  max-width: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--pop-bg);
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    0 12px 28px -12px rgba(0, 0, 0, 0.7);
+  text-align: left;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(4px);
+  transition:
+    opacity 0.15s var(--ease),
+    transform 0.15s var(--ease);
+}
+.side-tip strong {
+  color: var(--text-1);
+  font-size: var(--fs-13);
+  font-weight: 500;
+}
+.side-tip span {
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.side-bug:hover .side-tip,
+.side-bug:focus-visible .side-tip {
+  opacity: 1;
+  transform: none;
+  transition-delay: 0.3s;
+}
+
+/* Фильтр: неактивные — значками, выбранная — с подписью; справа — круглый поиск, открытый занимает строку. */
+.side-filter {
+  gap: 6px;
+  align-items: center;
+}
+.side-filter .pilltabs.is-compact .tab:not(.is-on) {
+  flex: 0 0 34px;
+  padding: 0;
+}
+.side-round {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--bg-2);
+  color: var(--text-3);
+  transition:
+    background 0.2s var(--ease),
+    color 0.2s var(--ease);
+}
+.side-round:hover,
+.side-round.is-on {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.side-search {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  height: 34px;
+  padding: 0 5px 0 12px;
+  border-radius: var(--r-pill);
+  background: var(--bg-2);
+  color: var(--text-3);
+  animation: sideSearchIn 0.28s var(--ease) both;
+}
+.side-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: none;
+  color: var(--text-1);
+  font-size: var(--fs-12);
+}
+.side-search input::placeholder {
+  color: var(--text-4);
+}
+.side-search input::-webkit-search-cancel-button {
+  display: none;
+}
+.side-search-clear {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  color: var(--text-3);
+}
+.side-search-clear:hover {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+@keyframes sideSearchIn {
+  from {
+    opacity: 0;
+    clip-path: inset(0 0 0 calc(100% - 34px) round 17px);
+  }
+  to {
+    opacity: 1;
+    clip-path: inset(0 0 0 0 round 17px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .side-search {
+    animation: none;
+  }
+}
+
+/* Ширина панели: ручка-капсула на правом краю, как у панели чата. */
+.nav-resize {
+  position: absolute;
+  top: 56px;
+  bottom: 8px;
+  right: 0;
+  width: 10px;
+  cursor: col-resize;
+  z-index: 4;
+}
+.nav-resize::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 40px;
+  border-radius: 4px;
+  transform: translate(-50%, -50%);
+  background: transparent;
+  transition:
+    background 0.2s var(--ease),
+    height 0.25s var(--ease),
+    box-shadow 0.2s var(--ease);
+}
+.nav-resize:hover::after,
+body.is-nav-resizing .nav-resize::after {
+  height: 64px;
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-wash);
+}
+body.is-nav-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+body.is-nav-resizing .app {
+  transition: none;
+}
+body.is-nav-resizing webview,
+body.is-nav-resizing iframe {
+  pointer-events: none;
+}
+
+/* Низ панели в одну строку: «Настройки», при обновлении — кнопка, затем значки «Что нового» и «Сообщить о проблеме». */
+.side-settings {
+  gap: 2px;
+}
+.side-icon-dot {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  margin: 0;
+}
+/* Строка обновления над настройками. */
+.side-update {
+  gap: var(--s-2);
+  height: 40px;
+  padding: 0 6px 0 var(--s-3);
+  border-radius: 12px;
+  background: var(--bg-3);
+  box-shadow: inset 0 0 0 1px var(--line);
+  animation: rise 0.35s var(--ease) both;
+}
+.side-update .side-dot {
+  margin: 0;
+}
+.side-update-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+.dd.side-group-by .dd-chev {
+  width: 11px;
+  height: 11px;
+}

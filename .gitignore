@@ -1,11 +1,19 @@
-# Локальные секреты
+node_modules/
+dist/
+out/
+release/
+*.log
+.DS_Store
+*.tsbuildinfo
+e2e-results/
+e2e-report/
+app/whisper-bin/
+e2e-linux-results/
+
+# Локальные секреты и файлы Windows
 .env
 .env.*
 !.env.example
 !.env.*.example
-
-# Временные файлы ОС и журналы
-.DS_Store
 Thumbs.db
 Desktop.ini
-*.log

@@ -1,0 +1,520 @@
+/* Экран прогона: слева — чат с менеджером, справа — таймлайн, лог и браузер; цифры прогона — строкой в шапке */
+.run-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: var(--manager-w, 300px) minmax(0, 1fr);
+  gap: var(--gap);
+}
+.run-body > .run-main {
+  min-height: 0;
+  animation: cardIn 0.6s var(--ease) 0.1s both;
+}
+
+.metrics-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-1) var(--s-5);
+  margin: var(--s-3) 0 0;
+  font-size: var(--fs-12);
+}
+.metrics-inline > div {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.metrics-inline dt {
+  color: var(--text-3);
+}
+.metrics-inline dd {
+  margin: 0;
+  color: var(--text-1);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.metrics-inline dd small {
+  color: var(--text-3);
+  margin: 0 2px;
+  font-size: inherit;
+}
+
+.manager {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  animation: cardIn 0.6s var(--ease) 0.05s both;
+}
+.manager-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  padding: var(--s-2) var(--s-2) var(--s-3) 0;
+}
+.manager-head > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.manager-collapse {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border-radius: 50%;
+  color: var(--text-3);
+  transition:
+    background 0.2s var(--ease),
+    color 0.2s var(--ease);
+}
+.manager-collapse:hover {
+  background: var(--bg-5);
+  color: var(--text-1);
+}
+
+/* Ширина тянется за ручку в зазоре между чатом и таймлайном: линия и капсула-захват посередине. */
+.manager:not(.is-collapsed) {
+  overflow: visible;
+}
+.manager-resize {
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  /* Ручка — капсула прямо на краю панели, без линии во всю высоту; тянуть можно за весь край. */
+  right: -8px;
+  width: 16px;
+  cursor: col-resize;
+  z-index: 3;
+}
+.manager-resize::before {
+  display: none;
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--line);
+  transition: background 0.2s var(--ease);
+}
+.manager-resize::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 6px;
+  height: 44px;
+  border-radius: 6px;
+  transform: translate(-50%, -50%);
+  background: var(--bg-5);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  transition:
+    background 0.2s var(--ease),
+    height 0.25s var(--ease),
+    box-shadow 0.2s var(--ease);
+}
+.manager-resize:hover::before,
+body.is-manager-resizing .manager-resize::before {
+  background: var(--accent-line);
+}
+.manager-resize:hover::after,
+body.is-manager-resizing .manager-resize::after {
+  height: 64px;
+  background: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-wash);
+}
+
+/* Свёрнутый чат — узкая полоса с иконкой; точка — менеджер думает, ждёт решения или есть отложенные действия */
+.manager.is-collapsed {
+  animation: none;
+  background: var(--bg-3);
+  border-radius: 22px;
+}
+.manager-rail {
+  position: relative;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s-4);
+  padding: var(--s-4) 0;
+  color: var(--text-3);
+  transition: color 0.2s var(--ease);
+}
+.manager-rail:hover {
+  color: var(--text-1);
+}
+.manager-rail-label {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  font-size: var(--fs-12);
+  letter-spacing: 0.02em;
+}
+.manager-dot {
+  position: absolute;
+  top: 14px;
+  right: 12px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--wait);
+}
+.manager-dot.is-thinking {
+  background: var(--accent-hi);
+  animation: breathe 1.2s ease-in-out infinite;
+}
+.manager-head strong {
+  font-size: var(--fs-14);
+  font-weight: 500;
+}
+.manager-head span {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.manager-sign {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent-wash);
+  color: var(--accent-hi);
+}
+.manager-pending {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 0 var(--s-2);
+}
+.manager-pending .chip {
+  background: var(--wait-wash);
+  color: var(--wait);
+  max-width: 100%;
+}
+
+.manager-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-5);
+  padding: var(--s-2) var(--s-3) var(--s-4) 0;
+}
+.manager-empty {
+  margin: auto 0;
+  color: var(--text-3);
+  font-size: var(--fs-13);
+  line-height: 1.55;
+}
+.manager-empty p {
+  margin: 0 0 var(--s-3);
+}
+.manager-suggest {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.manager-suggest .chip {
+  cursor: pointer;
+  transition:
+    background 0.2s var(--ease),
+    color 0.2s var(--ease);
+}
+.manager-suggest .chip:hover {
+  background: var(--bg-5);
+  color: var(--text-1);
+}
+
+.msg {
+  max-width: 100%;
+  font-size: var(--fs-14);
+  line-height: 1.6;
+  animation: rise 0.35s var(--ease-soft) both;
+  user-select: text;
+}
+.msg p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.msg-user {
+  align-self: flex-end;
+  max-width: 88%;
+  padding: 9px 14px;
+  border-radius: 18px 18px 6px 18px;
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.msg-manager {
+  align-self: stretch;
+  color: var(--text-1);
+}
+.msg-manager.is-error {
+  color: var(--err);
+}
+.msg .msg-md {
+  padding: 0;
+  font-size: var(--fs-14);
+  line-height: 1.65;
+  max-width: none;
+  color: var(--text-1);
+}
+.msg .msg-md > :first-child {
+  margin-top: 0;
+}
+.msg .msg-md > :last-child {
+  margin-bottom: 0;
+}
+.msg.is-thinking {
+  display: flex;
+  gap: 4px;
+  padding: var(--s-2) 0;
+}
+.msg.is-thinking i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+  animation: breathe 1.2s ease-in-out infinite;
+}
+.msg.is-thinking i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.msg.is-thinking i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+
+.action-card {
+  margin-top: var(--s-3);
+  padding: var(--s-3) var(--s-4);
+  border-radius: 16px;
+  background: var(--bg-3);
+  box-shadow: inset 0 0 0 1px var(--line-on);
+}
+.action-card.is-applied,
+.action-card.is-dismissed {
+  box-shadow: none;
+}
+.action-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent-hi);
+  font-size: var(--fs-12);
+}
+.action-card:not(.is-proposed) .action-title {
+  color: var(--text-3);
+}
+.action-title strong {
+  font-weight: 500;
+}
+.action-text {
+  margin: 6px 0 0 !important;
+  color: var(--text-1);
+}
+.action-hint,
+.action-state {
+  margin: 6px 0 0 !important;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+.action-card.is-applied .action-state {
+  color: var(--ok);
+}
+.action-buttons {
+  display: flex;
+  gap: var(--s-2);
+  margin-top: var(--s-3);
+}
+.action-buttons .btn {
+  height: 30px;
+  padding: 0 var(--s-3);
+  font-size: var(--fs-12);
+  gap: 6px;
+}
+
+.manager-error {
+  margin: 0;
+  padding: 0 0 var(--s-2);
+  color: var(--err);
+  font-size: var(--fs-12);
+}
+.manager-compose {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--s-2);
+  margin: 0 var(--s-3) var(--s-1) 0;
+  padding: 8px;
+  border-radius: 22px;
+  background: var(--bg-3);
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    0 18px 40px -24px rgba(0, 0, 0, 0.8);
+  transition: box-shadow 0.25s var(--ease);
+}
+.manager-compose:focus-within {
+  box-shadow:
+    0 0 0 1px var(--line-3),
+    0 18px 40px -24px rgba(0, 0, 0, 0.8);
+}
+.manager-compose textarea {
+  flex: 1;
+  min-width: 0;
+  resize: none;
+  border: 0;
+  outline: 0;
+  padding: 7px 0;
+  background: transparent;
+  color: var(--text-1);
+  font: inherit;
+  font-size: var(--fs-14);
+  line-height: 1.5;
+}
+.manager-compose textarea::placeholder {
+  color: var(--text-4);
+}
+.manager-send {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  transition:
+    opacity 0.2s var(--ease),
+    transform 0.2s var(--ease);
+}
+.manager-send:disabled {
+  opacity: 0.3;
+}
+.manager-send:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+/* ——— Изображения: в поле ввода (до отправки) и в сообщениях ——— */
+.manager-attach {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border-radius: 50%;
+  color: var(--text-3);
+  transition:
+    background 0.2s var(--ease),
+    color 0.2s var(--ease);
+}
+.manager-attach:hover {
+  background: var(--bg-4);
+  color: var(--text-1);
+}
+.manager-images {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 4px 0;
+}
+.msg-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.msg-user:has(.msg-images):not(:has(p)) .msg-images {
+  margin-bottom: 0;
+}
+.manager-thumb {
+  position: relative;
+  display: block;
+  width: 56px;
+  height: 56px;
+  flex: none;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--bg-2);
+  box-shadow: 0 0 0 1px var(--line-2);
+}
+.manager-thumb.is-sent {
+  width: 96px;
+  height: 72px;
+  cursor: zoom-in;
+}
+.manager-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.manager-thumb button {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+}
+.manager-thumb-gone {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  color: var(--text-4);
+  font-size: var(--fs-12);
+}
+
+@media (max-width: 900px) {
+  .run-body {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) var(--manager-h, 280px);
+  }
+  .manager-resize {
+    display: none;
+  }
+  .manager-rail {
+    flex-direction: row;
+    justify-content: center;
+  }
+  .manager-rail-label {
+    writing-mode: initial;
+    transform: none;
+  }
+  .run-body > .manager {
+    order: 2;
+  }
+}
+
+/* Команда, которую предлагает менеджер, и её вывод */
+.action-command,
+.msg-output {
+  margin: var(--s-2) 0 0;
+  padding: var(--s-2) var(--s-3);
+  border-radius: var(--r-m);
+  background: var(--bg-2);
+  font: 11.5px/1.55 var(--font-code);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.action-command {
+  color: var(--text-1);
+}
+.msg-output {
+  max-height: 240px;
+  overflow: auto;
+  color: var(--text-3);
+}

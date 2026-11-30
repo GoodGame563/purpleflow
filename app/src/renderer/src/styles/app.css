@@ -1,0 +1,18 @@
+/* Стили приложения по разделам — порядок импорта важен: поздние разделы уточняют ранние. */
+@import './base.css';
+@import './settings.css';
+@import './new-task.css';
+@import './run.css';
+@import './motion.css';
+@import './timeline.css';
+@import './screens.css';
+@import './browser.css';
+@import './sidebar.css';
+@import './overlays.css';
+@import './projects.css';
+@import './acceptance.css';
+@import './manager.css';
+@import './account.css';
+@import './chat.css';
+@import './home.css';
+@import './design.css';

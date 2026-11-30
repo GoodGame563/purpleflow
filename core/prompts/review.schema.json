@@ -1,0 +1,70 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["blocking", "notes", "passed", "plan"],
+  "properties": {
+    "blocking": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/item"
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/item"
+      }
+    },
+    "passed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "plan": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/planItem"
+      }
+    }
+  },
+  "$defs": {
+    "item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "line", "message", "origin"],
+      "properties": {
+        "file": {
+          "type": ["string", "null"]
+        },
+        "line": {
+          "type": ["integer", "null"]
+        },
+        "message": {
+          "type": "string"
+        },
+        "origin": {
+          "type": ["string", "null"],
+          "enum": ["new", "unfixed", "from_fix", null]
+        }
+      }
+    },
+    "planItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task", "status", "note"],
+      "properties": {
+        "task": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["done", "partial", "missing"]
+        },
+        "note": {
+          "type": ["string", "null"]
+        }
+      }
+    }
+  }
+}
