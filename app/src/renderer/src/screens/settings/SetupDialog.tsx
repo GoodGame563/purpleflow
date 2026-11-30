@@ -130,7 +130,7 @@ export function SetupDialog({
                 <code>{a}</code>
               </span>
             ))}{' '}
-            в терминале и выполните вход, либо войдите в аккаунт PurpleSchool и включите AI-прокси.
+            в терминале и выполните вход в свой CLI.
           </p>
         )}
         {draft.error && <p className="setup-error">{draft.error}</p>}

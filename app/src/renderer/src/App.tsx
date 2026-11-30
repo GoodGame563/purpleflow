@@ -9,7 +9,6 @@ import { ProjectsScreen } from './screens/projects/ProjectsScreen';
 import { HomeScreen } from './screens/Home';
 import { RunScreen } from './screens/Run';
 import { SettingsScreen } from './screens/settings/SettingsScreen';
-import { WelcomeScreen } from './screens/Welcome';
 import { startDesignRenderService } from './lib/designRender';
 import { DesignScreen } from './screens/Design';
 import { ChatScreen } from './screens/Chat';
@@ -89,11 +88,12 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // Экран входа при первом запуске — на всё окно, без боковой панели.
   // Онбординг первого проекта — так же на всё окно: при первом запуске это главный шаг.
-  if (v.name === 'welcome' || v.name === 'start') {
+  if (v.name === 'start') {
     return (
-      <div className={`app app-onboard os-${bridge.platform}`}>{v.name === 'welcome' ? <WelcomeScreen /> : <FirstProjectScreen />}</div>
+      <div className={`app app-onboard os-${bridge.platform}`}>
+        <FirstProjectScreen />
+      </div>
     );
   }
 
@@ -120,7 +120,7 @@ export function App() {
           {v.name === 'addProject' && <FirstProjectScreen mode="add" />}
           {v.name === 'project' && <ProjectScreen path={v.path} initialTab={v.tab} />}
           {v.name === 'run' && <RunScreen runId={v.runId} />}
-          {v.name === 'settings' && <SettingsScreen />}
+          {(v.name === 'settings' || v.name === 'welcome') && <SettingsScreen />}
           {v.name === 'chat' && <ChatScreen chatId={v.chatId} initialProject={v.project} initialText={v.text} />}
           {v.name === 'design' && <DesignScreen chatId={v.chatId} initialProject={v.project} />}
         </div>

@@ -12,7 +12,7 @@ const UI = {
   labelOn: '#e2e3e8',
   select: 'rgba(255, 255, 255, 0.9)',
   hover: 'rgba(255, 255, 255, 0.4)',
-  /** Правка агента и новое место при перетаскивании — акцент PurpleFlow. */
+  /** Правка агента и новое место при перетаскивании — акцент Harness. */
   flash: '#b2a5f5',
   font: '500 11.5px "Geist Variable", "Geist", system-ui, sans-serif',
 };

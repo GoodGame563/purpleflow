@@ -4,23 +4,17 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 're
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, ChevronRight, Search } from 'lucide-react';
 import type { AgentKind } from '@purpleflow/core';
-import { familyLabel, familyOf, modelName, pickerSections, type PickItem } from '../lib/agentPicker';
-import { PROXY_ONLY_BADGE, proxyOnly } from '../lib/models';
-import { useStore } from '../lib/store';
+import { modelName, pickerSections, type PickItem } from '../lib/agentPicker';
 import { usePopover, useOutside, type DropOption } from './Dropdown';
-import { SubscriptionGate } from './ModelInput';
 import { AgentLogo } from './VendorIcon';
 
-/** Пункт левой колонки: свои модели агента или семейство моделей по подписке PurpleSchool (DeepSeek, Gemini…). */
+/** Пункт левой колонки: модели агента. */
 interface Entry {
   agent: AgentKind;
-  /** null — свои модели агента. */
-  family: string | null;
 }
-const sameEntry = (x: Entry, y: Entry) => x.agent === y.agent && x.family === y.family;
-const isPs = (i: PickItem) => i.option?.badge === PROXY_ONLY_BADGE;
+const sameEntry = (x: Entry, y: Entry) => x.agent === y.agent;
 /** Пункт левой колонки, к которому относится модель. */
-const entryOf = (i: PickItem): Entry => ({ agent: i.agent, family: isPs(i) ? familyOf(i.model) : null });
+const entryOf = (i: PickItem): Entry => ({ agent: i.agent });
 
 export function AgentModelPicker({
   agents,
@@ -44,15 +38,11 @@ export function AgentModelPicker({
   disabled?: boolean;
   onPick: (agent: AgentKind, model: string) => void;
 }) {
-  const { state } = useStore();
-  const proxy = state.settings?.proxy;
-  const viaProxy = Boolean(proxy?.enabled && proxy.hasKey);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
   /** Пункт слева, чьи модели показаны справа (без поиска). */
-  const [focus, setFocus] = useState<Entry>({ agent, family: null });
-  const [gate, setGate] = useState<{ agent: AgentKind; model: string } | null>(null);
+  const [focus, setFocus] = useState<Entry>({ agent });
   const btn = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
@@ -65,13 +55,10 @@ export function AgentModelPicker({
 
   const searching = query.trim() !== '';
   const found = pickerSections(agents, options, agent, query).filter((s) => s.items.length);
-  // Слева: агент, под ним — семейства его моделей по подписке PurpleSchool. Без поиска справа — модели выбранного пункта;
+  // Слева — агенты. Без поиска справа — модели выбранного агента;
   // с поиском — совпадения у всех агентов, по разделам.
   const all = pickerSections(agents, options, agent, '').flatMap((sec) => sec.items);
-  const entries: Entry[] = agents.flatMap((a) => {
-    const fams = [...new Set(all.filter((i) => i.agent === a && isPs(i)).map((i) => familyOf(i.model)))];
-    return [{ agent: a, family: null }, ...fams.map((family) => ({ agent: a, family }))];
-  });
+  const entries: Entry[] = agents.map((a) => ({ agent: a }));
   const sections = searching
     ? found
     : found
@@ -92,7 +79,7 @@ export function AgentModelPicker({
   const show = () => {
     setQuery('');
     const cur = all.find((i) => i.agent === agent && i.model === model);
-    const e = cur ? entryOf(cur) : { agent, family: null };
+    const e = cur ? entryOf(cur) : { agent };
     setFocus(e);
     setActive(
       Math.max(
@@ -117,7 +104,6 @@ export function AgentModelPicker({
   const pick = (i: PickItem) => {
     setOpen(false);
     btn.current?.focus();
-    if (!viaProxy && proxyOnly(options[i.agent] ?? [], i.model)) return setGate({ agent: i.agent, model: i.model });
     if (i.agent !== agent || i.model !== model) onPick(i.agent, i.model);
   };
   const onKey = (e: KeyboardEvent) => {
@@ -196,13 +182,13 @@ export function AgentModelPicker({
                     const on = sameEntry(e, focus);
                     return (
                       <button
-                        key={`${e.agent}:${e.family ?? ''}`}
+                        key={e.agent}
                         type="button"
                         role="tab"
                         aria-selected={on}
-                        aria-label={e.family ? `${e.agent}: ${familyLabel(e.family)}` : e.agent}
-                        className={`amp-agent-row ${on ? 'is-on' : ''} ${!e.family && missing(e.agent) ? 'is-missing' : ''}`}
-                        title={!e.family && missing(e.agent) ? `${e.agent} не найден` : undefined}
+                        aria-label={e.agent}
+                        className={`amp-agent-row ${on ? 'is-on' : ''} ${missing(e.agent) ? 'is-missing' : ''}`}
+                        title={missing(e.agent) ? `${e.agent} не найден` : undefined}
                         onMouseEnter={() => {
                           window.clearTimeout(hoverTimer.current);
                           hoverTimer.current = window.setTimeout(() => focusEntry(e), 180);
@@ -211,8 +197,8 @@ export function AgentModelPicker({
                         onMouseDown={(ev) => ev.preventDefault()}
                         onClick={() => focusEntry(e)}
                       >
-                        <AgentLogo agent={e.family ?? e.agent} size="l" />
-                        <span className="amp-agent-name">{e.family ? familyLabel(e.family) : e.agent}</span>
+                        <AgentLogo agent={e.agent} size="l" />
+                        <span className="amp-agent-name">{e.agent}</span>
                         <ChevronRight size={13} className="amp-agent-chev" />
                       </button>
                     );
@@ -254,7 +240,7 @@ export function AgentModelPicker({
                               )}
                             </span>
                           </span>
-                          {i.option?.badge && (searching || !isPs(i)) && (
+                          {i.option?.badge && (
                             <span className="dd-badge" title={i.option.badgeTitle}>
                               {i.option.badge}
                             </span>
@@ -270,7 +256,6 @@ export function AgentModelPicker({
           </div>,
           pop.container,
         )}
-      {gate && <SubscriptionGate model={gate.model} onClose={() => setGate(null)} onEnabled={() => onPick(gate.agent, gate.model)} />}
     </>
   );
 }

@@ -1,4 +1,4 @@
-// Место на диске: что занимают данные PurpleFlow и кэш приложения, очистка по категориям.
+// Место на диске: что занимают данные Harness и кэш приложения, очистка по категориям.
 import type { StorageItem } from '@purpleflow/core';
 import { RefreshCw } from 'lucide-react';
 import { useEffect, useState } from 'react';
@@ -16,7 +16,7 @@ const bytes = (n: number) =>
           ? `${n} Б`
           : '—';
 type Row = StorageItem;
-/** Что PurpleFlow хранит в профиле пользователя и что из этого можно удалить. */
+/** Что Harness хранит в профиле пользователя и что из этого можно удалить. */
 export function StoragePanel() {
   const [rows, setRows] = useState<Row[] | null>(null);
   const [loading, setLoading] = useState(false);
@@ -78,7 +78,7 @@ export function StoragePanel() {
       <header className="panel-head">
         <div>
           <h2>Хранилище{rows ? ` · ${bytes(total)}` : ''}</h2>
-          <p>Что PurpleFlow хранит в профиле пользователя. Ваши проекты и ветки с результатами здесь не учитываются и не удаляются.</p>
+          <p>Что Harness хранит в профиле пользователя. Ваши проекты и ветки с результатами здесь не учитываются и не удаляются.</p>
         </div>
         <Button tone="quiet" icon={<RefreshCw size={14} />} busy={loading} onClick={() => void load()}>
           Пересчитать

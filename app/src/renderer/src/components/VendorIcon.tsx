@@ -70,15 +70,6 @@ function OpenCode() {
   );
 }
 
-/** PurpleSchool — две встречные скобки, одноцветные. */
-function PurpleSchool() {
-  return (
-    <svg {...base} fill="none" stroke="currentColor" strokeWidth={2} strokeLinejoin="round" strokeLinecap="round">
-      <path d="M11 3.5 3.5 9.5 11 15.5M13 8.5l7.5 6-7.5 6" />
-    </svg>
-  );
-}
-
 /* Знаки моделей и агентов — из Lobe Icons (@lobehub/icons-static-svg, MIT): одноцветные, одного размера. */
 const BRAND_PATHS = {
   claude:
@@ -110,9 +101,8 @@ const ClaudeMark = brand(BRAND_PATHS.claude);
 const GeminiMark = brand(BRAND_PATHS.gemini);
 const QwenMark = brand(BRAND_PATHS.qwen);
 
-/** Знаки по ключу: агенты и семейства моделей (модели по подписке PurpleSchool сгруппированы по семействам). */
+/** Знаки по ключу: агенты и семейства моделей. */
 const AGENT_ICONS: Record<string, () => React.JSX.Element> = {
-  purpleschool: PurpleSchool,
   claude: ClaudeMark,
   codex: Codex,
   gpt: OpenAiMark,

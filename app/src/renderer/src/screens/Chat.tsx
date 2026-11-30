@@ -9,9 +9,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
-  ImagePlus,
   ListTodo,
-  Lock,
   Paperclip,
   Pencil,
   Plus,
@@ -27,13 +25,11 @@ import { Button } from '../components/ui';
 import { Select, useOutside } from '../components/Dropdown';
 import { AgentModelPicker } from '../components/AgentModelPicker';
 import { useModelOptions } from '../lib/useModelOptions';
-import { trialModelOf, trialOptions, useTrialLock } from '../lib/trial';
 import { onCoreEvent, useStore } from '../lib/store';
 import { shortPath } from '../lib/format';
 import { enabledList } from '../lib/tools';
 import { EFFORT_LEVELS, effortOf, effortOptions } from '../lib/effort';
 import { ACCESS_OPTIONS, accessOf, accessPatch, type ChatAccess } from '../lib/chatAccess';
-import { GenLoginHint, GenMenu, GenPill, genFromText, genPrompt, type GenMode } from '../components/ComposeGen';
 import { PICK_MARK, clipRef, expandPicks, insertPick, pickToken, refToken, splitPicks, type PickedElement } from '../lib/pickElement';
 import { useChatWeb } from '../lib/chatWeb';
 import { PATH_DRAG, chipRange, insertMention, mentionSegments } from '../lib/mentions';
@@ -279,16 +275,6 @@ export function ChatScreen({
 
   const queued = Boolean(chat?.messages.some((m) => m.queued));
 
-  // Пробный режим PurpleSchool: прокси пускает только модели программы — у чата с другой моделью ставим пробную.
-  const trial = useTrialLock();
-  const trialPinned = trial ? (trialModelOf(conf.agent, trial)?.modelName ?? '') : '';
-  const offTrial = Boolean(trial && conf.model && conf.model !== trialPinned);
-  useEffect(() => {
-    if (offTrial) void setConf({ model: trialPinned });
-    // setConf пересоздаётся на каждый рендер; достаточно реагировать на смену модели и режима.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [offTrial, trialPinned]);
-
   // Модель по умолчанию — из настроек ролей; поле показывает её, даже когда у чата своей модели нет.
   const [defaultModel, setDefaultModel] = useState<{ agent: AgentKind; model: string } | null>(null);
   useEffect(() => {
@@ -312,14 +298,6 @@ export function ChatScreen({
   const send = async (override?: string) => {
     const t = (override ?? text).trim();
     if ((!t && !files.length) || sending.current) return;
-    // «Создать картинку»: из плашки режима или «/картинка …» в начале сообщения.
-    const typed = !gen && override === undefined ? genFromText(t) : null;
-    const mode = override === undefined ? (gen ?? typed?.mode ?? null) : null;
-    const body = typed ? typed.text : t;
-    if (mode && !body.trim()) {
-      setError('Опишите, какую картинку нарисовать');
-      return;
-    }
     sending.current = true;
     setError(null);
     stick.current = true;
@@ -333,9 +311,8 @@ export function ChatScreen({
         id = created.id;
       }
       // Элементы страницы: в поле — чипы, агенту — полные описания в конце сообщения.
-      const said = expandPicks(body);
-      await bridge.core.sendChat(id, mode ? genPrompt(mode, said) : said, attachments);
-      setGen(null);
+      const said = expandPicks(t);
+      await bridge.core.sendChat(id, said, attachments);
       setText('');
       for (const f of files) if (f.url) URL.revokeObjectURL(f.url);
       setFiles([]);
@@ -410,23 +387,7 @@ export function ChatScreen({
   useEffect(() => onMessagesRef.current?.(chat?.messages ?? []), [chat?.messages]);
   const projectPath = chat ? chat.projectPath : draft.projectPath;
   const modelOptions = useModelOptions(projectPath);
-  /** Режим «Создать»: следующее сообщение — явная просьба сгенерировать картинку. */
-  const [gen, setGen] = useState<GenMode | null>(null);
-  const signedIn = Boolean(state.settings?.account);
-  /** Без входа «Создать» не включает режим, а показывает подсказку войти; повторное нажатие показывает её заново. */
-  const [loginHint, setLoginHint] = useState(0);
-  useEffect(() => {
-    if (signedIn) setLoginHint(0);
-  }, [signedIn]);
-  const startGen = (kind: GenMode['kind']) => {
-    if (!signedIn) {
-      setLoginHint((n) => n + 1);
-      return;
-    }
-    setGen({ kind, model: '', ratio: '' });
-    requestAnimationFrame(() => input.current?.focus());
-  };
-  const mention = useMentions({ text, setText, input, projectPath, onCommand: startGen });
+  const mention = useMentions({ text, setText, input, projectPath });
 
   /** Элемент, указанный во вкладке «Браузер»: описание — в поле ввода, курсор — после него, чтобы дописать просьбу. */
   const mentionPath = (rel: string) => {
@@ -600,7 +561,6 @@ export function ChatScreen({
 
           <div className="chat-compose-wrap" ref={composeWrap} hidden={layout === 'feed'}>
             {error && <p className="chat-error">{error}</p>}
-            {loginHint > 0 && <GenLoginHint key={loginHint} onClose={() => setLoginHint(0)} />}
             <form
               className={`chat-compose ${pill ? 'is-pill' : ''}`}
               onSubmit={(e) => {
@@ -669,16 +629,13 @@ export function ChatScreen({
                   ))}
                 </div>
               )}
-              {gen && <GenPill mode={gen} onChange={setGen} onClose={() => setGen(null)} />}
               <div className="chat-compose-row">
                 {pill && (
                   <ComposePlus
-                    locked={!signedIn}
                     effort={EFFORT_LEVELS[conf.agent].length > 0 ? effortOf(conf.agent, conf.effort) : null}
                     effortOptions={effortOptions(conf.agent)}
                     onFiles={() => fileInput.current?.click()}
                     onFolder={() => void pickDir()}
-                    onImage={() => startGen('image')}
                     onEffort={(effort) => void setConf({ effort })}
                     disabled={busy}
                   />
@@ -713,15 +670,13 @@ export function ChatScreen({
                         ? busy
                           ? 'Агент работает — уточнение уйдёт следом'
                           : 'Опишите правку… @ — файл, / — скилл'
-                        : gen
-                          ? 'Опишите картинку: что на ней, стиль, текст…'
-                          : busy
-                            ? 'Агент отвечает — можно дописать уточнение, оно уйдёт следующим'
-                            : conf.edits && projectPath
-                              ? 'Спросите или попросите правку… @ — файл, / — скилл'
-                              : projectPath
-                                ? 'Напишите сообщение… @ — файл, / — скилл'
-                                : 'Напишите сообщение… / — скилл'
+                        : busy
+                          ? 'Агент отвечает — можно дописать уточнение, оно уйдёт следующим'
+                          : conf.edits && projectPath
+                            ? 'Спросите или попросите правку… @ — файл, / — скилл'
+                            : projectPath
+                              ? 'Напишите сообщение… @ — файл, / — скилл'
+                              : 'Напишите сообщение… / — скилл'
                     }
                     onChange={(e) => {
                       setText(e.target.value);
@@ -764,9 +719,6 @@ export function ChatScreen({
                         <span>Агент сможет читать её файлы. Папку можно перетащить в поле.</span>
                       </span>
                     </button>
-                    {/* Создать — не вложение: отдельная таблетка после разделителя. */}
-                    <span className="chat-compose-sep" aria-hidden />
-                    <GenMenu onPick={startGen} locked={!signedIn} />
                   </>
                 )}
                 <input
@@ -795,7 +747,7 @@ export function ChatScreen({
                   agent={conf.agent}
                   model={conf.model}
                   fallback={fallbackModel}
-                  options={trial ? trialOptions(enabled, trial) : modelOptions}
+                  options={modelOptions}
                   missing={(a) => !toolOk(a)}
                   disabled={busy}
                   onPick={(agent, model) => void setConf(agent === conf.agent ? { model } : { agent, model })}
@@ -937,23 +889,19 @@ function UserMessage({ m, chatId, skills }: { m: ChatMessage; chatId: string; sk
   );
 }
 
-/** «+» у поля в одну строку: вложения, папка, картинка и уровень рассуждений — одним меню над полем. */
+/** «+» у поля в одну строку: вложения, папка и уровень рассуждений — одним меню над полем. */
 function ComposePlus({
-  locked,
   effort,
   effortOptions: levels,
   onFiles,
   onFolder,
-  onImage,
   onEffort,
   disabled,
 }: {
-  locked: boolean;
   effort: string | null;
   effortOptions: { value: string; label: ReactNode; hint?: ReactNode }[];
   onFiles: () => void;
   onFolder: () => void;
-  onImage: () => void;
   onEffort: (e: string) => void;
   disabled?: boolean;
 }) {
@@ -971,7 +919,7 @@ function ComposePlus({
         className={`chat-attach compose-plus-btn ${open ? 'is-open' : ''}`}
         aria-label="Вложения и настройки"
         aria-expanded={open}
-        title="Файлы, папка, картинка, рассуждения"
+        title="Файлы, папка, рассуждения"
         onClick={() => setOpen(!open)}
       >
         <Plus size={17} />
@@ -983,10 +931,6 @@ function ComposePlus({
           </button>
           <button type="button" role="menuitem" onClick={act(onFolder)}>
             <FolderPlus size={14} /> Добавить папку в контекст
-          </button>
-          <button type="button" role="menuitem" onClick={act(onImage)}>
-            {locked ? <Lock size={14} /> : <ImagePlus size={14} />} Картинка
-            {locked && <small>нужен вход в PurpleSchool</small>}
           </button>
           {effort !== null && (
             <>

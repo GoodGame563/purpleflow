@@ -13,7 +13,7 @@ interface Actions {
   refreshRuns(): Promise<void>;
   loadRun(id: string): Promise<RunFile | null>;
   saveSettings(patch: Parameters<typeof bridge.settings.set>[0]): Promise<PublicSettings>;
-  /** Перечитать настройки после входа, выхода или смены ключа в аккаунте. */
+  /** Перечитать актуальные настройки приложения. */
   reloadSettings(): Promise<PublicSettings>;
 }
 
@@ -95,9 +95,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     void (async () => {
       const s = await bridge.settings.get();
       dispatch({ t: 'settings', settings: s });
-      // Первый запуск: сначала вход в PurpleSchool (можно пропустить; в сборке без аккаунта его нет), затем настройка инструментов.
-      if (!s.onboarded && !s.unreadable)
-        dispatch({ t: 'view', view: { name: s.accountEnabled && !s.authPrompted && !s.account ? 'welcome' : 'settings' } });
+      // Первый запуск: настройка установленных инструментов.
+      if (!s.onboarded && !s.unreadable) dispatch({ t: 'view', view: { name: 'settings', tab: 'tools' } });
       await refreshRuns();
       bridge.core
         .listChats()

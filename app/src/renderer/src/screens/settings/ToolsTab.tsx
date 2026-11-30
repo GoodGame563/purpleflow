@@ -11,10 +11,8 @@ import type { ToolSetup } from './useToolSetup';
 
 export function ToolsTab({ draft, setup }: { draft: SettingsDraft; setup: ToolSetup }) {
   const { state, refreshTools } = useStore();
-  const s = state.settings!;
   const tools = state.tools;
   const { paths, setPaths, agents, checks, enabled } = draft;
-  const proxyOn = s.proxy.hasKey && s.proxy.enabled;
   return (
     <section className="panel">
       <header className="panel-head">
@@ -22,13 +20,7 @@ export function ToolsTab({ draft, setup }: { draft: SettingsDraft; setup: ToolSe
           <h2>Инструменты</h2>
           <p>
             Ищем в PATH вашего login-шелла. Если что-то не найдено, укажите путь вручную. «Проверить подключение» отправит агентам короткий
-            запрос —{' '}
-            {proxyOn
-              ? s.accountEnabled
-                ? 'через AI-прокси PurpleSchool'
-                : 'через AI-прокси'
-              : `по ${enabled.length > 1 ? 'вашим подпискам' : 'вашей подписке'} ${agentList(enabled)}`}
-            .
+            запрос — {`с вашими настройками ${agentList(enabled)}`}.
           </p>
         </div>
         <div className="panel-actions">

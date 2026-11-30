@@ -1,4 +1,4 @@
-/* Harness uses PurpleFlow's neutral surfaces, type and semantic status colors.
+/* Harness uses Harness's neutral surfaces, type and semantic status colors.
    Unslop approach: Damir Sokolovsky, https://heydamir.design/unslop, CC BY 4.0. */
 .harness-page {
   padding: 24px var(--page-x) 48px;

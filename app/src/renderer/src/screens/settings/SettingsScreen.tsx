@@ -1,14 +1,11 @@
-// Настройки: вкладки аккаунта, расхода, инструментов, моделей и приложения; черновик правок — в useSettingsDraft.
+// Настройки инструментов, моделей и приложения; черновик правок — в useSettingsDraft.
 import { useEffect, useState } from 'react';
 import { TriangleAlert } from 'lucide-react';
-import { AccountStats } from '../../components/AccountStats';
 import { PillTabs } from '../../components/PillTabs';
 import { Mark } from '../../components/Sidebar';
 import { Button, Topbar } from '../../components/ui';
 import { bridge } from '../../lib/api';
-import { setupStep } from '../../lib/setupUsage';
 import { useStore, type SettingsTab } from '../../lib/store';
-import { AccountTab } from './AccountTab';
 import { AppTab } from './AppTab';
 import { ModelsTab } from './ModelsTab';
 import { SetupDialog } from './SetupDialog';
@@ -17,43 +14,23 @@ import { useSettingsDraft } from './useSettingsDraft';
 import { useToolSetup } from './useToolSetup';
 
 export function SettingsScreen() {
-  const { state, saveSettings, reloadSettings, go } = useStore();
+  const { state, saveSettings, go } = useStore();
   const s = state.settings;
   const draft = useSettingsDraft();
   const { saving, saved, error, save, allFound } = draft;
   const setup = useToolSetup(draft);
   const [setupClosed, setSetupClosed] = useState(false);
-  // Первый запуск идёт после экрана входа — начинаем с инструментов; дальше первой открывается вкладка аккаунта.
   const view = state.view;
-  const wanted = view.name === 'settings' ? view.tab : undefined;
+  const requested = view.name === 'settings' ? view.tab : undefined;
+  const wanted = requested === 'models' || requested === 'window' ? requested : 'tools';
   // Файл настроек не читается — onboarded в нём неизвестен: не принимаем это за первый запуск.
-  const [tab, setTab] = useState<SettingsTab>(
-    () => wanted ?? (s && ((!s.onboarded && !s.unreadable) || !s.accountEnabled) ? 'tools' : 'account'),
-  );
-  // Переход с вкладкой, пока настройки уже открыты (например, из выбора модели на «Моделях» — во вход на «Аккаунт»).
+  const [tab, setTab] = useState<SettingsTab>(wanted);
+  // Переход на другую вкладку, пока настройки уже открыты.
   useEffect(() => {
-    if (wanted) setTab(wanted);
+    setTab(wanted);
   }, [view, wanted]);
 
-  // Имя и аватар могли поменяться на сайте — обновляем при открытии вкладки аккаунта.
-  const accountEmail = s?.account?.email;
-  useEffect(() => {
-    if (tab !== 'account' || !accountEmail) return;
-    void bridge.account.profile().then((r) => {
-      if (r.ok || r.code === 'unauthorized') void reloadSettings();
-    });
-  }, [tab, accountEmail, reloadSettings]);
-
   const firstRun = Boolean(s && !s.onboarded && !s.unreadable);
-  const toolsKnown = Boolean(state.tools);
-  // Первая настройка открыта; агенты не найдены — отдельным сбоем: на этом месте настройку и бросают.
-  useEffect(() => {
-    if (firstRun) setupStep('settings');
-  }, [firstRun]);
-  useEffect(() => {
-    if (firstRun && toolsKnown && !allFound) setupStep('settings', 'tools');
-  }, [firstRun, toolsKnown, allFound]);
-
   if (!s) return null;
   const first = firstRun;
   const tools = state.tools;
@@ -72,22 +49,15 @@ export function SettingsScreen() {
         <div className="welcome drag">
           <Mark size={46} />
           <div>
-            <h1>Настроим PurpleFlow</h1>
+            <h1>Настроим Harness</h1>
             <p>
               Задача пройдёт по стадиям: план, реализация, тесты, ревью другой моделью и ваша приёмка. Работают уже установленные агенты —
               claude, codex или opencode: проверим, что они найдены, и выберем модели.
             </p>
-            <p>
-              Мы получаем статистику шагов и отчёты об ошибках — без кода, задач и путей к проектам; при входе через PurpleSchool статистика
-              связана с аккаунтом. Отключить можно на вкладке «Приложение».
-            </p>
           </div>
         </div>
       ) : (
-        <Topbar
-          title="Настройки"
-          sub={s.accountEnabled ? 'Аккаунт, статистика, инструменты, модели и вид приложения' : 'Инструменты, модели и вид приложения'}
-        />
+        <Topbar title="Настройки" sub="Инструменты, модели и вид приложения" />
       )}
 
       {s.unreadable && (
@@ -109,12 +79,6 @@ export function SettingsScreen() {
           value={tab}
           onChange={setTab}
           items={[
-            ...(s.accountEnabled
-              ? [
-                  { id: 'account' as const, label: 'Аккаунт' },
-                  { id: 'stats' as const, label: 'Статистика' },
-                ]
-              : []),
             { id: 'tools', label: 'Инструменты', extra: tools && !allFound ? <span className="tab-badge b-coral">!</span> : undefined },
             { id: 'models', label: 'Модели' },
             { id: 'window', label: 'Приложение' },
@@ -124,16 +88,14 @@ export function SettingsScreen() {
 
       <div className="scroll">
         <div className="settings tab-enter" key={tab}>
-          {tab === 'account' && <AccountTab draft={draft} />}
-          {tab === 'stats' && <AccountStats onSignIn={() => setTab('account')} />}
           {tab === 'tools' && <ToolsTab draft={draft} setup={setup} />}
           {tab === 'models' && <ModelsTab draft={draft} />}
           {tab === 'window' && <AppTab />}
         </div>
       </div>
 
-      {/* На «Аккаунте», «Статистике» и «Приложении» всё применяется сразу — сохранять нечего. */}
-      {(first || (tab !== 'account' && tab !== 'stats' && tab !== 'window')) && (
+      {/* Настройки приложения применяются сразу. */}
+      {(first || tab !== 'window') && (
         <footer className="actionbar">
           {error && <span className="actionbar-error">{error}</span>}
           {saved && <span className="actionbar-ok">Сохранено</span>}

@@ -83,7 +83,7 @@ export function useDictation(onText: (text: string) => void) {
       setError(null);
       try {
         if (!(await bridge.dictation.mic()))
-          throw new Error('Нет доступа к микрофону. Разрешите его PurpleFlow в системных настройках (Конфиденциальность → Микрофон).');
+          throw new Error('Нет доступа к микрофону. Разрешите его Harness в системных настройках (Конфиденциальность → Микрофон).');
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });

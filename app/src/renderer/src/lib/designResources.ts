@@ -1,4 +1,4 @@
-// Ресурсы движка макетов в окне PurpleFlow: иконки lucide (из lucide-react, без отдельного пакета) и картинки
+// Ресурсы движка макетов в окне Harness: иконки lucide (из lucide-react, без отдельного пакета) и картинки
 // из папки макета. Окно не грузит file:// (CSP) — картинки читает ядро, сюда они приходят байтами и идут через blob-URL.
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';

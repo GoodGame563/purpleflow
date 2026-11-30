@@ -3,7 +3,7 @@ import type { ChatFile, ChatSummary, RunFile, RunSummary, ToolInfo, ToolName, Ne
 import type { PublicSettings } from '../../../shared/ipc';
 
 export type ProjectTab = 'overview' | 'commands' | 'knowledge' | 'git' | 'stats' | 'designs';
-export type SettingsTab = 'account' | 'stats' | 'tools' | 'models' | 'window';
+export type SettingsTab = 'tools' | 'models' | 'window';
 export type View =
   /** Главный экран: «Создать задачу» или «Новый чат». */
   | { name: 'home' }
@@ -11,7 +11,7 @@ export type View =
   /** review — открыть сразу в режиме «Ревью кода» с выбранной целью (из вкладки «Git»). */
   | { name: 'new'; project?: string; draft?: NextPartDraft; review?: ReviewTarget }
   | { name: 'run'; runId: string }
-  /** tab — открыть сразу на этой вкладке (например, «Аккаунт» для входа в PurpleSchool). */
+  /** tab — открыть сразу на этой вкладке. */
   | { name: 'settings'; tab?: SettingsTab }
   | { name: 'welcome' }
   /** Онбординг первого проекта: выбор папки, сканирование, подключение. */
