@@ -14,6 +14,7 @@ import { startDesignRenderService } from './lib/designRender';
 import { DesignScreen } from './screens/Design';
 import { ChatScreen } from './screens/Chat';
 import { FirstProjectScreen } from './screens/FirstProject';
+import { HarnessScreen } from './screens/harness/HarnessScreen';
 import { bridge } from './lib/api';
 import { ChatWebHost } from './components/ChatWebHost';
 import { dropChat, getAllChatWebIds, isRunOwner } from './lib/chatWeb';
@@ -114,6 +115,7 @@ export function App() {
             />
           )}
           {v.name === 'home' && <HomeScreen />}
+          {v.name === 'harness' && <HarnessScreen initialProject={v.project} />}
           {v.name === 'projects' && <ProjectsScreen />}
           {v.name === 'addProject' && <FirstProjectScreen mode="add" />}
           {v.name === 'project' && <ProjectScreen path={v.path} initialTab={v.tab} />}

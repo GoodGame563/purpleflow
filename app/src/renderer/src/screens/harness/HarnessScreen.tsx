@@ -1,0 +1,486 @@
+import { useEffect, useRef, useState } from 'react';
+import type { HarnessEvidence, HarnessRun, ProjectListItem } from '@purpleflow/core';
+import { ArrowDown, ArrowUp, FolderOpen, Plus, Play, Save, Trash2, Workflow } from 'lucide-react';
+import { Button, Empty, Field, Input, TextArea, Topbar } from '../../components/ui';
+import { Select } from '../../components/Dropdown';
+import { bridge, cleanErr } from '../../lib/api';
+import { buildWorkflow, ROLE_OPTIONS, type StageDraft, type WorkflowDraft, workflowDraft } from './draft';
+import { KIND_OPTIONS, StageEditor } from './StageEditor';
+import { RunDetails, STATUS } from './RunDetails';
+
+export function HarnessScreen({ initialProject }: { initialProject?: string }) {
+  const [project, setProject] = useState(initialProject ?? '');
+  const [projects, setProjects] = useState<ProjectListItem[]>([]);
+  const [draft, setDraft] = useState<WorkflowDraft | null>(null);
+  const [saved, setSaved] = useState('');
+  const [stageId, setStageId] = useState('');
+  const [request, setRequest] = useState('');
+  const [runs, setRuns] = useState<HarnessRun[] | null>(null);
+  const [runId, setRunId] = useState('');
+  const [run, setRun] = useState<HarnessRun | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [historyError, setHistoryError] = useState('');
+  const [reload, setReload] = useState(0);
+  const [historyReload, setHistoryReload] = useState(0);
+  const [notice, setNotice] = useState('');
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    let active = true;
+    void bridge.core
+      .listProjects()
+      .then((items) => {
+        if (active) setProjects(items);
+      })
+      .catch((e) => {
+        if (active) setError(cleanErr(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    setDraft(null);
+    setSaved('');
+    setError('');
+    setNotice('');
+    if (!project) return;
+    setLoading(true);
+    void bridge.core
+      .getHarnessWorkflow(project)
+      .then((workflow) => {
+        if (!active) return;
+        const next = workflowDraft(workflow);
+        setDraft(next);
+        setSaved(JSON.stringify(next));
+        setStageId(next.stages[0]?.id ?? '');
+      })
+      .catch((e) => {
+        if (active) setError(cleanErr(e));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [project, reload]);
+
+  // History is refreshed after actions. Only the selected run is polled, without overlapping requests.
+  useEffect(() => {
+    let active = true;
+    setRuns(null);
+    setHistoryError('');
+    if (project)
+      void bridge.core
+        .listHarnessRuns(project)
+        .then((items) => {
+          if (active) setRuns(items);
+        })
+        .catch((e) => {
+          if (active) {
+            setRuns([]);
+            setHistoryError(cleanErr(e));
+          }
+        });
+    return () => {
+      active = false;
+    };
+  }, [project, historyReload]);
+
+  useEffect(() => {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (!runId) {
+      setRun(null);
+      return;
+    }
+    const poll = async () => {
+      try {
+        const next = await bridge.core.getHarnessRun(runId);
+        if (!active) return;
+        setRun((current) => (!current || !next || next.updatedAt >= current.updatedAt ? next : current));
+        setHistoryError(next ? '' : 'Прогон не найден. Обновите историю');
+        if (next) setRuns((items) => items?.map((item) => (item.id === next.id ? next : item)) ?? [next]);
+      } catch (e) {
+        if (active) setHistoryError(cleanErr(e));
+      }
+      if (active) timer = setTimeout(() => void poll(), 2000);
+    };
+    void poll();
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+    };
+  }, [runId]);
+
+  const dirty = !!draft && JSON.stringify(draft) !== saved;
+  const programs = draft?.stages.filter((stage) => stage.kind === 'program') ?? [];
+  let validation = '';
+  if (draft) {
+    try {
+      buildWorkflow(draft);
+    } catch (e) {
+      validation = cleanErr(e);
+    }
+  }
+  const selected = draft?.stages.find((stage) => stage.id === stageId);
+  const updateStage = (stage: StageDraft) => {
+    if (draft) setDraft({ ...draft, stages: draft.stages.map((item) => (item.id === stage.id ? stage : item)) });
+  };
+  const chooseProject = (path: string) => {
+    if (path === project) return;
+    if (dirty && !window.confirm('В сценарии есть несохранённые изменения. Открыть другой проект и отбросить их?')) return;
+    setRunId('');
+    setRun(null);
+    setRequest('');
+    setProject(path);
+  };
+  const pickProject = async () => {
+    try {
+      const path = await bridge.pickFolder('Проект для сценария Harness');
+      if (path && mounted.current) chooseProject(path);
+    } catch (e) {
+      setError(cleanErr(e));
+    }
+  };
+  const addStage = () => {
+    if (!draft) return;
+    const stage: StageDraft = {
+      id: crypto.randomUUID(),
+      title: 'Новый этап',
+      role: 'executor',
+      kind: 'external',
+      seconds: '600',
+      command: '',
+      args: '[]',
+      isolation: 'project-only',
+      model: 'gpt-6.1-sol',
+      effort: 'high',
+      instructions: '',
+      skills: '',
+      tools: '',
+    };
+    setDraft({ ...draft, stages: [...draft.stages, stage] });
+    setStageId(stage.id);
+  };
+  const moveStage = (offset: number) => {
+    if (!draft) return;
+    const stages = [...draft.stages];
+    const index = stages.findIndex((stage) => stage.id === stageId);
+    if (index < 0 || index + offset < 0 || index + offset >= stages.length) return;
+    [stages[index], stages[index + offset]] = [stages[index + offset], stages[index]];
+    setDraft({ ...draft, stages });
+  };
+  const deleteStage = () => {
+    if (!draft) return;
+    const stages = draft.stages.filter((stage) => stage.id !== stageId);
+    setDraft({ ...draft, stages });
+    setStageId(stages[0]?.id ?? '');
+  };
+  const acceptRun = (next: HarnessRun) => {
+    setRun(next);
+    setRunId(next.id);
+    setRuns((items) => [next, ...(items ?? []).filter((item) => item.id !== next.id)]);
+  };
+  const action = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await fn();
+    } catch (e) {
+      if (mounted.current) setError(cleanErr(e));
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  };
+  const save = () =>
+    action(async () => {
+      if (!draft) return;
+      const next = workflowDraft(await bridge.core.saveHarnessWorkflow(project, buildWorkflow(draft)));
+      if (mounted.current) {
+        setDraft(next);
+        setSaved(JSON.stringify(next));
+        setNotice('Сценарий сохранён для следующих запусков');
+      }
+    });
+  const start = () =>
+    action(async () => {
+      if (!draft) return;
+      const next = await bridge.core.startHarnessRun(project, request.trim(), buildWorkflow(draft));
+      if (mounted.current) {
+        acceptRun(next);
+        setNotice('Прогон создан с текущими параметрами');
+      }
+    });
+  const submit = async (id: string, evidence: HarnessEvidence) => {
+    setBusy(true);
+    try {
+      const next = await bridge.core.recordHarnessEvidence(runId, id, evidence);
+      if (mounted.current) acceptRun(next);
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  };
+
+  return (
+    <div className="screen harness-screen">
+      <Topbar title="Сценарии" sub="Этапы проекта, запуск и подтверждённый ход работы">
+        <Button icon={<FolderOpen size={15} />} disabled={busy || loading} onClick={() => void pickProject()}>
+          Открыть проект
+        </Button>
+      </Topbar>
+      <div className="scroll">
+        <div className="harness-page">
+          <section className="harness-project">
+            <Field label="Проект">
+              <Select
+                ariaLabel="Проект сценария"
+                disabled={busy || loading}
+                value={project || undefined}
+                placeholder="Выберите Git-проект"
+                options={[
+                  ...(project && !projects.some((item) => item.path === project) ? [{ value: project, label: project }] : []),
+                  ...projects.map((item) => ({
+                    value: item.path,
+                    label: item.path.split(/[\\/]/).filter(Boolean).pop() ?? item.path,
+                    hint: item.path,
+                    disabled: !item.exists,
+                  })),
+                ]}
+                onChange={chooseProject}
+              />
+            </Field>
+            {project && <div className="harness-meta mono harness-wrap">{project}</div>}
+          </section>
+          {error && (
+            <div className="harness-error" role="alert">
+              {error}
+              {project && !draft && <Button onClick={() => setReload((n) => n + 1)}>Повторить загрузку</Button>}
+            </div>
+          )}
+          {notice && (
+            <p className="harness-notice" role="status">
+              {notice}
+            </p>
+          )}
+          {!project ? (
+            <Empty icon={<Workflow size={24} />} title="Выберите папку проекта">
+              Сценарий и история сохраняются отдельно для каждого Git-проекта
+            </Empty>
+          ) : loading ? (
+            <div className="center" role="status">
+              <span className="spinner big" />
+              <span>Загрузка сценария</span>
+            </div>
+          ) : (
+            draft && (
+              <>
+                <section className="harness-workflow" aria-label="Редактор сценария">
+                  <div className="harness-section-head">
+                    <div>
+                      <h2>Настройка этапов</h2>
+                      <span className="harness-meta">{dirty ? 'Есть несохранённые изменения' : 'Сохранённый шаблон проекта'}</span>
+                    </div>
+                    <Button
+                      icon={<Save size={15} />}
+                      disabled={!!validation || (!dirty && !programs.length)}
+                      busy={busy}
+                      onClick={() => void save()}
+                    >
+                      {programs.length ? 'Сохранить и разрешить команды' : 'Сохранить сценарий'}
+                    </Button>
+                  </div>
+                  <fieldset disabled={busy} className="harness-fieldset">
+                    <Field label="Название сценария">
+                      <Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+                    </Field>
+                    <div className="harness-editor-layout">
+                      <div className="harness-stage-list">
+                        <ol aria-label="Последовательность этапов">
+                          {draft.stages.map((stage, i) => (
+                            <li key={stage.id}>
+                              <button
+                                className={`harness-stage-choice ${stageId === stage.id ? 'is-on' : ''}`}
+                                aria-pressed={stageId === stage.id}
+                                onClick={() => setStageId(stage.id)}
+                              >
+                                <span className="harness-stage-index mono">{i + 1}</span>
+                                <span>
+                                  <strong>{stage.title || 'Без названия'}</strong>
+                                  <small>
+                                    {ROLE_OPTIONS.find((role) => role.value === stage.role)?.label} ·{' '}
+                                    {KIND_OPTIONS.find((kind) => kind.value === stage.kind)?.label}
+                                  </small>
+                                </span>
+                              </button>
+                            </li>
+                          ))}
+                        </ol>
+                        <Button icon={<Plus size={15} />} onClick={addStage}>
+                          Добавить этап
+                        </Button>
+                      </div>
+                      <div>
+                        {selected ? (
+                          <>
+                            <div className="harness-stage-actions">
+                              <span className="harness-meta">
+                                Этап {draft.stages.indexOf(selected) + 1} из {draft.stages.length}
+                              </span>
+                              <Button
+                                title="Переместить этап выше"
+                                aria-label="Переместить этап выше"
+                                icon={<ArrowUp size={15} />}
+                                disabled={draft.stages.indexOf(selected) === 0}
+                                onClick={() => moveStage(-1)}
+                              />
+                              <Button
+                                title="Переместить этап ниже"
+                                aria-label="Переместить этап ниже"
+                                icon={<ArrowDown size={15} />}
+                                disabled={draft.stages.indexOf(selected) === draft.stages.length - 1}
+                                onClick={() => moveStage(1)}
+                              />
+                              <Button title="Удалить этап" aria-label="Удалить этап" icon={<Trash2 size={15} />} onClick={deleteStage} />
+                            </div>
+                            <StageEditor stage={selected} onChange={updateStage} />
+                          </>
+                        ) : (
+                          <p className="harness-note">Добавьте этап, чтобы настроить его исполнение</p>
+                        )}
+                      </div>
+                    </div>
+                  </fieldset>
+                  {!!programs.length && (
+                    <section className="harness-commands" aria-label="Команды для разрешения">
+                      <h3>Команды сценария</h3>
+                      <p className="harness-note">
+                        Сохранение явно разрешает перечисленные команды и аргументы для этого проекта. Доверенный хост выполняет их с
+                        правами вашей учётной записи. Ограничения доступа проверяются отдельно; сохранение не снимает блокировку
+                        неподдерживаемой изоляции.
+                      </p>
+                      {programs.map((stage) => (
+                        <div key={stage.id}>
+                          <div className="harness-meta">
+                            {stage.title} · {stage.isolation === 'trusted-host' ? 'Доверенный хост' : 'Только проект'}
+                          </div>
+                          <pre className="harness-output">
+                            {stage.command}
+                            {'\n'}
+                            {stage.args}
+                          </pre>
+                        </div>
+                      ))}
+                    </section>
+                  )}
+                  {validation && (
+                    <p className="harness-error" role="status">
+                      {validation}
+                    </p>
+                  )}
+                </section>
+                <section className="harness-launch">
+                  <h2>Новый прогон</h2>
+                  <Field label="Задача для этого запуска">
+                    <TextArea
+                      rows={4}
+                      disabled={busy}
+                      value={request}
+                      onChange={(e) => setRequest(e.target.value)}
+                      placeholder="Опишите результат и критерии проверки"
+                    />
+                  </Field>
+                  <div className="harness-section-head">
+                    <p className="harness-note">
+                      Запускаются текущие параметры редактора. Новые и изменённые команды программы нужно сначала сохранить и разрешить.
+                      Шаблон проекта изменится только после сохранения сценария
+                    </p>
+                    <Button
+                      tone="primary"
+                      icon={<Play size={15} />}
+                      busy={busy}
+                      disabled={!!validation || !request.trim()}
+                      onClick={() => void start()}
+                    >
+                      Запустить
+                    </Button>
+                  </div>
+                </section>
+              </>
+            )
+          )}
+          {project && (
+            <section className="harness-history">
+              <div className="harness-section-head">
+                <h2>История прогонов</h2>
+                <Button disabled={busy || loading} onClick={() => setHistoryReload((n) => n + 1)}>
+                  Обновить
+                </Button>
+              </div>
+              {historyError && (
+                <p className="harness-error" role="alert">
+                  {historyError}
+                </p>
+              )}
+              {!runs ? (
+                <p className="harness-note" role="status">
+                  Загрузка истории…
+                </p>
+              ) : !runs.length ? (
+                <p className="harness-note">Прогонов пока нет. Настройте этапы и запустите задачу</p>
+              ) : (
+                <div className="harness-history-layout">
+                  <div className="harness-run-list" aria-label="Прогоны">
+                    {runs.map((item) => (
+                      <button
+                        key={item.id}
+                        className={`harness-run-choice ${runId === item.id ? 'is-on' : ''}`}
+                        disabled={busy}
+                        onClick={() => {
+                          setRun(item);
+                          setRunId(item.id);
+                        }}
+                      >
+                        <strong>{item.request}</strong>
+                        <span className={`harness-status is-${item.status}`}>{STATUS[item.status]}</span>
+                        <small>
+                          {new Date(item.createdAt).toLocaleString('ru-RU')} · цикл {item.cycle}/6
+                        </small>
+                      </button>
+                    ))}
+                  </div>
+                  {run && run.id === runId ? (
+                    <RunDetails
+                      run={run}
+                      busy={busy}
+                      submit={submit}
+                      retry={() =>
+                        void action(async () => {
+                          const next = await bridge.core.retryHarnessRun(run.id);
+                          if (mounted.current) acceptRun(next);
+                        })
+                      }
+                    />
+                  ) : (
+                    <p className="harness-note">Выберите прогон, чтобы увидеть этапы, вывод и отчёты</p>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

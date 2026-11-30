@@ -1,0 +1,232 @@
+import { useState } from 'react';
+import type { HarnessEvidence, HarnessRun, HarnessStageResult } from '@purpleflow/core';
+import { RotateCcw } from 'lucide-react';
+import { Button, Field, TextArea } from '../../components/ui';
+import { cleanErr } from '../../lib/api';
+import { duration } from '../../lib/format';
+import { parseEvidence, ROLE_OPTIONS } from './draft';
+
+export const STATUS: Record<HarnessRun['status'] | HarnessStageResult['status'], string> = {
+  pending: 'В очереди',
+  running: 'Выполняется',
+  waiting: 'Ждёт внешний отчёт',
+  passed: 'Пройдено',
+  failed: 'Ошибка',
+  blocked: 'Заблокировано',
+  interrupted: 'Прервано',
+};
+const date = (value?: string) => (value ? new Date(value).toLocaleString('ru-RU') : '—');
+
+function EvidenceForm({
+  run,
+  stageId,
+  submit,
+}: {
+  run: HarnessRun;
+  stageId: string;
+  submit: (stageId: string, evidence: HarnessEvidence) => Promise<void>;
+}) {
+  const [text, setText] = useState(() =>
+    JSON.stringify({ cycle: run.cycle, actor: '', model: '', effort: '', sha: '', verdict: 'pass', summary: '', artifacts: [] }, null, 2),
+  );
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const send = async () => {
+    setError('');
+    setBusy(true);
+    try {
+      await submit(stageId, parseEvidence(text));
+    } catch (e) {
+      setError(cleanErr(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="harness-evidence">
+      <h3>Передать внешний отчёт</h3>
+      <p className="harness-note">
+        Вставьте JSON из реальной сессии исполнителя. actor — её уникальный ID, sha — полный коммит. Ядро сверяет цикл, ревизию и
+        независимость участников; содержание и условия внешней работы требуют проверки аудитором.
+      </p>
+      <Field label="Отчёт · JSON">
+        <TextArea className="mono" rows={12} value={text} disabled={busy} onChange={(e) => setText(e.target.value)} />
+      </Field>
+      {error && (
+        <p className="harness-error" role="alert">
+          {error}
+        </p>
+      )}
+      <Button tone="primary" busy={busy} onClick={() => void send()}>
+        Передать отчёт
+      </Button>
+    </section>
+  );
+}
+
+export function RunDetails({
+  run,
+  busy,
+  retry,
+  submit,
+}: {
+  run: HarnessRun;
+  busy: boolean;
+  retry: () => void;
+  submit: (stageId: string, evidence: HarnessEvidence) => Promise<void>;
+}) {
+  return (
+    <section className="harness-run-detail" aria-label="Детали прогона">
+      <div className="harness-section-head">
+        <div>
+          <h2>{run.workflow.name}</h2>
+          <span className="harness-meta mono">
+            {run.id} · цикл {run.cycle}/6
+          </span>
+        </div>
+        <span className={`harness-status is-${run.status}`}>{STATUS[run.status]}</span>
+      </div>
+      <p className="harness-request">{run.request}</p>
+      <div className="harness-meta">
+        Создан {date(run.createdAt)} · обновлён {date(run.updatedAt)}
+      </div>
+      {['failed', 'blocked', 'interrupted'].includes(run.status) && (
+        <div className="harness-retry">
+          <Button icon={<RotateCcw size={15} />} disabled={run.cycle >= 6} busy={busy} onClick={retry}>
+            Новый цикл
+          </Button>
+          <span className="harness-meta">
+            {run.cycle >= 6
+              ? 'Достигнут предел шести циклов. Нужен разбор результатов'
+              : 'Повторит исходный снимок сценария с причинами предыдущего отказа'}
+          </span>
+        </div>
+      )}
+      {run.attempts.map((attempt) => (
+        <section className="harness-attempt" key={attempt.cycle}>
+          <h3>Цикл {attempt.cycle}</h3>
+          <ol className="harness-timeline">
+            {attempt.stages.map((result) => {
+              const stage = run.workflow.stages.find((s) => s.id === result.stageId);
+              return (
+                <li className={`harness-result is-${result.status}`} key={result.stageId}>
+                  <div className="harness-section-head">
+                    <div>
+                      <h4>{stage?.title ?? result.stageId}</h4>
+                      <span className="harness-meta">
+                        {ROLE_OPTIONS.find((r) => r.value === stage?.role)?.label} ·{' '}
+                        {stage?.kind === 'program' ? 'Программа' : stage?.kind === 'agent' ? 'Codex CLI' : 'Внешний отчёт'}
+                      </span>
+                    </div>
+                    <span className={`harness-status is-${result.status}`}>{STATUS[result.status]}</span>
+                  </div>
+                  <dl className="harness-facts">
+                    <div>
+                      <dt>Начало</dt>
+                      <dd>{date(result.startedAt)}</dd>
+                    </div>
+                    <div>
+                      <dt>Завершение</dt>
+                      <dd>{date(result.finishedAt)}</dd>
+                    </div>
+                    <div>
+                      <dt>Длительность</dt>
+                      <dd>
+                        {result.durationMs != null
+                          ? `${(result.durationMs / 1000).toLocaleString('ru-RU')} с`
+                          : result.startedAt
+                            ? duration(result.startedAt, result.finishedAt)
+                            : '—'}
+                      </dd>
+                    </div>
+                    {stage && stage.kind !== 'program' && (
+                      <div>
+                        <dt>Профиль</dt>
+                        <dd className="mono">
+                          {stage.profile.model} · {stage.profile.effort}
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+                  {result.exitCode != null && (
+                    <div className="harness-meta">
+                      Код выхода: <span className="mono">{result.exitCode}</span>
+                    </div>
+                  )}
+                  {result.message && <pre className="harness-output">{result.message}</pre>}
+                  {result.stdout && (
+                    <div className="harness-output-group">
+                      <span className="harness-meta">Стандартный вывод</span>
+                      <pre className="harness-output">{result.stdout}</pre>
+                    </div>
+                  )}
+                  {result.stderr && (
+                    <div className="harness-output-group">
+                      <span className="harness-meta">Диагностика · stderr</span>
+                      <pre className="harness-output">{result.stderr}</pre>
+                    </div>
+                  )}
+                  {result.sha && <div className="harness-meta mono harness-wrap">SHA: {result.sha}</div>}
+                  <div className="harness-meta harness-wrap">
+                    Инструменты: {result.tools.length ? result.tools.join(', ') : 'нет зарегистрированных событий'}
+                  </div>
+                  {!!result.artifacts.length && (
+                    <div className="harness-artifacts">
+                      <span className="harness-meta">Артефакты</span>
+                      <ul>
+                        {result.artifacts.map((artifact, i) => (
+                          <li className="mono" key={i}>
+                            {artifact}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {result.evidence && (
+                    <details className="harness-receipt">
+                      <summary>
+                        Внешний отчёт · {result.evidence.actor} · {result.evidence.verdict}
+                      </summary>
+                      <dl className="harness-facts">
+                        <div>
+                          <dt>Модель</dt>
+                          <dd className="mono">
+                            {result.evidence.model} · {result.evidence.effort}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>Цикл</dt>
+                          <dd>{result.evidence.cycle}</dd>
+                        </div>
+                        <div>
+                          <dt>SHA</dt>
+                          <dd className="mono harness-wrap">{result.evidence.sha}</dd>
+                        </div>
+                      </dl>
+                      <p className="harness-request">{result.evidence.summary}</p>
+                      <ul className="harness-artifacts">
+                        {result.evidence.artifacts.map((artifact, i) => (
+                          <li className="mono" key={i}>
+                            {artifact}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
+                  {attempt.cycle === run.cycle && run.status === 'waiting' && result.status === 'waiting' && stage?.kind === 'external' && (
+                    <EvidenceForm key={`${run.id}:${attempt.cycle}:${stage.id}`} run={run} stageId={stage.id} submit={submit} />
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        </section>
+      ))}
+      <details className="harness-snapshot">
+        <summary>Параметры этого запуска</summary>
+        <p className="harness-note">Зафиксированы при старте. Изменения в редакторе не меняют этот прогон</p>
+        <pre className="harness-output">{JSON.stringify(run.workflow, null, 2)}</pre>
+      </details>
+    </section>
+  );
+}

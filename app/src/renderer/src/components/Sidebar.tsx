@@ -18,6 +18,7 @@ import {
   Search,
   Settings,
   Workflow,
+  ListOrdered,
   X,
 } from 'lucide-react';
 import type { ChatSummary, ProjectListItem, RunSummary } from '@purpleflow/core';
@@ -317,6 +318,7 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
         {rail('Новая задача', <Workflow size={18} />, () => go({ name: 'new' }), v.name === 'new')}
         {rail('Новый дизайн', <PenTool size={18} />, () => go({ name: 'design' }), v.name === 'design' && !v.chatId)}
         {rail('Проекты', <FolderGit2 size={18} />, () => go({ name: 'projects' }), v.name === 'projects' || v.name === 'project')}
+        {rail('Сценарии', <ListOrdered size={18} />, () => go({ name: 'harness' }), v.name === 'harness')}
         <span className="grow" />
         {noProjects && rail('Как начать?', <Rocket size={18} />, () => go({ name: 'start' }))}
         {rail(
@@ -570,6 +572,9 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
       </nav>
 
       <div className="side-bottom">
+        <button className={`side-link ${v.name === 'harness' ? 'is-on' : ''}`} onClick={() => go({ name: 'harness' })}>
+          <ListOrdered size={16} /> Сценарии
+        </button>
         {noProjects && (
           <button className="side-link side-start" onClick={() => go({ name: 'start' })}>
             <Rocket size={16} /> Как начать?
