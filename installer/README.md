@@ -1,36 +1,36 @@
-# Установщик PurpleFlow
+# Установщик Harness
 
-Маленькое приложение для тех, кто не работает в терминале. Одна кнопка ставит PurpleFlow и всё, что ему нужно: Node.js, Git, Claude Code, Codex и OpenSpec.
+Персональный установщик скачивает приложение только из [GoodGame563/purpleflow](https://github.com/GoodGame563/purpleflow/releases/latest). Аккаунт установщика не нужен.
 
-- **PurpleFlow** — последний выпуск с GitHub. Файл и его sha512 берутся из `latest*.yml` выпуска. На macOS приложение распаковывается в `/Applications` (без прав на запись — в `~/Applications`), на Windows идёт тихая установка для текущего пользователя, на Linux AppImage кладётся в `~/Applications` вместе с ярлыком. Если PurpleFlow уже стоит, установщик его не трогает: обновляется PurpleFlow сам.
-- **Окружение** ставится теми же модулями ядра (`core/src/services`), что и кнопка «Настроить» в PurpleFlow.
-- **Git**: на macOS открывается системное окно установки инструментов Xcode, на Windows используется winget, на Linux показывается подсказка.
+Выберите Harness и нужные CLI: Claude Code, Codex, OpenCode, Pi, Qwen Code, Crush, OpenSpec. Node.js и Git проверяются и устанавливаются как обязательное окружение. Уже установленные инструменты сохраняются. Вход через собственную подписку или ключ выполняется в самом CLI; установщик не меняет настройки моделей, переменные ключей и конфигурации редакторов.
+
+Приложение и его sha512 берутся из latest*.yml персонального выпуска. На macOS Harness распаковывается в /Applications (если нет прав — в ~/Applications), на Windows ставится для текущего пользователя, на Linux AppImage сохраняется в ~/Applications с ярлыком. Найденный Harness остаётся на месте и обновляется своим механизмом обновления.
+
+Git: на macOS открывается системный установщик инструментов Xcode, на Windows используется winget, на Linux показывается команда для пакетного менеджера. CLI ставятся через общую реализацию npm-установки ядра; конфигурации агентов и редакторов не записываются.
+
+## Разработка и проверки
+
+Из корня репозитория:
 
 ```bash
-npm run dev:installer          # из корня репозитория
-npm run dist:mac -w @purpleflow/installer
+npm run dev:installer
+npm run typecheck -w @purpleflow/installer
+npm test -w @purpleflow/installer
+npm run build -w @purpleflow/installer
 ```
 
-В режиме разработки `PURPLEFLOW_INSTALLER_APPS_DIR=/tmp/apps` ставит PurpleFlow в эту папку, а не в настоящие `/Applications`.
+В разработке HARNESS_INSTALLER_APPS_DIR задаёт каталог приложений для проверки на macOS/Linux, HARNESS_INSTALLER_USER_DATA — отдельный профиль, HARNESS_INSTALLER_PRETEND_VERSION — версию для проверки предложения обновления. В упакованном приложении эти параметры не действуют.
 
 ## Выпуск
 
-Установщик выходит в тех же релизах, что и PurpleFlow, с той же версией (`npm run release -- X.Y.Z` поднимает и её).
+appId установщика: dev.goodgame563.harness.installer. appId приложения: dev.goodgame563.harness; производный Windows GUID проверяется тестом по алгоритму electron-builder.
 
-- **Windows и Linux** собирает CI по тегу и кладёт в черновик релиза рядом с PurpleFlow ([release.yml](../.github/workflows/release.yml)).
-- **macOS** — локально, как и сам PurpleFlow: после того как CI создал черновик, выполните
+Windows и Linux собирает CI по тегу. Для macOS выполните npm run release:mac -w @purpleflow/installer после создания черновика релиза; параметр -- --no-upload оставляет сборку локально. Скрипт проверяет подпись и нотаризацию.
 
-  ```bash
-  npm run release:mac -w @purpleflow/installer
-  ```
+Файлы выпуска:
 
-  Скрипт соберёт universal dmg, проверит подпись и нотаризацию и загрузит `PurpleFlow-Installer.dmg` в релиз текущей версии. С `-- --no-upload` — только собрать и проверить.
+- [macOS](https://github.com/GoodGame563/purpleflow/releases/latest/download/Harness-Installer.dmg)
+- [Windows x64](https://github.com/GoodGame563/purpleflow/releases/latest/download/Harness-Installer-x64.exe), [Windows arm64](https://github.com/GoodGame563/purpleflow/releases/latest/download/Harness-Installer-arm64.exe)
+- [Debian/Ubuntu](https://github.com/GoodGame563/purpleflow/releases/latest/download/Harness-Installer-amd64.deb), [RPM](https://github.com/GoodGame563/purpleflow/releases/latest/download/Harness-Installer-x86_64.rpm), [AppImage](https://github.com/GoodGame563/purpleflow/releases/latest/download/Harness-Installer-x86_64.AppImage)
 
-Имена файлов без версии, поэтому ссылки постоянные и ведут на последний опубликованный выпуск:
-
-- https://github.com/PurpleSchool/purpleflow/releases/latest/download/PurpleFlow-Installer.dmg
-- https://github.com/PurpleSchool/purpleflow/releases/latest/download/PurpleFlow-Installer-x64.exe и https://github.com/PurpleSchool/purpleflow/releases/latest/download/PurpleFlow-Installer-arm64.exe
-- https://github.com/PurpleSchool/purpleflow/releases/latest/download/PurpleFlow-Installer-amd64.deb, https://github.com/PurpleSchool/purpleflow/releases/latest/download/PurpleFlow-Installer-x86_64.rpm и https://github.com/PurpleSchool/purpleflow/releases/latest/download/PurpleFlow-Installer-x86_64.AppImage
-
-Установщик не обновляется сам и не публикует `latest*.yml`, поэтому файлы автообновления PurpleFlow он не задевает.
-
+Установщик отдельно предлагает обновить себя из этого же репозитория, проверяя sha256 из GitHub API. Он не публикует latest*.yml и не заменяет файлы обновления приложения.

@@ -1,7 +1,7 @@
 // Обновление самого установщика: при запуске смотрим последний релиз на GitHub, и если там версия новее —
 // окно предлагает «Обновить». Файл качается в «Загрузки», сверяется по sha256 из GitHub и открывается: на Windows
 // и в AppImage новая версия запускается сама, dmg, deb и rpm открываются в системной программе установки.
-// electron-updater не подходит: он не обновляет portable-exe, а его latest*.yml спорили бы с файлами PurpleFlow.
+// electron-updater не подходит: он не обновляет portable-exe, а его latest*.yml спорили бы с файлами Harness.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -9,13 +9,13 @@ import path from 'node:path';
 import { app, net, shell } from 'electron';
 import { REPO, installerAssetName, isNewerVersion, type LinuxPackage } from '../shared/manifest';
 import type { InstallerUpdate, UpdateResult } from '../shared/types';
-import { fetchOk } from './purpleflow';
+import { fetchOk } from './application';
 
 const API_TIMEOUT_MS = 15_000;
 const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
 
 /** Только для разработки: притвориться старой версией, чтобы увидеть предложение обновиться. */
-const currentVersion = () => (!app.isPackaged && process.env.PURPLEFLOW_INSTALLER_PRETEND_VERSION) || app.getVersion();
+const currentVersion = () => (!app.isPackaged && process.env.HARNESS_INSTALLER_PRETEND_VERSION) || app.getVersion();
 
 function linuxPackage(): LinuxPackage {
   if (process.env.APPIMAGE) return 'appimage';
@@ -34,7 +34,7 @@ let found: InstallerUpdate | null = null;
 export async function checkInstallerUpdate(): Promise<InstallerUpdate | null> {
   try {
     const res = await net.fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
-      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'PurpleFlow-Installer' },
+      headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Harness-Installer' },
       signal: AbortSignal.timeout(API_TIMEOUT_MS),
     });
     if (!res.ok) return null;

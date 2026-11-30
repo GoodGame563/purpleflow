@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Установщик для macOS — в релиз текущей версии: npm run release:mac -w @purpleflow/installer
-// Как и PurpleFlow для macOS, собирается локально: нужен сертификат «Developer ID Application» в связке ключей
+// Как и Harness для macOS, собирается локально: нужен сертификат «Developer ID Application» в связке ключей
 // и данные для нотаризации (APPLE_API_KEY + APPLE_API_KEY_ID + APPLE_API_ISSUER или APPLE_ID +
 // APPLE_APP_SPECIFIC_PASSWORD + APPLE_TEAM_ID). Windows и Linux собирает CI по тегу (.github/workflows/release.yml).
 // Флаг --no-upload: только собрать и проверить, в релиз не загружать.
@@ -24,7 +24,7 @@ const version = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8
 if (upload) {
   // Релиз (обычно ещё черновик) создаёт CI по тегу. Нет его — значит, тег не выпущен или CI ещё не дошёл.
   try {
-    out('gh', ['release', 'view', version, '--json', 'tagName']);
+    out('gh', ['release', 'view', version, '--repo', 'GoodGame563/purpleflow', '--json', 'tagName']);
   } catch {
     fail(`Релиза ${version} нет на GitHub. Сначала npm run release -- ${version} и дождитесь черновика от CI.`);
   }
@@ -34,7 +34,7 @@ fs.rmSync(path.join(dir, 'release'), { recursive: true, force: true });
 run('npx', ['electron-vite', 'build']);
 run('node', ['scripts/dist.mjs', '--mac', '--publish', 'never']);
 
-const dmg = path.join(dir, 'release', 'PurpleFlow-Installer.dmg');
+const dmg = path.join(dir, 'release', 'Harness-Installer.dmg');
 if (!fs.existsSync(dmg)) fail(`Не найден ${dmg}`);
 const app = fs
   .readdirSync(path.join(dir, 'release'), { withFileTypes: true })
@@ -52,8 +52,8 @@ run('codesign', ['--verify', '--deep', '--strict', app]);
 run('spctl', ['--assess', '--type', 'execute', '--verbose', app]);
 
 if (upload) {
-  run('gh', ['release', 'upload', version, dmg, '--clobber']);
-  console.log(`PurpleFlow-Installer.dmg загружен в релиз ${version}.`);
+  run('gh', ['release', 'upload', version, dmg, '--repo', 'GoodGame563/purpleflow', '--clobber']);
+  console.log(`Harness-Installer.dmg загружен в релиз ${version}.`);
 } else {
   console.log(`Собран и проверен ${dmg}; в релиз не загружался (--no-upload).`);
 }

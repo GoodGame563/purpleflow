@@ -1,20 +1,20 @@
-appId: ru.purpleschool.purpleflow.installer
+appId: dev.goodgame563.harness.installer
 electronVersion: 44.5.1
-productName: Установщик PurpleFlow
+productName: Установщик Harness
 directories:
   output: release
-  # Свой значок установщика (build/icon.png из дизайна PurpleSchool); entitlements — общие с PurpleFlow.
+  # Значок установщика; entitlements — общие с Harness.
   buildResources: build
 files:
   - out/**/*
   - package.json
 extraResources:
-  # Значок для ярлыка PurpleFlow на Linux.
+  # Значок для ярлыка Harness на Linux.
   - from: ../app/build/icon.png
     to: icon.png
 asarUnpack: []
 npmRebuild: false
-# Установщик не обновляется сам: каждый запуск берёт последний опубликованный выпуск PurpleFlow.
+# Обновления установщика проверяются отдельно, без публикации latest*.yml.
 publish: null
 mac:
   category: public.app-category.developer-tools
@@ -29,30 +29,30 @@ mac:
   entitlementsInherit: ../app/build/entitlements.mac.plist
   notarize: true
 dmg:
-  artifactName: PurpleFlow-Installer.dmg
+  artifactName: Harness-Installer.dmg
 win:
   # Один exe без собственной установки: скачал, запустил, закрыл.
   target:
     - target: portable
       arch: [x64, arm64]
-  artifactName: PurpleFlow-Installer-${arch}.exe
+  artifactName: Harness-Installer-${arch}.exe
 linux:
-  executableName: purpleflow-installer
+  executableName: harness-installer
   # Ubuntu и Debian — deb; Fedora, RHEL, openSUSE — rpm; AppImage — для остальных. Собирается на Linux (CI):
   # на Mac для AppImage нужен Rosetta, для rpm — rpmbuild.
   target: [deb, rpm, AppImage]
   category: Development
-  maintainer: PurpleSchool
-  artifactName: PurpleFlow-Installer-${arch}.${ext}
+  maintainer: GoodGame563
+  artifactName: Harness-Installer-${arch}.${ext}
   # Сборка для Linux идёт с латинским productName (scripts/dist.mjs) — в меню показываем русское название.
   desktop:
     entry:
-      Name: Установщик PurpleFlow
-      Comment: Ставит PurpleFlow и подключает агентов к моделям PurpleSchool
+      Name: Установщик Harness
+      Comment: Ставит Harness и инструменты разработки
 deb:
-  # Имя пакета — только латиница: по умолчанию electron-builder берёт productName («Установщик PurpleFlow»),
+  # Имя пакета — только латиница: по умолчанию electron-builder берёт productName («Установщик Harness»),
   # и dpkg отказывается ставить пакет. В меню приложений название остаётся русским.
-  packageName: purpleflow-installer
+  packageName: harness-installer
 rpm:
   # То же для rpm: имя пакета — латиницей, как у deb.
-  packageName: purpleflow-installer
+  packageName: harness-installer

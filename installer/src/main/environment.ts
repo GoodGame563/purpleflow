@@ -1,5 +1,5 @@
 // Обязательное окружение: Node.js и git. Ставится теми же модулями ядра, что и кнопка «Настроить»
-// в самом PurpleFlow, — поведение одно, исправления не расходятся.
+// в самом Harness, — поведение одно, исправления не расходятся.
 import fs from 'node:fs';
 import os from 'node:os';
 import { addToPath, detectTool, which } from '@core/env';

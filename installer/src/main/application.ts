@@ -1,4 +1,4 @@
-// Сам PurpleFlow: найти уже установленный, иначе скачать последний выпуск, сверить sha512 и поставить без вопросов.
+// Сам Harness: найти уже установленный, иначе скачать последний выпуск, сверить sha512 и поставить без вопросов.
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -7,7 +7,7 @@ import path from 'node:path';
 import { app, net, shell } from 'electron';
 import { run } from '@core/proc';
 import {
-  PURPLEFLOW_WIN_GUID,
+  HARNESS_WIN_GUID,
   assetUrl,
   manifestName,
   manifestUrl,
@@ -22,11 +22,11 @@ type Emit = (s: StepState) => void;
 
 const MANIFEST_TIMEOUT_MS = 20_000;
 const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;
-const APP_NAME = 'PurpleFlow';
+const APP_NAME = 'Harness';
 
 const home = os.homedir();
 /** Только для разработки: ставить в черновую папку, а не в настоящие /Applications. */
-const devDir = () => (!app.isPackaged ? process.env.PURPLEFLOW_INSTALLER_APPS_DIR : undefined);
+const devDir = () => (!app.isPackaged ? process.env.HARNESS_INSTALLER_APPS_DIR : undefined);
 const macDirs = () => {
   const dev = devDir();
   return dev ? [dev] : ['/Applications', path.join(home, 'Applications')];
@@ -37,7 +37,7 @@ function winRegistryDirs(): string[] {
   const dirs: string[] = [];
   for (const hive of ['HKCU', 'HKLM']) {
     try {
-      const out = execFileSync(reg, ['query', `${hive}\\Software\\${PURPLEFLOW_WIN_GUID}`, '/v', 'InstallLocation'], {
+      const out = execFileSync(reg, ['query', `${hive}\\Software\\${HARNESS_WIN_GUID}`, '/v', 'InstallLocation'], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
         timeout: 10_000,
@@ -45,7 +45,7 @@ function winRegistryDirs(): string[] {
       const dir = parseRegValue(out, 'InstallLocation');
       if (dir) dirs.push(dir);
     } catch {
-      /* ключа нет — PurpleFlow так не ставили */
+      /* ключа нет — Harness так не ставили */
     }
   }
   return dirs;
@@ -59,7 +59,7 @@ const winExes = () => [
 ];
 const linuxAppImage = () => path.join(devDir() ?? path.join(home, 'Applications'), `${APP_NAME}.AppImage`);
 
-/** Где лежит установленный PurpleFlow (на macOS — путь к .app). */
+/** Где лежит установленный Harness (на macOS — путь к .app). */
 export function installedPath(): string | null {
   const candidates =
     process.platform === 'darwin'
@@ -81,10 +81,10 @@ async function installedVersion(p: string): Promise<string | undefined> {
   return r.code === 0 ? r.stdout.trim() : undefined;
 }
 
-export async function checkPurpleFlow(): Promise<StepState> {
+export async function checkHarness(): Promise<StepState> {
   const p = installedPath();
-  if (!p) return { id: 'purpleflow', status: 'missing' };
-  return { id: 'purpleflow', status: 'ok', detail: await installedVersion(p) };
+  if (!p) return { id: 'harness', status: 'missing' };
+  return { id: 'harness', status: 'ok', detail: await installedVersion(p) };
 }
 
 type Fetcher = (url: string, init: RequestInit) => Promise<Response>;
@@ -136,17 +136,17 @@ export async function fetchOk(url: string, timeoutMs: number, what: string): Pro
 
 async function latestAsset(): Promise<Asset> {
   const name = manifestName(process.platform);
-  if (!name) throw new Error(`Для ${process.platform} сборки PurpleFlow нет`);
-  const res = await fetchOk(manifestUrl(name), MANIFEST_TIMEOUT_MS, 'описание выпуска PurpleFlow');
+  if (!name) throw new Error(`Для ${process.platform} сборки Harness нет`);
+  const res = await fetchOk(manifestUrl(name), MANIFEST_TIMEOUT_MS, 'описание выпуска Harness');
   const asset = pickAsset(parseManifest(await res.text()), process.platform, process.arch);
-  if (!asset) throw new Error(`Для ${process.platform}-${process.arch} сборки PurpleFlow нет`);
+  if (!asset) throw new Error(`Для ${process.platform}-${process.arch} сборки Harness нет`);
   return asset;
 }
 
 /** Скачивание потоком: файл в сотню мегабайт не держим в памяти, а сумму считаем на лету. */
 async function download(asset: Asset, dest: string, onProgress: (p: number) => void): Promise<void> {
-  const res = await fetchOk(assetUrl(asset), DOWNLOAD_TIMEOUT_MS, 'PurpleFlow');
-  if (!res.body) throw new Error('Не удалось скачать PurpleFlow: пустой ответ');
+  const res = await fetchOk(assetUrl(asset), DOWNLOAD_TIMEOUT_MS, 'Harness');
+  if (!res.body) throw new Error('Не удалось скачать Harness: пустой ответ');
   const total = Number(res.headers.get('content-length')) || asset.size;
   const hash = createHash('sha512');
   const out = fs.createWriteStream(dest);
@@ -184,7 +184,7 @@ async function installMac(zip: string): Promise<string> {
   });
   if (!dir) throw new Error('Нет прав на запись ни в /Applications, ни в ~/Applications');
   // Распаковка рядом с итоговой папкой: перенос на том же диске атомарен, оборванная установка не оставит половину приложения.
-  const staging = fs.mkdtempSync(path.join(dir, '.purpleflow-install-'));
+  const staging = fs.mkdtempSync(path.join(dir, '.harness-install-'));
   try {
     const r = await run('ditto', ['-x', '-k', zip, staging], { cwd: home, env: process.env, timeoutMs: 10 * 60_000 });
     if (r.code !== 0) throw new Error(`Не удалось распаковать: ${(r.spawnError || r.stderr).trim().slice(-300)}`);
@@ -200,9 +200,9 @@ async function installMac(zip: string): Promise<string> {
 async function installWin(exe: string): Promise<string> {
   // Тихая установка для текущего пользователя: без прав администратора и без страниц мастера.
   const r = await run(exe, ['/S', '/currentuser'], { cwd: path.dirname(exe), env: process.env, timeoutMs: 15 * 60_000 });
-  if (r.spawnError || r.code !== 0) throw new Error(`Установщик PurpleFlow завершился с ошибкой: ${r.spawnError || `код ${r.code}`}`);
+  if (r.spawnError || r.code !== 0) throw new Error(`Установщик Harness завершился с ошибкой: ${r.spawnError || `код ${r.code}`}`);
   const p = installedPath();
-  if (!p) throw new Error('Установка прошла, но PurpleFlow.exe не найден');
+  if (!p) throw new Error('Установка прошла, но Harness.exe не найден');
   return p;
 }
 
@@ -218,52 +218,52 @@ function installLinux(file: string): string {
     const apps = path.join(home, '.local', 'share', 'applications');
     fs.mkdirSync(icons, { recursive: true });
     fs.mkdirSync(apps, { recursive: true });
-    const icon = path.join(icons, 'purpleflow.png');
+    const icon = path.join(icons, 'harness.png');
     fs.copyFileSync(path.join(process.resourcesPath, 'icon.png'), icon);
     fs.writeFileSync(
-      path.join(apps, 'purpleflow.desktop'),
-      `[Desktop Entry]\nType=Application\nName=PurpleFlow\nExec="${target}" %U\nIcon=${icon}\nCategories=Development;\nTerminal=false\n`,
+      path.join(apps, 'harness.desktop'),
+      `[Desktop Entry]\nType=Application\nName=Harness\nExec="${target}" %U\nIcon=${icon}\nCategories=Development;\nTerminal=false\n`,
     );
   } catch {
-    /* без ярлыка PurpleFlow всё равно запускается из ~/Applications */
+    /* без ярлыка Harness всё равно запускается из ~/Applications */
   }
   return target;
 }
 
-export async function ensurePurpleFlow(emit: Emit): Promise<boolean> {
-  const cur = await checkPurpleFlow();
-  // Установленный PurpleFlow обновляется сам — заменять его здесь незачем.
+export async function ensureHarness(emit: Emit): Promise<boolean> {
+  const cur = await checkHarness();
+  // Установленный Harness обновляется сам — заменять его здесь незачем.
   if (cur.status === 'ok') {
     emit(cur);
     return true;
   }
-  emit({ id: 'purpleflow', status: 'running', detail: 'Ищем последний выпуск', progress: 0 });
-  const tmp = fs.mkdtempSync(path.join(app.getPath('temp'), 'purpleflow-'));
+  emit({ id: 'harness', status: 'running', detail: 'Ищем последний выпуск', progress: 0 });
+  const tmp = fs.mkdtempSync(path.join(app.getPath('temp'), 'harness-'));
   try {
     const asset = await latestAsset();
     const file = path.join(tmp, path.basename(asset.url));
     const mb = Math.round(asset.size / 1e6);
-    emit({ id: 'purpleflow', status: 'running', detail: `Скачиваем версию ${asset.version}, ${mb} МБ`, progress: 0 });
+    emit({ id: 'harness', status: 'running', detail: `Скачиваем версию ${asset.version}, ${mb} МБ`, progress: 0 });
     await download(asset, file, (progress) =>
-      emit({ id: 'purpleflow', status: 'running', detail: `Скачиваем версию ${asset.version}, ${mb} МБ`, progress }),
+      emit({ id: 'harness', status: 'running', detail: `Скачиваем версию ${asset.version}, ${mb} МБ`, progress }),
     );
-    emit({ id: 'purpleflow', status: 'running', detail: 'Устанавливаем', progress: 1 });
+    emit({ id: 'harness', status: 'running', detail: 'Устанавливаем', progress: 1 });
     if (asset.kind === 'mac-zip') await installMac(file);
     else if (asset.kind === 'win-nsis') await installWin(file);
     else installLinux(file);
-    emit({ id: 'purpleflow', status: 'done', detail: asset.version });
+    emit({ id: 'harness', status: 'done', detail: asset.version });
     return true;
   } catch (e) {
-    emit({ id: 'purpleflow', status: 'failed', detail: (e as Error).message });
+    emit({ id: 'harness', status: 'failed', detail: (e as Error).message });
     return false;
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
 
-export async function launchPurpleFlow(): Promise<LaunchResult> {
+export async function launchHarness(): Promise<LaunchResult> {
   const p = installedPath();
-  if (!p) return { ok: false, error: 'PurpleFlow не найден' };
+  if (!p) return { ok: false, error: 'Harness не найден' };
   if (process.platform === 'darwin') {
     const err = await shell.openPath(p);
     return err ? { ok: false, error: err } : { ok: true };
