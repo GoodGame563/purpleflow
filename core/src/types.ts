@@ -7,3 +7,4 @@ export * from './model/pr.js';
 export * from './model/chat.js';
 export * from './model/git.js';
 export * from './model/api.js';
+export * from './model/harness.js';

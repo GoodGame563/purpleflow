@@ -9,6 +9,8 @@ import { decide } from './gates.js';
 import { detectTools, which } from './env.js';
 import { Git } from './git.js';
 import { Kernel } from './kernel.js';
+import { HarnessService } from './harness.js';
+import type { HarnessEvidence, HarnessWorkflow } from './model/harness.js';
 import type { CoreOptions, Listener } from './runtime.js';
 import { getAttachment } from './services/attachments.js';
 import * as chat from './services/chat.js';
@@ -64,11 +66,35 @@ Thumbs.db
 
 export class Orchestrator implements CoreApi {
   readonly kernel: Kernel;
+  readonly harness: HarnessService;
 
   constructor(opts: CoreOptions) {
     const k = new Kernel(opts);
     k.engine = { drive: (run) => engine.drive(k, run), halt: (id) => engine.halt(k, id) };
     this.kernel = k;
+    this.harness = new HarnessService(opts.dataDir, opts.env);
+  }
+
+  getHarnessWorkflow(projectPath: string) {
+    return this.harness.getWorkflow(projectPath);
+  }
+  saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow) {
+    return this.harness.saveWorkflow(projectPath, workflow);
+  }
+  startHarnessRun(projectPath: string, request: string, workflow?: HarnessWorkflow) {
+    return this.harness.start(projectPath, request, workflow);
+  }
+  listHarnessRuns(projectPath: string) {
+    return this.harness.list(projectPath);
+  }
+  getHarnessRun(id: string) {
+    return this.harness.get(id);
+  }
+  recordHarnessEvidence(id: string, stageId: string, evidence: HarnessEvidence) {
+    return this.harness.evidence(id, stageId, evidence);
+  }
+  retryHarnessRun(id: string) {
+    return this.harness.retry(id);
   }
 
   on(fn: Listener): () => void {

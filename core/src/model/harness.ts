@@ -1,0 +1,64 @@
+export type HarnessRole = 'planner' | 'executor' | 'checks' | 'reviewer' | 'visual' | 'auditor';
+
+export interface HarnessProfile {
+  model: string;
+  effort: string;
+  instructions: string;
+  skills: string[];
+  tools: string[];
+}
+
+export type HarnessStage = { id: string; title: string; role: HarnessRole; timeoutMs: number } & (
+  | { kind: 'program'; command: string; args: string[]; isolation: 'trusted-host' | 'project-only' }
+  | { kind: 'agent'; adapter: 'codex'; profile: HarnessProfile; isolation: 'read-only' | 'project-only' }
+  | { kind: 'external'; profile: HarnessProfile }
+);
+
+export interface HarnessWorkflow {
+  version: 1;
+  name: string;
+  stages: HarnessStage[];
+}
+
+export interface HarnessEvidence {
+  cycle: number;
+  actor: string;
+  model: string;
+  effort: string;
+  sha: string;
+  verdict: 'pass' | 'fail';
+  summary: string;
+  artifacts: string[];
+}
+
+export interface HarnessStageResult {
+  stageId: string;
+  status: 'pending' | 'running' | 'waiting' | 'passed' | 'failed' | 'blocked';
+  startedAt?: string;
+  finishedAt?: string;
+  message?: string;
+  sha?: string;
+  tools: string[];
+  artifacts: string[];
+  evidence?: HarnessEvidence;
+  durationMs?: number;
+  exitCode?: number | null;
+  stdout?: string;
+  stderr?: string;
+  events?: { at: string; stream: 'stdout' | 'stderr'; text: string }[];
+}
+
+export interface HarnessRun {
+  id: string;
+  projectPath: string;
+  request: string;
+  workflow: HarnessWorkflow;
+  cycle: number;
+  status: 'running' | 'waiting' | 'passed' | 'failed' | 'blocked' | 'interrupted';
+  attempts: { cycle: number; stages: HarnessStageResult[] }[];
+  createdAt: string;
+  updatedAt: string;
+  candidateSha?: string;
+  baseSha?: string;
+  ownerPid?: number;
+}
