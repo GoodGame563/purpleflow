@@ -172,6 +172,19 @@ test('explainError: типовые сбои и запасной вариант',
   assert.equal(explainError('claude', 'port 4010 busy at line 14290'), 'claude: port 4010 busy at line 14290');
 });
 
+test('explainError: Codex catalog failure names the selected CLI and retains the backend cause', () => {
+  for (const cause of [
+    'model_not_in_accessible_catalog: model gpt-6.2-astra is not available in the accessible catalog',
+    'The model gpt-6.2-astra is not supported when using Codex with a ChatGPT account.',
+  ]) {
+    const explained = explainError('codex', cause, 'login');
+    assert.match(explained, /выбранный CLI/);
+    assert.match(explained, /каталоге текущего входа/);
+    assert.ok(explained.includes(cause));
+    assert.doesNotMatch(explained, /^codex: модель недоступна\./);
+  }
+});
+
 test('runClaude: события потока — итог, токены, шаги; промпт через stdin', unix, async (t) => {
   const cli = fakeCli(t, [
     { type: 'system', subtype: 'init', model: 'opus', cwd: '/w' },

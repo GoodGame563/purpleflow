@@ -157,7 +157,13 @@ export function explainError(agent: string, raw: string, auth: 'proxy' | 'login'
   if (/rate.?limit|\b429\b|overloaded|\b529\b/.test(t)) {
     return `${agent}: превышен лимит запросов или модель перегружена. Повторите позже.`;
   }
-  if (/model.*(not found|does not exist|not available|unsupported)|unknown model|invalid model/.test(t)) {
+  if (
+    /model_not_in_accessible_catalog|model.*(not found|does not exist|not available|unsupported|not supported)|unknown model|invalid model/.test(
+      t,
+    )
+  ) {
+    if (agent === 'codex')
+      return `codex: выбранный CLI не предоставляет эту модель в каталоге текущего входа. Проверьте версию CLI и доступ аккаунта. Причина: ${plainOutput(raw, 500).replace(/\s+/g, ' ')}`;
     return `${agent}: модель недоступна. Проверьте имя модели для роли в настройках.`;
   }
   if (/enotfound|econnrefused|etimedout|network|fetch failed|connection error|getaddrinfo/.test(t)) {
