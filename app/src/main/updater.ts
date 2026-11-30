@@ -1,7 +1,7 @@
 // Автообновление: проверка релизов GitHub, загрузка и установка только по решению пользователя.
 import { app } from 'electron';
 import { autoUpdater } from 'electron-updater';
-import { nextUpdateState, type UpdateEvent, type UpdateState } from '../shared/update';
+import { developmentUpdateFeed, nextUpdateState, type UpdateEvent, type UpdateState } from '../shared/update';
 
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 const FIRST_CHECK_MS = 15_000;
@@ -20,8 +20,14 @@ const failure = (e: Error): UpdateEvent => ({ type: 'error', message: e.message.
 
 export function startUpdater(onChange: (s: UpdateState) => void) {
   emit = onChange;
-  // Только для сквозных тестов: своя лента вместо GitHub. В упакованном приложении адрес не подменить.
-  const testFeed = app.isPackaged ? undefined : process.env.PURPLEFLOW_UPDATE_URL;
+  // Only a loopback fixture can override the personal repository in development.
+  const requestedFeed = app.isPackaged ? undefined : process.env.PURPLEFLOW_UPDATE_URL;
+  const testFeed = developmentUpdateFeed(requestedFeed);
+  if (requestedFeed && !testFeed) {
+    dispatch({ type: 'check-started' });
+    dispatch({ type: 'error', message: 'Тестовая лента обновлений допускается только на этом компьютере.' });
+    return;
+  }
   if (!app.isPackaged && !testFeed) return;
 
   active = true;
