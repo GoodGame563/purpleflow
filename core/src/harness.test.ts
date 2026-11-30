@@ -43,6 +43,11 @@ function program(script: string): HarnessWorkflow {
   };
 }
 
+async function trustedStart(service: HarnessService, project: string, request: string, workflow: HarnessWorkflow) {
+  await service.saveWorkflow(project, workflow);
+  return service.start(project, request, workflow);
+}
+
 function receipt(run: HarnessRun, actor: string, sha: string, verdict: 'pass' | 'fail' = 'pass'): HarnessEvidence {
   const waiting = run.attempts.at(-1)!.stages.find((s) => s.status === 'waiting')!;
   const stage = run.workflow.stages.find((s) => s.id === waiting.stageId)!;
@@ -90,6 +95,8 @@ test('Harness validation rejects malformed inputs and stronger-review violations
   const reviewer = weaker.stages.find((s) => s.role === 'reviewer')!;
   if (reviewer.kind === 'external') reviewer.profile.model = 'gpt-6-luna';
   assert.throws(() => validateHarnessWorkflow(weaker), /stronger/);
+  if (reviewer.kind === 'external') reviewer.profile.model = 'constructor';
+  assert.throws(() => validateHarnessWorkflow(weaker), /stronger/);
   await assert.rejects(service.get('../escape'), /Invalid run ID/);
   await assert.rejects(service.start(project, ''), /Invalid request/);
   await assert.rejects(service.start('.', 'invalid', program('')), /absolute/);
@@ -122,7 +129,7 @@ test('Harness six-stage flow binds current SHA, requested profiles and independe
   const { service, project, git } = fixture(t);
   const workflow = defaultHarnessWorkflow();
   workflow.stages[2] = program('console.log("real checks")').stages[0];
-  let run = await service.start(project, 'Build requested thing', workflow);
+  let run = await trustedStart(service, project, 'Build requested thing', workflow);
   const base = git('rev-parse', 'HEAD');
   await assert.rejects(service.evidence(run.id, 'planner', { ...receipt(run, 'planner-session', base), model: 'wrong' }), /model\/effort/);
   await assert.rejects(service.evidence(run.id, 'planner', { ...receipt(run, 'planner-session', base), cycle: 2 }), /Stale/);
@@ -143,9 +150,11 @@ test('Harness six-stage flow binds current SHA, requested profiles and independe
   assert.equal(run.status, 'passed');
   assert.ok(run.attempts[0].stages.every((s) => s.status === 'passed'));
   fs.writeFileSync(path.join(project, 'source.txt'), 'post-accept change');
-  const invalidated = await service.get(run.id);
-  assert.equal(invalidated!.status, 'blocked');
-  assert.match(invalidated!.attempts[0].stages.at(-1)!.message!, /Candidate changed/);
+  git('add', '.');
+  git('commit', '-m', 'ordinary later development');
+  const historical = await service.get(run.id);
+  assert.equal(historical!.status, 'passed');
+  assert.equal(historical!.candidateSha, candidate);
 });
 
 test('Harness failed receipts retain all six cycles and reject late responses and a seventh retry', async (t) => {
@@ -168,21 +177,21 @@ test('Harness failed receipts retain all six cycles and reject late responses an
 
 test('Harness program nonzero exit fails, timeout fails and changing source blocks acceptance', async (t) => {
   const { service, project } = fixture(t);
-  const failed = await service.start(project, 'Bad command', program('process.exit(7)'));
+  const failed = await trustedStart(service, project, 'Bad command', program('process.exit(7)'));
   assert.equal(failed.status, 'failed');
   assert.equal(failed.attempts[0].stages[0].exitCode, 7);
   const timeout = program('setTimeout(()=>{}, 10000)');
   timeout.stages[0].timeoutMs = 50;
-  const timed = await service.start(project, 'Timeout', timeout);
+  const timed = await trustedStart(service, project, 'Timeout', timeout);
   assert.equal(timed.status, 'failed');
   assert.match(timed.attempts[0].stages[0].message!, /timed out/);
-  const changed = await service.start(project, 'Source mutation', program('require("fs").writeFileSync("source.txt","changed")'));
+  const changed = await trustedStart(service, project, 'Source mutation', program('require("fs").writeFileSync("source.txt","changed")'));
   assert.equal(changed.status, 'blocked');
 });
 
 test('Harness reload marks abandoned programs interrupted and never replays them', async (t) => {
   const { service, project, data } = fixture(t);
-  const run = await service.start(project, 'Successful original', program('console.log("one execution")'));
+  const run = await trustedStart(service, project, 'Successful original', program('console.log("one execution")'));
   run.status = 'running';
   run.ownerPid = 2147483647;
   run.attempts[0].stages[0].status = 'running';
@@ -199,6 +208,12 @@ test('Harness cannot execute a workflow sourced only from project files', async 
   fs.writeFileSync(path.join(project, '.harness', '.gitignore'), '*\n');
   fs.writeFileSync(path.join(project, '.harness', 'workflow.json'), JSON.stringify(program('throw new Error("untrusted")')));
   await assert.rejects(service.start(project, 'Read-only config is not authority'), /not trusted/);
+  const visible = await service.getWorkflow(project);
+  await assert.rejects(service.start(project, 'Explicit visible config is not authority either', visible), /not trusted/);
+  await service.saveWorkflow(project, visible);
+  const changed = structuredClone(visible);
+  if (changed.stages[0].kind === 'program') changed.stages[0].args = ['-e', 'console.log("different command")'];
+  await assert.rejects(service.start(project, 'Arguments changed', changed), /not trusted/);
 });
 
 test('Harness external waiting survives reload; duplicate/concurrent receipts execute next program once', async (t) => {
@@ -206,7 +221,7 @@ test('Harness external waiting survives reload; duplicate/concurrent receipts ex
   const marker = path.join(data, 'program-executions');
   const workflow = defaultHarnessWorkflow();
   workflow.stages = [workflow.stages[0], program(`require('fs').appendFileSync(${JSON.stringify(marker)}, 'once\\n')`).stages[0]];
-  const run = await service.start(project, 'Do exactly once', workflow);
+  const run = await trustedStart(service, project, 'Do exactly once', workflow);
   const reloaded = new HarnessService(data);
   assert.equal((await reloaded.get(run.id))!.status, 'waiting');
   const evidence = receipt(run, 'real-session', git('rev-parse', 'HEAD'));
@@ -214,4 +229,111 @@ test('Harness external waiting survives reload; duplicate/concurrent receipts ex
   assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
   assert.equal(fs.readFileSync(marker, 'utf8'), 'once\n');
   await assert.rejects(service.evidence(run.id, 'planner', evidence), /not awaiting/);
+});
+
+test('Harness external check-only workflow preserves historical acceptance of its own SHA', async (t) => {
+  const { service, project, git } = fixture(t);
+  const workflow = defaultHarnessWorkflow();
+  workflow.stages = [workflow.stages[2]];
+  let run = await service.start(project, 'External checks', workflow);
+  run = await service.evidence(run.id, 'checks', receipt(run, 'check-session', git('rev-parse', 'HEAD')));
+  assert.equal(run.status, 'passed');
+  fs.writeFileSync(path.join(project, 'source.txt'), 'changed after checks');
+  assert.equal((await service.get(run.id))!.status, 'passed');
+});
+
+test('Harness same-model higher effort exception applies only to Astra', () => {
+  for (const model of ['gpt-6-luna', 'gpt-6.1-sol', 'gpt-6.2-astra']) {
+    const workflow = defaultHarnessWorkflow();
+    for (const stage of workflow.stages) {
+      if (stage.kind === 'external' && (stage.role === 'executor' || stage.role === 'reviewer')) {
+        stage.profile.model = model;
+        stage.profile.effort = stage.role === 'reviewer' ? 'xhigh' : 'high';
+      }
+    }
+    if (model === 'gpt-6.2-astra') assert.doesNotThrow(() => validateHarnessWorkflow(workflow));
+    else assert.throws(() => validateHarnessWorkflow(workflow), /only for Astra/);
+  }
+});
+
+test('Harness trust binds the host command while allowing one-off agent instructions', async (t) => {
+  const { service, project } = fixture(t);
+  const workflow = defaultHarnessWorkflow();
+  workflow.stages = [workflow.stages[0], program('console.log("trusted")').stages[0]];
+  await assert.rejects(service.start(project, 'Explicit is not trusted', workflow), /not trusted/);
+  await service.saveWorkflow(project, workflow);
+  if (workflow.stages[0].kind === 'external') workflow.stages[0].profile.instructions = 'One-off instructions';
+  workflow.stages[1].title = 'One-off program title';
+  assert.equal((await service.start(project, 'Trusted unchanged program', workflow)).status, 'waiting');
+  workflow.stages.push({ ...workflow.stages[1], id: 'duplicate-command' });
+  await assert.rejects(service.start(project, 'Repeated command needs an additional grant', workflow), /not trusted/);
+});
+
+test('Harness interrupted receipt transition stays retryable and never replays a pending program', async (t) => {
+  const { service, project, data, git } = fixture(t);
+  const marker = path.join(data, 'execution-after-crash');
+  const workflow = defaultHarnessWorkflow();
+  workflow.stages = [workflow.stages[0], program(`require('fs').appendFileSync(${JSON.stringify(marker)}, 'once')`).stages[0]];
+  let run = await trustedStart(service, project, 'Transition crash', workflow);
+  const evidence = receipt(run, 'planner-before-crash', git('rev-parse', 'HEAD'));
+  // Inject exactly the durable boundary after receipt acceptance, before advance starts the next program.
+  run.attempts[0].stages[0].evidence = evidence;
+  run.attempts[0].stages[0].status = 'passed';
+  run.status = 'running';
+  run.ownerPid = 2147483647;
+  fs.writeFileSync(path.join(data, 'harness', 'runs', `${run.id}.json`), JSON.stringify(run));
+  const reloaded = new HarnessService(data);
+  run = (await reloaded.get(run.id))!;
+  assert.equal(run.status, 'interrupted');
+  assert.equal(fs.existsSync(marker), false);
+  run = await reloaded.retry(run.id);
+  assert.equal(run.cycle, 2);
+  assert.equal(run.attempts[1].stages[0].status, 'waiting');
+  run = await reloaded.evidence(run.id, 'planner', receipt(run, 'planner-after-crash', git('rev-parse', 'HEAD')));
+  assert.equal(run.status, 'passed');
+  assert.equal(fs.readFileSync(marker, 'utf8'), 'once');
+});
+
+test('Harness rejects padded actor IDs and empty passing artifacts; external waiting does not expire', async (t) => {
+  const { service, project, git, data } = fixture(t);
+  const workflow = defaultHarnessWorkflow();
+  workflow.stages = [workflow.stages[0]];
+  workflow.stages[0].timeoutMs = 1;
+  const run = await service.start(project, 'Long external wait', workflow);
+  const evidence = receipt(run, 'session', git('rev-parse', 'HEAD'));
+  await assert.rejects(service.evidence(run.id, 'planner', { ...evidence, actor: 'session ' }), /whitespace/);
+  await assert.rejects(service.evidence(run.id, 'planner', { ...evidence, artifacts: [] }), /artifact/);
+  assert.equal((await new HarnessService(data).get(run.id))!.status, 'waiting');
+  assert.equal((await service.evidence(run.id, 'planner', evidence)).status, 'passed');
+});
+
+test('Harness listing a project does not inspect a different moved project', async (t) => {
+  const first = fixture(t);
+  const second = fixture(t);
+  const firstRun = await trustedStart(first.service, first.project, 'First project', program('console.log("first")'));
+  fs.renameSync(first.project, path.join(first.dir, 'moved-project'));
+  assert.equal((await first.service.get(firstRun.id))!.status, 'passed');
+  const workflow = defaultHarnessWorkflow();
+  const secondRun = await first.service.start(second.project, 'Second project', workflow);
+  const runs = await first.service.list(second.project);
+  assert.deepEqual(
+    runs.map((run) => run.id),
+    [secondRun.id],
+  );
+});
+
+test('Harness candidate drift blocks an active workflow before later evidence', async (t) => {
+  const { service, project, git } = fixture(t);
+  const workflow = defaultHarnessWorkflow();
+  workflow.stages = workflow.stages.filter((stage) => ['executor', 'reviewer'].includes(stage.role));
+  let run = await service.start(project, 'Active candidate binding', workflow);
+  const candidate = git('rev-parse', 'HEAD');
+  run = await service.evidence(run.id, 'executor', receipt(run, 'executor-session', candidate));
+  fs.writeFileSync(path.join(project, 'source.txt'), 'changed candidate');
+  git('add', '.');
+  git('commit', '-m', 'changed before review');
+  await assert.rejects(service.evidence(run.id, 'reviewer', receipt(run, 'review-session', candidate)), /SHA/);
+  const invalidated = await service.get(run.id);
+  assert.equal(invalidated!.status, 'blocked');
+  assert.match(invalidated!.attempts[0].stages.at(-1)!.message!, /Candidate changed/);
 });

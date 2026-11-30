@@ -30,7 +30,7 @@ function profile(value: unknown): asserts value is HarnessProfile {
 function strength(p: HarnessProfile): number {
   const models: Record<string, number> = { 'gpt-6-luna': 1, 'gpt-6.1-sol': 2, 'gpt-6.2-astra': 3 };
   const efforts = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
-  const model = models[p.model];
+  const model = Object.hasOwn(models, p.model) ? models[p.model] : undefined;
   const effort = efforts.indexOf(p.effort);
   return model && effort >= 0 ? model * 10 + effort : -1;
 }
@@ -65,8 +65,13 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
   const executor = workflow.stages.find((s) => s.role === 'executor' && s.kind !== 'program');
   const reviewer = workflow.stages.find((s) => s.role === 'reviewer' && s.kind !== 'program');
   if (executor && reviewer && executor.kind !== 'program' && reviewer.kind !== 'program') {
-    if (strength(executor.profile) < 0 || strength(reviewer.profile) <= strength(executor.profile))
-      throw new Error('Reviewer must use a known stronger model or a higher effort on the same model');
+    const sameModel = executor.profile.model === reviewer.profile.model;
+    if (
+      strength(executor.profile) < 0 ||
+      strength(reviewer.profile) <= strength(executor.profile) ||
+      (sameModel && executor.profile.model !== 'gpt-6.2-astra')
+    )
+      throw new Error('Reviewer must use a known stronger model; higher effort on the same model is allowed only for Astra');
   }
   return workflow;
 }
@@ -169,6 +174,26 @@ export class HarnessService {
     return path.join(this.dir, '..', 'trusted-workflows', `${createHash('sha256').update(projectPath).digest('hex')}.json`);
   }
 
+  private checkProgramTrust(projectPath: string, workflow: HarnessWorkflow): void {
+    const hostPrograms = workflow.stages.filter((s) => s.kind === 'program' && s.isolation === 'trusted-host');
+    if (!hostPrograms.length) return;
+    const file = this.trustFile(projectPath);
+    const trusted = fs.existsSync(file) ? validateHarnessWorkflow(JSON.parse(fs.readFileSync(file, 'utf8'))) : null;
+    const permissions =
+      trusted?.stages
+        .filter((s) => s.kind === 'program')
+        .map((s) => (s.kind === 'program' ? JSON.stringify([s.command, s.args, s.isolation]) : '')) ?? [];
+    for (const stage of hostPrograms) {
+      if (stage.kind !== 'program') continue;
+      const permission = permissions.indexOf(JSON.stringify([stage.command, stage.args, stage.isolation]));
+      if (permission < 0)
+        throw new Error(
+          'Host program is not trusted. Review and explicitly save its command, arguments, isolation and occurrence count before running.',
+        );
+      permissions.splice(permission, 1);
+    }
+  }
+
   private save(run: HarnessRun): void {
     run.updatedAt = now();
     writeAtomic(this.file(run.id), JSON.stringify(run, null, 2) + '\n');
@@ -233,19 +258,17 @@ export class HarnessService {
   private async inspect(run: HarnessRun): Promise<HarnessRun> {
     const result = this.stages(run).find((s) => s.status === 'running' || s.status === 'waiting');
     if (run.status === 'running' && (!run.ownerPid || !alive(run.ownerPid))) {
-      if (result) {
-        result.status = 'blocked';
-        result.message = 'Interrupted execution; result unknown. No automatic replay.';
-        result.finishedAt = now();
+      const interrupted = result ?? this.stages(run).find((s) => s.status === 'pending');
+      if (interrupted) {
+        interrupted.status = 'blocked';
+        interrupted.message = 'Interrupted execution or transition; result unknown. No automatic replay.';
+        interrupted.finishedAt = now();
       }
       run.status = 'interrupted';
       delete run.ownerPid;
       this.save(run);
-    } else if (run.status === 'waiting' && result?.startedAt) {
-      const stage = run.workflow.stages.find((s) => s.id === result.stageId)!;
-      if (Date.now() - Date.parse(result.startedAt) > stage.timeoutMs) this.fail(run, result, 'External evidence deadline expired');
     }
-    if (run.candidateSha && (run.status === 'waiting' || run.status === 'passed')) {
+    if (run.candidateSha && run.status === 'waiting') {
       const rev = await this.revision(run.projectPath);
       if (rev.sha !== run.candidateSha || !rev.clean) {
         const invalid = result ?? this.stages(run).at(-1)!;
@@ -258,7 +281,14 @@ export class HarnessService {
   async get(id: string): Promise<HarnessRun | null> {
     const run = this.load(id);
     // Read active process snapshots without racing its writer. Waiting/finished inspection uses the same lock as mutations.
-    if (!run || (run.status === 'running' && run.ownerPid && alive(run.ownerPid))) return run;
+    if (!run || run.status === 'passed' || (run.status === 'running' && run.ownerPid && alive(run.ownerPid))) return run;
+    // Polling may overlap a receipt writer before it persists the next running stage.
+    try {
+      const pid = Number(fs.readFileSync(`${this.file(id)}.lock`, 'utf8'));
+      if (Number.isSafeInteger(pid) && pid > 0 && alive(pid)) return run;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
     return this.locked(id, async () => this.inspect(this.load(id)!));
   }
 
@@ -266,6 +296,7 @@ export class HarnessService {
     const project = await this.project(projectPath);
     const runs: HarnessRun[] = [];
     for (const file of fs.readdirSync(this.dir).filter((f) => f.endsWith('.json'))) {
+      if (this.load(file.slice(0, -5))?.projectPath !== project) continue;
       const run = await this.get(file.slice(0, -5));
       if (run?.projectPath === project) runs.push(run);
     }
@@ -283,11 +314,7 @@ export class HarnessService {
     text(request, 'request', 100000);
     const project = await this.project(projectPath);
     const config = validateHarnessWorkflow(workflow ?? (await this.getWorkflow(project)));
-    if (!workflow && fs.existsSync(this.config(project))) {
-      const trusted = this.trustFile(project);
-      if (!fs.existsSync(trusted) || fs.readFileSync(trusted, 'utf8') !== JSON.stringify(config))
-        throw new Error('Project workflow is not trusted. Review and explicitly save it before running host commands.');
-    }
+    this.checkProgramTrust(project, config);
     const rev = await this.revision(project);
     if (!rev.clean) throw new Error('Project must have a clean committed revision before starting');
     const run: HarnessRun = {
@@ -413,12 +440,15 @@ export class HarnessService {
     text(stageId, 'stage ID', 80);
     object(evidence);
     text(evidence.actor, 'actor', 500);
+    if (evidence.actor !== evidence.actor.trim()) throw new Error('Actor ID cannot have surrounding whitespace');
     text(evidence.model, 'model', 200);
     text(evidence.effort, 'effort', 50);
     text(evidence.summary, 'summary', 100000);
     strings(evidence.artifacts, 'artifacts');
     if (!Number.isSafeInteger(evidence.cycle) || !/^[a-f0-9]{40,64}$/.test(evidence.sha) || !['pass', 'fail'].includes(evidence.verdict))
       throw new Error('Invalid evidence cycle, SHA or verdict');
+    if (evidence.verdict === 'pass' && (!evidence.artifacts.length || evidence.artifacts.some((artifact) => !artifact.trim())))
+      throw new Error('Passing external evidence requires at least one nonempty artifact');
     return this.locked(id, async () => {
       const run = this.load(id);
       if (!run) throw new Error('Harness run not found');
@@ -428,10 +458,6 @@ export class HarnessService {
       if (run.status !== 'waiting' || !result || result.stageId !== stageId || stage?.kind !== 'external')
         throw new Error('Stage is not awaiting evidence');
       if (evidence.cycle !== run.cycle) throw new Error('Stale evidence cycle');
-      if (Date.now() - Date.parse(result.startedAt!) > stage.timeoutMs) {
-        this.fail(run, result, 'External evidence deadline expired');
-        throw new Error('External evidence deadline expired');
-      }
       if (evidence.model !== stage.profile.model || evidence.effort !== stage.profile.effort)
         throw new Error('Evidence model/effort does not match the requested profile');
       const rev = await this.revision(run.projectPath);
@@ -458,7 +484,11 @@ export class HarnessService {
         return run;
       }
       result.status = 'passed';
-      if (stage.role === 'executor') run.candidateSha = evidence.sha;
+      if (stage.role !== 'planner') run.candidateSha = evidence.sha;
+      // Persist the accepted receipt and ownership of its continuation together. A crash here
+      // recovers as interrupted, never as an impossible waiting state or an automatic replay.
+      run.status = 'running';
+      run.ownerPid = process.pid;
       this.save(run);
       return this.drive(run);
     });
