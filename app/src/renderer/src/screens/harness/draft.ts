@@ -76,9 +76,12 @@ export function buildWorkflow(draft: WorkflowDraft): HarnessWorkflow {
   const stages = draft.stages.map((stage, index): HarnessStage => {
     const label = `Этап ${index + 1}`;
     if (!stage.title.trim()) throw new Error(`${label}: укажите название`);
-    const timeoutMs = Number(stage.seconds) * 1000;
-    if (!stage.seconds.trim() || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)
-      throw new Error(`${label}: время должно быть положительным числом секунд`);
+    // Parse decimal seconds as integer milliseconds; binary floating point loses
+    // precision for valid values such as 1.001 seconds.
+    const seconds = /^(\d+)(?:\.(\d{1,3}))?$/.exec(stage.seconds.trim());
+    const timeoutMs = seconds ? Number(seconds[1]) * 1000 + Number((seconds[2] ?? '').padEnd(3, '0')) : NaN;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 86400000)
+      throw new Error(`${label}: время должно быть положительным числом секунд с точностью до миллисекунды, не более 86400`);
     const base = { id: stage.id, title: stage.title.trim(), role: stage.role, timeoutMs };
     if (stage.kind === 'program') {
       if (!stage.command.trim()) throw new Error(`${label}: укажите исполняемый файл`);

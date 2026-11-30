@@ -7,6 +7,7 @@ import { bridge, cleanErr } from '../../lib/api';
 import { buildWorkflow, ROLE_OPTIONS, type StageDraft, type WorkflowDraft, workflowDraft } from './draft';
 import { KIND_OPTIONS, StageEditor } from './StageEditor';
 import { RunDetails, STATUS } from './RunDetails';
+import { HarnessOperations, type HarnessOperation } from './operations';
 
 export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [project, setProject] = useState(initialProject ?? '');
@@ -22,10 +23,13 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [historyError, setHistoryError] = useState('');
+  const [pollError, setPollError] = useState('');
+  const [historyLoading, setHistoryLoading] = useState(false);
   const [reload, setReload] = useState(0);
   const [historyReload, setHistoryReload] = useState(0);
   const [notice, setNotice] = useState('');
   const mounted = useRef(true);
+  const operations = useRef(new HarnessOperations(initialProject ?? ''));
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -78,19 +82,23 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   // History is refreshed after actions. Only the selected run is polled, without overlapping requests.
   useEffect(() => {
     let active = true;
-    setRuns(null);
-    setHistoryError('');
+    setHistoryLoading(!!project);
     if (project)
       void bridge.core
         .listHarnessRuns(project)
         .then((items) => {
-          if (active) setRuns(items);
+          if (active) {
+            setRuns(items);
+            setHistoryError('');
+          }
         })
         .catch((e) => {
           if (active) {
-            setRuns([]);
             setHistoryError(cleanErr(e));
           }
+        })
+        .finally(() => {
+          if (active) setHistoryLoading(false);
         });
     return () => {
       active = false;
@@ -102,17 +110,18 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     if (!runId) {
       setRun(null);
+      setPollError('');
       return;
     }
     const poll = async () => {
       try {
         const next = await bridge.core.getHarnessRun(runId);
-        if (!active) return;
+        if (!active || !operations.current.isSelectedRun(runId)) return;
         setRun((current) => (!current || !next || next.updatedAt >= current.updatedAt ? next : current));
-        setHistoryError(next ? '' : 'Прогон не найден. Обновите историю');
-        if (next) setRuns((items) => items?.map((item) => (item.id === next.id ? next : item)) ?? [next]);
+        setPollError(next ? '' : 'Прогон не найден. Обновите историю');
+        if (next) setRuns((items) => items?.map((item) => (item.id === next.id ? next : item)) ?? items);
       } catch (e) {
-        if (active) setHistoryError(cleanErr(e));
+        if (active && operations.current.isSelectedRun(runId)) setPollError(cleanErr(e));
       }
       if (active) timer = setTimeout(() => void poll(), 2000);
     };
@@ -138,10 +147,15 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     if (draft) setDraft({ ...draft, stages: draft.stages.map((item) => (item.id === stage.id ? stage : item)) });
   };
   const chooseProject = (path: string) => {
+    if (operations.current.busy) return;
     if (path === project) return;
     if (dirty && !window.confirm('В сценарии есть несохранённые изменения. Открыть другой проект и отбросить их?')) return;
+    operations.current.selectProject(path);
     setRunId('');
     setRun(null);
+    setRuns(null);
+    setHistoryError('');
+    setPollError('');
     setRequest('');
     setProject(path);
   };
@@ -187,49 +201,57 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     setDraft({ ...draft, stages });
     setStageId(stages[0]?.id ?? '');
   };
-  const acceptRun = (next: HarnessRun) => {
+  const acceptRun = (next: HarnessRun, operation: HarnessOperation, requireRun = false) => {
+    if (!mounted.current || !operations.current.isCurrent(operation, requireRun) || (requireRun && next.id !== operation.runId)) return;
+    operations.current.selectRun(next.id);
     setRun(next);
     setRunId(next.id);
     setRuns((items) => [next, ...(items ?? []).filter((item) => item.id !== next.id)]);
   };
-  const action = async (fn: () => Promise<void>) => {
+  const finishOperation = (operation: HarnessOperation) => {
+    if (operations.current.finish(operation) && mounted.current) setBusy(false);
+  };
+  const action = async (fn: (operation: HarnessOperation) => Promise<void>) => {
+    if (operations.current.busy) return;
+    const operation = operations.current.begin();
     setBusy(true);
     setError('');
     setNotice('');
     try {
-      await fn();
+      await fn(operation);
     } catch (e) {
-      if (mounted.current) setError(cleanErr(e));
+      if (mounted.current && operations.current.isCurrent(operation)) setError(cleanErr(e));
     } finally {
-      if (mounted.current) setBusy(false);
+      finishOperation(operation);
     }
   };
   const save = () =>
-    action(async () => {
+    action(async (operation) => {
       if (!draft) return;
-      const next = workflowDraft(await bridge.core.saveHarnessWorkflow(project, buildWorkflow(draft)));
-      if (mounted.current) {
+      const next = workflowDraft(await bridge.core.saveHarnessWorkflow(operation.project, buildWorkflow(draft)));
+      if (mounted.current && operations.current.isCurrent(operation)) {
         setDraft(next);
         setSaved(JSON.stringify(next));
         setNotice('Сценарий сохранён для следующих запусков');
       }
     });
   const start = () =>
-    action(async () => {
+    action(async (operation) => {
       if (!draft) return;
-      const next = await bridge.core.startHarnessRun(project, request.trim(), buildWorkflow(draft));
-      if (mounted.current) {
-        acceptRun(next);
+      const next = await bridge.core.startHarnessRun(operation.project, request.trim(), buildWorkflow(draft));
+      if (mounted.current && operations.current.isCurrent(operation)) {
+        acceptRun(next, operation);
         setNotice('Прогон создан с текущими параметрами');
       }
     });
   const submit = async (id: string, evidence: HarnessEvidence) => {
+    const operation = operations.current.begin();
     setBusy(true);
     try {
-      const next = await bridge.core.recordHarnessEvidence(runId, id, evidence);
-      if (mounted.current) acceptRun(next);
+      const next = await bridge.core.recordHarnessEvidence(operation.runId, id, evidence);
+      acceptRun(next, operation, true);
     } finally {
-      if (mounted.current) setBusy(false);
+      finishOperation(operation);
     }
   };
 
@@ -421,10 +443,10 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
             )
           )}
           {project && (
-            <section className="harness-history">
+            <section className="harness-history" aria-label="История прогонов">
               <div className="harness-section-head">
                 <h2>История прогонов</h2>
-                <Button disabled={busy || loading} onClick={() => setHistoryReload((n) => n + 1)}>
+                <Button disabled={busy || loading || historyLoading} onClick={() => setHistoryReload((n) => n + 1)}>
                   Обновить
                 </Button>
               </div>
@@ -433,50 +455,61 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                   {historyError}
                 </p>
               )}
-              {!runs ? (
+              {pollError && (
+                <p className="harness-error" role="alert">
+                  {pollError}
+                </p>
+              )}
+              {historyLoading && (
                 <p className="harness-note" role="status">
                   Загрузка истории…
                 </p>
-              ) : !runs.length ? (
-                <p className="harness-note">Прогонов пока нет. Настройте этапы и запустите задачу</p>
-              ) : (
-                <div className="harness-history-layout">
-                  <div className="harness-run-list" aria-label="Прогоны">
-                    {runs.map((item) => (
-                      <button
-                        key={item.id}
-                        className={`harness-run-choice ${runId === item.id ? 'is-on' : ''}`}
-                        disabled={busy}
-                        onClick={() => {
-                          setRun(item);
-                          setRunId(item.id);
-                        }}
-                      >
-                        <strong>{item.request}</strong>
-                        <span className={`harness-status is-${item.status}`}>{STATUS[item.status]}</span>
-                        <small>
-                          {new Date(item.createdAt).toLocaleString('ru-RU')} · цикл {item.cycle}/6
-                        </small>
-                      </button>
-                    ))}
-                  </div>
-                  {run && run.id === runId ? (
-                    <RunDetails
-                      run={run}
-                      busy={busy}
-                      submit={submit}
-                      retry={() =>
-                        void action(async () => {
-                          const next = await bridge.core.retryHarnessRun(run.id);
-                          if (mounted.current) acceptRun(next);
-                        })
-                      }
-                    />
+              )}
+              <div className="harness-history-layout">
+                <div>
+                  {!runs ? (
+                    !historyLoading && <p className="harness-note">Список прогонов не загружен. Повторите обновление истории</p>
+                  ) : !runs.length ? (
+                    <p className="harness-note">Прогонов пока нет. Настройте этапы и запустите задачу</p>
                   ) : (
-                    <p className="harness-note">Выберите прогон, чтобы увидеть этапы, вывод и отчёты</p>
+                    <div className="harness-run-list" aria-label="Прогоны">
+                      {runs.map((item) => (
+                        <button
+                          key={item.id}
+                          className={`harness-run-choice ${runId === item.id ? 'is-on' : ''}`}
+                          disabled={busy}
+                          onClick={() => {
+                            operations.current.selectRun(item.id);
+                            setRun(item);
+                            setRunId(item.id);
+                          }}
+                        >
+                          <strong>{item.request}</strong>
+                          <span className={`harness-status is-${item.status}`}>{STATUS[item.status]}</span>
+                          <small>
+                            {new Date(item.createdAt).toLocaleString('ru-RU')} · цикл {item.cycle}/6
+                          </small>
+                        </button>
+                      ))}
+                    </div>
                   )}
                 </div>
-              )}
+                {run && run.id === runId ? (
+                  <RunDetails
+                    run={run}
+                    busy={busy}
+                    submit={submit}
+                    retry={() =>
+                      void action(async (operation) => {
+                        const next = await bridge.core.retryHarnessRun(operation.runId);
+                        acceptRun(next, operation, true);
+                      })
+                    }
+                  />
+                ) : (
+                  <p className="harness-note">Выберите прогон, чтобы увидеть этапы, вывод и отчёты</p>
+                )}
+              </div>
             </section>
           )}
         </div>

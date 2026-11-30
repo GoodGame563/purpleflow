@@ -37,7 +37,7 @@ test('Harness: saved template, one-off run, real program output, failure and blo
     await page.getByLabel('Название этапа', { exact: true }).fill('Сохранённый этап');
     await program(page, ['-e', 'process.stdout.write("harness-ok")']);
     await page.getByRole('button', { name: 'Сохранить и разрешить команды' }).click();
-    await expect(page.getByRole('status')).toContainText('Сценарий сохранён');
+    await expect(page.locator('.harness-notice')).toContainText('Сценарий сохранён');
     await page.getByLabel('Название этапа', { exact: true }).fill('Разовый этап');
     await page.getByLabel('Задача для этого запуска').fill('Проверить запуск программы');
     await page.getByRole('button', { name: 'Запустить', exact: true }).click();
@@ -93,7 +93,7 @@ test('Harness: external stage waits after reopen and rejects a stale report befo
     await l.page.getByLabel('Название сценария', { exact: true }).fill('Внешний отчёт');
     await l.page.getByLabel('Название этапа', { exact: true }).fill('Внешняя проверка');
     await l.page.getByRole('button', { name: 'Сохранить сценарий' }).click();
-    await expect(l.page.getByRole('status')).toContainText('Сценарий сохранён');
+    await expect(l.page.locator('.harness-notice')).toContainText('Сценарий сохранён');
     await l.page.getByLabel('Задача для этого запуска').fill('Сквозной тест внешнего отчёта');
     await l.page.getByRole('button', { name: 'Запустить', exact: true }).click();
     await expect(l.page.getByRole('heading', { name: 'Передать внешний отчёт' })).toBeVisible();
@@ -104,6 +104,34 @@ test('Harness: external stage waits after reopen and rejects a stale report befo
     await openHarness(page);
     await page.locator('.harness-run-choice').filter({ hasText: 'Сквозной тест внешнего отчёта' }).click();
     await expect(page.getByRole('heading', { name: 'Передать внешний отчёт' })).toBeVisible();
+    const detail = page.getByRole('region', { name: 'Детали прогона' });
+    const history = page.getByRole('region', { name: 'История прогонов', exact: true });
+    const duration = detail
+      .locator('.harness-facts > div')
+      .filter({ has: page.locator('dt', { hasText: 'Длительность' }) })
+      .locator('dd');
+    const unsent = '{\n  "summary": "Ещё не отправлен",\n  "artifacts": []\n}\n';
+    await page.getByLabel('Отчёт · JSON').fill(unsent);
+    const beforeRefresh = await duration.innerText();
+    await history.getByRole('button', { name: 'Обновить', exact: true }).click();
+    await expect(duration).not.toHaveText(beforeRefresh);
+    await expect(page.getByLabel('Отчёт · JSON')).toHaveValue(unsent);
+    // A corrupt different run must stay visible as a list error after the selected run polls successfully.
+    const corrupt = path.join(box.profile, 'data', 'harness', 'runs', 'corrupt-history.json');
+    fs.writeFileSync(corrupt, '{');
+    await history.getByRole('button', { name: 'Обновить', exact: true }).click();
+    const listError = history.locator(':scope > .harness-error');
+    await expect(listError).toBeVisible();
+    const message = await listError.innerText();
+    const beforePoll = await duration.innerText();
+    await expect(duration).not.toHaveText(beforePoll);
+    await expect(listError).toHaveText(message);
+    await expect(history.locator('.harness-run-choice')).toHaveCount(1);
+    await expect(page.getByLabel('Отчёт · JSON')).toHaveValue(unsent);
+    fs.unlinkSync(corrupt);
+    await history.getByRole('button', { name: 'Обновить', exact: true }).click();
+    await expect(listError).toHaveCount(0);
+    await expect(page.getByLabel('Отчёт · JSON')).toHaveValue(unsent);
     const report = {
       cycle: 2,
       actor: 'e2e-external-session',
@@ -120,7 +148,6 @@ test('Harness: external stage waits after reopen and rejects a stale report befo
     await expect(page.getByRole('heading', { name: 'Передать внешний отчёт' })).toBeVisible();
     await page.getByLabel('Отчёт · JSON').fill(JSON.stringify({ ...report, cycle: 1 }));
     await page.getByRole('button', { name: 'Передать отчёт', exact: true }).click();
-    const detail = page.getByRole('region', { name: 'Детали прогона' });
     await expect(detail.locator('.harness-section-head').first()).toContainText('Пройдено');
     await expect(page.getByRole('heading', { name: 'Передать внешний отчёт' })).toHaveCount(0);
     await detail.locator('.harness-receipt summary').click();
@@ -128,6 +155,84 @@ test('Harness: external stage waits after reopen and rejects a stale report befo
     await expect(detail).toContainText(report.sha);
     await detail.scrollIntoViewIfNeeded();
     await page.screenshot({ path: info.outputPath('harness-external.png') });
+    expect(l.errors).toEqual([]);
+  } finally {
+    await quit(l);
+    box.cleanup();
+  }
+});
+
+test('Harness F1: two reordered stage profiles survive reopen; one-off instruction belongs only to its run', async () => {
+  const box = makeSandbox();
+  let l = await launch(box);
+  try {
+    await openHarness(l.page);
+    await oneStage(l.page);
+    await l.page.getByLabel('Название сценария', { exact: true }).fill('Два профиля');
+    await l.page.getByLabel('Название этапа', { exact: true }).fill('Исполнение');
+    await l.page.getByLabel('Лимит времени, секунды').fill('2.007');
+    await l.page.getByLabel('Reasoning / effort').fill('medium');
+    await l.page.getByLabel('Инструкции этапа').fill('Сохранённая инструкция исполнителя');
+    await l.page.getByLabel('Навыки', { exact: false }).fill('implementation\ntests');
+    await l.page.getByLabel('Инструменты', { exact: false }).fill('read\nwrite');
+    await l.page.getByRole('button', { name: 'Добавить этап' }).click();
+    await l.page.getByLabel('Название этапа', { exact: true }).fill('Планирование');
+    await l.page.getByLabel('Роль этапа', { exact: true }).click();
+    await l.page.getByRole('option', { name: 'Планировщик', exact: true }).click();
+    await l.page.getByLabel('Лимит времени, секунды').fill('1.001');
+    await l.page.getByLabel('Модель', { exact: true }).fill('gpt-6.2-astra');
+    await l.page.getByLabel('Инструкции этапа').fill('Сохранённая инструкция планировщика');
+    await l.page.getByLabel('Навыки', { exact: false }).fill('planning');
+    await l.page.getByLabel('Инструменты', { exact: false }).fill('read\ngit diff');
+    await l.page.getByRole('button', { name: 'Переместить этап выше' }).click();
+    await l.page.getByRole('button', { name: 'Сохранить сценарий' }).click();
+    await expect(l.page.locator('.harness-notice')).toContainText('Сценарий сохранён');
+    const saved = await l.page.evaluate(
+      (project) => (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core.getHarnessWorkflow(project),
+      box.repo,
+    );
+    expect(saved.stages.map((stage) => stage.title)).toEqual(['Планирование', 'Исполнение']);
+    expect(saved.stages.map((stage) => stage.timeoutMs)).toEqual([1001, 2007]);
+    expect(l.errors).toEqual([]);
+    await quit(l);
+    l = await launch(box);
+    const { page } = l;
+    await openHarness(page);
+    await expect(page.getByLabel('Название сценария', { exact: true })).toHaveValue('Два профиля');
+    await expect(page.locator('.harness-stage-choice strong')).toHaveText(['Планирование', 'Исполнение']);
+    for (let index = 0; index < saved.stages.length; index += 1) {
+      const stage = saved.stages[index];
+      if (stage.kind !== 'external') throw new Error('Expected external stage in F1 fixture');
+      await page.locator('.harness-stage-choice').nth(index).click();
+      await expect(page.getByLabel('Название этапа', { exact: true })).toHaveValue(stage.title);
+      await expect(page.getByLabel('Лимит времени, секунды')).toHaveValue(String(stage.timeoutMs / 1000));
+      await expect(page.getByLabel('Роль этапа', { exact: true })).toHaveText(index === 0 ? 'Планировщик' : 'Исполнитель');
+      await expect(page.getByLabel('Исполнение этапа', { exact: true })).toHaveText('Внешний агент / отчёт');
+      await expect(page.getByLabel('Модель', { exact: true })).toHaveValue(stage.profile.model);
+      await expect(page.getByLabel('Reasoning / effort')).toHaveValue(stage.profile.effort);
+      await expect(page.getByLabel('Инструкции этапа')).toHaveValue(stage.profile.instructions);
+      await expect(page.getByLabel('Навыки', { exact: false })).toHaveValue(stage.profile.skills.join('\n'));
+      await expect(page.getByLabel('Инструменты', { exact: false })).toHaveValue(stage.profile.tools.join('\n'));
+    }
+    await page.locator('.harness-stage-choice').first().click();
+    const instruction = 'Разовая инструкция: проверить границы и вернуть план';
+    await page.getByLabel('Инструкции этапа').fill(instruction);
+    await page.getByLabel('Задача для этого запуска').fill('F1 разовая инструкция');
+    await page.getByRole('button', { name: 'Запустить', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Передать внешний отчёт' })).toBeVisible();
+    const result = await page.evaluate(async (project) => {
+      const core = (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core;
+      return { template: await core.getHarnessWorkflow(project), runs: await core.listHarnessRuns(project) };
+    }, box.repo);
+    expect(result.template).toEqual(saved);
+    const run = result.runs.find((item) => item.request === 'F1 разовая инструкция');
+    expect(run).toBeDefined();
+    const expected = structuredClone(saved);
+    if (expected.stages[0].kind !== 'external') throw new Error('Expected external stage in F1 fixture');
+    expected.stages[0].profile.instructions = instruction;
+    expect(run?.workflow).toEqual(expected);
+    await page.locator('.harness-snapshot summary').click();
+    await expect(page.locator('.harness-snapshot .harness-output')).toContainText(instruction);
     expect(l.errors).toEqual([]);
   } finally {
     await quit(l);

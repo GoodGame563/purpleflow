@@ -21,10 +21,12 @@ function EvidenceForm({
   run,
   stageId,
   submit,
+  disabled,
 }: {
   run: HarnessRun;
   stageId: string;
   submit: (stageId: string, evidence: HarnessEvidence) => Promise<void>;
+  disabled: boolean;
 }) {
   const [text, setText] = useState(() =>
     JSON.stringify({ cycle: run.cycle, actor: '', model: '', effort: '', sha: '', verdict: 'pass', summary: '', artifacts: [] }, null, 2),
@@ -50,14 +52,14 @@ function EvidenceForm({
         независимость участников; содержание и условия внешней работы требуют проверки аудитором.
       </p>
       <Field label="Отчёт · JSON">
-        <TextArea className="mono" rows={12} value={text} disabled={busy} onChange={(e) => setText(e.target.value)} />
+        <TextArea className="mono" rows={12} value={text} disabled={busy || disabled} onChange={(e) => setText(e.target.value)} />
       </Field>
       {error && (
         <p className="harness-error" role="alert">
           {error}
         </p>
       )}
-      <Button tone="primary" busy={busy} onClick={() => void send()}>
+      <Button tone="primary" busy={busy} disabled={disabled} onClick={() => void send()}>
         Передать отчёт
       </Button>
     </section>
@@ -214,7 +216,13 @@ export function RunDetails({
                     </details>
                   )}
                   {attempt.cycle === run.cycle && run.status === 'waiting' && result.status === 'waiting' && stage?.kind === 'external' && (
-                    <EvidenceForm key={`${run.id}:${attempt.cycle}:${stage.id}`} run={run} stageId={stage.id} submit={submit} />
+                    <EvidenceForm
+                      key={`${run.id}:${attempt.cycle}:${stage.id}`}
+                      run={run}
+                      stageId={stage.id}
+                      submit={submit}
+                      disabled={busy}
+                    />
                   )}
                 </li>
               );
