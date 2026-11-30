@@ -53,7 +53,7 @@ test('personal build: stale account and environment flags cannot enable removed 
     expect(result.reportsErrors).toBe(false);
     // The attempt above exercises real IPC while an HTTP trap observes any legacy network request.
     expect(calls).toEqual([]);
-    await l.page.screenshot({ path: test.info().outputPath('personal-settings.png') });
+    await l.page.screenshot({ path: test.info().outputPath('personal-settings.png'), animations: 'disabled' });
     expect(l.errors).toEqual([]);
   } finally {
     await quit(l);
@@ -68,7 +68,7 @@ test('personal build: fresh profile opens local tool setup without a sign-in gat
   try {
     await expect(l.page.getByRole('dialog', { name: 'Подготовим окружение' })).toBeVisible();
     await expect(l.page.getByRole('button', { name: /Войти|Зарегистрироваться/ })).toHaveCount(0);
-    await l.page.screenshot({ path: test.info().outputPath('personal-onboarding.png') });
+    await l.page.screenshot({ path: test.info().outputPath('personal-onboarding.png'), animations: 'disabled' });
     expect(l.errors).toEqual([]);
   } finally {
     await quit(l);
@@ -115,7 +115,7 @@ test('personal installer exposes tool selection without account or provider conf
     expect(keys).not.toContain('account');
     expect(keys).not.toContain('connect');
     await expect(page.getByRole('button', { name: /Войти|Зарегистрироваться/ })).toHaveCount(0);
-    await page.screenshot({ path: test.info().outputPath('personal-installer.png') });
+    await page.screenshot({ path: test.info().outputPath('personal-installer.png'), animations: 'disabled' });
     expect(errors).toEqual([]);
   } finally {
     await app.close();
