@@ -82,7 +82,7 @@ export class Orchestrator implements CoreApi {
     return this.harness.saveWorkflow(projectPath, workflow);
   }
   startHarnessRun(projectPath: string, request: string, workflow?: HarnessWorkflow) {
-    return this.harness.start(projectPath, request, workflow);
+    return this.harness.begin(projectPath, request, workflow);
   }
   listHarnessRuns(projectPath: string) {
     return this.harness.list(projectPath);

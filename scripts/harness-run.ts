@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Orchestrator } from '../core/src/orchestrator.js';
 import type { CoreSettings } from '../core/src/types.js';
+import { setTimeout } from 'node:timers/promises';
 
 async function main() {
   let raw = '';
@@ -25,8 +26,16 @@ async function main() {
       return core.getHarnessWorkflow(input.projectPath);
     case 'save':
       return core.saveHarnessWorkflow(input.projectPath, input.workflow);
-    case 'start':
-      return core.startHarnessRun(input.projectPath, input.request, input.workflow);
+    case 'start': {
+      let run = await core.startHarnessRun(input.projectPath, input.request, input.workflow);
+      while (run.status === 'running') {
+        await setTimeout(50);
+        const current = await core.getHarnessRun(run.id);
+        if (!current) throw new Error('Started Harness run disappeared');
+        run = current;
+      }
+      return run;
+    }
     case 'get':
       return core.getHarnessRun(input.id);
     case 'list':

@@ -3,6 +3,8 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { run as runProc } from './proc.js';
 import { writeAtomic } from './store.js';
+import { redactDiagnostics } from './redact.js';
+import { trace } from './trace.js';
 import type { HarnessEvidence, HarnessProfile, HarnessRole, HarnessRun, HarnessStageResult, HarnessWorkflow } from './model/harness.js';
 
 const roles: HarnessRole[] = ['planner', 'executor', 'checks', 'reviewer', 'visual', 'auditor'];
@@ -62,16 +64,20 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
     } else throw new Error('Invalid stage kind');
   }
   const workflow = structuredClone(value) as unknown as HarnessWorkflow;
-  const executor = workflow.stages.find((s) => s.role === 'executor' && s.kind !== 'program');
-  const reviewer = workflow.stages.find((s) => s.role === 'reviewer' && s.kind !== 'program');
-  if (executor && reviewer && executor.kind !== 'program' && reviewer.kind !== 'program') {
-    const sameModel = executor.profile.model === reviewer.profile.model;
-    if (
-      strength(executor.profile) < 0 ||
-      strength(reviewer.profile) <= strength(executor.profile) ||
-      (sameModel && executor.profile.model !== 'gpt-6.2-astra')
-    )
-      throw new Error('Reviewer must use a known stronger model; higher effort on the same model is allowed only for Astra');
+  const executors = workflow.stages.filter((s) => s.role === 'executor' && s.kind !== 'program');
+  if (executors.length > 1)
+    throw new Error('Multiple agent/external executors are unsupported in one cycle; retry starts a fresh candidate');
+  let executor: HarnessProfile | undefined;
+  for (const stage of workflow.stages) {
+    if (stage.kind === 'program' || !['executor', 'reviewer'].includes(stage.role)) continue;
+    if (strength(stage.profile) < 0) throw new Error('Executor/reviewer must use a known stronger model pair and supported effort');
+    if (stage.role === 'executor') executor = stage.profile;
+    else if (executors.length) {
+      if (!executor) throw new Error('Every reviewer must follow its executor');
+      const sameModel = executor.model === stage.profile.model;
+      if (strength(stage.profile) <= strength(executor) || (sameModel && executor.model !== 'gpt-6.2-astra'))
+        throw new Error('Reviewer must use a known stronger model; higher effort on the same model is allowed only for Astra');
+    }
   }
   return workflow;
 }
@@ -120,6 +126,7 @@ function alive(pid: number): boolean {
 /** Durable Harness state. The project config is never used to overwrite an existing run's snapshot. */
 export class HarnessService {
   private readonly dir: string;
+  private readonly active = new Map<string, Promise<void>>();
   constructor(
     dataDir: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
@@ -248,7 +255,7 @@ export class HarnessService {
 
   private fail(run: HarnessRun, result: HarnessStageResult, message: string, status: 'blocked' | 'failed' = 'blocked'): void {
     result.status = status;
-    result.message = message;
+    result.message = redactDiagnostics(message, this.env);
     result.finishedAt = now();
     run.status = status;
     delete run.ownerPid;
@@ -310,14 +317,14 @@ export class HarnessService {
     };
   }
 
-  async start(projectPath: string, request: string, workflow?: HarnessWorkflow): Promise<HarnessRun> {
+  private async prepare(projectPath: string, request: string, workflow?: HarnessWorkflow): Promise<HarnessRun> {
     text(request, 'request', 100000);
     const project = await this.project(projectPath);
     const config = validateHarnessWorkflow(workflow ?? (await this.getWorkflow(project)));
     this.checkProgramTrust(project, config);
     const rev = await this.revision(project);
     if (!rev.clean) throw new Error('Project must have a clean committed revision before starting');
-    const run: HarnessRun = {
+    return {
       id: randomUUID(),
       projectPath: project,
       request,
@@ -330,6 +337,32 @@ export class HarnessService {
       baseSha: rev.sha,
       ownerPid: process.pid,
     };
+  }
+
+  /** Desktop start: persist its ID before running in the living core host. */
+  async begin(projectPath: string, request: string, workflow?: HarnessWorkflow): Promise<HarnessRun> {
+    const run = await this.prepare(projectPath, request, workflow);
+    this.save(run);
+    const task = this.locked(run.id, () => this.drive(run))
+      .then(
+        () => {},
+        (error: Error) => {
+          try {
+            const result = this.stages(run).find((stage) => stage.status !== 'passed') ?? this.stages(run).at(-1)!;
+            this.fail(run, result, error.message);
+          } catch (persistError) {
+            trace('harness background', redactDiagnostics((persistError as Error).message, this.env));
+          }
+        },
+      )
+      .finally(() => this.active.delete(run.id));
+    this.active.set(run.id, task);
+    return structuredClone(run);
+  }
+
+  /** Settled internal API for deterministic callers; desktop uses begin. */
+  async start(projectPath: string, request: string, workflow?: HarnessWorkflow): Promise<HarnessRun> {
+    const run = await this.prepare(projectPath, request, workflow);
     return this.locked(run.id, async () => {
       this.save(run);
       return this.drive(run);
@@ -389,13 +422,35 @@ export class HarnessService {
       result.events = [];
       this.save(run);
       let eventError: Error | undefined;
+      const pending = { stdout: '', stderr: '' };
+      const discarded = { stdout: false, stderr: false };
       const event = (stream: 'stdout' | 'stderr', content: string) => {
-        result.events!.push({ at: now(), stream, text: content.slice(-16000) });
+        result.events!.push({ at: now(), stream, text: redactDiagnostics(content, this.env).slice(-16000) });
         if (result.events!.length > 500) result.events!.shift();
         try {
           this.save(run);
         } catch (error) {
           eventError = error as Error;
+        }
+      };
+      const chunk = (stream: 'stdout' | 'stderr', content: string) => {
+        if (discarded[stream]) {
+          const newline = content.indexOf('\n');
+          if (newline < 0) return;
+          event(stream, '[overlong output line omitted]\n');
+          discarded[stream] = false;
+          content = content.slice(newline + 1);
+        }
+        pending[stream] += content;
+        const end = pending[stream].lastIndexOf('\n');
+        if (end >= 0) {
+          event(stream, pending[stream].slice(0, end + 1));
+          pending[stream] = pending[stream].slice(end + 1);
+        }
+        // Do not persist incomplete credentials split across chunks. Bound a pathological line in memory.
+        if (pending[stream].length > 64000) {
+          pending[stream] = '';
+          discarded[stream] = true;
         }
       };
       try {
@@ -404,13 +459,14 @@ export class HarnessService {
           env: this.env,
           timeoutMs: stage.timeoutMs,
           group: `harness-${run.id}`,
-          onStdout: (chunk) => event('stdout', chunk),
-          onStderr: (chunk) => event('stderr', chunk),
+          onStdout: (content) => chunk('stdout', content),
+          onStderr: (content) => chunk('stderr', content),
         });
+        for (const stream of ['stdout', 'stderr'] as const) if (pending[stream]) event(stream, pending[stream]);
         result.durationMs = output.durationMs;
         result.exitCode = output.code;
-        result.stdout = output.stdout.slice(-64000);
-        result.stderr = output.stderr.slice(-64000);
+        result.stdout = redactDiagnostics(output.stdout, this.env).slice(-64000);
+        result.stderr = redactDiagnostics(output.stderr, this.env).slice(-64000);
         if (eventError) throw eventError;
         const after = await this.revision(run.projectPath);
         if (output.code !== 0 || output.timedOut || output.killed || output.spawnError) {
@@ -462,16 +518,22 @@ export class HarnessService {
         throw new Error('Evidence model/effort does not match the requested profile');
       const rev = await this.revision(run.projectPath);
       if (!rev.clean || evidence.sha !== rev.sha) throw new Error('Evidence SHA must match the clean current HEAD');
-      if (stage.role !== 'executor' && evidence.sha !== (run.candidateSha ?? run.baseSha))
+      if (
+        (run.candidateSha && evidence.sha !== run.candidateSha) ||
+        (!run.candidateSha && stage.role !== 'executor' && evidence.sha !== run.baseSha)
+      )
         throw new Error('Evidence SHA differs from the expected candidate');
       const receipts = this.stages(run).filter((s) => s.evidence);
-      if (stage.role === 'reviewer' || stage.role === 'auditor') {
-        const forbidden = receipts.filter((s) => {
-          const role = run.workflow.stages.find((x) => x.id === s.stageId)!.role;
-          return stage.role === 'auditor' || role === 'executor';
-        });
-        if (forbidden.some((s) => s.evidence!.actor === evidence.actor)) throw new Error('Reviewer/auditor actor must be independent');
-      }
+      const forbidden = receipts.filter((s) => {
+        const role = run.workflow.stages.find((x) => x.id === s.stageId)!.role;
+        return (
+          role !== stage.role &&
+          (stage.role === 'auditor' ||
+            role === 'auditor' ||
+            (['executor', 'reviewer'].includes(stage.role) && ['executor', 'reviewer'].includes(role)))
+        );
+      });
+      if (forbidden.some((s) => s.evidence!.actor === evidence.actor)) throw new Error('Reviewer/auditor actor must be independent');
       result.evidence = structuredClone(evidence);
       result.sha = evidence.sha;
       result.artifacts = [...evidence.artifacts];

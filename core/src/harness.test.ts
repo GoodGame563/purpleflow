@@ -4,6 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Orchestrator } from './orchestrator.js';
+import { killGroup } from './proc.js';
+import type { CoreSettings } from './types.js';
 import { HarnessService, defaultHarnessWorkflow, validateHarnessWorkflow } from './harness.js';
 import type { HarnessEvidence, HarnessRun, HarnessWorkflow } from './model/harness.js';
 
@@ -164,15 +168,140 @@ test('Harness failed receipts retain all six cycles and reject late responses an
   let run = await service.start(project, 'Finite retry', workflow);
   const sha = git('rev-parse', 'HEAD');
   const late = receipt(run, 'old-session', sha);
+  let current = service;
   for (let cycle = 1; cycle <= 6; cycle++) {
-    if (cycle > 1) await assert.rejects(service.evidence(run.id, 'planner', late), /Stale/);
-    run = await service.evidence(run.id, 'planner', receipt(run, `session-${cycle}`, sha, 'fail'));
+    if (cycle > 1) await assert.rejects(current.evidence(run.id, 'planner', late), /Stale/);
+    run = await current.evidence(run.id, 'planner', {
+      ...receipt(run, `session-${cycle}`, sha, 'fail'),
+      summary: `Failure reason ${cycle}`,
+    });
     assert.equal(run.status, 'failed');
-    if (cycle < 6) run = await service.retry(run.id);
+    if (cycle === 2) {
+      current = new HarnessService(data);
+      run = (await current.get(run.id))!;
+      assert.equal(run.attempts.length, 2);
+    }
+    if (cycle < 6) run = await current.retry(run.id);
   }
   assert.equal(run.cycle, 6);
   assert.equal(run.attempts.length, 6);
+  assert.deepEqual(
+    run.attempts.map((attempt) => attempt.stages[0].evidence!.summary),
+    Array.from({ length: 6 }, (_, index) => `Failure reason ${index + 1}`),
+  );
   await assert.rejects(new HarnessService(data).retry(run.id), /Six cycles exhausted/);
+});
+
+test('Harness desktop API returns its durable ID while the actual program is still running', async (t) => {
+  const { project, data } = fixture(t);
+  const core = new Orchestrator({
+    dataDir: data,
+    promptsDir: path.resolve('core/prompts'),
+    env: process.env,
+    getSettings: () => ({}) as CoreSettings,
+  });
+  const workflow = program('console.log("started");setTimeout(()=>console.log("finished"),2500)');
+  await core.saveHarnessWorkflow(project, workflow);
+  const started = await core.startHarnessRun(project, 'Observe while executing', workflow);
+  assert.equal(started.status, 'running');
+  let current = (await core.getHarnessRun(started.id))!;
+  try {
+    const deadline = Date.now() + 7000;
+    while (!current.attempts[0].stages[0].events?.length && current.status === 'running' && Date.now() < deadline) {
+      await delay(30);
+      current = (await core.getHarnessRun(started.id))!;
+    }
+    assert.equal(current.status, 'running');
+    assert.equal(current.attempts[0].stages[0].status, 'running');
+    assert.ok(current.attempts[0].stages[0].events!.some((event) => event.text.includes('started')));
+    while (current.status === 'running' && Date.now() < deadline) {
+      await delay(50);
+      current = (await core.getHarnessRun(started.id))!;
+    }
+    assert.equal(current.status, 'passed');
+    assert.match(current.attempts[0].stages[0].stdout!, /finished/);
+  } finally {
+    await killGroup(`harness-${started.id}`);
+  }
+});
+
+test('Harness CLI still waits for early-started programs and returns their full terminal run', (t) => {
+  const { project, data } = fixture(t);
+  const cli = (input: object) =>
+    JSON.parse(
+      execFileSync(process.execPath, [path.resolve('node_modules/tsx/dist/cli.mjs'), path.resolve('scripts/harness-run.ts')], {
+        input: JSON.stringify({ ...input, dataDir: data }),
+        encoding: 'utf8',
+        timeout: 15000,
+      }),
+    );
+  const workflow = program('setTimeout(()=>console.log("cli complete"),200)');
+  assert.equal(cli({ action: 'save', projectPath: project, workflow }).ok, true);
+  const response = cli({ action: 'start', projectPath: project, request: 'CLI settle', workflow });
+  assert.equal(response.result.status, 'passed');
+  assert.match(response.result.attempts[0].stages[0].stdout, /cli complete/);
+});
+
+test('Harness validates every reviewer, rejects reordered code roles and multiple executors', () => {
+  const workflow = defaultHarnessWorkflow();
+  const executor = workflow.stages[1];
+  const reviewer = workflow.stages[3];
+  const lateWeak = structuredClone(reviewer);
+  lateWeak.id = 'late-weak';
+  if (lateWeak.kind === 'external') lateWeak.profile.model = 'gpt-6-luna';
+  workflow.stages.push(lateWeak);
+  assert.throws(() => validateHarnessWorkflow(workflow), /stronger/);
+  workflow.stages = [reviewer, executor];
+  assert.throws(() => validateHarnessWorkflow(workflow), /follow its executor/);
+  workflow.stages = [executor, { ...executor, id: 'second-executor' }, reviewer];
+  assert.throws(() => validateHarnessWorkflow(workflow), /Multiple.*executors/);
+  const free = program('');
+  free.stages = [
+    { ...free.stages[0], role: 'reviewer' },
+    { ...free.stages[0], id: 'executor', role: 'executor' },
+  ];
+  assert.doesNotThrow(() => validateHarnessWorkflow(free));
+});
+
+test('Harness actor independence is symmetric and established candidates bind later executors too', async (t) => {
+  const { service, project, git } = fixture(t);
+  const workflow = defaultHarnessWorkflow();
+  workflow.stages = [workflow.stages[5], workflow.stages[1]];
+  let run = await service.start(project, 'Auditor before executor', workflow);
+  const sha = git('rev-parse', 'HEAD');
+  run = await service.evidence(run.id, 'auditor', receipt(run, 'shared-actor', sha));
+  await assert.rejects(service.evidence(run.id, 'executor', receipt(run, 'shared-actor', sha)), /independent/);
+  fs.writeFileSync(path.join(project, 'source.txt'), 'second candidate');
+  git('add', '.');
+  git('commit', '-m', 'changed after audit');
+  await assert.rejects(service.evidence(run.id, 'executor', receipt(run, 'new-executor', git('rev-parse', 'HEAD'))), /expected candidate/);
+});
+
+test('Harness redacts secrets from live events, final stdout/stderr and persisted state across split chunks', async (t) => {
+  const { project, data } = fixture(t);
+  const env = { ...process.env, AUDIT_API_KEY: 'ENV_ONLY_PRIVATE_MARKER', AUDIT_PAYLOAD: 'FAKE_AUDIT_MARKER' };
+  const service = new HarnessService(data, env);
+  // Markers come from the environment, never from the stored workflow script itself.
+  const workflow = program(`
+    const p=process.env.AUDIT_PAYLOAD;
+    process.stdout.write('Authorization: Bearer '+p.slice(0,5));
+    setTimeout(()=>{process.stdout.write(p.slice(5)+'\\napi_key='+p+'\\nplain '+process.env.AUDIT_API_KEY+'\\n');
+      process.stderr.write('token='+p+'\\npassword="'+p+'"\\nBearer '+p+'\\n');},60);
+  `);
+  const run = await trustedStart(service, project, 'Redact diagnostics', workflow);
+  assert.equal(run.status, 'passed');
+  const output = run.attempts[0].stages[0];
+  for (const value of [
+    output.stdout!,
+    output.stderr!,
+    ...output.events!.map((event) => event.text),
+    fs.readFileSync(path.join(data, 'harness', 'runs', `${run.id}.json`), 'utf8'),
+  ]) {
+    assert.doesNotMatch(value, /FAKE_AUDIT_MARKER|ENV_ONLY_PRIVATE_MARKER/);
+  }
+  assert.match(output.stdout!, /<secret>/);
+  assert.match(output.stderr!, /<secret>/);
+  assert.ok(output.events!.every((event) => !event.text.includes('FAKE_')));
 });
 
 test('Harness program nonzero exit fails, timeout fails and changing source blocks acceptance', async (t) => {
