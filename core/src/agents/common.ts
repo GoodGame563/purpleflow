@@ -162,8 +162,13 @@ export function explainError(agent: string, raw: string, auth: 'proxy' | 'login'
       t,
     )
   ) {
-    if (agent === 'codex')
-      return `codex: выбранный CLI не предоставляет эту модель в каталоге текущего входа. Проверьте версию CLI и доступ аккаунта. Причина: ${plainOutput(raw, 500).replace(/\s+/g, ' ')}`;
+    if (agent === 'codex') {
+      const context =
+        auth === 'proxy'
+          ? 'настроенный прокси не предоставляет эту модель в каталоге провайдера. Проверьте адрес прокси и ID модели.'
+          : 'выбранный CLI не предоставляет эту модель в каталоге текущего входа. Проверьте версию CLI и доступ аккаунта.';
+      return `codex: ${context} Причина: ${plainOutput(raw, 500).replace(/\s+/g, ' ')}`;
+    }
     return `${agent}: модель недоступна. Проверьте имя модели для роли в настройках.`;
   }
   if (/enotfound|econnrefused|etimedout|network|fetch failed|connection error|getaddrinfo/.test(t)) {

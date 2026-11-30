@@ -185,6 +185,16 @@ test('explainError: Codex catalog failure names the selected CLI and retains the
   }
 });
 
+test('explainError: custom Codex proxy model error refers to the configured provider and retains its cause', () => {
+  const cause = 'HTTP 404: unknown model "custom-model"';
+  const explained = explainError('codex', cause, 'proxy');
+  assert.match(explained, /настроенный прокси/);
+  assert.match(explained, /каталоге провайдера/);
+  assert.match(explained, /адрес прокси и ID модели/);
+  assert.ok(explained.includes(cause));
+  assert.doesNotMatch(explained, /версию CLI|аккаунта|ChatGPT|текущего входа/);
+});
+
 test('runClaude: события потока — итог, токены, шаги; промпт через stdin', unix, async (t) => {
   const cli = fakeCli(t, [
     { type: 'system', subtype: 'init', model: 'opus', cwd: '/w' },
