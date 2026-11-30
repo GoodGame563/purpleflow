@@ -1,0 +1,11 @@
+# Локальные секреты
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Временные файлы ОС и журналы
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.log
