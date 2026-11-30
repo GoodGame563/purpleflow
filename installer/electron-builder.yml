@@ -9,6 +9,10 @@ files:
   - out/**/*
   - package.json
 extraResources:
+  - from: ../LICENSE
+    to: LICENSE
+  - from: ../NOTICE
+    to: NOTICE
   # Значок для ярлыка Harness на Linux.
   - from: ../app/build/icon.png
     to: icon.png

@@ -8,6 +8,10 @@ files:
   - out/**/*
   - package.json
 extraResources:
+  - from: ../LICENSE
+    to: LICENSE
+  - from: ../NOTICE
+    to: NOTICE
   - from: ../core/prompts
     to: prompts
   # Диктовка: whisper-cli из scripts/build-whisper.mjs (macOS — универсальный, Windows и Linux — x64).
