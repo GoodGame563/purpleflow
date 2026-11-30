@@ -311,7 +311,8 @@
   overflow: auto;
   user-select: text;
 }
-.harness-output-group {
+.harness-output-group,
+.harness-command {
   display: grid;
   gap: 8px;
 }

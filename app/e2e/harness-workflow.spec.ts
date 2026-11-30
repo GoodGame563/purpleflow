@@ -3,6 +3,7 @@ import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { launch, makeSandbox, quit } from './harness';
 import type { PurpleFlowBridge } from '../src/shared/ipc';
+import { installLegacyRun } from './legacy-run';
 
 async function openHarness(page: Page) {
   await page.getByRole('button', { name: 'Сценарии', exact: true }).click();
@@ -233,6 +234,89 @@ test('Harness F1: two reordered stage profiles survive reopen; one-off instructi
     expect(run?.workflow).toEqual(expected);
     await page.locator('.harness-snapshot summary').click();
     await expect(page.locator('.harness-snapshot .harness-output')).toContainText(instruction);
+    expect(l.errors).toEqual([]);
+  } finally {
+    await quit(l);
+    box.cleanup();
+  }
+});
+
+test('Harness F7: a slow first program exposes its running ID and command before completion', async () => {
+  const box = makeSandbox();
+  const l = await launch(box);
+  const { page } = l;
+  try {
+    await openHarness(page);
+    await oneStage(page);
+    await page.getByLabel('Название сценария', { exact: true }).fill('Наблюдение программы');
+    await page.getByLabel('Название этапа', { exact: true }).fill('Медленная программа');
+    await program(page, ['-e', 'process.stdout.write("started\\n"); setTimeout(() => process.stdout.write("done\\n"), 3000)']);
+    await page.getByRole('button', { name: 'Сохранить и разрешить команды' }).click();
+    await expect(page.locator('.harness-notice')).toContainText('Сценарий сохранён');
+    await page.getByLabel('Задача для этого запуска').fill('Наблюдать первый запуск до его завершения');
+    await page.getByRole('button', { name: 'Запустить', exact: true }).click();
+    const detail = page.getByRole('region', { name: 'Детали прогона' });
+    await expect(detail.locator('.harness-section-head').first()).toContainText('Выполняется', { timeout: 5000 });
+    await expect(detail.locator('.harness-result.is-running')).toBeVisible();
+    const identity = detail.locator('.harness-section-head').first().locator('.harness-meta');
+    const runId = (await identity.innerText()).split(' · ')[0];
+    expect(runId).toMatch(/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i);
+    await expect(detail.locator('.harness-command')).toContainText(process.execPath);
+    await expect(detail.locator('.harness-command')).toContainText('3000');
+    await expect(page.getByRole('button', { name: 'Запустить', exact: true })).toBeEnabled();
+    await detail.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: test.info().outputPath('harness-running-program.png') });
+    await expect(detail.locator('.harness-section-head').first()).toContainText('Пройдено');
+    await expect(identity).toContainText(runId);
+    await expect(detail.locator('.harness-output-group')).toContainText('started');
+    await expect(detail.locator('.harness-output-group')).toContainText('done');
+    await expect(detail).toContainText('Код выхода: 0');
+    await detail.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: test.info().outputPath('harness-completed-program.png') });
+    expect(l.errors).toEqual([]);
+  } finally {
+    await quit(l);
+    box.cleanup();
+  }
+});
+
+test('Harness F1: an existing RunFile v1 opens on the stock PurpleFlow screen after visiting scenarios', async () => {
+  const box = makeSandbox();
+  const legacy = installLegacyRun(box);
+  const l = await launch(box);
+  const { page } = l;
+  try {
+    // The existing run and project predate the new workflow editor.
+    const history = page.getByRole('navigation', { name: 'История', exact: true });
+    await expect(history.locator('.side-run').filter({ hasText: legacy.title })).toBeVisible();
+    await openHarness(page);
+    await expect(page.getByRole('heading', { name: 'Настройка этапов' })).toBeVisible();
+    await history.locator('.side-run').filter({ hasText: legacy.title }).click();
+    await expect(page.locator('.run-head').getByRole('heading', { name: legacy.title, exact: true })).toBeVisible();
+    await expect(page.locator('.run-head .mode-chip')).toContainText('Задача');
+    await expect(page.locator('.run-head .pill')).toContainText('Готов');
+    await expect(page.locator('.run-head .path')).toHaveAttribute('title', box.repo);
+    await expect(page.getByRole('tab', { name: 'Таймлайн', exact: true })).toBeVisible();
+    await expect(page.getByLabel('Время по стадиям')).toBeVisible();
+    await expect(page.locator('.harness-run-detail')).toHaveCount(0);
+    const restored = await page.evaluate(
+      (id) => (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core.getRun(id),
+      legacy.id,
+    );
+    expect(restored).toMatchObject({
+      version: 2,
+      id: legacy.id,
+      mode: 'task',
+      workspace: 'worktree',
+      projectPath: box.repo,
+      status: 'finished',
+      tests: legacy.tests,
+      reviews: legacy.reviews,
+      gates: legacy.gates,
+      attempts: legacy.attempts,
+    });
+    expect(box.calls()).toEqual([]);
+    await page.screenshot({ path: test.info().outputPath('harness-legacy-run.png') });
     expect(l.errors).toEqual([]);
   } finally {
     await quit(l);

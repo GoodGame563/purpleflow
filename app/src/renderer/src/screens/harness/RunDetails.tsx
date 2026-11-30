@@ -122,6 +122,18 @@ export function RunDetails({
                     </div>
                     <span className={`harness-status is-${result.status}`}>{STATUS[result.status]}</span>
                   </div>
+                  {stage?.kind === 'program' && (
+                    <div className="harness-command">
+                      <span className="harness-meta">
+                        Команда · {stage.isolation === 'trusted-host' ? 'Доверенный хост' : 'Только проект'}
+                      </span>
+                      <pre className="harness-output">
+                        {stage.command}
+                        {'\n'}
+                        {JSON.stringify(stage.args, null, 2)}
+                      </pre>
+                    </div>
+                  )}
                   <dl className="harness-facts">
                     <div>
                       <dt>Начало</dt>
