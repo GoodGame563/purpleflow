@@ -72,7 +72,9 @@ export function retiredConfigError(
   const userFiles: Record<typeof agent, string[]> = {
     claude: [path.join(env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'settings.json'), path.join(home, '.claude.json')],
     codex: [path.join(env.CODEX_HOME || path.join(home, '.codex'), 'config.toml')],
-    opencode: ['opencode.json', 'opencode.jsonc'].map((name) => path.join(env.OPENCODE_CONFIG_DIR || path.join(xdg, 'opencode'), name)),
+    opencode: [
+      ...new Set([path.join(xdg, 'opencode'), ...(env.OPENCODE_CONFIG_DIR ? [path.resolve(options.cwd, env.OPENCODE_CONFIG_DIR)] : [])]),
+    ].flatMap((dir) => ['opencode.json', 'opencode.jsonc'].map((name) => path.join(dir, name))),
     agy: [
       path.join(home, '.gemini', 'config', 'mcp_config.json'),
       path.join(home, '.gemini', 'settings.json'),
@@ -80,7 +82,7 @@ export function retiredConfigError(
       path.join(xdg, 'antigravity-cli', 'settings.json'),
     ],
   };
-  if (agent === 'opencode' && env.OPENCODE_CONFIG) userFiles.opencode.push(env.OPENCODE_CONFIG);
+  if (agent === 'opencode' && env.OPENCODE_CONFIG) userFiles.opencode.push(path.resolve(options.cwd, env.OPENCODE_CONFIG));
   const projectFiles: Record<typeof agent, string[]> = {
     claude: ['.claude/settings.json', '.claude/settings.local.json', '.mcp.json'],
     codex: ['.codex/config.toml'],

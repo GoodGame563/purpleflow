@@ -179,10 +179,25 @@ test('model discovery refuses retired CLI configs before running models or versi
   fs.mkdirSync(path.join(dir, '.gemini', 'config'), { recursive: true });
   fs.writeFileSync(path.join(dir, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({ mcpServers: { old: { url: legacy } } }));
   const kernel = {
-    opts: { env: { HOME: dir }, getSettings: () => ({ proxy: { baseUrl: '' } }) },
+    opts: { env: { HOME: dir, OPENCODE_CONFIG_DIR: path.join(dir, 'additional-config') }, getSettings: () => ({ proxy: { baseUrl: '' } }) },
     hasTool: async () => true,
     tools: async () => ({ opencode: 'must-not-run', agy: 'must-not-run' }),
   } as unknown as Kernel;
   await assert.rejects(listOpencodeModels(kernel, dir), /отключённый сервис/);
   await assert.rejects(listAgyModels(kernel), /отключённый сервис/);
+});
+
+test('OpenCode relative additional config resolves from the child project, alongside its global config', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-opencode-relative-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cwd = path.join(dir, 'project');
+  fs.mkdirSync(cwd);
+  const file = path.join(cwd, 'custom.json');
+  const text = JSON.stringify({ provider: { old: { options: { baseURL: legacy, apiKey: 'old-secret' } } } });
+  fs.writeFileSync(file, text);
+  const env = { HOME: dir, OPENCODE_CONFIG: './custom.json', OPENCODE_CONFIG_DIR: './clean-directory' };
+  assert.match(retiredConfigError('opencode', { env, cwd }) ?? '', /отключённый сервис/);
+  assert.equal(fs.readFileSync(file, 'utf8'), text);
+  fs.writeFileSync(file, JSON.stringify({ provider: { own: { options: { baseURL: 'https://own.example/v1' } } } }));
+  assert.equal(retiredConfigError('opencode', { env, cwd }), undefined);
 });
