@@ -8,7 +8,52 @@ const STDOUT = 5;
 const STDERR = 6;
 const DONE = 7;
 const MAX_FRAME = 1024 * 1024;
+const MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+const READY_TIMEOUT_MS = 2000;
+const CLEANUP_TIMEOUT_MS = 5000;
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+const SAFE_HELPER_ERRORS = new Set([
+  'CREATE_JOB_FAILED',
+  'SET_JOB_LIMITS_FAILED',
+  'FRAME_TOO_LARGE',
+  'BAD_STOP_FRAME',
+  'CONTROL_EOF',
+  'START_REQUIRED',
+  'BAD_START',
+  'BAD_EXECUTABLE',
+  'BAD_CWD',
+  'BAD_ARGV',
+  'BAD_LIMITS',
+  'BAD_ENV',
+  'CREATE_PIPE_FAILED',
+  'PIPE_NONINHERIT_FAILED',
+  'ATTR_SIZE_QUERY_FAILED',
+  'ATTR_LIST_INIT_FAILED',
+  'JOB_LIST_ATTRIBUTE_FAILED',
+  'HANDLE_LIST_ATTRIBUTE_FAILED',
+  'CREATE_PROCESS_FAILED',
+  'VERIFY_JOB_FAILED',
+  'PROCESS_NOT_IN_JOB',
+  'RESUME_FAILED',
+  'WAIT_PROCESS_FAILED',
+  'PROCESS_EXIT_UNVERIFIED',
+  'GET_EXIT_CODE_FAILED',
+  'OUTPUT_DRAIN_TIMEOUT',
+  'JOB_NOT_EMPTY',
+  'TERMINATE_JOB_FAILED',
+  'QUERY_JOB_FAILED',
+  'INPUT_REQUIRED',
+  'BAD_CONTROL_FRAME',
+  'CONTROL_ERROR',
+  'OWNER_INTERNAL',
+]);
+const STOP_REASONS = new Set(['TIMEOUT', 'LIMIT', 'STOP', 'EOF', 'CONTROL_ERROR']);
+
+class OwnerFailure extends Error {}
+
+function ownerFailure(code: string): OwnerFailure {
+  return new OwnerFailure(code);
+}
 
 export interface OwnedProcessOptions {
   executable: string;
@@ -20,8 +65,8 @@ export interface OwnedProcessOptions {
   maxBytes?: number;
   signal?: AbortSignal;
   helperPath?: string;
-  onStdout?: (chunk: Buffer) => void;
-  onStderr?: (chunk: Buffer) => void;
+  onStdout?: (chunk: Buffer) => void | Promise<void>;
+  onStderr?: (chunk: Buffer) => void | Promise<void>;
 }
 
 export interface OwnedProcessResult {
@@ -73,7 +118,7 @@ class ByteReader {
 }
 
 function frame(kind: number, payload: Uint8Array = Buffer.alloc(0)): Buffer {
-  if (payload.byteLength > MAX_FRAME) throw new RangeError('OWNER_FRAME_TOO_LARGE');
+  if (payload.byteLength > MAX_FRAME) throw ownerFailure('OWNER_FRAME_TOO_LARGE');
   const result = Buffer.allocUnsafe(5 + payload.byteLength);
   result[0] = kind;
   result.writeUInt32LE(payload.byteLength, 1);
@@ -83,12 +128,27 @@ function frame(kind: number, payload: Uint8Array = Buffer.alloc(0)): Buffer {
 
 async function writeFrame(child: ChildProcess, bytes: Buffer): Promise<void> {
   const input = child.stdin;
-  if (!input || input.destroyed) throw new Error('OWNER_CONTROL_CLOSED');
+  if (!input || input.destroyed) throw ownerFailure('OWNER_CONTROL_CLOSED');
   if (!input.write(bytes))
     await new Promise<void>((resolveWrite, reject) => {
       input.once('drain', resolveWrite);
       input.once('error', reject);
     });
+}
+
+async function readWithin(reader: ByteReader, size: number, timeoutMs: number, onTimeout: () => void): Promise<Buffer | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<null>((resolveTimeout) => {
+    timer = setTimeout(() => {
+      onTimeout();
+      resolveTimeout(null);
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([reader.read(size), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function safeEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
@@ -106,9 +166,14 @@ function safeEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
  * The helper is deliberately a separate process so KILL_ON_JOB_CLOSE remains effective if this host dies.
  */
 export async function runWindowsOwned(options: OwnedProcessOptions): Promise<OwnedProcessResult> {
-  if (process.platform !== 'win32') throw new Error('OWNER_WINDOWS_ONLY');
+  if (process.platform !== 'win32') throw ownerFailure('OWNER_WINDOWS_ONLY');
+  if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
+  if (!Number.isInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > MAX_TIMEOUT_MS)
+    throw ownerFailure('OWNER_BAD_LIMITS');
+  const maxBytes = options.maxBytes ?? MAX_FRAME;
+  if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_FRAME) throw ownerFailure('OWNER_BAD_LIMITS');
   const input = Buffer.from(options.input ?? '');
-  if (input.length > MAX_FRAME) throw new RangeError('OWNER_INPUT_TOO_LARGE');
+  if (input.length > MAX_FRAME) throw ownerFailure('OWNER_INPUT_TOO_LARGE');
   const helperPath = options.helperPath ?? resolve(root, 'app/native-bin/win32-x64/ProcessOwner.exe');
   const helperEnv = safeEnv();
   const child = spawn(helperPath, [], { cwd: options.cwd, env: helperEnv, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -116,16 +181,55 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
   const requestId = randomUUID();
   const stdoutChunks: Buffer[] = [];
   const stderrChunks: Buffer[] = [];
+  let helperSpawnError = false;
+  let streamError = false;
+  let outerDeadlineExpired = false;
+  let startSent = false;
+  let stopSent = false;
+  let callbackFailed = false;
+  child.on('error', () => {
+    helperSpawnError = true;
+  });
+  child.stdin?.on('error', () => {
+    streamError = true;
+  });
+  child.stdout?.on('error', () => {
+    streamError = true;
+  });
+  child.stderr?.on('error', () => {
+    streamError = true;
+  });
   child.stderr?.resume();
   let resolved = false;
   const stop = () => {
+    if (!startSent) {
+      if (!child.killed) child.kill();
+      return;
+    }
+    if (stopSent) return;
+    stopSent = true;
     void writeFrame(child, frame(3)).catch(() => undefined);
   };
+  options.signal?.addEventListener('abort', stop, { once: true });
+  if (options.signal?.aborted) stop();
+  const overallTimer = setTimeout(
+    () => {
+      outerDeadlineExpired = true;
+      if (!child.killed) child.kill();
+    },
+    READY_TIMEOUT_MS + options.timeoutMs + CLEANUP_TIMEOUT_MS,
+  );
   try {
-    const readyHeader = await reader.read(5);
-    const readyPayload = await reader.read(1);
-    if (!readyHeader || !readyPayload || readyHeader[0] !== READY || readyHeader.readUInt32LE(1) !== 1 || readyPayload[0] !== 1)
-      throw new Error('OWNER_NOT_READY');
+    const readyFrame = await readWithin(reader, 6, READY_TIMEOUT_MS, () => {
+      if (!child.killed) child.kill();
+    });
+    if (!readyFrame) {
+      if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
+      if (helperSpawnError) throw ownerFailure('OWNER_SPAWN_FAILED');
+      throw ownerFailure('OWNER_READY_TIMEOUT');
+    }
+    if (readyFrame[0] !== READY || readyFrame.readUInt32LE(1) !== 1 || readyFrame[5] !== 1) throw ownerFailure('OWNER_NOT_READY');
+    if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
     const start = {
       protocol: 1,
       requestId,
@@ -134,43 +238,76 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
       argv: options.argv,
       env: safeEnv({ ...process.env, ...options.env }),
       timeoutMs: options.timeoutMs,
-      maxBytes: options.maxBytes ?? MAX_FRAME,
+      maxBytes,
     };
     const json = Buffer.from(JSON.stringify(start), 'utf8');
     await writeFrame(child, frame(1, json));
-    await writeFrame(child, frame(2, input));
-    options.signal?.addEventListener('abort', stop, { once: true });
+    startSent = true;
     if (options.signal?.aborted) stop();
+    else await writeFrame(child, frame(2, input));
 
     while (true) {
       const header = await reader.read(5);
-      if (!header) throw new Error('OWNER_DONE_MISSING');
+      if (!header) {
+        if (outerDeadlineExpired) throw ownerFailure('OWNER_OUTER_DEADLINE');
+        if (helperSpawnError) throw ownerFailure('OWNER_SPAWN_FAILED');
+        if (streamError) throw ownerFailure('OWNER_STREAM_FAILED');
+        throw ownerFailure('OWNER_DONE_MISSING');
+      }
       const kind = header[0]!;
       const length = header.readUInt32LE(1);
-      if (length > MAX_FRAME) throw new Error('OWNER_BAD_FRAME');
+      if (length > MAX_FRAME) throw ownerFailure('OWNER_BAD_FRAME');
       const payload = await reader.read(length);
-      if (!payload) throw new Error('OWNER_TRUNCATED_FRAME');
+      if (!payload) throw ownerFailure('OWNER_TRUNCATED_FRAME');
       if (kind === STDOUT || kind === STDERR) {
+        if (callbackFailed) continue;
         const chunks = kind === STDOUT ? stdoutChunks : stderrChunks;
-        chunks.push(payload);
-        (kind === STDOUT ? options.onStdout : options.onStderr)?.(payload);
+        const callback = kind === STDOUT ? options.onStdout : options.onStderr;
+        try {
+          await callback?.(payload);
+          chunks.push(payload);
+        } catch {
+          callbackFailed = true;
+          stop();
+        }
         continue;
       }
-      if (kind !== DONE) throw new Error('OWNER_BAD_FRAME');
-      const done = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload)) as Omit<OwnedProcessResult, 'stdout' | 'stderr'>;
-      if (done.requestId !== requestId) throw new Error('OWNER_BAD_DONE_ID');
-      if (done.localStop !== 'verified' && done.localStop !== 'unverified') throw new Error('OWNER_BAD_DONE_STATE');
+      if (kind !== DONE) throw ownerFailure('OWNER_BAD_FRAME');
+      const done = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload)) as Partial<OwnedProcessResult>;
+      if (done.requestId !== requestId) throw ownerFailure('OWNER_BAD_DONE_ID');
+      if (done.localStop !== 'verified' && done.localStop !== 'unverified') throw ownerFailure('OWNER_BAD_DONE_STATE');
+      if (done.code !== null && !Number.isInteger(done.code)) throw ownerFailure('OWNER_BAD_DONE_STATE');
+      if (done.exitCode !== null && !Number.isInteger(done.exitCode)) throw ownerFailure('OWNER_BAD_DONE_STATE');
+      if (done.stopReason != null && !STOP_REASONS.has(done.stopReason)) throw ownerFailure('OWNER_BAD_DONE_STATE');
+      const errorCode = callbackFailed
+        ? 'OWNER_CALLBACK_FAILED'
+        : done.errorCode === undefined
+          ? undefined
+          : SAFE_HELPER_ERRORS.has(done.errorCode)
+            ? done.errorCode
+            : 'OWNER_HELPER_ERROR';
       resolved = true;
-      return { ...done, stdout: Buffer.concat(stdoutChunks), stderr: Buffer.concat(stderrChunks) };
+      return {
+        requestId,
+        code: done.code ?? null,
+        exitCode: done.exitCode ?? null,
+        localStop: done.localStop,
+        ...(done.stopReason ? { stopReason: done.stopReason } : {}),
+        ...(errorCode ? { errorCode } : {}),
+        stdout: Buffer.concat(stdoutChunks),
+        stderr: Buffer.concat(stderrChunks),
+      };
     }
   } catch (error) {
     if (!child.killed) child.kill();
-    if (error instanceof Error && error.message.startsWith('OWNER_')) throw error;
+    if (options.signal?.aborted) throw ownerFailure(startSent ? 'OWNER_ABORT_UNVERIFIED' : 'OWNER_ABORTED');
+    if (helperSpawnError) throw ownerFailure('OWNER_SPAWN_FAILED');
+    if (error instanceof OwnerFailure) throw error;
     // The underlying process error can include data that must not appear in owner diagnostics.
-    // eslint-disable-next-line preserve-caught-error
-    throw new Error('OWNER_FAILED');
+    throw ownerFailure(outerDeadlineExpired ? 'OWNER_OUTER_DEADLINE' : 'OWNER_FAILED');
   } finally {
     options.signal?.removeEventListener('abort', stop);
+    if (overallTimer) clearTimeout(overallTimer);
     if (!resolved && !child.killed) child.kill();
   }
 }

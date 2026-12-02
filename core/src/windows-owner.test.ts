@@ -32,6 +32,21 @@ async function fixtureDir(): Promise<string> {
   return dir;
 }
 
+function compileCSharp(dir: string, name: string, source: string): string {
+  const sourcePath = join(dir, `${name}.cs`);
+  const executablePath = join(dir, `${name}.exe`);
+  writeFileSync(sourcePath, source, 'utf8');
+  const csc = resolve(process.env.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+  const result = spawnSync(csc, ['/nologo', '/platform:x64', '/target:exe', `/out:${executablePath}`, sourcePath], {
+    cwd: dir,
+    windowsHide: true,
+    shell: false,
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  return executablePath;
+}
+
 function makeFrame(kind: number, payload: Buffer): Buffer {
   const header = Buffer.alloc(5);
   header[0] = kind;
@@ -136,10 +151,9 @@ test(
   async () => {
     const cwd = await fixtureDir();
     const marker = join(cwd, 'detached-child.json');
-    const probeSource = join(cwd, 'ProcessProbe.cs');
-    const probePath = join(cwd, 'ProcessProbe.exe');
-    writeFileSync(
-      probeSource,
+    const probePath = compileCSharp(
+      cwd,
+      'ProcessProbe',
       [
         'using System;',
         'using System.Runtime.InteropServices;',
@@ -162,16 +176,7 @@ test(
         '  }',
         '}',
       ].join('\n'),
-      'utf8',
     );
-    const csc = resolve(process.env.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
-    const compiledProbe = spawnSync(csc, ['/nologo', '/platform:x64', '/target:exe', `/out:${probePath}`, probeSource], {
-      cwd,
-      windowsHide: true,
-      shell: false,
-      encoding: 'utf8',
-    });
-    assert.equal(compiledProbe.status, 0, compiledProbe.stderr || compiledProbe.stdout);
     const probeState: { child?: ChildProcess } = {};
     let probeText = '';
     let resolveProbeReady!: () => void;
@@ -240,6 +245,145 @@ test(
     probe.kill();
   },
 );
+
+test(
+  'a live root process gets a verified stop for TIMEOUT, LIMIT, STOP, and blocked stdin',
+  { skip: process.platform !== 'win32', timeout: 15_000 },
+  async (t) => {
+    const cwd = await fixtureDir();
+    const node = nodePath();
+    const assertStopped = (result: Awaited<ReturnType<typeof runWindowsOwned>>, reason: string) => {
+      assert.equal(result.localStop, 'verified');
+      assert.equal(result.stopReason, reason);
+      assert.equal(result.code, null);
+      assert.notEqual(result.exitCode, null);
+    };
+
+    await t.test('TIMEOUT', async () => {
+      const result = await runWindowsOwned({
+        executable: node,
+        cwd,
+        argv: ['-e', 'setInterval(() => {}, 1000)'],
+        timeoutMs: 150,
+      });
+      assertStopped(result, 'TIMEOUT');
+    });
+
+    await t.test('LIMIT', async () => {
+      const result = await runWindowsOwned({
+        executable: node,
+        cwd,
+        argv: ['-e', "process.stdout.write('x'.repeat(8192));setInterval(()=>{},1000)"],
+        timeoutMs: 5000,
+        maxBytes: 4096,
+      });
+      assertStopped(result, 'LIMIT');
+    });
+
+    await t.test('STOP', async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 500);
+      try {
+        const result = await runWindowsOwned({
+          executable: node,
+          cwd,
+          argv: ['-e', 'setInterval(() => {}, 1000)'],
+          timeoutMs: 5000,
+          signal: controller.signal,
+        });
+        assertStopped(result, 'STOP');
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+
+    await t.test('blocked stdin still receives STOP over control', async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 500);
+      try {
+        const result = await runWindowsOwned({
+          executable: node,
+          cwd,
+          argv: ['-e', 'setInterval(() => {}, 1000)'],
+          input: Buffer.alloc(1024 * 1024, 65),
+          timeoutMs: 5000,
+          signal: controller.signal,
+        });
+        assertStopped(result, 'STOP');
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+  },
+);
+
+test('helper spawn errors and event callback rejections are contained and redacted', { skip: process.platform !== 'win32' }, async () => {
+  const cwd = await fixtureDir();
+  await assert.rejects(
+    runWindowsOwned({
+      executable: nodePath(),
+      cwd,
+      argv: ['-e', "process.stdout.write('unused')"],
+      timeoutMs: 5000,
+      helperPath: join(cwd, 'missing-owner.exe'),
+    }),
+    (error: Error) => error.message === 'OWNER_SPAWN_FAILED',
+  );
+
+  const result = await runWindowsOwned({
+    executable: nodePath(),
+    cwd,
+    argv: ['-e', "process.stdout.write('callback chunk');setInterval(()=>{},1000)"],
+    timeoutMs: 5000,
+    onStdout: async () => {
+      await delay(1);
+      throw new Error('REVIEW_CALLBACK_SECRET');
+    },
+  });
+  assert.equal(result.localStop, 'verified');
+  assert.equal(result.stopReason, 'STOP');
+  assert.equal(result.errorCode, 'OWNER_CALLBACK_FAILED');
+  assert.equal(result.stdout.length, 0);
+});
+
+test('READY, outer deadline, and abort bound a silent helper', { skip: process.platform !== 'win32', timeout: 15_000 }, async () => {
+  const cwd = await fixtureDir();
+  const beforeReady = compileCSharp(
+    cwd,
+    'SilentBeforeReady',
+    'using System.Threading; class SilentBeforeReady { static int Main() { Thread.Sleep(6500); return 0; } }',
+  );
+  const afterReadySource =
+    'using System; using System.IO; using System.Threading; class SilentAfterReady { static int Main() { byte[] b = new byte[] { 4, 1, 0, 0, 0, 1 }; Stream s = Console.OpenStandardOutput(); s.Write(b, 0, b.Length); s.Flush(); Thread.Sleep(20000); return 0; } }';
+  const afterReady = compileCSharp(cwd, 'SilentAfterReady', afterReadySource);
+
+  const abort = new AbortController();
+  const abortTimer = setTimeout(() => abort.abort(), 50);
+  const abortStarted = Date.now();
+  try {
+    await assert.rejects(
+      runWindowsOwned({ executable: nodePath(), cwd, argv: [], timeoutMs: 100, helperPath: beforeReady, signal: abort.signal }),
+      (error: Error) => error.message === 'OWNER_ABORTED',
+    );
+    assert.ok(Date.now() - abortStarted < 1000);
+  } finally {
+    clearTimeout(abortTimer);
+  }
+
+  const readyStarted = Date.now();
+  await assert.rejects(
+    runWindowsOwned({ executable: nodePath(), cwd, argv: [], timeoutMs: 100, helperPath: beforeReady }),
+    (error: Error) => error.message === 'OWNER_READY_TIMEOUT',
+  );
+  assert.ok(Date.now() - readyStarted < 3500);
+
+  const outerStarted = Date.now();
+  await assert.rejects(
+    runWindowsOwned({ executable: nodePath(), cwd, argv: [], timeoutMs: 100, helperPath: afterReady }),
+    (error: Error) => error.message === 'OWNER_OUTER_DEADLINE',
+  );
+  assert.ok(Date.now() - outerStarted < 8500);
+});
 
 test(
   'native framed protocol accepts partial headers and UTF-8 input frames',

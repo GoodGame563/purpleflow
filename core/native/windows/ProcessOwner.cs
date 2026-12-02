@@ -118,7 +118,6 @@ namespace PurpleFlow.ProcessOwner
         static volatile bool limitReached;
         static volatile bool stopRequested;
         static string stopReason;
-        static string stage = "BOOT";
         static string activeRequestId;
 
         static int Main()
@@ -138,7 +137,7 @@ namespace PurpleFlow.ProcessOwner
             var colon = message.IndexOf(':');
             var code = colon < 0 ? message : message.Substring(0, colon);
             if (code.Length > 0 && code.Length <= 80 && code.All(c => (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return code;
-            return "OWNER_INTERNAL_" + stage + "_" + ex.GetType().Name;
+            return "OWNER_INTERNAL";
         }
         static byte[] ReadFrame(Stream stream, int maximum)
         {
@@ -167,7 +166,6 @@ namespace PurpleFlow.ProcessOwner
 
         static void Execute()
         {
-            stage = "CREATE_JOB";
             using (var job = Native.CreateJobObjectW(IntPtr.Zero, null))
             {
                 if (job.IsInvalid) throw Native.Win32("CREATE_JOB_FAILED");
@@ -176,10 +174,9 @@ namespace PurpleFlow.ProcessOwner
                 IntPtr limitsPtr = Marshal.AllocHGlobal(Marshal.SizeOf(limits));
                 try { Marshal.StructureToPtr(limits, limitsPtr, false); if (!Native.SetInformationJobObject(job, Native.JobObjectExtendedLimitInformation, limitsPtr, (uint)Marshal.SizeOf(limits))) throw Native.Win32("SET_JOB_LIMITS_FAILED"); }
                 finally { Marshal.FreeHGlobal(limitsPtr); }
-                stage = "WAIT_START"; Send(READY, new byte[] { 1 });
+                Send(READY, new byte[] { 1 });
                 var startFrame = ReadFrame(ControlIn, MAX_FRAME);
                 if (startFrame == null || startFrame[0] != START) throw new InvalidDataException("START_REQUIRED");
-                stage = "PARSE_START";
                 var request = ParseStart(new UTF8Encoding(false, true).GetString(Payload(startFrame)));
                 activeRequestId = request == null ? null : request.requestId;
                 Validate(request);
@@ -230,17 +227,14 @@ namespace PurpleFlow.ProcessOwner
             var elapsed = Stopwatch.StartNew();
             try
             {
-                stage = "CREATE_PIPES";
                 var sa = new Native.SECURITY_ATTRIBUTES { nLength = Marshal.SizeOf(typeof(Native.SECURITY_ATTRIBUTES)), bInheritHandle = true };
                 if (!Native.CreatePipe(out childStdin, out parentStdin, ref sa, 0) || !Native.CreatePipe(out parentStdout, out childStdout, ref sa, 0) || !Native.CreatePipe(out parentStderr, out childStderr, ref sa, 0)) throw Native.Win32("CREATE_PIPE_FAILED");
                 foreach (var h in new[] { parentStdin, parentStdout, parentStderr }) if (!Native.SetHandleInformation(h, Native.HANDLE_FLAG_INHERIT, 0)) throw Native.Win32("PIPE_NONINHERIT_FAILED");
 
-                stage = "INIT_ATTRIBUTES";
-                stage = "ATTR_SIZE_QUERY";
                 if (Native.InitializeProcThreadAttributeList(IntPtr.Zero, 2, 0, ref attrSize) || Marshal.GetLastWin32Error() != 122) throw new InvalidOperationException("ATTR_SIZE_QUERY_FAILED");
-                stage = "ATTR_SIZE_READ"; int attrBytes = checked((int)attrSize.ToUInt64());
+                int attrBytes = checked((int)attrSize.ToUInt64());
                 attributeList = Marshal.AllocHGlobal(attrBytes);
-                stage = "ATTR_LIST_BUILD"; if (!Native.InitializeProcThreadAttributeList(attributeList, 2, 0, ref attrSize)) throw Native.Win32("ATTR_LIST_INIT_FAILED");
+                if (!Native.InitializeProcThreadAttributeList(attributeList, 2, 0, ref attrSize)) throw Native.Win32("ATTR_LIST_INIT_FAILED");
                 attrsInitialized = true;
                 jobList = Marshal.AllocHGlobal(IntPtr.Size); Marshal.WriteIntPtr(jobList, job.DangerousGetHandle());
                 if (!Native.UpdateProcThreadAttribute(attributeList, 0, new IntPtr(Native.PROC_THREAD_ATTRIBUTE_JOB_LIST), jobList, new IntPtr(IntPtr.Size), IntPtr.Zero, IntPtr.Zero)) throw Native.Win32("JOB_LIST_ATTRIBUTE_FAILED");
@@ -252,13 +246,13 @@ namespace PurpleFlow.ProcessOwner
                 info.StartupInfo.cb = (uint)Marshal.SizeOf(typeof(Native.STARTUPINFOEX));
                 info.StartupInfo.dwFlags = Native.STARTF_USESTDHANDLES;
                 info.StartupInfo.hStdInput = childStdin.DangerousGetHandle(); info.StartupInfo.hStdOutput = childStdout.DangerousGetHandle(); info.StartupInfo.hStdError = childStderr.DangerousGetHandle(); info.lpAttributeList = attributeList;
-                stage = "CREATE_PROCESS"; var cmd = new StringBuilder(Quote(request.executable) + " " + String.Join(" ", request.argv.Select(Quote)));
+                var cmd = new StringBuilder(Quote(request.executable) + " " + String.Join(" ", request.argv.Select(Quote)));
                 var envBlock = BuildEnvironment(request.env);
                 Native.PROCESS_INFORMATION pi;
                 if (!Native.CreateProcessW(request.executable, cmd, IntPtr.Zero, IntPtr.Zero, true, Native.CREATE_SUSPENDED | Native.EXTENDED_STARTUPINFO_PRESENT | Native.CREATE_UNICODE_ENVIRONMENT | Native.CREATE_NO_WINDOW, envBlock, request.cwd, ref info, out pi)) throw Native.Win32("CREATE_PROCESS_FAILED");
                 process = new SafeKernelHandle(pi.hProcess); thread = new SafeKernelHandle(pi.hThread);
                 childStdin.Dispose(); childStdin = null; childStdout.Dispose(); childStdout = null; childStderr.Dispose(); childStderr = null;
-                stage = "VERIFY_JOB"; bool inJob;
+                bool inJob;
                 if (!Native.IsProcessInJob(process, job, out inJob)) throw Native.Win32("VERIFY_JOB_FAILED");
                 if (!inJob) throw new InvalidOperationException("PROCESS_NOT_IN_JOB");
                 if (Native.ResumeThread(thread) == UInt32.MaxValue) throw Native.Win32("RESUME_FAILED");
@@ -270,7 +264,7 @@ namespace PurpleFlow.ProcessOwner
                 var stdinStream = new FileStream(stdinFile, FileAccess.Write, 4096, false);
                 var stdoutStream = new FileStream(stdoutFile, FileAccess.Read, 65536, false);
                 var stderrStream = new FileStream(stderrFile, FileAccess.Read, 65536, false);
-                stage = "PUMP"; var stdoutTask = Pump(stdoutStream, STDOUT, request.maxBytes);
+                var stdoutTask = Pump(stdoutStream, STDOUT, request.maxBytes);
                 var stderrTask = Pump(stderrStream, STDERR, request.maxBytes);
                 Task.Run(() => ReadControls(stdinStream, request));
 
@@ -290,12 +284,15 @@ namespace PurpleFlow.ProcessOwner
                 while (Active(job) != 0 && cleanup.Elapsed < TimeSpan.FromSeconds(5)) Thread.Sleep(10);
                 verified = Active(job) == 0;
                 if (!verified) throw new InvalidOperationException("JOB_NOT_EMPTY");
-                uint processWait = Native.WaitForSingleObject(process, 0);
+                var remainingWait = TimeSpan.FromSeconds(5) - cleanup.Elapsed;
+                uint waitMilliseconds = remainingWait <= TimeSpan.Zero ? 0u : (uint)Math.Ceiling(remainingWait.TotalMilliseconds);
+                uint processWait = Native.WaitForSingleObject(process, waitMilliseconds);
                 if (processWait == Native.WAIT_FAILED) throw Native.Win32("WAIT_PROCESS_FAILED");
                 if (processWait != Native.WAIT_OBJECT_0) throw new InvalidOperationException("PROCESS_EXIT_UNVERIFIED");
                 uint code; if (!Native.GetExitCodeProcess(process, out code)) throw Native.Win32("GET_EXIT_CODE_FAILED"); exitCode = unchecked((int)code);
                 if (parentStdin != null) parentStdin.Dispose(); parentStdin = null;
-                if (!Task.WaitAll(new[] { stdoutTask, stderrTask }, 5000)) throw new InvalidOperationException("OUTPUT_DRAIN_TIMEOUT");
+                int drainRemaining = Math.Max(0, 5000 - (int)cleanup.ElapsedMilliseconds);
+                if (!Task.WaitAll(new[] { stdoutTask, stderrTask }, drainRemaining)) throw new InvalidOperationException("OUTPUT_DRAIN_TIMEOUT");
                 if (stopReason == null && limitReached) stopReason = "LIMIT";
                 if (stopReason == null && elapsed.ElapsedMilliseconds >= request.timeoutMs) stopReason = "TIMEOUT";
                 SendDone(new DoneMessage { requestId = request.requestId, exitCode = exitCode, code = stopReason == null ? exitCode : null, localStop = verified ? "verified" : "unverified", stopReason = stopReason });
