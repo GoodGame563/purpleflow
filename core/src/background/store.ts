@@ -3,7 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { BackgroundClaim, BackgroundJournal, BackgroundPage, BackgroundSchedule, ParticipationStore } from '../model/background.js';
-import { createParticipationStore } from './participation.js';
+import { assertStoredParticipationBlocker, createParticipationStore } from './participation.js';
 import { dueSlot } from './schedule.js';
 import { validatePage } from './import.js';
 
@@ -87,6 +87,12 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       const currentVersion = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
       if (currentVersion !== 0 && currentVersion !== 1 && currentVersion !== 2 && currentVersion !== SCHEMA_VERSION) {
         throw new Error(`Unsupported background journal schema ${currentVersion}`);
+      }
+      if (currentVersion === SCHEMA_VERSION) {
+        const recoveryRows = this.db
+          .prepare("SELECT blocker_json FROM participation_requests WHERE state IN ('applying','uncertain')")
+          .all() as { blocker_json: unknown }[];
+        for (const row of recoveryRows) assertStoredParticipationBlocker(row.blocker_json);
       }
       this.db.exec('BEGIN IMMEDIATE');
       backgroundTransactionOpen = true;

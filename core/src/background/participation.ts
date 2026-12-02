@@ -148,8 +148,29 @@ function validateNow(now: number): void {
   safeInteger(now, 'now');
 }
 
-function parseBlocker(json: string): ParticipationBlocker {
-  return normalizeBlocker(JSON.parse(json) as ParticipationBlocker) as ParticipationBlocker;
+class ParticipationBlockerCorruptError extends Error {
+  readonly code = 'PARTICIPATION_BLOCKER_CORRUPT';
+
+  constructor() {
+    super('Stored participation blocker is corrupt');
+  }
+}
+
+function parseBlocker(json: unknown): ParticipationBlocker {
+  try {
+    if (typeof json !== 'string') throw new TypeError();
+    const parsed: unknown = JSON.parse(json);
+    if (parsed === null) throw new TypeError();
+    const blocker = normalizeBlocker(parsed as ParticipationBlocker);
+    if (blocker === null) throw new TypeError();
+    return blocker;
+  } catch {
+    throw new ParticipationBlockerCorruptError();
+  }
+}
+
+export function assertStoredParticipationBlocker(json: unknown): void {
+  parseBlocker(json);
 }
 
 function sourceOf(row: RequestRow): ParticipationSource {
@@ -167,7 +188,9 @@ function requestRef(row: RequestRow): ParticipationRequestRef {
 }
 
 function findRequest(db: DatabaseSync, requestId: string): RequestRow | undefined {
-  return db.prepare('SELECT * FROM participation_requests WHERE id=?').get(requestId) as RequestRow | undefined;
+  const row = db.prepare('SELECT * FROM participation_requests WHERE id=?').get(requestId) as RequestRow | undefined;
+  if (row) parseBlocker(row.blocker_json);
+  return row;
 }
 
 function deliveries(db: DatabaseSync, requestId: string): NeedsParticipation['deliveries'] {

@@ -52,10 +52,38 @@ function rawDb(value: SqliteBackgroundJournal): DatabaseSync {
   return (value as unknown as { db: DatabaseSync }).db;
 }
 
+function makeRequestState(
+  journalValue: SqliteBackgroundJournal,
+  state: 'open' | 'applying' | 'uncertain' | 'resolved' | 'expired' | 'superseded',
+  itemSource: ParticipationSource,
+): void {
+  const p = journalValue.participation;
+  const request = p.observe(itemSource, 1, blocker(), 10)!;
+  if (state === 'applying' || state === 'uncertain') {
+    const decision = p.reserve(request.ref, 'owner', hash('policy-1'), 'deny', 11);
+    if (state === 'uncertain') p.settle(decision, 'unknown', 12);
+  } else if (state === 'resolved') {
+    p.observe(itemSource, 2, null, 11);
+  } else if (state === 'expired') {
+    p.list(itemSource.project, 100);
+  } else if (state === 'superseded') {
+    p.observe(itemSource, 2, blocker({ bindingDigest: hash('replacement') }), 11);
+  }
+}
+
 function removeOwnDirs(): void {
   for (const dir of dirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 2, retryDelay: 50 });
   }
+}
+
+function assertBlockerCorrupt(work: () => unknown): void {
+  assert.throws(work, (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.equal((error as Error & { code?: string }).code, 'PARTICIPATION_BLOCKER_CORRUPT');
+    assert.equal(error.message, 'Stored participation blocker is corrupt');
+    return true;
+  });
 }
 
 afterEach(() => {
@@ -92,6 +120,139 @@ test('observe is idempotent for a normalized source version and stores only fixe
   assert.equal(JSON.stringify(repeated).includes('secret'), false);
   assert.equal(p.list(source.project, 12).length, 1);
   assert.equal(p.list('other-project', 12).length, 0);
+});
+
+test('all request states reject every malformed stored blocker without changing its SQLite bytes', () => {
+  const states = ['open', 'applying', 'uncertain', 'resolved', 'expired', 'superseded'] as const;
+  const malformed = [
+    'null',
+    '[]',
+    '"text"',
+    '42',
+    'true',
+    '{}',
+    JSON.stringify({ ...blocker(), bindingDigest: [hash('action-1')] }),
+    '{invalid json',
+  ];
+  for (const state of states) {
+    for (const damaged of malformed) {
+      const dir = tempDir();
+      const file = path.join(dir, 'background.sqlite');
+      const j = journal(dir);
+      const itemSource = { ...source, id: `corrupt-${state}-${malformed.indexOf(damaged)}` };
+      makeRequestState(j, state, itemSource);
+      const requestRow = rawDb(j)
+        .prepare('SELECT id FROM participation_requests WHERE source_id=? ORDER BY source_seq LIMIT 1')
+        .get(itemSource.id) as { id: string } | undefined;
+      assert.ok(requestRow);
+      closeJournal(j);
+
+      const damagedDb = new DatabaseSync(file);
+      damagedDb.prepare('UPDATE participation_requests SET blocker_json=? WHERE id=?').run(damaged, requestRow.id);
+      damagedDb.close();
+      const before = fs.readFileSync(file);
+
+      if (state === 'applying' || state === 'uncertain') {
+        assertBlockerCorrupt(() => new SqliteBackgroundJournal(dir));
+        assert.deepEqual(fs.readFileSync(file), before, `${state} recovery changed the damaged profile`);
+      } else {
+        const reopened = journal(dir);
+        const beforeRead = fs.readFileSync(file);
+        assertBlockerCorrupt(() => reopened.participation.list(itemSource.project, 101));
+        closeJournal(reopened);
+        assert.deepEqual(fs.readFileSync(file), beforeRead, `${state} read changed the damaged profile`);
+      }
+    }
+  }
+});
+
+test('corrupt current blockers reject list, reserve, source changes, settle, and confirm without partial writes', () => {
+  const openActions: Array<
+    [
+      string,
+      (
+        p: SqliteBackgroundJournal['participation'],
+        ref: NonNullable<ReturnType<SqliteBackgroundJournal['participation']['observe']>>,
+      ) => void,
+    ]
+  > = [
+    ['list', (p) => p.list(source.project, 12)],
+    ['reserve', (p, request) => p.reserve(request.ref, 'owner', hash('policy-1'), 'deny', 12)],
+    ['same-sequence observe', (p) => p.observe(source, 1, blocker(), 12)],
+    ['clear', (p) => p.observe(source, 2, null, 12)],
+    ['replace', (p) => p.observe(source, 2, blocker({ bindingDigest: hash('new') }), 12)],
+  ];
+  for (const [label, action] of openActions) {
+    const j = journal();
+    const request = j.participation.observe(source, 1, blocker(), 10)!;
+    rawDb(j).prepare('UPDATE participation_requests SET blocker_json=? WHERE id=?').run('null', request.ref.id);
+    const file = path.join((j as unknown as { dataDir: string }).dataDir, 'background.sqlite');
+    const before = fs.readFileSync(file);
+    assertBlockerCorrupt(() => action(j.participation, request));
+    closeJournal(j);
+    assert.deepEqual(fs.readFileSync(file), before, `${label} changed the damaged profile`);
+  }
+
+  {
+    const j = journal();
+    const request = j.participation.observe(source, 1, blocker(), 10)!;
+    const decision = j.participation.reserve(request.ref, 'owner', hash('policy-1'), 'deny', 11);
+    rawDb(j).prepare('UPDATE participation_requests SET blocker_json=? WHERE id=?').run('null', request.ref.id);
+    const file = path.join((j as unknown as { dataDir: string }).dataDir, 'background.sqlite');
+    const before = fs.readFileSync(file);
+    assertBlockerCorrupt(() => j.participation.settle(decision, 'applied', 12));
+    closeJournal(j);
+    assert.deepEqual(fs.readFileSync(file), before, 'settle changed the damaged profile');
+  }
+
+  {
+    const j = journal();
+    const request = j.participation.observe(source, 1, blocker(), 10)!;
+    const decision = j.participation.reserve(request.ref, 'owner', hash('policy-1'), 'deny', 11);
+    j.participation.settle(decision, 'unknown', 12);
+    const uncertain = j.participation.list(source.project, 13)[0];
+    rawDb(j).prepare('UPDATE participation_requests SET blocker_json=? WHERE id=?').run('null', request.ref.id);
+    const file = path.join((j as unknown as { dataDir: string }).dataDir, 'background.sqlite');
+    const before = fs.readFileSync(file);
+    assertBlockerCorrupt(() => j.participation.confirm(uncertain.ref, decision.decisionId, 'applied', 14));
+    closeJournal(j);
+    assert.deepEqual(fs.readFileSync(file), before, 'confirm changed the damaged profile');
+  }
+});
+
+test('a later corrupt row rolls back an earlier expiry in the same list transaction', () => {
+  const j = journal();
+  const firstSource = { ...source, id: 'list-expiry-first' };
+  const damagedSource = { ...source, id: 'list-corrupt-second' };
+  const first = j.participation.observe(firstSource, 1, blocker({ expiresAt: 10 }), 0)!;
+  const damaged = j.participation.observe(damagedSource, 1, blocker(), 1)!;
+  const db = rawDb(j);
+  db.prepare('UPDATE participation_requests SET blocker_json=? WHERE id=?').run('null', damaged.ref.id);
+  const before = fs.readFileSync(path.join((j as unknown as { dataDir: string }).dataDir, 'background.sqlite'));
+  const firstBefore = db.prepare('SELECT state,version,updated_at FROM participation_requests WHERE id=?').get(first.ref.id);
+  assertBlockerCorrupt(() => j.participation.list(source.project, 10));
+  assert.deepEqual(db.prepare('SELECT state,version,updated_at FROM participation_requests WHERE id=?').get(first.ref.id), firstBefore);
+  closeJournal(j);
+  assert.deepEqual(fs.readFileSync(path.join((j as unknown as { dataDir: string }).dataDir, 'background.sqlite')), before);
+});
+
+test('cleared history keeps a valid non-null blocker through restart and a later request', () => {
+  const dir = tempDir();
+  const j = journal(dir);
+  const savedBlocker = blocker({ link: null, scheduleId: null, policyHash: null, expiresAt: null });
+  const old = j.participation.observe(source, 1, savedBlocker, 10)!;
+  assert.equal(j.participation.observe(source, 2, null, 11), null);
+  assert.equal(j.participation.observe(source, 2, null, 12), null);
+  closeJournal(j);
+
+  const reopened = journal(dir);
+  const history = reopened.participation.list(source.project, 13).find((item) => item.ref.id === old.ref.id)!;
+  assert.equal(history.state, 'resolved');
+  assert.deepEqual(history.blocker, savedBlocker);
+  assert.equal(reopened.participation.observe(source, 3, blocker({ bindingDigest: hash('later') }), 14)!.state, 'open');
+  const historyAfter = reopened.participation.list(source.project, 15).find((item) => item.ref.id === old.ref.id)!;
+  assert.deepEqual(historyAfter.blocker, savedBlocker);
+  assert.equal(historyAfter.state, 'resolved');
 });
 
 test('source sequence rejects rollback and same-sequence projection changes without mutation', () => {
