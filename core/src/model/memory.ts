@@ -39,6 +39,9 @@ export interface MemoryRegistry {
 export interface MemoryTranscriptMessage {
   id: string;
   text: string;
+  /** Trusted kernel annotations; unknown or absent provenance must block transcript export. */
+  origin: MemoryRef[];
+  requires: MemoryRef[];
 }
 
 export interface MemoryEntry extends MemoryItem {

@@ -11,6 +11,7 @@ import type {
   MemoryRegistry,
   MemoryTranscriptMessage,
 } from '../model/memory.js';
+import { acquireMemoryWriterLock, type MemoryWriterLock } from './memoryLock.js';
 
 export type { MemoryEntry, MemoryGrant, MemoryItem, MemoryLease, MemoryPage, MemoryRef, MemoryRegistry } from '../model/memory.js';
 export type { MemoryRef as Ref } from '../model/memory.js';
@@ -207,45 +208,14 @@ function writeDurable(file: string, data: string): void {
   }
 }
 
-function acquireWriter(lockFile: string): number {
-  for (let tries = 0; tries < 2; tries++) {
-    try {
-      const fd = fs.openSync(lockFile, 'wx', 0o600);
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid }));
-      fs.fsyncSync(fd);
-      return fd;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      let parsed: { pid?: number };
-      try {
-        parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8')) as { pid?: number };
-      } catch (parseError) {
-        throw new Error('Memory writer lock is unreadable; refusing concurrent access', { cause: parseError });
-      }
-      if (!Number.isSafeInteger(parsed.pid) || Number(parsed.pid) < 1) throw new Error('Invalid memory writer lock', { cause: error });
-      const pid = Number(parsed.pid);
-      let alive = false;
-      try {
-        process.kill(pid, 0);
-        alive = true;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw new Error('Cannot verify memory writer lock owner', { cause: error });
-      }
-      if (alive) throw new Error('Memory registry already has an active writer', { cause: error });
-      fs.rmSync(lockFile, { force: true });
-    }
-  }
-  throw new Error('Could not acquire memory writer lock');
-}
-
 export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRuntime {
   if (!options.dataDir || !path.isAbsolute(options.dataDir)) throw new Error('Memory dataDir must be an absolute path');
   const dir = path.join(options.dataDir, 'memory');
   fs.mkdirSync(dir, { recursive: true });
-  const lockFile = path.join(dir, '.writer.lock');
+  const lockFile = path.join(dir, 'owner.sqlite');
   const writerKey = path.resolve(lockFile).toLowerCase();
   if (writers.has(writerKey)) throw new Error('Memory registry already has an active writer');
-  const lockFd = acquireWriter(lockFile);
+  const writerLock: MemoryWriterLock = acquireMemoryWriterLock(lockFile);
   writers.add(writerKey);
   const dataFile = path.join(dir, 'v1.json');
   const initializedFile = path.join(dir, '.initialized');
@@ -278,9 +248,11 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       writeDurable(dataFile, JSON.stringify(state, null, 2) + '\n');
     }
   } catch (error) {
-    fs.closeSync(lockFd);
-    fs.rmSync(lockFile, { force: true });
-    writers.delete(writerKey);
+    try {
+      writerLock.close();
+    } finally {
+      writers.delete(writerKey);
+    }
     throw error;
   }
 
@@ -312,13 +284,20 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     if (reader === source || grant?.mode !== 'transcript' || !options.readTranscript) return [];
     const cached = cache?.get(source);
     if (cached) return cached;
+    const messageIds = new Set<string>();
     const items = options.readTranscript(source).map((message) => {
       if (!validId(message.id) || typeof message.text !== 'string') throw new Error('Invalid transcript message');
+      if (messageIds.has(message.id)) throw new Error('Duplicate transcript message ID');
+      messageIds.add(message.id);
+      if (!Array.isArray(message.origin) || !Array.isArray(message.requires)) {
+        throw new Error('Transcript provenance is missing; strict transcript access is blocked');
+      }
+      for (const ref of [...message.origin, ...message.requires]) validateRef(ref);
       return {
         ref: { source, kind: 'message' as const, id: message.id, version: 1, hash: digest(message.text) },
         text: message.text,
-        origin: [],
-        requires: [],
+        origin: clone(message.origin),
+        requires: clone(message.requires),
       };
     });
     cache?.set(source, items);
@@ -331,7 +310,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     transcriptCache?: Map<string, MemoryItem[]>,
   ): MemoryItem | undefined => {
     const key = refKey(ref);
-    if (pathSeen.has(key)) return undefined;
+    if (pathSeen.has(key) || pathSeen.size >= 256) return undefined;
     pathSeen.add(key);
     const grant = grantFor(reader, ref.source);
     if (!grant || grant.mode === 'deny' || !matches(grant, ref)) return undefined;
@@ -411,16 +390,16 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     setGrant(rev, reader, source, grant) {
       if (!validId(reader) || !validId(source) || reader === source) throw new Error('Invalid reader/source pair');
       if (grant !== null) validateGrant(grant, source);
-      return transact(rev, (next) => {
+      const committed = transact(rev, (next) => {
         next.grants = next.grants.filter((row) => row.reader !== reader || row.source !== source);
         if (grant !== null) next.grants.push({ reader, source, grant: clone(grant) });
-        for (const [token, lease] of leases) {
-          if (lease.reader === reader) leases.delete(token);
-        }
       });
+      for (const [token, lease] of leases) if (lease.reader === reader) leases.delete(token);
+      return committed;
     },
     select(lease, query, cursor): MemoryPage {
       const session = leaseFor(lease);
+      const selectionRevision = state.rev;
       if (typeof query !== 'string' || query.length > 2_000) throw new Error('Invalid memory query');
       let offset = 0;
       if (cursor) {
@@ -488,6 +467,16 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
               'base64url',
             )
           : undefined;
+      if (state.rev !== selectionRevision) throw new Error('Memory selection became stale during callback');
+      if (leaseFor(lease) !== session) throw new Error('Memory lease became stale during callback');
+      for (const item of selected) {
+        if (!resolveReadable(session.reader, item.ref, new Set(), transcriptCache)) {
+          throw new Error('Memory selection access changed during callback');
+        }
+      }
+      if (state.rev !== selectionRevision || leaseFor(lease) !== session) {
+        throw new Error('Memory selection became stale before return');
+      }
       return { items: clone(selected), ...(next ? { next } : {}) };
     },
     appendOwn(lease, ordinal, text, provenance) {
@@ -525,7 +514,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         throw new Error('Proposal target is not currently readable');
       if (typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT) throw new Error('Invalid proposed text');
       const lineage = collectProvenance(session, [target]);
-      const id = randomBytes(18).toString('base64url');
+      const id = randomBytes(18).toString('hex');
       transact(state.rev, (next) => {
         next.proposals.push({
           id,
@@ -584,9 +573,8 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       closed = true;
       leases.clear();
       try {
-        fs.closeSync(lockFd);
+        writerLock.close();
       } finally {
-        fs.rmSync(lockFile, { force: true });
         writers.delete(writerKey);
       }
     },

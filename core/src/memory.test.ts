@@ -1,10 +1,16 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { createHash } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { test, type TestContext } from 'node:test';
 import { createMemoryRegistry, matches, type Ref } from './services/memory.js';
+
+const registries = new Map<string, Set<ReturnType<typeof createMemoryRegistry>>>();
 
 const ref = (source: string, id: string, text = id, version = 1): Ref => ({
   source,
@@ -16,8 +22,36 @@ const ref = (source: string, id: string, text = id, version = 1): Ref => ({
 
 function tempDir(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-memory-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    for (const registry of registries.get(dir) ?? []) registry.close();
+    registries.delete(dir);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   return dir;
+}
+
+function trackedRegistry(options: Parameters<typeof createMemoryRegistry>[0]): ReturnType<typeof createMemoryRegistry> {
+  const registry = createMemoryRegistry(options);
+  const current = registries.get(options.dataDir) ?? new Set<ReturnType<typeof createMemoryRegistry>>();
+  current.add(registry);
+  registries.set(options.dataDir, current);
+  return registry;
+}
+
+function waitLine(child: ChildProcess): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let buffer = '';
+    const onData = (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      const newline = buffer.indexOf('\n');
+      if (newline < 0) return;
+      child.stdout?.off('data', onData);
+      resolve(buffer.slice(0, newline).trim());
+    };
+    child.stdout?.on('data', onData);
+    child.once('error', reject);
+    child.once('close', (code) => reject(new Error(`Lock child exited before status: ${code}; ${buffer}`)));
+  });
 }
 
 test('переписка и память разделены', () => {
@@ -30,7 +64,7 @@ test('переписка и память разделены', () => {
 
 test('доступ направлен, закрыт по умолчанию и точный выбранный ref', (t) => {
   const dir = tempDir(t);
-  const registry = createMemoryRegistry({ dataDir: dir });
+  const registry = trackedRegistry({ dataDir: dir });
   t.after(() => registry.close());
   const b = registry.openLease('B', 'attempt-b');
   const bRef = registry.appendOwn(b, 1, 'marker B');
@@ -50,7 +84,7 @@ test('доступ направлен, закрыт по умолчанию и �
 
 test('производная скрывается без прав на её зависимость и циклы закрыты', (t) => {
   const dir = tempDir(t);
-  const registry = createMemoryRegistry({ dataDir: dir });
+  const registry = trackedRegistry({ dataDir: dir });
   t.after(() => registry.close());
   const c = registry.openLease('C', 'c1');
   const cRef = registry.appendOwn(c, 1, 'secret C');
@@ -71,7 +105,7 @@ test('производная скрывается без прав на её за
 
 test('зависимость от своей записи не требует раскрывать прежнюю версию читателю', (t) => {
   const dir = tempDir(t);
-  const registry = createMemoryRegistry({ dataDir: dir });
+  const registry = trackedRegistry({ dataDir: dir });
   t.after(() => registry.close());
   const b = registry.openLease('B', 'b1');
   const original = registry.appendOwn(b, 1, 'private source lesson');
@@ -86,7 +120,7 @@ test('зависимость от своей записи не требует р
 
 test('принять предложение может только владелец источника и только для ожидаемой версии', (t) => {
   const dir = tempDir(t);
-  const registry = createMemoryRegistry({ dataDir: dir });
+  const registry = trackedRegistry({ dataDir: dir });
   t.after(() => registry.close());
   const b = registry.openLease('B', 'b1');
   const bRef = registry.appendOwn(b, 1, 'original');
@@ -112,14 +146,14 @@ test('принять предложение может только владел
 
 test('ревизия транзакции конфликтует, рестарт сохраняет данные, пропажа/порча блокируют', (t) => {
   const dir = tempDir(t);
-  const registry = createMemoryRegistry({ dataDir: dir });
+  const registry = trackedRegistry({ dataDir: dir });
   const lease = registry.openLease('A', 'a1');
   registry.appendOwn(lease, 1, 'persist me');
   const rev = registry.revision;
   assert.equal(registry.setGrant(rev, 'A', 'B', { mode: 'deny' }), rev + 1);
   assert.throws(() => registry.setGrant(rev, 'A', 'B', null), /revision/i);
   registry.close();
-  const restarted = createMemoryRegistry({ dataDir: dir });
+  const restarted = trackedRegistry({ dataDir: dir });
   assert.equal(restarted.select(restarted.openLease('A', 'a2'), 'persist').items.length, 1);
   restarted.close();
   fs.rmSync(path.join(dir, 'memory', 'v1.json'));
@@ -128,7 +162,7 @@ test('ревизия транзакции конфликтует, рестарт
 
 test('ошибка фиксации не публикует новую ревизию в памяти', (t) => {
   const dir = tempDir(t);
-  const registry = createMemoryRegistry({ dataDir: dir });
+  const registry = trackedRegistry({ dataDir: dir });
   const before = registry.revision;
   const originalRename = fs.renameSync;
   t.after(() => {
@@ -142,15 +176,179 @@ test('ошибка фиксации не публикует новую реви�
   assert.equal(registry.revision, before);
 });
 
+test('ошибка setGrant не отзывает lease до durable commit', (t) => {
+  const dir = tempDir(t);
+  const registry = trackedRegistry({ dataDir: dir });
+  const lease = registry.openLease('A', 'a1');
+  registry.appendOwn(lease, 1, 'own canary');
+  const revision = registry.revision;
+  const originalRename = fs.renameSync;
+  fs.renameSync = (() => {
+    throw new Error('injected grant rename failure');
+  }) as typeof fs.renameSync;
+  try {
+    assert.throws(() => registry.setGrant(revision, 'A', 'B', { mode: 'deny' }), /injected grant rename failure/);
+  } finally {
+    fs.renameSync = originalRename;
+  }
+  assert.equal(registry.revision, revision);
+  assert.equal(registry.select(lease, 'own canary').items.length, 1);
+  t.after(() => registry.close());
+});
+
+test('proposal ID remains valid for bytes that encode a leading underscore', (t) => {
+  const dir = tempDir(t);
+  const registry = trackedRegistry({ dataDir: dir });
+  t.after(() => registry.close());
+  const b = registry.openLease('B', 'b1');
+  const target = registry.appendOwn(b, 1, 'target');
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'saved' });
+  const a = registry.openLease('A', 'a1');
+  registry.select(a, 'target');
+  const originalRandomBytes = crypto.randomBytes;
+  crypto.randomBytes = ((size: number, ...args: unknown[]) => {
+    if (size === 18 && args.length === 0) {
+      const bytes = Buffer.alloc(18, 1);
+      bytes[0] = 0xff;
+      return bytes;
+    }
+    return Reflect.apply(originalRandomBytes, crypto, [size]) as Buffer;
+  }) as typeof crypto.randomBytes;
+  syncBuiltinESMExports();
+  try {
+    assert.doesNotThrow(() => registry.propose(a, target, 'corrected'));
+  } finally {
+    crypto.randomBytes = originalRandomBytes;
+    syncBuiltinESMExports();
+  }
+});
+
+test('select отклоняет lease, отозванный внутри transcript callback', (t) => {
+  const dir = tempDir(t);
+  let changed = false;
+  const registry = trackedRegistry({
+    dataDir: dir,
+    readTranscript: () => {
+      if (!changed) {
+        changed = true;
+        registry.setGrant(registry.revision, 'A', 'C', { mode: 'deny' });
+      }
+      return [{ id: 'm1', text: 'synthetic protected transcript', origin: [], requires: [] }];
+    },
+  });
+  t.after(() => registry.close());
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'transcript' });
+  const lease = registry.openLease('A', 'a1');
+  assert.throws(() => registry.select(lease, ''), /lease|stale/i);
+});
+
+test('transcript сохраняет requires и скрывает сообщение при недоступном C', (t) => {
+  const dir = tempDir(t);
+  const cRef = ref('C', 'missing', 'C');
+  const registry = trackedRegistry({
+    dataDir: dir,
+    readTranscript: () => [
+      {
+        id: 'm1',
+        text: 'synthetic C-derived transcript',
+        origin: [cRef],
+        requires: [cRef],
+      },
+    ],
+  });
+  t.after(() => registry.close());
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'transcript' });
+  assert.deepEqual(registry.select(registry.openLease('A', 'a1'), 'synthetic C-derived').items, []);
+});
+
+test('transcript выдаёт производную после проверки доступной зависимости и сохраняет provenance', (t) => {
+  const dir = tempDir(t);
+  const cRef = ref('C', 'lesson:c1:1', 'source C marker');
+  const registry = trackedRegistry({
+    dataDir: dir,
+    readTranscript: () => [
+      {
+        id: 'm1',
+        text: 'synthetic C-derived transcript',
+        origin: [cRef],
+        requires: [cRef],
+      },
+    ],
+  });
+  const c = registry.openLease('C', 'c1');
+  assert.deepEqual(registry.appendOwn(c, 1, 'source C marker'), cRef);
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'transcript' });
+  registry.setGrant(registry.revision, 'A', 'C', { mode: 'selected', refs: [cRef] });
+  const item = registry.select(registry.openLease('A', 'a1'), 'synthetic C-derived').items[0];
+  assert.equal(item?.text, 'synthetic C-derived transcript');
+  assert.deepEqual(item?.origin, [cRef]);
+  assert.deepEqual(item?.requires, [cRef]);
+});
+
+test('transcript callback без provenance блокируется', (t) => {
+  const dir = tempDir(t);
+  const registry = trackedRegistry({
+    dataDir: dir,
+    readTranscript: () => [{ id: 'unmarked', text: 'unmarked synthetic history' } as never],
+  });
+  t.after(() => registry.close());
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'transcript' });
+  assert.throws(() => registry.select(registry.openLease('A', 'a1'), ''), /provenance/i);
+});
+
+test('writer ownership is exclusive across processes and released after process death', async (t) => {
+  const dir = tempDir(t);
+  const entry = path.resolve('core/src/services/memory.ts').replaceAll('\\', '/');
+  const url = `file:///${entry}`;
+  const runner = (body: string) =>
+    spawn(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '-e',
+        body.replaceAll('$MODULE', JSON.stringify(url)).replaceAll('$DIR', JSON.stringify(dir)),
+      ],
+      { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+  const holder = runner(
+    `import { createMemoryRegistry } from $MODULE; const r = createMemoryRegistry({dataDir:$DIR}); console.log('READY'); setInterval(()=>{},1000);`,
+  );
+  t.after(() => {
+    if (holder.exitCode === null) holder.kill();
+  });
+  assert.equal(await waitLine(holder), 'READY');
+  assert.equal(fs.existsSync(path.join(dir, 'memory', '.writer.lock')), false);
+  assert.equal(fs.existsSync(path.join(dir, 'memory', 'owner.sqlite')), true);
+  const contenderCode = `import { createMemoryRegistry } from $MODULE; try { const r=createMemoryRegistry({dataDir:$DIR}); r.appendOwn(r.openLease('B','contender'),0,'cross-process canary'); console.log('READY'); r.close(); } catch (error) { console.log('DENIED:'+String(error.message)); }`;
+  const contender = runner(contenderCode);
+  const contenderExit = once(contender, 'close');
+  assert.match(await waitLine(contender), /^DENIED:.*(writer|lock|busy)/i);
+  await contenderExit;
+  holder.kill();
+  await once(holder, 'close');
+  const recoveredWriter = runner(contenderCode);
+  const recoveredExit = once(recoveredWriter, 'close');
+  assert.equal(await waitLine(recoveredWriter), 'READY');
+  await recoveredExit;
+  const afterCrash = trackedRegistry({ dataDir: dir });
+  try {
+    assert.equal(afterCrash.select(afterCrash.openLease('B', 'verify'), 'cross-process canary').items.length, 1);
+  } finally {
+    afterCrash.close();
+  }
+});
+
 test('переписка выдаётся только в режиме transcript, выбранная память не раскрывает её', (t) => {
   const dir = tempDir(t);
   let transcriptReads = 0;
-  const registry = createMemoryRegistry({
+  const registry = trackedRegistry({
     dataDir: dir,
     readTranscript: (source) => {
       transcriptReads++;
       assert.equal(source, 'B');
-      return [{ id: 'm1', text: 'message marker' }];
+      return [{ id: 'm1', text: 'message marker', origin: [], requires: [] }];
     },
   });
   t.after(() => registry.close());
@@ -169,7 +367,7 @@ test('переписка выдаётся только в режиме transcrip
 
 test('курсор привязан к запросу и ревизии, второй писатель не допускается', (t) => {
   const dir = tempDir(t);
-  const registry = createMemoryRegistry({ dataDir: dir, pageSize: 1 });
+  const registry = trackedRegistry({ dataDir: dir, pageSize: 1 });
   t.after(() => registry.close());
   const lease = registry.openLease('A', 'a1');
   registry.appendOwn(lease, 1, 'one');
@@ -184,7 +382,7 @@ test('курсор привязан к запросу и ревизии, вто�
 
 test('битая схема и повреждённый текст блокируют загрузку', (t) => {
   const dir = tempDir(t);
-  const registry = createMemoryRegistry({ dataDir: dir });
+  const registry = trackedRegistry({ dataDir: dir });
   const lease = registry.openLease('A', 'a1');
   registry.appendOwn(lease, 1, 'known text');
   registry.close();
@@ -197,7 +395,7 @@ test('битая схема и повреждённый текст блокир�
 
 test('циклическая зависимость не попадает в выдачу', (t) => {
   const dir = tempDir(t);
-  const registry = createMemoryRegistry({ dataDir: dir });
+  const registry = trackedRegistry({ dataDir: dir });
   const lease = registry.openLease('A', 'a1');
   const own = registry.appendOwn(lease, 1, 'cycle marker');
   registry.close();
@@ -205,14 +403,14 @@ test('циклическая зависимость не попадает в в�
   const stored = JSON.parse(fs.readFileSync(file, 'utf8')) as { entries: Array<{ requires: Ref[] }> };
   stored.entries[0].requires = [own];
   fs.writeFileSync(file, JSON.stringify(stored));
-  const restored = createMemoryRegistry({ dataDir: dir });
+  const restored = trackedRegistry({ dataDir: dir });
   t.after(() => restored.close());
   assert.deepEqual(restored.select(restored.openLease('A', 'a2'), 'cycle').items, []);
 });
 
 test('запись с удалённой зависимостью не раскрывается', (t) => {
   const dir = tempDir(t);
-  const registry = createMemoryRegistry({ dataDir: dir });
+  const registry = trackedRegistry({ dataDir: dir });
   const lease = registry.openLease('A', 'a1');
   registry.appendOwn(lease, 1, 'depends on removed data');
   registry.close();
@@ -220,18 +418,18 @@ test('запись с удалённой зависимостью не раск�
   const stored = JSON.parse(fs.readFileSync(file, 'utf8')) as { entries: Array<{ requires: Ref[] }> };
   stored.entries[0].requires = [ref('C', 'removed')];
   fs.writeFileSync(file, JSON.stringify(stored));
-  const restored = createMemoryRegistry({ dataDir: dir });
+  const restored = trackedRegistry({ dataDir: dir });
   t.after(() => restored.close());
   assert.deepEqual(restored.select(restored.openLease('A', 'a2'), 'removed data').items, []);
 });
 
 test('полная переписка сохраняет исходный порядок сообщений', (t) => {
   const dir = tempDir(t);
-  const registry = createMemoryRegistry({
+  const registry = trackedRegistry({
     dataDir: dir,
     readTranscript: () => [
-      { id: 'z-first', text: 'line 1' },
-      { id: 'a-second', text: 'line 2' },
+      { id: 'z-first', text: 'line 1', origin: [], requires: [] },
+      { id: 'a-second', text: 'line 2', origin: [], requires: [] },
     ],
   });
   t.after(() => registry.close());
