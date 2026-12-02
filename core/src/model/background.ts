@@ -28,6 +28,7 @@ export interface BackgroundJournal {
   addSchedule(schedule: BackgroundSchedule): void;
   updateSchedule(schedule: BackgroundSchedule): void;
   setEnabled(scheduleId: string, enabled: boolean): void;
+  resumeSchedule(scheduleId: string, revision: number): void;
   claim(scheduleId: string, now: number, trigger: 'timer' | 'manual'): BackgroundClaim | null;
   finish(runId: string, outcome: 'passed' | 'paused'): void;
   beginImport(claim: BackgroundClaim, stream: string): BackgroundImportCheckpoint;

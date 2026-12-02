@@ -27,8 +27,8 @@ function journal(dir = tempDir()): SqliteBackgroundJournal {
   return value;
 }
 
-function schedule(id = 'id', firstDue = 60_000) {
-  return { id, revision: 1, enabled: true, firstDue, periodMs: 60_000, timeZone: 'Europe/Moscow' };
+function schedule(id = 'id', firstDue = 60_000, periodMs = 60_000, timeZone = 'Europe/Moscow') {
+  return { id, revision: 1, enabled: true, firstDue, periodMs, timeZone };
 }
 
 afterEach(() => {
@@ -98,7 +98,8 @@ test('disabling clears pending, lets active work finish and blocks new claims', 
   j.finish(active.runId, 'passed');
   assert.equal(j.claim('id', 180_000, 'timer'), null);
   j.setEnabled('id', true);
-  assert.equal(j.claim('id', 180_000, 'timer')!.slot, 180_000);
+  assert.equal(j.claim('id', 90_000, 'timer'), null);
+  assert.equal(j.claim('id', 120_000, 'timer')!.slot, 120_000);
 });
 
 test('editing a schedule retains its physical active claim until the old run finishes', () => {
@@ -112,6 +113,94 @@ test('editing a schedule retains its physical active claim until the old run fin
   assert.equal(j.claim('id', 180_000, 'timer'), null);
   j.finish(active.runId, 'passed');
   assert.equal(j.claim('id', 180_000, 'timer')?.revision, 2);
+});
+
+test('a time zone edit preserves the next scheduled slot and does not replay a processed slot', () => {
+  const j = journal();
+  j.addSchedule(schedule('id', 60_000, 60_000, 'America/New_York'));
+  const claim = j.claim('id', 120_001, 'timer')!;
+  assert.equal(claim.slot, 120_000);
+  j.finish(claim.runId, 'passed');
+
+  j.updateSchedule({ ...schedule('id', 60_000, 60_000, 'UTC'), revision: 2 });
+  assert.equal(j.claim('id', 120_001, 'timer'), null);
+  assert.equal(j.claim('id', 180_000, 'timer')?.slot, 180_000);
+});
+
+test('a zone edit retains pending and one fresh claim survives a clock rollback', () => {
+  const j = journal();
+  j.addSchedule(schedule('id', 60_000, 60_000, 'America/New_York'));
+  const active = j.claim('id', 60_000, 'timer')!;
+  assert.equal(j.claim('id', 120_000, 'timer'), null);
+  j.updateSchedule({ ...schedule('id', 60_000, 60_000, 'UTC'), revision: 2 });
+  j.finish(active.runId, 'passed');
+  assert.equal(j.claim('id', 90_000, 'timer')?.slot, 120_000);
+});
+
+test('disabling through schedule edit clears pending without resetting the unchanged grid', () => {
+  const j = journal();
+  j.addSchedule(schedule());
+  const active = j.claim('id', 60_000, 'timer')!;
+  assert.equal(j.claim('id', 120_000, 'timer'), null);
+  j.updateSchedule({ ...schedule(), revision: 2, enabled: false });
+  j.finish(active.runId, 'passed');
+  assert.equal(j.claim('id', 180_000, 'timer'), null);
+
+  j.updateSchedule({ ...schedule(), revision: 3, enabled: true });
+  assert.equal(j.claim('id', 90_000, 'timer'), null);
+  assert.equal(j.claim('id', 120_000, 'timer')?.slot, 120_000);
+});
+
+test('a changed interval starts strictly after the maximum previously issued slot', () => {
+  const j = journal();
+  j.addSchedule(schedule());
+  const historical = j.claim('id', 120_000, 'manual')!;
+  assert.equal(historical.slot, 120_000);
+  j.finish(historical.runId, 'passed');
+
+  j.updateSchedule({ ...schedule('id', 60_000, 120_000, 'UTC'), revision: 2 });
+  assert.equal(j.claim('id', 179_999, 'timer'), null);
+  assert.equal(j.claim('id', 180_000, 'timer')?.slot, 180_000);
+});
+
+test('moving the first due instant past a processed anchor cannot reissue that anchor', () => {
+  const j = journal();
+  j.addSchedule(schedule());
+  const historical = j.claim('id', 120_000, 'manual')!;
+  j.finish(historical.runId, 'passed');
+
+  j.updateSchedule({ ...schedule('id', 120_000, 60_000, 'UTC'), revision: 2 });
+  assert.equal(j.claim('id', 120_000, 'timer'), null);
+  assert.equal(j.claim('id', 180_000, 'timer')?.slot, 180_000);
+});
+
+test('a new grid without any issued claims starts at its first due instant', () => {
+  const j = journal();
+  j.addSchedule(schedule());
+  j.updateSchedule({ ...schedule('id', 120_000), revision: 2 });
+  assert.equal(j.claim('id', 119_999, 'timer'), null);
+  assert.equal(j.claim('id', 120_000, 'timer')?.slot, 120_000);
+});
+
+test('schedule edits and enable toggles preserve pause until a current explicit resume', () => {
+  const j = journal();
+  j.addSchedule(schedule());
+  const claim = j.claim('id', 120_000, 'timer')!;
+  j.finish(claim.runId, 'paused');
+
+  j.updateSchedule({ ...schedule('id', 60_000, 120_000, 'UTC'), revision: 2 });
+  assert.equal(j.claim('id', 180_000, 'timer'), null);
+  assert.equal(j.claim('id', 180_000, 'manual'), null);
+  assert.throws(() => j.resumeSchedule('id', 1), /cannot be resumed/);
+
+  j.updateSchedule({ ...schedule('id', 60_000, 120_000, 'UTC'), revision: 3, enabled: false });
+  j.setEnabled('id', false);
+  assert.throws(() => j.resumeSchedule('id', 3), /cannot be resumed/);
+  j.setEnabled('id', true);
+  assert.equal(j.claim('id', 180_000, 'timer'), null);
+  assert.throws(() => j.resumeSchedule('id', 2), /cannot be resumed/);
+  j.resumeSchedule('id', 3);
+  assert.equal(j.claim('id', 180_000, 'timer')?.slot, 180_000);
 });
 
 test('pages atomically persist records, canonical deduplication and final empty positions', () => {

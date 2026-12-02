@@ -199,22 +199,34 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
   updateSchedule(schedule: BackgroundSchedule): void {
     validateSchedule(schedule);
     this.transaction(() => {
-      const row = this.db.prepare('SELECT revision,active_run_id FROM schedules WHERE id=?').get(schedule.id) as
-        { revision: number; active_run_id: string | null } | undefined;
+      const row = this.db.prepare('SELECT revision,first_due,period_ms,next_due,pending FROM schedules WHERE id=?').get(schedule.id) as
+        { revision: number; first_due: number; period_ms: number; next_due: number; pending: number } | undefined;
       if (!row) throw new Error('Schedule not found');
       if (schedule.revision <= row.revision) throw new Error('Schedule revision must increase');
+      const gridChanged = row.first_due !== schedule.firstDue || row.period_ms !== schedule.periodMs;
+      let nextDue = row.next_due;
+      let pending = schedule.enabled ? row.pending : 0;
+      if (gridChanged) {
+        const maximum = this.db.prepare('SELECT MAX(slot) AS slot FROM claims WHERE schedule_id=?').get(schedule.id) as {
+          slot: number | null;
+        };
+        if (maximum.slot !== null) nextDue = dueSlot(schedule.firstDue, schedule.periodMs, maximum.slot)?.nextDue ?? schedule.firstDue;
+        else nextDue = schedule.firstDue;
+        pending = 0;
+      }
       this.db
         .prepare(
-          `UPDATE schedules SET revision=?,enabled=?,first_due=?,next_due=?,period_ms=?,time_zone=?,
-        pending=0,paused=0 WHERE id=?`,
+          `UPDATE schedules SET revision=?,enabled=?,first_due=?,next_due=?,period_ms=?,time_zone=?,pending=?
+        WHERE id=?`,
         )
         .run(
           schedule.revision,
           Number(schedule.enabled),
           schedule.firstDue,
-          schedule.firstDue,
+          nextDue,
           schedule.periodMs,
           schedule.timeZone,
+          pending,
           schedule.id,
         );
     });
@@ -226,6 +238,19 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         .prepare('UPDATE schedules SET enabled=?,pending=CASE WHEN ?=0 THEN 0 ELSE pending END WHERE id=?')
         .run(Number(enabled), Number(enabled), scheduleId);
       if (!result.changes) throw new Error('Schedule not found');
+    });
+  }
+
+  resumeSchedule(scheduleId: string, revision: number): void {
+    safeInteger(revision, 'revision');
+    this.transaction(() => {
+      const result = this.db
+        .prepare(
+          `UPDATE schedules SET paused=0
+          WHERE id=? AND revision=? AND enabled=1 AND paused=1 AND active_run_id IS NULL`,
+        )
+        .run(scheduleId, revision);
+      if (result.changes !== 1) throw new Error('Schedule cannot be resumed at this revision');
     });
   }
 
