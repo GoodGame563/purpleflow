@@ -112,23 +112,94 @@ fs.rmSync(dir, { recursive: true, maxRetries: 2, retryDelay: 50 });
 
 ### Task 2. Общий путь запуска и решения
 
-Создать `core/src/background/runtime.ts`, `core/src/background/participation.ts`, `core/src/background-runtime.test.ts`. Изменить `core/src/model/background.ts`, `core/src/harness.ts`, `core/src/model/harness.ts`, `core/src/orchestrator.ts`, `core/src/proc.ts`, `core/src/store.ts`, `scripts/harness-run.ts`. Сохранить принятые контракты графа.
+#### Task 2A. Устойчивые запросы без запуска действий
 
-- [ ] Ввести внутренние порты, адаптировать фактические policy и P5 к ним. `actionId` ссылается на неизменяемое описание области, digest и операции в журнале исполнителя. `authorize` вызывается в сериализованной секции выдачи эффекта.
+Начать на `2aa5550` с уточнением BG3.1. Task 1 остаётся принятой на цикле 5/6. 2A добавляет новые таблицы и внутренний API. Дефекты прежнего контракта отдельно возвращать оркестратору. Для 2A не требуются граф, сервис, таймер, IPC, GUI или транспорт.
+
+Создать `core/src/background/participation.ts` и `core/src/background-participation.test.ts`. Изменить `core/src/background/store.ts`, `core/src/model/background.ts`. Публичные DTO экспортировать через `core/src/index.ts` только при необходимости. Не менять смысл методов BackgroundJournal.
+
+- [ ] Определить внутренний `SqliteBackgroundJournal.participation: ParticipationStore`. Реализация получает существующие db, transaction и проверку currentGeneration от владельца. Никаких публичных SQL, конструктора второго журнала или выдачи разрешений.
 
 ```ts
-interface ActionPort {
-  authorize(actionId: string, decisionId?: string): Promise<'allow' | 'ask' | 'deny'>;
-  reconcile(operationId: string): Promise<'accepted' | 'completed' | 'absent' | 'unknown'>;
+type Source = { project: string; kind: 'adapter' | 'graph' | 'schedule'; id: string };
+type Link = { runId: string; cycle: number; stageId: string; executionId: string; attempt: number };
+type Blocker = {
+  link: Link | null;
+  scheduleId: string | null;
+  reason: 'ask' | 'auth' | 'access' | 'evidence' | 'unknown' | 'conflict' | 'limit' | 'interrupted';
+  bindingDigest: string;
+  policyHash: string | null;
+  expiresAt: number | null;
+};
+type Answer = 'allowOnce' | 'deny' | 'stop' | 'recheck';
+type RequestState = 'open' | 'applying' | 'uncertain' | 'resolved' | 'superseded' | 'expired';
+type RequestRef = { id: string; project: string; version: number; sourceSeq: number; bindingDigest: string };
+type DecisionRef = { requestId: string; decisionId: string; generation: string; version: number };
+type Outcome = 'applied' | 'notApplied' | 'unknown';
+interface ParticipationStore {
+  observe(source: Source, seq: number, blocker: Blocker | null, now: number): NeedsParticipation | null;
+  list(project: string, now: number): NeedsParticipation[];
+  reserve(ref: RequestRef, ownerId: string, currentPolicyHash: string | null, answer: Answer, now: number): DecisionRef;
+  settle(ref: DecisionRef, outcome: Outcome, now: number): void;
+  confirm(ref: RequestRef, decisionId: string, outcome: Exclude<Outcome, 'unknown'>, now: number): void;
+}
+```
+
+`NeedsParticipation` содержит ref, source, blocker, state, createdAt, updatedAt, историю решений (ID, ownerId, answer, время, outcome либо null) и три строки канала со статусом `queued`. Это отдельно прочитанные DTO. `confirm` только для сверки uncertain из актуального поколения по доказательству источника. Он ничего не исполняет. В uncertain запретить любой reserve. Команда сверки в 2C получает факты, затем вызывает confirm. `applied` означает подтверждённое применение команды, не успешное завершение операции. Подтверждённые allowOnce, deny и stop завершают запрос в resolved. Снятие блокера без подтверждения ответа сохраняет unknown в истории решения. Если после сверки блокер сохраняется, `recheck` возвращает open по правилам срока. Никогда не считать применение ответа доказанным по одному изменению seq.
+
+- [ ] В первой проверке `j` — реальный SqliteBackgroundJournal в отдельном временном каталоге. `src` — синтетический adapter key, `ask` — Blocker с reason ask, непустым SHA-256 policyHash и expiresAt 100. `now` задаётся тестом.
+
+```ts
+const p = j.participation;
+const a = p.observe(src, 7, ask, 10)!;
+assert.equal(p.observe(src, 7, ask, 11)!.ref.id, a.ref.id);
+const d = p.reserve(a.ref, 'local-owner', ask.policyHash, 'allowOnce', 12);
+assert.throws(() => p.reserve(a.ref, 'local-owner', ask.policyHash, 'deny', 12));
+p.settle(d, 'unknown', 13);
+assert.equal(p.list(src.project, 14)[0].state, 'uncertain');
+```
+
+- [ ] `npx tsx --test core/src/background-participation.test.ts` должен выявить отсутствие метода. Затем добавить схему 3 в существующую транзакцию миграции с поддержкой пустой БД, схем 1, 2 и повторного открытия 3. Проверить user_version и наличие обязательных структур. Сбой новой миграции сохраняет исходные таблицы, данные и версию. Текущую смену поколения расширить переводом applying старого поколения в uncertain с outcome unknown. Не менять старые claims и passes в 2A.
+- [ ] Таблицы `participation_heads` (кортеж источника, seq, hash всей нормализованной проекции, текущий ID либо null), `participation_requests`, `participation_decisions` и `participation_deliveries`. PK, FK, уникальность источника и seq запроса, requestId и channel, decisionId. Применять BG3.1 в транзакции с проверкой текущего поколения. Для списка подтвердить проект, выдать и историю. Разрешить только валидированные DTO с ограниченными ID, конечными безопасными целыми, SHA-256 в lowercase hex и фиксированными перечислениями. Не сохранять неизвестные поля. Локальные ID запросов и решений генерировать randomUUID.
+- [ ] `reserve` сравнивает ref, актуальный head, open, policyHash и срок атомарно. Null hash запрещает allowOnce. Для истёкшего open фиксировать expired в observe/list/reserve. Возвращать отказ после commit, чтобы исключение не отменило истечение. Ответ, уже переданный источнику, нельзя объявить неисполненным по истечению срока. Возврат в open после notApplied проверяет актуальность и срок. `settle` требует текущие decisionId, generation и version состояния applying. Поздний результат для superseded отклонить, сохранить историю и неизвестность ранее начатого ответа. Никаких изменений нового запроса.
+- [ ] Проверить конфликт одного seq, старый seq после снятия, подмену проекта/попытки, hash и срока, отсутствие прав в DTO, точную границу срока и откат часов. Проверить конкурентные ответы, отзыв между чтением и reserve, unknown без права одобрить, повтор settle, reopen после reserve и отказ старого callback. Доказать отсутствие дублей трёх строк и сохранность блокера независимо от будущего выбора каналов.
+- [ ] Внедрить отказ на вставке второго канала, сохранении решения и миграции 2 → 3. Проверить полный rollback и повторное открытие. Сохранить прежний импорт, курсор и активный claim. Выполнить `npx tsx --test core/src/background-participation.test.ts core/src/background.test.ts`, `npm run build:core` и проверки части. Коммит `feat: persist participation requests and fenced decision attempts`. Ревью и аудит подтверждают только хранилище.
+
+#### Task 2B и 2C. Подключение после приёмки зависимостей
+
+Создать `core/src/background/runtime.ts`, `core/src/background/participation.ts`, `core/src/background-runtime.test.ts`. Изменить `core/src/model/background.ts`, `core/src/harness.ts`, `core/src/model/harness.ts`, `core/src/orchestrator.ts`, `core/src/proc.ts`, `core/src/store.ts`, `scripts/harness-run.ts`. Сохранить принятые контракты графа.
+
+- [ ] 2B зависит от принятого графа P2 и 2A. 2C дополнительно требует принятых AdapterService, P5 и проверенного native-исполнителя для записей. Закрепить фактические SHA перед работой. Внутренние порты ниже предложены для интеграции. Тип `BackgroundClaim` и методы журнала взять из `core/src/model/background.ts`. Названия и сигнатуры P3 сверить с принятым `core/src/model/adapters.ts`.
+
+```ts
+type AdapterPort = AdapterOperations & { recover(): Promise<void>; close(): Promise<void> };
+type ScheduleSnapshot = { project: string; request: string; workflow: HarnessWorkflow; digest: string };
+interface SchedulePort {
+  snapshot(id: string, revision: number): ScheduleSnapshot;
+  activeClaims(): BackgroundClaim[];
+  adoptAfterReview(expected: BackgroundClaim): BackgroundClaim;
+}
+interface GraphPort {
+  beginClaim(claim: BackgroundClaim, snapshot: ScheduleSnapshot): Promise<HarnessRun>;
+  get(id: string): Promise<HarnessRun | null>;
+  stopClaim(claim: BackgroundClaim): Promise<void>;
+}
+interface OwnerPort {
+  requireOwner(project: string): AdapterContext;
 }
 interface Runtime {
   recover(): Promise<void>;
   tick(now: number): Promise<void>;
-  beginClaim(claim: Claim): Promise<HarnessRun>;
+  resumeSchedule(id: string, revision: number): Promise<void>;
   decide(id: string, version: number, answer: 'allowOnce' | 'deny' | 'stop' | 'recheck'): Promise<void>;
   suspend(): Promise<void>;
 }
 ```
+
+- [ ] SchedulePort расширяет тот же журнал. Сохранять снимок вместе с ревизией задания. `adoptAfterReview` внутренний, с CAS всех полей старой выдачи и проверкой принадлежащих ей проходов по BG3.1. GraphPort реализует HarnessService. `get` использовать с учётом его восстановления после прерывания. Для снимка до восстановления добавить внутреннее чтение под существующим lock. Не заменять проверки графа восстановлением из расписания.
+- [ ] OwnerPort связан с проверенным отправителем текущей команды, недоступен таймеру и агенту. Для 2B локально проверить ownerId и проект без импорта непринятых типов сервиса. Для 2C получить отдельный контекст с `source='owner'`. В `AdapterServicePorts` использовать существующие `authorizedHost, resolve, authorizeSpawn, repairTrust, trustedRetry, invokeVerified`. Пустой реестр доверенного повтора запрещает повтор.
+- [ ] Добавить в сам сервис, если отсутствуют, внутренние read-only `findIntent(ctx: AdapterContext, intent: string): Promise<AdapterOperationRow | null>` и `inspectParticipation(ctx: AdapterContext, key: string): Promise<{ row: AdapterOperationRow; blocker: Blocker | null }>`. Поиск по точному кортежу S8. Сервис вычисляет хеши из собственной записи и текущей политики, при изменении блокера увеличивает seq. Изменения передавать после commit и восстанавливать сканированием при старте. Не предоставлять доступ к приватному журналу, секретам или произвольному контексту.
+- [ ] Для `decide` получить fresh projection, проверить связь с цепочкой и идентичность, зарезервировать ответ в 2A. Для Ask вызвать `adapter.decide(ownerCtx, key, sourceSeq, approve)`. Для сверки `adapter.reconcile`, для остановки `adapter.stop`. Новое значение seq само по себе не доказывает исполнение. При потере ответа после reserve не пересылать approve. Проверить seq, состояние, fingerprint в сервисе и отзыв прямо перед spawn. Пока нет принятого порта, заблокировать соответствующее действие.
 
 - [ ] В тесте `runtime` использовать журнал из задачи 1 и реальный чистый временный Git-проект. Подменить только внешний транспорт. У заранее отправленного `operationId` сверка возвращает unknown. `sends` считает реальные вызовы двойника.
 
@@ -141,7 +212,7 @@ assert.equal(sends, 0);
 ```
 
 - [ ] Запустить `npx tsx --test core/src/background-runtime.test.ts core/src/harness.test.ts`. Ожидается отсутствие восстановления.
-- [ ] Вынести назначение ID из `prepare` во внутренний путь. `beginClaim` проверяет снимок, чистую ревизию, trust и claim под блокировкой запуска. Сохранять JSON с flush до разрешения эффекта. До вызова `drive` устойчиво отметить начало, затем использовать существующий граф. Связать finish с окончательным исходом, включая evidence и retry. `tick` ждёт выдачи, не завершения всех программ. Таймер до ближайшего срока с ограничением длины ожидания и повторной оценкой часов. Исключать pending, paused и отключённые задания из выбора следующего таймера, чтобы просроченное задание не вызывало непрерывный опрос.
+- [ ] Вынести назначение ID из `prepare` во внутренний путь. `beginClaim` проверяет снимок, чистую ревизию, trust и claim под блокировкой запуска. Сохранять JSON с flush до разрешения эффекта. Для графа v2 использовать `graphStep` и `executeGraphProgram`, для v1 сохранить прежнюю совместимость. Связать finish с окончательным исходом, включая evidence и retry. `tick` ждёт выдачи, не завершения всех программ. Исключать pending, paused и отключённые задания из выбора следующего таймера.
 - [ ] Восстанавливать пару claim/run по BG1. Тестировать kill после claim, JSON, маркера эффекта и receipt. Скриптовый CLI того же профиля обязан получить тот же lock или отказ. Независимые проекты и несколько одновременных стадий работают при одном заблокированном.
 - [ ] Добавить явный opt-in для постраничного чтения. Общий исполнитель передаёт `JSON.stringify({ cursor })` в stdin, выделяет отдельно ограниченный JSON stdout, проверяет Page и вызывает `j.page`. Сырые страницы в логи не писать. Тестовый Python для пяти записей по две за ответ:
 
@@ -155,7 +226,8 @@ print(json.dumps({"records": [{"id": str(i), "version": "1", "value": i}
 ```
 
 - [ ] Проверить ручной запуск и запуск после десяти пропусков на свежих профилях без агентных CLI. При обрыве после страницы 1 восстановить пять уникальных записей с позиции 2. Стандартный режим программы не меняется.
-- [ ] В `participation.ts` создать таблицы requests, decisions, deliveries с уникальностью причины по попытке и действию. Проверять версию и потреблять ответ один раз. Тесты на конкурентные ответы, отзыв между выбором и отправкой, чужой проект, невозможность разрешить запрет, отсутствие P5, шестую неудачу и восстановление после сохранения ответа.
+- [ ] Для импорта применять `beginImport(claim, stream)` и `page(claim, stream, passId, previous, page)`. Проверить обрыв после последней страницы до завершения этапа и невозможность изменить проход из старого поколения. Коммит 2B `feat: connect scheduled imports to the shared workflow graph` после реального Python и независимых проверок.
+- [ ] В 2C использовать таблицы 2A и действующий сервис. Тестировать конкурентные ответы, отзыв между выбором и отправкой, чужой проект, невозможность разрешить запрет, отсутствие P5, шестую неудачу и восстановление после сохранения ответа. Проверить сбой до сохранения key после submit, отсутствие нового intent, неизвестный write после status absent и запрет отправки при resume.
 - [ ] Повторить тесты. Коммит `feat: run scheduled workflows through shared authorization and recovery`.
 
 ### Task 3. Windows и редактор заданий

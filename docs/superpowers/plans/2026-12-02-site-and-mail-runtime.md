@@ -37,6 +37,8 @@ function E($name) { npm run test:e2e -w @purpleflow/app -- "site-$name.spec.ts" 
 
 ## Задача 1. Выполнить пакет и сохранить страницу без потери позиции
 
+[Подзадача 1A](2026-12-02-site-script-schema.md) выделена для независимой реализации и проверки без исполнительных зависимостей. Её закрытая схема определяет формат одного файла на операцию. Пункты ниже про привязку к пакету, посредник и импорт относятся к 1B–1C. Они ожидают приёмки зависимостей, перечисленных в конце плана 1A.
+
 Создать `core/src/model/sites.ts`, `core/src/sites/{script,broker,store}.ts`, `core/src/site-broker.test.ts`, `core/src/sites/testing/fixture.ts`, `app/resources/site-runner.cjs`.
 Изменить `core/src/adapters/{schema,packages,transport,policy,service}.ts`, `core/src/model/adapters.ts`, `core/src/{index,kernel,runtime}.ts`, `app/electron-builder.yml`.
 В `core/src/background/snapshot.ts` и `app/src/main/backups.ts` включить хранилище в процедуру BG4 согласованного снимка и восстановления.
@@ -70,7 +72,7 @@ assert.equal(f.count(),1)
 ```
 
 - [ ] Выполнить `U broker`. До реализации отсутствует обработчик accept.
-- [ ] Ввести версионированную схему `script.json`. Шаги request, navigate, extract, fill, submit, assert, branch и next с именованными параметрами. Разрешать фиксированные маршруты, селекторы, формат поля и ограниченные переходы. Запретить произвольные JS, import, shell, пути, свободные шаблоны URL и неизвестные поля. Предусмотреть отдельные признаки пустой выдачи, окончания страницы и поломки.
+- [ ] Применить схему 1A к `scripts/<operation>.json` каждой операции. Отдельно проверить привязки имён к маршрутам, параметрам, полям и признакам достоверно пустой выдачи, окончания страницы и поломки.
 - [ ] Зарегистрировать Node runner как закреплённый файл P3. Runner в ограниченной среде P4 запрашивает только следующий номер шага по закрытому каналу. Посредник сам загружает неизменяемый скрипт по digest, проверяет состояние перехода, вход и эффект. Нельзя запустить сайт как произвольный доверенный Windows-пакет или изменить runner. Токены и значения авторизации остаются в доверенном транспорте.
 - [ ] Перед каждым внешним изменением атомарно потребить право P5 конкретного намерения. Один необратимый эффект на операцию. На переходе проверять HTTPS, origin, порт, разрешённый маршрут, схемы параметров, IP назначения и redirects. Запретить loopback, private/link-local сети и смену адреса после проверки в production. Стенд использует отдельно внедрённый транспорт.
 - [ ] В SQLite профиля хранить потоки по проекту, стабильному аккаунту, операции и digest фильтров. Позиция отделена от ревизии пакета. В одной транзакции проверить поколение и seq, записать digest страницы, upsert сущностей, событие распределения и новую позицию. Повтор того же digest при том же seq допустим. На restore закрыть старые lease и сверять P5 до записи.
@@ -170,7 +172,7 @@ async function recoverRepair(port:RepairTrust, ref:RepairRef,
 
 ## Задача 4. Подключить hh.ru и распределить события по карточкам
 
-Создать `examples/sites/hh/{adapter.json,script.json,checks.json,README.md}`, `core/src/sites/{queue,rules}.ts`, `core/src/site-jobs.test.ts`, `app/src/renderer/src/screens/harness/JobsPanel.tsx`, `app/e2e/site-jobs.spec.ts`.
+Создать `examples/sites/hh/{adapter.json,scripts/<operation>.json,checks.json,README.md}`, `core/src/sites/{queue,rules}.ts`, `core/src/site-jobs.test.ts`, `app/src/renderer/src/screens/harness/JobsPanel.tsx`, `app/e2e/site-jobs.spec.ts`.
 Изменить `core/src/model/{api,sites}.ts`, `core/src/sites/{broker,store}.ts`, `app/src/renderer/src/screens/harness/{HarnessScreen,SiteWizard}.tsx`, `app/electron-builder.yml`.
 Публиковать пример с общим runner как проверенный шаблон для мастера. Он не даёт полномочий до подключения.
 
