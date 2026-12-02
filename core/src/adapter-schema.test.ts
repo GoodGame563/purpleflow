@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { parseManifest } from './adapters/manifest.js';
-import { inspect, install } from './adapters/packages.js';
+import { inspect, install, verifyInstalledPackage } from './adapters/packages.js';
 import { canonical, validate } from './adapters/schema.js';
 
 const schema = { type: 'object', properties: { n: { type: 'integer' } }, required: ['n'], additionalProperties: false } as const;
@@ -109,6 +109,7 @@ test('package install pins listed files and refuses source changes after preview
   assert.equal(await install(preview), preview.digest);
   fs.writeFileSync(path.join(source, 'sum.exe'), Buffer.from([0x4d, 0x5a, ...Buffer.from('changed\n')]));
   await assert.rejects(install(preview), (e: unknown) => (e as { code?: string }).code === 'PACKAGE_CHANGED');
+  assert.doesNotThrow(() => verifyInstalledPackage(preview));
   const linked = path.join(root, 'junction');
   let junctionCreated = false;
   try {

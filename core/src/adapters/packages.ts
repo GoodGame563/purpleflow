@@ -177,8 +177,6 @@ function listFiles(root: string): string[] {
 function verifyInstalled(directory: string, preview: AdapterPreview) {
   const manifest = parseManifest(fs.readFileSync(path.join(directory, 'adapter.json')));
   if (canonical(manifest as unknown as Json) !== canonical(preview.manifest as unknown as Json)) fail('PACKAGE_CHANGED', '/manifest');
-  if (hash(fs.readFileSync(path.join(directory, 'adapter.json'))) !== hash(fs.readFileSync(path.join(preview.directory, 'adapter.json'))))
-    fail('PACKAGE_CHANGED', '/adapter.json');
   for (const entry of preview.fileHashes) {
     const p = path.join(directory, ...entry.path.split('/'));
     if (!fs.existsSync(p) || hash(fs.readFileSync(p)) !== entry.sha256) fail('PACKAGE_CHANGED', `/${entry.path}`);
