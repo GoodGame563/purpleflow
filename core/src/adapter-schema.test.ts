@@ -53,7 +53,17 @@ test('schema validator preserves strict types, optional values and canonical key
     ),
     null,
   );
-  assert.equal(validate({ type: 'string', enum: [] }, 'x')?.path, '/enum');
+  assert.equal(
+    validate({ type: 'object', properties: { x: { type: 'string', enum: [] } }, required: [], additionalProperties: false }, {})?.path,
+    '/properties/x/enum',
+  );
+  assert.equal(validate({ type: 'string' }, 'root-string')?.code, 'SCHEMA');
+  assert.equal(validate({ type: 'array', items: { type: 'string' } }, [])?.code, 'SCHEMA');
+  assert.equal(
+    validate({ type: 'object', properties: { x: { type: 'integer', enum: ['one'] } }, required: [], additionalProperties: false }, {})
+      ?.code,
+    'SCHEMA',
+  );
   assert.equal(
     validate({ type: 'object', properties: { a: { type: 'string', default: 'x' } }, required: [], additionalProperties: false }, {})?.path,
     '/properties/a',
@@ -72,6 +82,10 @@ test('manifest parser rejects duplicate JSON keys, malformed UTF-8, unknown fiel
     () => parseManifest(Buffer.from([0xc3, 0x28])),
     (e: unknown) => (e as { code?: string }).code === 'JSON',
   );
+  assert.throws(
+    () => parseManifest(Buffer.from('\uFEFF' + JSON.stringify(manifest()))),
+    (e: unknown) => (e as { code?: string }).code === 'JSON',
+  );
   const extra = manifest() as Record<string, unknown>;
   extra.extra = true;
   assert.throws(
@@ -88,6 +102,29 @@ test('manifest parser rejects duplicate JSON keys, malformed UTF-8, unknown fiel
   deep.config = { type: 'object', properties: { x: { type: 'string', pattern: '.*' } }, required: [], additionalProperties: false };
   assert.throws(
     () => parseManifest(bytes(deep)),
+    (e: unknown) => (e as { code?: string }).code === 'SCHEMA',
+  );
+  const badRuntime = manifest() as Record<string, unknown>;
+  badRuntime.runtime = ['native'];
+  assert.throws(
+    () => parseManifest(bytes(badRuntime)),
+    (e: unknown) => (e as { path?: string }).path === '/runtime',
+  );
+  const gitFile = manifest() as { files: string[] };
+  gitFile.files = ['.git/config', 'sum.exe'];
+  assert.throws(
+    () => parseManifest(bytes(gitFile)),
+    (e: unknown) => (e as { path?: string }).path === '/files',
+  );
+  const htmlTitle = manifest() as { config: Record<string, unknown> };
+  htmlTitle.config = {
+    type: 'object',
+    properties: { x: { type: 'string', title: '<script>alert(1)</script>' } },
+    required: [],
+    additionalProperties: false,
+  };
+  assert.throws(
+    () => parseManifest(bytes(htmlTitle)),
     (e: unknown) => (e as { code?: string }).code === 'SCHEMA',
   );
 });
@@ -131,6 +168,34 @@ test('manifest bounds arguments, ID duplicates and cancellation target shape', (
   assert.throws(() => parseManifest(bytes(traversal)));
 });
 
+test('cancel operation owns the required targetKey input and points to a different write operation', () => {
+  const value = manifest() as { operations: Array<Record<string, unknown>> };
+  const target = value.operations[0];
+  target.access = 'write';
+  target.capability = 'generic.submit';
+  const cancellation: Record<string, unknown> = {
+    ...target,
+    id: 'cancel',
+    title: 'Cancel',
+    capability: 'generic.cancel',
+    input: { type: 'object', properties: { targetKey: { type: 'string' } }, required: ['targetKey'], additionalProperties: false },
+    cancelOperation: 'add',
+  };
+  value.operations.push(cancellation);
+  assert.equal(parseManifest(bytes(value)).operations[1].cancelOperation, 'add');
+  cancellation.capability = 'trade.cancel';
+  assert.throws(
+    () => parseManifest(bytes(value)),
+    (e: unknown) => (e as { path?: string }).path === '/operations/1/cancelOperation',
+  );
+  cancellation.capability = 'generic.cancel';
+  cancellation.input = target.input;
+  assert.throws(
+    () => parseManifest(bytes(value)),
+    (e: unknown) => (e as { path?: string }).path === '/operations/1/cancelOperation',
+  );
+});
+
 test('package inspection rejects a missing selected interpreter', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-runtime-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -144,4 +209,91 @@ test('package inspection rejects a missing selected interpreter', async (t) => {
     inspect(source, path.join(root, 'missing-node.exe'), path.join(root, 'profile')),
     (e: unknown) => (e as { code?: string }).code === 'RUNTIME',
   );
+});
+
+test('install rejects an adapter.json mutation between preview verification and publication', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-install-race-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, 'package');
+  const data = path.join(root, 'profile');
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, 'sum.exe'), Buffer.from([0x4d, 0x5a, ...Buffer.from('binary\n')]));
+  const manifestPath = path.join(source, 'adapter.json');
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest()));
+  const preview = await inspect(source, null, data);
+  const nativeFs = fs as unknown as { readFileSync: (...args: unknown[]) => unknown };
+  const originalRead = nativeFs.readFileSync.bind(fs);
+  let manifestReads = 0;
+  nativeFs.readFileSync = (...args) => {
+    if (path.resolve(String(args[0])) === manifestPath && ++manifestReads === 2) {
+      const changed = manifest() as { operations: Array<Record<string, unknown>> };
+      changed.operations[0].access = 'write';
+      changed.operations[0].capability = 'trade.submit';
+      fs.writeFileSync(manifestPath, JSON.stringify(changed));
+    }
+    return originalRead(...args);
+  };
+  try {
+    await assert.rejects(install(preview), (e: unknown) => (e as { code?: string }).code === 'PACKAGE_CHANGED');
+  } finally {
+    nativeFs.readFileSync = originalRead;
+  }
+  assert.equal(fs.existsSync(path.join(data, 'adapters', 'packages', preview.digest)), false);
+});
+
+test('repeat install rejects junctions and hardlinks in the installed tree', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-installed-links-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, 'package');
+  const data = path.join(root, 'profile');
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, 'sum.exe'), Buffer.from([0x4d, 0x5a, ...Buffer.from('binary\n')]));
+  fs.writeFileSync(path.join(source, 'adapter.json'), JSON.stringify(manifest()));
+  const preview = await inspect(source, null, data);
+  await install(preview);
+  const installed = preview.installedPath!;
+  const out = path.join(root, 'outside');
+  fs.mkdirSync(out);
+  fs.writeFileSync(path.join(out, 'foreign.txt'), 'outside');
+  const junction = path.join(installed, 'foreign');
+  let junctionCreated = false;
+  try {
+    fs.symlinkSync(out, junction, 'junction');
+    junctionCreated = true;
+  } catch {
+    // Junction creation is unavailable on some filesystems.
+  }
+  if (junctionCreated) {
+    await assert.rejects(install(preview), (e: unknown) => (e as { code?: string }).code === 'PACKAGE_PATH');
+    fs.rmdirSync(junction);
+  }
+  const executable = path.join(installed, 'sum.exe');
+  fs.chmodSync(executable, 0o666);
+  fs.unlinkSync(executable);
+  const external = path.join(root, 'external.exe');
+  fs.writeFileSync(external, Buffer.from([0x4d, 0x5a, ...Buffer.from('binary\n')]));
+  fs.linkSync(external, executable);
+  await assert.rejects(install(preview), (e: unknown) => (e as { code?: string }).code === 'PACKAGE_FILE');
+});
+
+test('install rejects a packages junction that points into a Git directory', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-package-root-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, 'package');
+  const data = path.join(root, 'profile');
+  const git = path.join(root, 'git-repository');
+  fs.mkdirSync(source);
+  fs.mkdirSync(path.join(data, 'adapters'), { recursive: true });
+  fs.mkdirSync(path.join(git, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(source, 'sum.exe'), Buffer.from([0x4d, 0x5a, ...Buffer.from('binary\n')]));
+  fs.writeFileSync(path.join(source, 'adapter.json'), JSON.stringify(manifest()));
+  const preview = await inspect(source, null, data);
+  try {
+    fs.symlinkSync(git, path.join(data, 'adapters', 'packages'), 'junction');
+  } catch {
+    t.skip('Windows junction creation is unavailable');
+    return;
+  }
+  await assert.rejects(install(preview), (e: unknown) => (e as { code?: string }).code === 'PACKAGE_PATH');
+  assert.deepEqual(fs.readdirSync(git), ['.git']);
 });

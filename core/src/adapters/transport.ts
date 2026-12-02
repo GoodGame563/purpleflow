@@ -283,7 +283,8 @@ export async function invoke(
   if (preview.workDirectory && path.resolve(preview.workDirectory).toLowerCase() !== workDirectory.toLowerCase()) fail('ACCESS');
   try {
     verifyInstalledPackage(preview);
-  } catch {
+  } catch (error) {
+    if ((error as { code?: string }).code === 'RUNTIME') fail('RUNTIME');
     fail('PACKAGE_CHANGED');
   }
   const wire: Record<string, unknown> = {

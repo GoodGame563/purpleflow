@@ -17,8 +17,10 @@ function schemaIssue(schema: unknown, path = '', depth = 0): AdapterIssue | null
   if (Object.keys(s).some((k) => forbiddenKeys.has(k))) return { code: 'SCHEMA', path };
   const type = s.type;
   const common = ['type', 'title', 'description'];
-  if (s.title !== undefined && typeof s.title !== 'string') return { code: 'SCHEMA', path: pointer(path, 'title') };
-  if (s.description !== undefined && typeof s.description !== 'string') return { code: 'SCHEMA', path: pointer(path, 'description') };
+  if (s.title !== undefined && (typeof s.title !== 'string' || /<\/?[a-z][^>]*>/i.test(s.title)))
+    return { code: 'SCHEMA', path: pointer(path, 'title') };
+  if (s.description !== undefined && (typeof s.description !== 'string' || /<\/?[a-z][^>]*>/i.test(s.description)))
+    return { code: 'SCHEMA', path: pointer(path, 'description') };
   if (type === 'object') {
     if (
       Object.keys(s).some((k) => ![...common, 'properties', 'required', 'additionalProperties'].includes(k)) ||
@@ -74,7 +76,7 @@ function schemaIssue(schema: unknown, path = '', depth = 0): AdapterIssue | null
 }
 
 export function validate(schema: unknown, value: unknown): AdapterIssue | null {
-  const invalid = schemaIssue(schema);
+  const invalid = inspectSchema(schema);
   if (invalid) return invalid;
   const visit = (s: ValueSchema, v: unknown, path: string, depth: number): AdapterIssue | null => {
     if (depth > 16) return { code: 'SCHEMA', path };

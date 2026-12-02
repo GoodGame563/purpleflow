@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { test } from 'node:test';
 import { fixture, type FixtureMode } from './adapters/testing/fixture.js';
 import type { AdapterMethod } from './model/adapters.js';
@@ -74,4 +76,54 @@ test('transport enforces the request byte limit and the synchronous pre-spawn ga
     (error: unknown) => (error as { code?: string }).code === 'ACCESS',
   );
   assert.equal(spawned, true);
+});
+
+test('transport checks pinned bytes and runtime availability before the pre-spawn gate', async (t) => {
+  const f = await fixture(t, 'node');
+  let gateCalled = false;
+  const request = {
+    protocol: 1 as const,
+    method: 'execute' as AdapterMethod,
+    key: 'corrupt-revision',
+    operation: 'add',
+    connectionId: '4f44fbc2-f6c4-48b5-a605-bda2a89a4403',
+    destination: 'local-fixture',
+    config: {},
+    input: { x: 1, y: 2 },
+    secrets: {},
+  };
+  const { invoke } = await import('./adapters/transport.js');
+  const entry = path.join(f.preview.installedPath!, f.preview.manifest.entry);
+  fs.chmodSync(entry, 0o666);
+  fs.appendFileSync(entry, '\n// changed after install');
+  await assert.rejects(
+    invoke(
+      f.preview,
+      request,
+      'adapter-fixture',
+      () => {},
+      () => {
+        gateCalled = true;
+      },
+    ),
+    (error: unknown) => (error as { code?: string }).code === 'PACKAGE_CHANGED',
+  );
+  assert.equal(gateCalled, false);
+
+  const runtimeFixture = await fixture(t, 'node');
+  const runtime = runtimeFixture.preview.runtimePath!;
+  runtimeFixture.preview.runtimePath = path.join(path.dirname(runtime), 'missing-runtime.exe');
+  await assert.rejects(
+    invoke(
+      runtimeFixture.preview,
+      request,
+      'adapter-fixture',
+      () => {},
+      () => {
+        gateCalled = true;
+      },
+    ),
+    (error: unknown) => (error as { code?: string }).code === 'RUNTIME',
+  );
+  assert.equal(gateCalled, false);
 });

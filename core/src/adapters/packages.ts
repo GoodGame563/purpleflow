@@ -139,7 +139,7 @@ export async function install(preview: AdapterPreview): Promise<string> {
   const targetRoot = path.join(preview.dataDir, 'adapters', 'packages');
   const finalDir = path.join(targetRoot, preview.digest);
   if (ancestorGitRoot(path.resolve(preview.dataDir))) fail('PACKAGE_DATA_IN_GIT');
-  fs.mkdirSync(targetRoot, { recursive: true });
+  ensurePackageRoot(preview.dataDir);
   if (fs.existsSync(finalDir)) {
     verifyInstalled(finalDir, preview);
     preview.installedPath = finalDir;
@@ -158,6 +158,7 @@ export async function install(preview: AdapterPreview): Promise<string> {
     }
     verifyInstalled(tempDir, preview);
     for (const file of listFiles(tempDir)) fs.chmodSync(file, 0o444);
+    ensurePackageRoot(preview.dataDir);
     fs.renameSync(tempDir, finalDir);
     verifyInstalled(finalDir, preview);
     preview.installedPath = finalDir;
@@ -168,18 +169,45 @@ export async function install(preview: AdapterPreview): Promise<string> {
   }
 }
 
+function ensurePackageRoot(dataDir: string): string {
+  const profile = path.resolve(dataDir);
+  fs.mkdirSync(profile, { recursive: true });
+  const profileStat = fs.lstatSync(profile);
+  const profileReal = fs.realpathSync(profile);
+  if (!profileStat.isDirectory() || profileStat.isSymbolicLink() || norm(profileReal) !== norm(profile)) fail('PACKAGE_PATH');
+  if (ancestorGitRoot(profileReal)) fail('PACKAGE_DATA_IN_GIT');
+  let current = profile;
+  for (const part of ['adapters', 'packages']) {
+    current = path.join(current, part);
+    if (!fs.existsSync(current)) fs.mkdirSync(current);
+    const stat = fs.lstatSync(current);
+    const real = fs.realpathSync(current);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || norm(real) !== norm(current) || !inside(real, profileReal)) fail('PACKAGE_PATH');
+    if (ancestorGitRoot(real)) fail('PACKAGE_DATA_IN_GIT');
+  }
+  return current;
+}
+
 function listFiles(root: string): string[] {
-  return fs.readdirSync(root, { withFileTypes: true }).flatMap((e) => {
-    const p = path.join(root, e.name);
-    return e.isDirectory() ? listFiles(p) : [p];
-  });
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(root);
+  } catch {
+    fail('PACKAGE_PATH');
+  }
+  if (stat!.isSymbolicLink() || norm(fs.realpathSync(root)) !== norm(root)) fail('PACKAGE_PATH');
+  if (stat!.isDirectory()) return fs.readdirSync(root).flatMap((name) => listFiles(path.join(root, name)));
+  if (!stat!.isFile() || stat!.nlink > 1) fail('PACKAGE_FILE');
+  return [root];
 }
 function verifyInstalled(directory: string, preview: AdapterPreview) {
-  const manifest = parseManifest(fs.readFileSync(path.join(directory, 'adapter.json')));
+  const rootStat = fs.lstatSync(directory);
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || norm(fs.realpathSync(directory)) !== norm(directory)) fail('PACKAGE_PATH');
+  const manifest = parseManifest(fs.readFileSync(checkedPath(directory, 'adapter.json')));
   if (canonical(manifest as unknown as Json) !== canonical(preview.manifest as unknown as Json)) fail('PACKAGE_CHANGED', '/manifest');
   for (const entry of preview.fileHashes) {
-    const p = path.join(directory, ...entry.path.split('/'));
-    if (!fs.existsSync(p) || hash(fs.readFileSync(p)) !== entry.sha256) fail('PACKAGE_CHANGED', `/${entry.path}`);
+    const p = checkedPath(directory, entry.path);
+    if (hash(fs.readFileSync(p)) !== entry.sha256) fail('PACKAGE_CHANGED', `/${entry.path}`);
   }
   const expected = new Set(['adapter.json', ...preview.fileHashes.map((x) => x.path.replace(/\\/g, '/'))]);
   const actual = listFiles(directory).map((p) => path.relative(directory, p).replace(/\\/g, '/'));

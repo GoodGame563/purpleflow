@@ -12,7 +12,7 @@ const arrStrings = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x =
 export function parseUniqueJson(text: string): unknown {
   let i = 0;
   const ws = () => {
-    while (/\s/.test(text[i] ?? '') && i < text.length) i++;
+    while (/[ \t\r\n]/.test(text[i] ?? '') && i < text.length) i++;
   };
   const quoted = (): string => {
     const start = i++;
@@ -164,7 +164,7 @@ export function parseManifest(bytes: Uint8Array): AdapterManifest {
   if (bytes.byteLength > 256 * 1024) throw { code: 'LIMIT', path: '' } satisfies AdapterIssue;
   let raw: unknown;
   try {
-    raw = parseUniqueJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    raw = parseUniqueJson(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
   } catch (e) {
     throw { code: e instanceof Error && e.message === 'DUPLICATE_KEY' ? 'DUPLICATE_KEY' : 'JSON', path: '' } satisfies AdapterIssue;
   }
@@ -194,14 +194,24 @@ export function parseManifest(bytes: Uint8Array): AdapterManifest {
   if (typeof m.id !== 'string' || !idPattern.test(m.id)) fail('MANIFEST', '/id');
   if (typeof m.version !== 'string' || !/^\d+\.\d+\.\d+$/.test(m.version)) fail('MANIFEST', '/version');
   if (typeof m.title !== 'string' || !m.title.trim()) fail('MANIFEST', '/title');
-  if (!['node', 'python', 'native'].includes(String(m.runtime))) fail('MANIFEST', '/runtime');
+  if (typeof m.runtime !== 'string' || !['node', 'python', 'native'].includes(m.runtime)) fail('MANIFEST', '/runtime');
   if (typeof m.entry !== 'string' || !m.entry || pathLikeInvalid(m.entry)) fail('MANIFEST', '/entry');
   if (!arrStrings(m.files) || m.files.length < 1 || m.files.length > 256 || !m.files.includes(m.entry as string))
     fail('MANIFEST', '/files');
   const fileNames = m.files as string[];
   const normalized = fileNames.map((x) => x.replace(/\\/g, '/').toLowerCase());
   if (normalized.some(pathLikeInvalid) || new Set(normalized).size !== normalized.length) fail('MANIFEST', '/files');
-  if (!arrStrings(m.args) || m.args.some((arg) => arg.includes('\0') || /^(?:[a-z]:|\\\\|\.\.)/i.test(arg))) fail('MANIFEST', '/args');
+  if (
+    !arrStrings(m.args) ||
+    m.args.some(
+      (arg) =>
+        arg.includes('\0') ||
+        arg.includes(':') ||
+        /^(?:[a-z]:|\\\\|\/)/i.test(arg) ||
+        arg.split(/[\\/]/).some((part) => part === '..' || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)),
+    )
+  )
+    fail('MANIFEST', '/args');
   if (
     !arrStrings(m.dependencies) ||
     m.dependencies.some((x) => !idPattern.test(x)) ||
@@ -228,6 +238,7 @@ export function parseManifest(bytes: Uint8Array): AdapterManifest {
   const byId = new Map(operations.map((x) => [x.id, x]));
   for (let i = 0; i < operations.length; i++) {
     const op = operations[i];
+    if (op.capability.endsWith('.cancel') && op.cancelOperation === null) fail('MANIFEST', `/operations/${i}/cancelOperation`);
     if (op.cancelOperation) {
       const target = byId.get(op.cancelOperation);
       if (!target) fail('MANIFEST', `/operations/${i}/cancelOperation`);
@@ -237,10 +248,11 @@ export function parseManifest(bytes: Uint8Array): AdapterManifest {
         !op.capability.endsWith('.cancel') ||
         targetOp.access !== 'write' ||
         targetOp === op ||
-        targetOp.capability.endsWith('.cancel')
+        targetOp.capability.endsWith('.cancel') ||
+        !targetOp.capability.startsWith(`${op.capability.slice(0, op.capability.lastIndexOf('.'))}.`)
       )
         fail('MANIFEST', `/operations/${i}/cancelOperation`);
-      const input = targetOp.input;
+      const input = op.input;
       if (input.type !== 'object' || !input.required.includes('targetKey') || input.properties.targetKey?.type !== 'string')
         fail('MANIFEST', `/operations/${i}/cancelOperation`);
     }
@@ -257,7 +269,17 @@ function pathLikeInvalid(name: string): boolean {
     name.startsWith('/') ||
     /^[a-z]:/i.test(name) ||
     name.includes(':') ||
-    name.split(/[\\/]/).some((part) => !part || part === '.' || part === '..' || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))
+    name
+      .split(/[\\/]/)
+      .some(
+        (part) =>
+          !part ||
+          part === '.' ||
+          part === '..' ||
+          part.toLowerCase() === '.git' ||
+          /[ .]$/.test(part) ||
+          /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part),
+      )
   );
 }
 
