@@ -31,6 +31,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [runs, setRuns] = useState<HarnessRun[] | null>(null);
   const [runId, setRunId] = useState('');
   const [run, setRun] = useState<HarnessRun | null>(null);
+  const [selectionEpoch, setSelectionEpoch] = useState(0);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -95,13 +96,17 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   // History is refreshed after actions. Only the selected run is polled, without overlapping requests.
   useEffect(() => {
     let active = true;
+    const read = operations.current.issueRead();
     setHistoryLoading(!!project);
     if (project)
       void bridge.core
         .listHarnessRuns(project)
         .then((items) => {
-          if (active) {
-            setRuns(items);
+          const merged = operations.current.mergeHistory(items, read);
+          if (active && merged) {
+            setRuns(merged);
+            const selected = merged.find((item) => item.id === runId);
+            if (selected?.quarantineReason) setRun((current) => (current?.id === selected.id ? selected : current));
             setHistoryError('');
           }
         })
@@ -116,7 +121,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     return () => {
       active = false;
     };
-  }, [project, historyReload]);
+  }, [project, historyReload, runId]);
 
   useEffect(() => {
     let active = true;
@@ -128,18 +133,32 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     }
     const poll = async () => {
       try {
+        const read = operations.current.issueRead(runId);
         const next = await bridge.core.getHarnessRun(runId);
-        if (!active || !operations.current.isSelectedRun(runId)) return;
-        setRun((current) => (!current || !next || next.quarantineReason || next.updatedAt >= current.updatedAt ? next : current));
+        if (!active) return;
+        const quarantineWasKnown = operations.current.knownQuarantine(read.project, runId) !== null;
+        const reconciled = operations.current.reconcileSelectedRun(next, read);
+        if (!operations.current.isCurrentRead(read, true)) return;
+        const clearedKnownQuarantine = quarantineWasKnown && !!reconciled && !reconciled.quarantineReason;
+        setRun((current) => {
+          if (!reconciled) return reconciled;
+          if (reconciled.quarantineReason) return reconciled;
+          if (clearedKnownQuarantine) return reconciled;
+          return !current || current.id !== reconciled.id || reconciled.updatedAt >= current.updatedAt ? reconciled : current;
+        });
         setPollError(next ? '' : 'Прогон не найден. Обновите историю');
-        if (next)
+        if (reconciled)
           setRuns(
             (items) =>
-              items?.map((item) => (item.id === next.id && (next.quarantineReason || next.updatedAt >= item.updatedAt) ? next : item)) ??
-              items,
+              items?.map((item) =>
+                item.id === reconciled.id &&
+                (reconciled.quarantineReason || clearedKnownQuarantine || reconciled.updatedAt >= item.updatedAt)
+                  ? operations.current.acceptActionRun(reconciled)
+                  : item,
+              ) ?? items,
           );
       } catch (e) {
-        if (active && operations.current.isSelectedRun(runId)) setPollError(cleanErr(e));
+        if (active) setPollError(cleanErr(e));
       }
       if (active) timer = setTimeout(() => void poll(), 2000);
     };
@@ -148,7 +167,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       active = false;
       if (timer) clearTimeout(timer);
     };
-  }, [runId]);
+  }, [runId, selectionEpoch]);
 
   const dirty = !!draft && JSON.stringify(draft) !== saved;
   const quarantinedRunSelected = Boolean(run && run.id === runId && run.quarantineReason);
@@ -208,6 +227,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     if (path === project) return;
     if (dirty && !window.confirm('В сценарии есть несохранённые изменения. Открыть другой проект и отбросить их?')) return;
     operations.current.selectProject(path);
+    setSelectionEpoch((n) => n + 1);
     setRunId('');
     setRun(null);
     setRuns(null);
@@ -261,9 +281,11 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const acceptRun = (next: HarnessRun, operation: HarnessOperation, requireRun = false) => {
     if (!mounted.current || !operations.current.isCurrent(operation, requireRun) || (requireRun && next.id !== operation.runId)) return;
     operations.current.selectRun(next.id);
-    setRun(next);
+    setSelectionEpoch((n) => n + 1);
+    const accepted = operations.current.acceptActionRun(next);
+    setRun(accepted);
     setRunId(next.id);
-    setRuns((items) => [next, ...(items ?? []).filter((item) => item.id !== next.id)]);
+    setRuns((items) => [accepted, ...(items ?? []).filter((item) => item.id !== next.id)]);
   };
   const finishOperation = (operation: HarnessOperation) => {
     if (operations.current.finish(operation) && mounted.current) setBusy(false);
@@ -628,8 +650,9 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                           className={`harness-run-choice ${runId === item.id ? 'is-on' : ''}`}
                           disabled={busy}
                           onClick={() => {
-                            operations.current.selectRun(item.id);
-                            setRun(item);
+                            operations.current.selectRun(item.id, true);
+                            setSelectionEpoch((n) => n + 1);
+                            setRun(operations.current.acceptActionRun(item));
                             setRunId(item.id);
                           }}
                         >

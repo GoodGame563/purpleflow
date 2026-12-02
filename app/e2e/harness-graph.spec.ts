@@ -805,3 +805,107 @@ test('Harness P2a UI: persisted graph quarantine survives restart and disables r
     box.cleanup();
   }
 });
+
+test('Harness P2a UI: late healthy list and poll replies keep quarantine until a fresh selected read', async () => {
+  const box = makeSandbox();
+  const l = await launch(box, { HARNESS_TEST_PYTHON: python });
+  const fence = (id: string) => path.join(box.profile, 'data', 'harness', 'runs', `${id}.json.dirty`);
+  const counter = path.join(box.root, 'quarantine-authority-count.txt');
+  const installGate = async (method: 'listHarnessRuns' | 'getHarnessRun') =>
+    l.app.evaluate(({ ipcMain }, methodName) => {
+      type ReplyGate = { held: boolean; holdNext: boolean; release: () => void };
+      type IpcHandler = (event: unknown, method: string, args: unknown[]) => Promise<unknown>;
+      const ipc = ipcMain as unknown as {
+        _invokeHandlers: Map<string, IpcHandler>;
+        removeHandler: (channel: string) => void;
+        handle: (channel: string, listener: IpcHandler) => void;
+      };
+      const original = ipc._invokeHandlers.get('core:call');
+      if (!original) throw new Error('Missing core:call IPC handler');
+      const gate: ReplyGate = { held: false, holdNext: true, release: () => {} };
+      (globalThis as typeof globalThis & { __harnessReplyGate?: ReplyGate }).__harnessReplyGate = gate;
+      ipc.removeHandler('core:call');
+      ipc.handle('core:call', async (event, name, args) => {
+        const reply = await original(event, name, args);
+        if (name !== methodName || !gate.holdNext) return reply;
+        gate.holdNext = false;
+        gate.held = true;
+        return new Promise((resolve) => {
+          gate.release = () => resolve(reply);
+        });
+      });
+    }, method);
+  const waitHeld = () =>
+    expect
+      .poll(() =>
+        l.app.evaluate(() => (globalThis as typeof globalThis & { __harnessReplyGate: { held: boolean } }).__harnessReplyGate.held),
+      )
+      .toBe(true);
+  const release = () =>
+    l.app.evaluate(() => (globalThis as typeof globalThis & { __harnessReplyGate: { release: () => void } }).__harnessReplyGate.release());
+
+  try {
+    await openHarness(l.page);
+    const workflow = graph(
+      'Карантин и запоздалые ответы',
+      [
+        program(
+          'count',
+          'Счётчик Python',
+          `import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text()+'x' if p.exists() else 'x')`,
+          [counter],
+        ),
+      ],
+      [],
+    );
+    const run = await startOnProject(l, box.repo, workflow, 'Проверить авторитет карантина');
+    await waitForRun(l.page, run.id, (value) => value.status === 'passed', 'Python effect should complete once');
+    const refresh = l.page.getByRole('button', { name: 'Обновить', exact: true });
+    const choice = l.page.locator('.harness-run-choice').filter({ hasText: 'Проверить авторитет карантина' });
+    await refresh.click();
+    await expect(choice).toContainText('Пройдено');
+    await choice.click();
+    await l.page.getByLabel('Задача для этого запуска').fill('Нельзя повторять эффект при quarantine');
+    const detail = l.page.getByRole('region', { name: 'Детали прогона' });
+    const start = l.page.getByRole('button', { name: 'Запустить', exact: true });
+    await expect(detail.locator('.harness-status.is-passed').first()).toHaveText('Пройдено');
+    await expect(start).toBeEnabled();
+
+    // A real, already-computed healthy list reply is delivered after a quarantine poll.
+    await installGate('listHarnessRuns');
+    await refresh.click();
+    await waitHeld();
+    fs.writeFileSync(fence(run.id), 'test fixture: unresolved graph storage write\n');
+    await expect(detail.locator('.harness-status.is-quarantined')).toHaveText('Карантин');
+    await expect(start).toBeDisabled();
+    await release();
+    await expect(choice).toContainText('Карантин');
+    await choice.click();
+    await expect(detail.getByRole('status', { name: 'Прогон в карантине' })).toBeVisible();
+    await expect(start).toBeDisabled();
+    expect(fs.readFileSync(counter, 'utf8')).toBe('x');
+
+    // Removing only this fixture permits a fresh post-observation selected get to reconcile.
+    fs.rmSync(fence(run.id));
+    await choice.click();
+    await expect(detail.locator('.harness-status.is-passed').first()).toHaveText('Пройдено');
+    await expect(choice).toContainText('Пройдено');
+    await expect(start).toBeEnabled();
+
+    // A healthy poll already in flight cannot override the next quarantine observation.
+    await installGate('getHarnessRun');
+    await waitHeld();
+    fs.writeFileSync(fence(run.id), 'test fixture: second unresolved graph storage write\n');
+    await refresh.click();
+    await expect(choice).toContainText('Карантин');
+    await expect(detail.locator('.harness-status.is-quarantined')).toHaveText('Карантин');
+    await release();
+    await expect(detail.getByRole('status', { name: 'Прогон в карантине' })).toBeVisible();
+    await expect(start).toBeDisabled();
+    expect(fs.readFileSync(counter, 'utf8')).toBe('x');
+    expect(l.errors).toEqual([]);
+  } finally {
+    await quit(l);
+    box.cleanup();
+  }
+});
