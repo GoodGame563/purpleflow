@@ -226,6 +226,8 @@ assert.deepEqual(fs.readFileSync(file), before);
 - [ ] Положительная пара — объект с допустимыми nullable-полями, затем снятие на большей seq, повтор снятия, перезапуск и чтение исторического объекта с теми же тремя каналами. Проверить новый вопрос после снятия и отсутствие изменений прежней истории. Для снятия во время ответа сохранить неизвестность его применения.
 - [ ] Выполнить `node --import tsx --test core/src/background.test.ts core/src/background-participation.test.ts core/src/memory.test.ts`. Сохранить 99 прежних проверок, добавить регрессии и повторить 51 независимую проверку в новых профилях. Согласовать с оркестратором очередь полной проверки. Коммит `fix: reject corrupt stored participation blockers before use`, затем свежие ревью и аудит точного SHA. Исполнение и подключение 2B/2C остаются за рамками исправления.
 
+**Порядок 2B.** Для локального исполнения применять [подробный план от 03.12](2026-12-03-background-local-runtime.md) и BG3.4. Они уточняют порты, формат финальной страницы и проверки восстановления. Следующий общий раздел содержит также будущую работу 2C. Порты владельца внешних операций и AdapterService не входят в 2B.
+
 #### Task 2B и 2C. Подключение после приёмки зависимостей
 
 Создать `core/src/background/runtime.ts`, `core/src/background/participation.ts`, `core/src/background-runtime.test.ts`. Изменить `core/src/model/background.ts`, `core/src/harness.ts`, `core/src/model/harness.ts`, `core/src/orchestrator.ts`, `core/src/proc.ts`, `core/src/store.ts`, `scripts/harness-run.ts`. Сохранить принятые контракты графа.
