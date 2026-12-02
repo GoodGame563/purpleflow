@@ -254,6 +254,13 @@ test('native read-only inspector verifies KnownFolders and denies unsafe synthet
     'handoff-kill-false',
     'handoff-kill-throws',
     'handoff-unverified',
+    'handoff-error',
+    'handoff-error-close-zero',
+    'handoff-error-no-close',
+    'handoff-nonzero-close',
+    'handoff-zero-close',
+    'handoff-error-inner-check',
+    'handoff-error-outer-check',
   ]) {
     await execFileAsync(process.execPath, [tsxCli, childScript, testAuthorityExe, syntheticParent, fakeCodexPath, mode], {
       cwd: coreDir,

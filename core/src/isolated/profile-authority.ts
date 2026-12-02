@@ -152,7 +152,12 @@ function failed(): Error {
   return new Error('PROFILE_FAILED');
 }
 
-function wrappedOperation<T>(inspector: WindowsProfileInspector, owner: BaseRegistration, operation: () => Promise<T>): Promise<T> {
+function wrappedOperation<T>(
+  inspector: WindowsProfileInspector,
+  owner: BaseRegistration,
+  operation: () => Promise<T>,
+  verifyResult?: (value: T) => void,
+): Promise<T> {
   return enqueue(owner, async () => {
     if (owner.state !== 'ready') throw failed();
     let baseChecked = false;
@@ -161,6 +166,7 @@ function wrappedOperation<T>(inspector: WindowsProfileInspector, owner: BaseRegi
       baseChecked = true;
       const result = await operation();
       await assertBaseOwned(inspector, owner);
+      verifyResult?.(result);
       return result;
     } catch (error) {
       const requestedCleanup = baseChecked && isProfileCleanupOnlyAllowed(error);
@@ -197,7 +203,12 @@ function wrapWriter(inspector: WindowsProfileInspector, owner: BaseRegistration)
       return wrappedOperation(inspector, owner, () => owner.writer.writeNew(name, text));
     },
     startProbe(effort) {
-      return wrappedOperation(inspector, owner, () => owner.writer.startProbe(effort));
+      return wrappedOperation(
+        inspector,
+        owner,
+        () => owner.writer.startProbe(effort),
+        (child) => owner.writer.assertProcessTransfer(child),
+      );
     },
     dispose() {
       return enqueue(owner, async () => {

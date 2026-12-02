@@ -17,6 +17,7 @@ export type StopResult = Readonly<{ verified: boolean; stopUnverified: boolean }
 export type RegisteredProfileWriter = ProfileWriter & {
   profileRegistration(): ProfileDirectoryRegistration;
   assertNoActiveChild(): void;
+  assertProcessTransfer(child: ChildProcessWithoutNullStreams): void;
   stopActiveChild(): Promise<StopResult>;
 };
 export type ProfileStat = Readonly<{ kind: 'file' | 'directory' | 'link'; device: string; fileId: string }>;
@@ -86,10 +87,17 @@ type Registration = {
 type SupervisedChild = {
   process: ChildProcessWithoutNullStreams;
   close: Promise<void>;
+  spawnReady: Promise<void>;
+  resolveSpawnReady: () => void;
+  spawnObserved: boolean;
   closeCode?: number | null;
   closeSignal?: NodeJS.Signals | null;
+  exitObserved: boolean;
+  exitCode?: number | null;
+  exitSignal?: NodeJS.Signals | null;
   closeObserved: boolean;
   errorObserved: boolean;
+  firstFailureCode?: string;
   stopUnverified: boolean;
 };
 const registrations = new Map<string, Registration>();
@@ -133,31 +141,79 @@ export function safeProfileFailure(code: string, stopUnverified = false): Error 
 
 function registerChild(owner: Registration, child: ChildProcessWithoutNullStreams): SupervisedChild {
   let resolveClosed!: () => void;
+  let resolveSpawnReady!: () => void;
   const record: SupervisedChild = {
     process: child,
     close: new Promise<void>((resolve) => (resolveClosed = resolve)),
+    spawnReady: new Promise<void>((resolve) => (resolveSpawnReady = resolve)),
+    resolveSpawnReady: () => resolveSpawnReady(),
+    spawnObserved: false,
+    exitObserved: false,
     closeObserved: false,
     errorObserved: false,
     stopUnverified: false,
   };
+  child.once('spawn', () => {
+    record.spawnObserved = true;
+    record.resolveSpawnReady();
+  });
+  child.once('exit', (code, signal) => {
+    record.exitObserved = true;
+    record.exitCode = code;
+    record.exitSignal = signal;
+    record.resolveSpawnReady();
+  });
+  child.once('error', () => {
+    record.errorObserved = true;
+    record.firstFailureCode ??= 'PROFILE_SPAWN_FAILED';
+    owner.firstFailureCode ??= record.firstFailureCode;
+    record.resolveSpawnReady();
+  });
   const closed = (code: number | null = child.exitCode, signal: NodeJS.Signals | null = child.signalCode) => {
     if (record.closeObserved) return;
     record.closeCode = code;
     record.closeSignal = signal;
     record.closeObserved = true;
+    if (!record.exitObserved) {
+      record.exitObserved = true;
+      record.exitCode = code;
+      record.exitSignal = signal;
+    }
     owner.childClosed = true;
+    record.resolveSpawnReady();
     resolveClosed();
   };
   child.once('close', closed);
-  child.once('error', () => {
-    record.errorObserved = true;
-  });
   owner.child = record;
   owner.childClosed = false;
   const alreadyClosed =
     (child.exitCode !== null || child.signalCode !== null) && child.stdin.destroyed && child.stdout.destroyed && child.stderr.destroyed;
   if (alreadyClosed) closed(child.exitCode, child.signalCode);
   return record;
+}
+
+async function waitForSpawn(record: SupervisedChild, timeoutMs = 2000): Promise<void> {
+  if (record.errorObserved) return;
+  if (record.spawnObserved) return;
+  if (record.exitObserved || record.closeObserved) throw new ProfileError('PROFILE_SPAWN_FAILED');
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = Math.max(1, Math.min(30000, timeoutMs));
+  const timedOut = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), timeout);
+  });
+  const ready = record.spawnReady.then(() => 'ready' as const);
+  const result = await Promise.race([ready, timedOut]);
+  if (timer) clearTimeout(timer);
+  if (result === 'timeout') throw new ProfileError('PROFILE_SPAWN_TIMEOUT');
+  if (!record.spawnObserved && !record.errorObserved) throw new ProfileError('PROFILE_SPAWN_FAILED');
+}
+
+function assertProbeTransfer(record: SupervisedChild): void {
+  if (record.firstFailureCode) throw new ProfileError(record.firstFailureCode);
+  if (record.exitObserved || record.closeObserved) {
+    if (record.exitCode === 0 && record.exitSignal === null) throw new ProfileError('PROFILE_PROBE_ENDED');
+    throw new ProfileError('PROFILE_PROBE_FAILED');
+  }
 }
 
 async function waitForChildClose(owner: Registration, record: SupervisedChild, timeoutMs = 2000): Promise<boolean> {
@@ -180,6 +236,10 @@ async function waitForChildClose(owner: Registration, record: SupervisedChild, t
 async function stopChild(owner: Registration, record: SupervisedChild, timeoutMs?: number): Promise<StopResult> {
   if (record.closeObserved) return { verified: true, stopUnverified: record.stopUnverified };
   if (record.stopUnverified) return { verified: false, stopUnverified: true };
+  if (record.exitObserved) {
+    const verified = await waitForChildClose(owner, record, timeoutMs);
+    return { verified, stopUnverified: !verified || record.stopUnverified };
+  }
   try {
     record.process.kill();
   } catch {
@@ -402,7 +462,7 @@ async function checkOwned(services: ProfileServices, owner: Registration, cleanu
 function fail(owner: Registration, cause: unknown, cleanupOnlyAllowed = false, stopUnverified = false): never {
   if (owner.state !== 'ready') throw new ProfileError('PROFILE_FAILED');
   const mayGrantCleanup = cleanupOnlyAllowed && !stopUnverified;
-  const code = safeFailureCode(cause);
+  const code = owner.firstFailureCode ?? safeFailureCode(cause);
   owner.state = 'failed';
   owner.firstFailureCode = code;
   owner.cleanupPermitted = mayGrantCleanup;
@@ -538,18 +598,13 @@ function capture(record: SupervisedChild, maxBytes: number): Promise<string> {
       bytes += Buffer.byteLength(chunk.toString());
       if (bytes > maxBytes) overflow();
     });
-    child.once('error', (error) => {
+    void record.close.then(() => {
       if (failed) return;
       failed = true;
-      reject(error);
+      if (record.firstFailureCode) reject(new ProfileError(record.firstFailureCode));
+      else if (record.closeCode === 0 && record.closeSignal === null) resolve(output);
+      else reject(new ProfileError('PROFILE_PROBE_FAILED'));
     });
-    const finish = () =>
-      record.closeCode === 0
-        ? resolve(output)
-        : reject(new ProfileError('PROFILE_PROBE_FAILED', String(record.closeCode ?? record.closeSignal ?? 'unknown')));
-    child.once('close', finish);
-    // registerChild may observe a process that closed synchronously before capture attached.
-    if (record.closeObserved) finish();
   });
 }
 
@@ -631,15 +686,28 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
             .digest('hex') !== services.expectedExeSha256
         )
           throw new ProfileError('CODEX_EXE_DIGEST_MISMATCH');
-        const child = services.spawn(exeFile.canonical, ['debug', 'models', '--bundled'], {
-          cwd: profilePath,
-          env: { ...env },
-          shell: false,
-          windowsHide: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
+        let child: ChildProcessWithoutNullStreams;
+        try {
+          child = services.spawn(exeFile.canonical, ['debug', 'models', '--bundled'], {
+            cwd: profilePath,
+            env: { ...env },
+            shell: false,
+            windowsHide: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+        } catch {
+          throw new ProfileError('PROFILE_SPAWN_FAILED');
+        }
         const record = registerChild(owner, child);
-        const output = await capture(record, MAX_CAPTURE);
+        const captured = capture(record, MAX_CAPTURE).then(
+          (output) => ({ output, error: undefined as unknown }),
+          (error: unknown) => ({ output: undefined, error }),
+        );
+        await waitForSpawn(record, services.stopTimeoutMs);
+        if (record.firstFailureCode) throw new ProfileError(record.firstFailureCode);
+        const capturedResult = await captured;
+        if (capturedResult.error) throw capturedResult.error;
+        const output = capturedResult.output!;
         const bundled = JSON.parse(output) as { models?: Record<string, unknown>[] };
         if (!Array.isArray(bundled.models) || bundled.models.length === 0) throw new ProfileError('PROFILE_CATALOG_INVALID');
         owner.bundledModels = new Map(
@@ -702,16 +770,24 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
           '-c',
           'model_reasoning_effort=' + JSON.stringify(effort),
         ];
-        const child = services.spawn(exeFile.canonical, args, {
-          cwd: profilePath,
-          env: { ...env },
-          shell: false,
-          windowsHide: true,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
-        registerChild(owner, child);
+        let child: ChildProcessWithoutNullStreams;
+        try {
+          child = services.spawn(exeFile.canonical, args, {
+            cwd: profilePath,
+            env: { ...env },
+            shell: false,
+            windowsHide: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+        } catch {
+          throw new ProfileError('PROFILE_SPAWN_FAILED');
+        }
+        const record = registerChild(owner, child);
         owner.probeStarted = true;
+        await waitForSpawn(record, services.stopTimeoutMs);
+        assertProbeTransfer(record);
         await checkOwned(services, owner);
+        assertProbeTransfer(record);
         return child;
       } catch (error) {
         const stopped = await stopActiveChild(owner, services.stopTimeoutMs);
@@ -753,8 +829,13 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
       return Object.freeze({ path: profilePath, identity: authorityIdentity });
     },
     assertNoActiveChild() {
+      if (owner.child?.firstFailureCode) throw new ProfileError(owner.child.firstFailureCode);
       if (owner.stopUnverified) throw new ProfileError('PROFILE_STOP_UNVERIFIED');
       if (!owner.childClosed) throw new ProfileError('PROFILE_PROCESS_RUNNING');
+    },
+    assertProcessTransfer(child) {
+      if (!owner.child || owner.child.process !== child) throw new ProfileError('PROFILE_PROCESS_UNKNOWN');
+      assertProbeTransfer(owner.child);
     },
     stopActiveChild() {
       return stopActiveChild(owner, services.stopTimeoutMs);

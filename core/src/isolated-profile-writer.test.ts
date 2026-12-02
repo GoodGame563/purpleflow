@@ -235,11 +235,24 @@ class FakeChild extends EventEmitter {
   stdout = new PassThrough();
   stderr = new PassThrough();
   pid = 77;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  killCount = 0;
   kill() {
+    this.killCount++;
     return true;
   }
+  closeWith(code: number, signal: NodeJS.Signals | null = null) {
+    this.exitCode = code;
+    this.signalCode = signal;
+    this.stdin.destroy();
+    this.stdout.destroy();
+    this.stderr.destroy();
+    this.emit('exit', signal === null ? code : null, signal);
+    this.emit('close', signal === null ? code : null, signal);
+  }
 }
-function fixture(tempBase?: string, configure?: (fs: MemoryFs) => void) {
+function fixture(tempBase?: string, configure?: (fs: MemoryFs) => void, appServerEvents?: (child: FakeChild) => void, spawnThrows = false) {
   const paths = layout(tempBase);
   const fakeFs = new MemoryFs(paths);
   configure?.(fakeFs);
@@ -257,14 +270,16 @@ function fixture(tempBase?: string, configure?: (fs: MemoryFs) => void) {
     fs: fakeFs,
     spawn: ((exe, args, options) => {
       calls.push({ exe, args, options: options as unknown as Record<string, unknown> });
+      if (spawnThrows && args[0] === 'app-server') throw new Error('spawn ENOENT SECRET_SPAWN_SENTINEL');
       const child = new FakeChild();
       children.push(child);
-      if (args[0] === 'debug') {
-        queueMicrotask(() => {
+      queueMicrotask(() => {
+        child.emit('spawn');
+        if (args[0] === 'debug') {
           child.stdout.end(originalModelText);
-          child.emit('close', 0, null);
-        });
-      }
+          child.closeWith(0);
+        } else appServerEvents?.(child);
+      });
       return child as never;
     }) as ProfileServices['spawn'],
     inspectDirectory: async (directory, mode) => {
@@ -599,6 +614,95 @@ test('a failed disposal after a live child is closed permanently cannot retry cl
   child.emit('close', 0, null);
   await assert.rejects(w.dispose(), /PROFILE_FAILED/);
   assert.deepEqual(f.fakeFs.mutations, before);
+});
+
+test('child error before handoff preserves a safe first code and permanently denies cleanup', async () => {
+  const secret = 'SECRET_SPAWN_SENTINEL';
+  const f = fixture(undefined, undefined, (child) => {
+    child.emit('error', new Error('spawn ENOENT ' + secret));
+    child.closeWith(-4058);
+  });
+  const w = await writer(f);
+  await w.bundled();
+  await w.writeNew('catalog.json', modelText);
+  await w.writeNew('config.toml', configText);
+  const mutations = [...f.fakeFs.mutations];
+  await assert.rejects(w.startProbe('high'), (error: Error) => {
+    assert.equal(error.message, 'PROFILE_SPAWN_FAILED');
+    assert.equal(JSON.stringify(error).includes(secret), false);
+    assert.equal(error.stack?.includes(secret), false);
+    return true;
+  });
+  assert.equal(f.children[1].killCount, 0, 'already closed child is not stopped again');
+  await assert.rejects(w.dispose(), /PROFILE_FAILED/);
+  assert.deepEqual(f.fakeFs.mutations, mutations);
+});
+
+test('child error without close uses bounded stop and leaves cleanup permanently blocked', async () => {
+  const f = fixture(undefined, undefined, (child) => child.emit('error', new Error('spawn SECRET_SPAWN_SENTINEL')));
+  const w = await writer(f);
+  await w.bundled();
+  await w.writeNew('catalog.json', modelText);
+  await w.writeNew('config.toml', configText);
+  const mutations = [...f.fakeFs.mutations];
+  await assert.rejects(w.startProbe('high'), (error: Error & { stopUnverified?: boolean }) => {
+    assert.equal(error.message, 'PROFILE_SPAWN_FAILED');
+    assert.equal(error.stopUnverified, true);
+    assert.equal(error.message.includes('SECRET_SPAWN_SENTINEL'), false);
+    return true;
+  });
+  assert.equal(f.children[1].killCount, 1);
+  await assert.rejects(w.dispose(), /PROFILE_FAILED/);
+  assert.deepEqual(f.fakeFs.mutations, mutations);
+});
+
+test('early clean and unsuccessful app-server closes are not handed off', async (t) => {
+  for (const [label, code, expected] of [
+    ['clean', 0, 'PROFILE_PROBE_ENDED'],
+    ['unsuccessful', -4058, 'PROFILE_PROBE_FAILED'],
+  ] as const) {
+    await t.test(label, async () => {
+      const f = fixture(undefined, undefined, (child) => child.closeWith(code));
+      const w = await writer(f);
+      await w.bundled();
+      await w.writeNew('catalog.json', modelText);
+      await w.writeNew('config.toml', configText);
+      const mutations = [...f.fakeFs.mutations];
+      await assert.rejects(w.startProbe('high'), (error: Error) => error.message === expected);
+      assert.equal(f.children[1].killCount, 0);
+      await assert.rejects(w.dispose(), /PROFILE_FAILED/);
+      assert.deepEqual(f.fakeFs.mutations, mutations);
+    });
+  }
+});
+
+test('exit without close is never re-killed and requires manual cleanup', async () => {
+  const f = fixture(undefined, undefined, (child) => child.emit('exit', 1, null));
+  const w = await writer(f);
+  await w.bundled();
+  await w.writeNew('catalog.json', modelText);
+  await w.writeNew('config.toml', configText);
+  const mutations = [...f.fakeFs.mutations];
+  await assert.rejects(w.startProbe('high'), (error: Error & { stopUnverified?: boolean }) => {
+    assert.equal(error.message, 'PROFILE_PROBE_FAILED');
+    assert.equal(error.stopUnverified, true);
+    return true;
+  });
+  assert.equal(f.children[1].killCount, 0);
+  await assert.rejects(w.dispose(), /PROFILE_FAILED/);
+  assert.deepEqual(f.fakeFs.mutations, mutations);
+});
+
+test('synchronous spawn throw uses fixed safe failure code and denies cleanup', async () => {
+  const f = fixture(undefined, undefined, undefined, true);
+  const w = await writer(f);
+  await w.bundled();
+  await w.writeNew('catalog.json', modelText);
+  await w.writeNew('config.toml', configText);
+  const mutations = [...f.fakeFs.mutations];
+  await assert.rejects(w.startProbe('high'), (error: Error) => error.message === 'PROFILE_SPAWN_FAILED');
+  await assert.rejects(w.dispose(), /PROFILE_FAILED/);
+  assert.deepEqual(f.fakeFs.mutations, mutations);
 });
 
 test('mkdir, marker, second-file write and close failures stop before any CLI spawn', async () => {
