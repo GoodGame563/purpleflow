@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 import unittest
+from copy import deepcopy
 from pathlib import Path
 
 from adapters.tinvest.accounting import calculate, replay
@@ -492,7 +493,7 @@ class IncompleteAndExactnessTests(unittest.TestCase):
         self.assertIsNone(report["metrics"]["closed"]["value"])
         self.assertIsNone(report["metrics"]["openStart"]["value"])
         self.assertFalse(report["allTime"])
-        self.assertTrue(any("continuous event history or initial lot census" in issue for issue in report["issues"]))
+        self.assertTrue(any("events coverage for opening inventory" in issue for issue in report["issues"]))
 
     def test_complete_initial_lot_census_proves_window_opening_without_double_replay(self):
         snapshot = load("window")
@@ -626,7 +627,166 @@ class IncompleteAndExactnessTests(unittest.TestCase):
                 report = calculate(snapshot)
                 self.assertIsNone(report["totalRub"])
                 self.assertFalse(report["allTime"])
-                self.assertTrue(any("initial lot" in issue or "security transfer" in issue for issue in report["issues"]))
+                self.assertTrue(any("initial lot" in issue or "security transfer" in issue or "securityTransfer" in issue
+                                    for issue in report["issues"]))
+
+    def test_transferred_lot_proof_shape_errors_are_structured_and_cli_safe(self):
+        cases = {}
+        wrong_kind = preopening_transfer_snapshot()
+        wrong_kind["events"][0].update(kind="fund", cash="200")
+        for field in ("quantity", "price", "uid"):
+            wrong_kind["events"][0].pop(field)
+        cases["acquired reference names a fund"] = wrong_kind
+        for field in ("uid", "quantity"):
+            both_legs = preopening_transfer_snapshot()
+            for event in both_legs["events"][1:]:
+                event.pop(field)
+            cases[f"both transfer legs omit {field}"] = both_legs
+            for index in (1, 2):
+                one_leg = preopening_transfer_snapshot()
+                one_leg["events"][index].pop(field)
+                cases[f"transfer leg {index} omits {field}"] = one_leg
+        for field in ("cash", "account", "ref", "link", "currency"):
+            missing = preopening_transfer_snapshot()
+            missing["events"][1].pop(field)
+            cases[f"transfer leg omits {field}"] = missing
+        empty_reference = preopening_transfer_snapshot()
+        empty_reference["initialLots"][0]["acquiredRef"] = ""
+        cases["empty acquiredRef"] = empty_reference
+        invalid_link = preopening_transfer_snapshot()
+        invalid_link["initialLots"][0]["transferLink"] = []
+        cases["non-string transferLink"] = invalid_link
+        repeated_invalid = preopening_transfer_snapshot()
+        repeated_invalid["events"][1].pop("uid")
+        repeated_invalid["events"].append(deepcopy(repeated_invalid["events"][1]))
+        cases["repeated malformed leg"] = repeated_invalid
+        for label, snapshot in cases.items():
+            with self.subTest(case=label):
+                report = calculate(snapshot)
+                normalized = normalize(snapshot)
+                self.assertEqual(canonical(normalized), canonical(normalize(normalized)))
+                self.assertIsNone(report["totalRub"])
+                self.assertFalse(report["allTime"])
+                self.assertEqual(report["holdings"], [])
+                self.assertTrue(all(metric["value"] is None for metric in report["metrics"].values()))
+                self.assertTrue(report["issues"])
+                replayed = replay(snapshot)
+                self.assertIsNone(replayed["closed"])
+                self.assertEqual(replayed["lots"], {})
+                if label == "acquired reference names a fund":
+                    self.assertTrue(any("expected fill" in issue for issue in report["issues"]))
+                elif "omit" in label:
+                    field = label.rsplit(" ", 1)[-1]
+                    self.assertTrue(any(f"requires {field}" in issue or f"invalid or missing {field}" in issue
+                                        for issue in report["issues"]))
+                cli = subprocess.run([sys.executable, "-B", "-m", "adapters.tinvest.accounting"],
+                                     input=canonical(snapshot), capture_output=True, cwd=ROOT, check=False)
+                self.assertEqual(cli.returncode, 0)
+                self.assertEqual(cli.stdout, canonical(report))
+
+    def test_fifo_transfer_tag_includes_source_and_rejects_competing_purchase(self):
+        snapshot = preopening_transfer_snapshot()
+        competing = deepcopy(snapshot["events"][0])
+        competing["ref"].update(source="other", digest="other-buy")
+        competing.update(sequence="0", price="50", cash="-100")
+        snapshot["events"].insert(0, competing)
+        for name, nav in (("a", "240"), ("b", "260")):
+            position = deepcopy(snapshot[name]["positions"][0])
+            position["account"] = "acct-a"
+            position["ref"].update(id=f"sender-{name}", digest=f"sender-{name}")
+            snapshot[name]["positions"].append(position)
+            snapshot[name]["bankNav"][0]["amount"] = nav
+        for stream in ("events", "positions"):
+            coverage = deepcopy(next(row for row in snapshot["coverage"]
+                                     if row["account"] == "acct-a" and row["stream"] == stream))
+            coverage["ref"].update(id=f"other-{stream}", source="other", digest=f"other-{stream}")
+            snapshot["coverage"].append(coverage)
+        report = calculate(snapshot)
+        self.assertIsNone(report["totalRub"])
+        self.assertFalse(report["allTime"])
+        self.assertTrue(any("initial lot evidence is invalid" in issue for issue in report["issues"]))
+
+    def test_transferred_lot_requires_receiver_history_through_boundary_a(self):
+        gap = preopening_transfer_snapshot()
+        a, b = gap["a"]["at"], gap["b"]["at"]
+        effective = "2026-01-01T13:00:00Z"
+        gap["initialLots"][0]["ref"].update(effective=effective, received=a)
+        row = next(row for row in gap["coverage"] if row["account"] == "acct-b" and row["stream"] == "events")
+        row["to"] = effective
+        after = deepcopy(row)
+        after.update(**{"from":a, "to":b})
+        after["ref"].update(id="after-a", digest="after-a")
+        gap["coverage"].append(after)
+        report = calculate(gap)
+        self.assertIsNone(report["totalRub"])
+        self.assertTrue(any("acct-b source fixture" in issue and "events coverage" in issue for issue in report["issues"]))
+
+        sold = preopening_transfer_snapshot()
+        sold["initialLots"][0]["ref"].update(effective=effective, received=sold["a"]["at"])
+        sale_time, rebuy_time = "2026-01-01T14:00:00Z", "2026-01-01T15:00:00Z"
+        sold["events"].extend([
+            {"ref":{"id":"fund-after-record","source":"fixture","effective":"2026-01-01T13:30:00Z",
+                    "received":"2026-01-01T13:30:00Z","digest":"fund"},
+             "account":"acct-b","sequence":"3","currency":"RUB","kind":"fund","cash":"100"},
+            {"ref":{"id":"sale-old","source":"fixture","effective":sale_time,"received":sale_time,"digest":"sale"},
+             "account":"acct-b","sequence":"4","currency":"RUB","kind":"fill","cash":"300","uid":"X","quantity":"-2","price":"150"},
+            {"ref":{"id":"rebuy-new","source":"fixture","effective":rebuy_time,"received":rebuy_time,"digest":"rebuy"},
+             "account":"acct-b","sequence":"5","currency":"RUB","kind":"fill","cash":"-400","uid":"X","quantity":"2","price":"200"},
+        ])
+        report = calculate(sold)
+        self.assertIsNone(report["totalRub"])
+        self.assertTrue(any("initial lot evidence is invalid" in issue for issue in report["issues"]))
+
+    def test_opening_inventory_coverage_cannot_bridge_sources(self):
+        snapshot = load("window")
+        a, b = snapshot["a"]["at"], snapshot["b"]["at"]
+        original = next(row for row in snapshot["coverage"] if row["stream"] == "events")
+        original["to"] = "2026-01-01T02:30:00Z"
+        tail = deepcopy(original)
+        tail.update(**{"from":a, "to":b})
+        tail["ref"].update(id="events-after-a", digest="events-after-a")
+        snapshot["coverage"].append(tail)
+        other = deepcopy(tail)
+        other.update(**{"from":"2026-01-01T02:30:00Z"})
+        other["ref"].update(id="other-events", source="other", digest="other-events")
+        snapshot["coverage"].append(other)
+        snapshot["events"].append({
+            "ref":{"id":"other-fee","source":"other","effective":"2026-01-01T05:30:00Z",
+                   "received":"2026-01-01T05:30:00Z","digest":"other-fee"},
+            "account":"acct-a","sequence":"10","currency":"RUB","kind":"fee","cash":"0"})
+        report = calculate(snapshot)
+        self.assertIsNone(report["totalRub"])
+        self.assertFalse(report["allTime"])
+        self.assertTrue(any("source fixture" in issue and "events coverage" in issue for issue in report["issues"]))
+
+    def test_refund_pairs_are_independent_across_sources_with_same_link(self):
+        snapshot = load("partial")
+        snapshot["events"][7]["link"] = "tax-charge"
+        def tax_event(ident, source, at, amount, sequence):
+            return {"ref":{"id":ident,"source":source,"effective":at,"received":at,"digest":ident},
+                    "account":"acct-a","sequence":sequence,"currency":"RUB","kind":"tax",
+                    "cash":amount,"link":"tax-charge"}
+        snapshot["events"].extend([
+            tax_event("refund-fixture", "fixture", "2026-01-01T10:00:00Z", "1", "10"),
+            tax_event("charge-other", "other", "2026-01-01T08:30:00Z", "-3", "11"),
+            tax_event("refund-other", "other", "2026-01-01T11:00:00Z", "1", "12"),
+        ])
+        coverage = deepcopy(next(row for row in snapshot["coverage"] if row["stream"] == "events"))
+        coverage["ref"].update(id="other-events", source="other", digest="other-events")
+        snapshot["coverage"].append(coverage)
+        snapshot["b"]["cash"][0]["amount"] = "707"
+        snapshot["b"]["bankNav"][0]["amount"] = "957"
+        valid = calculate(snapshot)
+        self.assertEqual(valid["metrics"]["taxes"]["value"], "4")
+        self.assertEqual(valid["cashReconciliation"][0]["observedEnding"], "707")
+        self.assertEqual(valid["totalRub"], "157")
+        self.assertEqual(valid["metrics"]["control"]["value"], "157")
+
+        missing_charge = deepcopy(snapshot)
+        missing_charge["events"] = [event for event in missing_charge["events"] if event["ref"]["id"] != "charge-other"]
+        invalid = calculate(missing_charge)
+        self.assertIsNone(invalid["metrics"]["taxes"]["value"])
+        self.assertIsNone(invalid["totalRub"])
 
     def test_future_and_conflicting_open_dates_are_not_all_time(self):
         for change in ("future", "conflict"):

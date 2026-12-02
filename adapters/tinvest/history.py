@@ -311,10 +311,47 @@ def _normalize(snapshot: dict) -> dict:
     events = snapshot.get("events", [])
     if not isinstance(events, list):
         raise ValueError("events must be a list")
-    normalized_events = []
+    processable_events = []
+    malformed_transfer_events = []
     for raw in events:
         if not isinstance(raw, dict):
             raise ValueError("events must be objects")
+        if raw.get("kind") != "securityTransfer":
+            processable_events.append(raw)
+            continue
+        invalid_fields = []
+        for field in ("link", "uid", "currency"):
+            if not isinstance(raw.get(field), str) or not raw[field]:
+                invalid_fields.append(field)
+        account = raw.get("account")
+        if not isinstance(account, str) or account not in account_set:
+            invalid_fields.append("account")
+        ref_id = raw.get("ref", {}).get("id", "?") if isinstance(raw.get("ref"), dict) else "?"
+        try:
+            _ref(raw.get("ref"))
+        except ValueError:
+            invalid_fields.append("ref")
+        for field in ("quantity", "cash"):
+            try:
+                value = dec(raw[field])
+            except (KeyError, ValueError):
+                invalid_fields.append(field)
+                continue
+            if field == "quantity" and value.is_zero():
+                invalid_fields.append(field)
+            if field == "cash" and not value.is_zero():
+                invalid_fields.append(field)
+        if not isinstance(raw.get("sequence"), str) or not _SEQUENCE.fullmatch(raw["sequence"]):
+            invalid_fields.append("sequence")
+        if invalid_fields:
+            issues.append(f"invalid securityTransfer proof shape at event {ref_id}: "
+                          f"invalid or missing {', '.join(sorted(set(invalid_fields)))}")
+            malformed_transfer_events.append(dict(raw))
+        else:
+            processable_events.append(raw)
+    events = processable_events
+    normalized_events = []
+    for raw in events:
         event = dict(raw)
         event["ref"] = _ref(event.get("ref"))
         if "supersedes" in event:
@@ -341,6 +378,14 @@ def _normalize(snapshot: dict) -> dict:
             event["quantity"] = decimal_text(dec(event["quantity"]))
         if "price" in event:
             event["price"] = decimal_text(dec(event["price"]))
+        if event["kind"] == "securityTransfer":
+            for field in ("link", "uid"):
+                if not isinstance(event.get(field), str) or not event[field]:
+                    issues.append(f"securityTransfer {event['ref']['id']} requires non-empty {field}")
+            if "quantity" not in event or dec(event.get("quantity", "0")) == 0:
+                issues.append(f"securityTransfer {event['ref']['id']} requires non-zero quantity")
+            if dec(event["cash"]) != 0:
+                issues.append(f"securityTransfer {event['ref']['id']} requires zero cash")
         if event["kind"] == "fill":
             if not event.get("uid") or "quantity" not in event or "price" not in event:
                 raise ValueError("fill requires uid, signed quantity and price")
@@ -378,7 +423,7 @@ def _normalize(snapshot: dict) -> dict:
     linked: dict[tuple[str, str], list[dict]] = {}
     for event in normalized_events:
         if event["kind"] in ("transfer", "fx", "securityTransfer"):
-            if not event.get("link"):
+            if not isinstance(event.get("link"), str) or not event["link"]:
                 issues.append(f"unlinked {event['kind']} event {event['ref']['id']}")
             else:
                 linked.setdefault((event["kind"], event["link"]), []).append(event)
@@ -488,15 +533,19 @@ def _normalize(snapshot: dict) -> dict:
             issues.append(f"invalid initial lot acquisition evidence for {lot['ref']['id']}")
         if not isinstance(lot.get("currency"), str) or not lot["currency"]:
             issues.append(f"initial lot currency is missing or invalid for {lot['ref']['id']}")
-        if "transferLink" in lot and (not isinstance(lot["transferLink"], str) or not lot["transferLink"]):
-            raise ValueError("initial lot transferLink must be a non-empty string")
-        if "acquiredRef" in lot and (not isinstance(lot["acquiredRef"], str) or not lot["acquiredRef"]):
-            raise ValueError("initial lot acquiredRef must be a non-empty string")
+        has_link, has_acquired_ref = "transferLink" in lot, "acquiredRef" in lot
+        if has_link != has_acquired_ref:
+            issues.append(f"initial lot {lot['ref']['id']} has an incomplete transfer reference pair")
+        for field in ("transferLink", "acquiredRef"):
+            if field in lot and (not isinstance(lot[field], str) or not lot[field]):
+                issues.append(f"initial lot {lot['ref']['id']} requires non-empty {field}")
         normalized_lots.append(lot)
     normalized_lots = _unique_versions(normalized_lots, "initial lot", issues, conflicts)
     normalized_lots.sort(key=lambda r: (r["account"], r["uid"], r["acquired"], r["ref"]["id"], canonical(r)))
 
-    result["events"] = normalized_events
+    malformed_transfer_events = {canonical(event): event for event in malformed_transfer_events}
+    result["events"] = (normalized_events + [malformed_transfer_events[key] for key in sorted(malformed_transfer_events)]
+                         if malformed_transfer_events else normalized_events)
     result["rates"] = normalized_rates
     result["coverage"] = normalized_coverage
     result["initialLots"] = normalized_lots
