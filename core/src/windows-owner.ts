@@ -231,6 +231,7 @@ export interface OwnedProcessResult {
   stdout: Buffer;
   stderr: Buffer;
   errorCode?: string;
+  callbackError?: boolean;
 }
 
 class ByteReader {
@@ -699,11 +700,12 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
       const expectedHelperExit = done.errorCode ? 2 : 0;
       if (closed.value.signal !== null || closed.value.code !== expectedHelperExit) throw ownerFailure('OWNER_HELPER_EXIT_FAILED');
       if (outerDeadlineExpired || Date.now() > overallDeadline) throw ownerFailure('OWNER_OUTER_DEADLINE');
-      const errorCode = callbackFailed ? 'OWNER_CALLBACK_FAILED' : done.errorCode;
+      const errorCode = done.errorCode ?? (callbackFailed ? 'OWNER_CALLBACK_FAILED' : undefined);
       resolved = true;
       return {
         ...done,
         ...(errorCode ? { errorCode } : {}),
+        ...(callbackFailed ? { callbackError: true } : {}),
         stdout: Buffer.concat(stdoutChunks),
         stderr: Buffer.concat(stderrChunks),
       };

@@ -183,6 +183,101 @@ test(
       assert.equal(split[channel], '€');
       assert.equal(observed.join(''), '€');
     }
+    for (const channel of ['stdout', 'stderr'] as const) {
+      const callbackFailed = await run(process.execPath, ['-e', `process.${channel}.write('synthetic-output');setInterval(()=>{},1000)`], {
+        cwd,
+        env,
+        maxBytes: 64,
+        mode: 'adapter',
+        timeoutMs: 5000,
+        owned: { ...owner.prepare(), beforeSpawn() {} },
+        ...(channel === 'stdout'
+          ? {
+              onStdout: async () => {
+                throw new Error('SYNTHETIC_CALLBACK_SECRET');
+              },
+            }
+          : {
+              onStderr: async () => {
+                throw new Error('SYNTHETIC_CALLBACK_SECRET');
+              },
+            }),
+      });
+      assert.equal(callbackFailed.spawnError, 'OWNER_CALLBACK_FAILED');
+      assert.equal(callbackFailed.callbackError, true);
+      assert.equal(callbackFailed.localStop, 'verified');
+      assert.equal(JSON.stringify(callbackFailed).includes('SYNTHETIC_CALLBACK_SECRET'), false);
+    }
+    const neverSettlingCallback = await run(process.execPath, ['-e', "process.stdout.write('never');setInterval(()=>{},1000)"], {
+      cwd,
+      env,
+      maxBytes: 64,
+      mode: 'adapter',
+      timeoutMs: 5000,
+      owned: { ...owner.prepare(), beforeSpawn() {} },
+      onStdout: () => new Promise<void>(() => {}),
+    });
+    assert.equal(neverSettlingCallback.spawnError, 'OWNER_CALLBACK_FAILED');
+    assert.equal(neverSettlingCallback.callbackError, true);
+    const fulfilledThenableCallback = await run(process.execPath, ['-e', "process.stdout.write('fulfilled')"], {
+      cwd,
+      env,
+      maxBytes: 64,
+      mode: 'adapter',
+      timeoutMs: 5000,
+      owned: { ...owner.prepare(), beforeSpawn() {} },
+      onStdout: () => Promise.resolve(),
+    });
+    assert.equal(fulfilledThenableCallback.spawnError, 'OWNER_CALLBACK_FAILED');
+    assert.equal(fulfilledThenableCallback.callbackError, true);
+    const throwingThenGetter = await run(process.execPath, ['-e', "process.stdout.write('getter')"], {
+      cwd,
+      env,
+      maxBytes: 64,
+      mode: 'adapter',
+      timeoutMs: 5000,
+      owned: { ...owner.prepare(), beforeSpawn() {} },
+      onStdout: () =>
+        Object.defineProperty({}, 'then', {
+          get() {
+            throw new Error('SYNTHETIC_THEN_SECRET');
+          },
+        }),
+    });
+    assert.equal(throwingThenGetter.spawnError, 'OWNER_CALLBACK_FAILED');
+    assert.equal(throwingThenGetter.callbackError, true);
+    assert.equal(JSON.stringify(throwingThenGetter).includes('SYNTHETIC_THEN_SECRET'), false);
+    const lines: string[] = [];
+    const lineResult = await run(process.execPath, ['-e', "process.stdout.write('one\\r\\ntwo\\nlast')"], {
+      cwd,
+      env,
+      maxBytes: 64,
+      mode: 'adapter',
+      timeoutMs: 5000,
+      owned: { ...owner.prepare(), beforeSpawn() {} },
+      onStdoutLine: (line) => {
+        lines.push(line);
+      },
+    });
+    assert.equal(lineResult.code, 0);
+    assert.deepEqual(lines, ['one', 'two', 'last']);
+    const stoppedLines: string[] = [];
+    const lineFailure = await run(process.execPath, ['-e', "process.stdout.write('first\\nsecond\\nthird\\n')"], {
+      cwd,
+      env,
+      maxBytes: 64,
+      mode: 'adapter',
+      timeoutMs: 5000,
+      owned: { ...owner.prepare(), beforeSpawn() {} },
+      onStdoutLine: (line) => {
+        stoppedLines.push(line);
+        if (line === 'second') return Promise.reject(new Error('SYNTHETIC_LINE_SECRET'));
+      },
+    });
+    assert.equal(lineFailure.spawnError, 'OWNER_CALLBACK_FAILED');
+    assert.equal(lineFailure.localStop, 'verified');
+    assert.deepEqual(stoppedLines, ['first', 'second']);
+    assert.equal(JSON.stringify(lineFailure).includes('SYNTHETIC_LINE_SECRET'), false);
     const invalidUtf8Callbacks: string[] = [];
     const invalidUtf8 = await run(process.execPath, ['-e', 'process.stdout.write(Buffer.from([0xff]));setInterval(()=>{},1000)'], {
       cwd,

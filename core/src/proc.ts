@@ -255,9 +255,40 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
     let stdoutText = '';
     let stderrText = '';
     let encodingError = false;
-    let tailCallbackError = false;
+    let callbackError = false;
+    let stdoutLinePending = '';
+    const invokeCallback = (callback: ((text: string) => unknown) | undefined, text: string) => {
+      if (!callback) return;
+      let value: unknown;
+      try {
+        value = callback(text);
+      } catch {
+        callbackError = true;
+        throw new Error('OWNER_CALLBACK_FAILED');
+      }
+      const thenable = (() => {
+        try {
+          return (
+            value !== null &&
+            (typeof value === 'object' || typeof value === 'function') &&
+            typeof (value as { then?: unknown }).then === 'function'
+          );
+        } catch {
+          return true;
+        }
+      })();
+      if (thenable) {
+        try {
+          void Promise.resolve(value).catch(() => undefined);
+        } catch {
+          // Promise assimilation itself is allowed to reject; never expose its value.
+        }
+        callbackError = true;
+        throw new Error('OWNER_CALLBACK_FAILED');
+      }
+    };
     const decode = (channel: 'stdout' | 'stderr', bytes: Buffer) => {
-      if (encodingError) return;
+      if (encodingError || callbackError) return;
       let chunk: string;
       try {
         chunk = decoders[channel].decode(bytes, { stream: true });
@@ -268,11 +299,20 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
       }
       if (!chunk) return;
       if (channel === 'stdout') {
+        invokeCallback(opts.onStdout, chunk);
+        stdoutLinePending = append(stdoutLinePending, chunk);
+        let newline = stdoutLinePending.indexOf('\n');
+        while (newline >= 0) {
+          let line = stdoutLinePending.slice(0, newline);
+          stdoutLinePending = stdoutLinePending.slice(newline + 1);
+          if (line.endsWith('\r')) line = line.slice(0, -1);
+          if (line) invokeCallback(opts.onStdoutLine, line);
+          newline = stdoutLinePending.indexOf('\n');
+        }
         stdoutText = append(stdoutText, chunk);
-        opts.onStdout?.(chunk);
       } else {
+        invokeCallback(opts.onStderr, chunk);
         stderrText = append(stderrText, chunk);
-        opts.onStderr?.(chunk);
       }
     };
     const result = runWindowsOwned({
@@ -302,8 +342,9 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
         const set = live.get(group);
         if (helper) set?.delete(helper);
         if (set && !set.size) live.delete(group);
-        if (!encodingError && r.stopReason === undefined) {
+        if (!encodingError && !callbackError && !r.callbackError && r.stopReason === undefined) {
           for (const channel of ['stdout', 'stderr'] as const) {
+            if (callbackError) break;
             let tail: string;
             try {
               tail = decoders[channel].decode();
@@ -312,13 +353,38 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
               continue;
             }
             if (!tail) continue;
-            if (channel === 'stdout') stdoutText = append(stdoutText, tail);
-            else stderrText = append(stderrText, tail);
             try {
-              if (channel === 'stdout') opts.onStdout?.(tail);
-              else opts.onStderr?.(tail);
+              if (channel === 'stdout') {
+                invokeCallback(opts.onStdout, tail);
+                stdoutLinePending = append(stdoutLinePending, tail);
+                let newline = stdoutLinePending.indexOf('\n');
+                while (newline >= 0) {
+                  let line = stdoutLinePending.slice(0, newline);
+                  stdoutLinePending = stdoutLinePending.slice(newline + 1);
+                  if (line.endsWith('\r')) line = line.slice(0, -1);
+                  if (line) invokeCallback(opts.onStdoutLine, line);
+                  newline = stdoutLinePending.indexOf('\n');
+                }
+                if (stdoutLinePending && opts.onStdoutLine) {
+                  invokeCallback(opts.onStdoutLine, stdoutLinePending);
+                  stdoutLinePending = '';
+                }
+                stdoutText = append(stdoutText, tail);
+              } else {
+                invokeCallback(opts.onStderr, tail);
+                stderrText = append(stderrText, tail);
+              }
             } catch {
-              tailCallbackError = true;
+              callbackError = true;
+              break;
+            }
+          }
+          if (stdoutLinePending && opts.onStdoutLine) {
+            try {
+              invokeCallback(opts.onStdoutLine, stdoutLinePending);
+              stdoutLinePending = '';
+            } catch {
+              callbackError = true;
             }
           }
         }
@@ -335,12 +401,12 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
             r.localStop === 'verified' &&
             r.exitCode === -536870911,
           durationMs: Date.now() - started,
-          ...(r.errorCode ? { spawnError: r.errorCode } : {}),
+          ...(r.errorCode ? { spawnError: r.errorCode } : callbackError || r.callbackError ? { spawnError: 'OWNER_CALLBACK_FAILED' } : {}),
           ...(r.stopReason === 'LIMIT' && r.limitStream ? { limitExceeded: r.limitStream } : {}),
           ...(r.localStop ? { localStop: r.localStop } : {}),
           ...(r.stopReason ? { stopReason: r.stopReason } : {}),
           ...(encodingError ? { encodingError: true } : {}),
-          ...(tailCallbackError ? { callbackError: true } : {}),
+          ...(callbackError || r.callbackError ? { callbackError: true } : {}),
         };
       },
       (error) => {
