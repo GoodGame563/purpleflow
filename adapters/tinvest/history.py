@@ -1,0 +1,312 @@
+"""Deterministic validation and normalization for private investment snapshots."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime, timezone
+from decimal import Decimal
+from typing import Any
+
+
+_DECIMAL = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]{1,18})?\Z")
+_SEQUENCE = re.compile(r"(?:0|[1-9][0-9]*)\Z")
+_REF_FIELDS = {"id", "source", "effective", "received", "digest"}
+_EVENT_KINDS = {
+    "fill", "dividend", "coupon", "fee", "tax", "fund", "withdraw",
+    "transfer", "fx", "securityTransfer", "unsupported",
+}
+
+
+def dec(value: str) -> Decimal:
+    """Parse an exact I3 decimal string; reject JSON numbers and loose spellings."""
+    if not isinstance(value, str) or not _DECIMAL.fullmatch(value):
+        raise ValueError("decimal must be a canonical decimal string with at most 18 places")
+    digits = value.lstrip("-").replace(".", "")
+    if len(digits) > 38:
+        raise ValueError("decimal exceeds 38 digits")
+    result = Decimal(value)
+    if result.is_zero() and value.startswith("-"):
+        raise ValueError("negative zero is not allowed")
+    return result
+
+
+def _no_binary_floats(value: Any) -> None:
+    if isinstance(value, float):
+        raise ValueError("JSON binary floats are not accepted; encode numbers as strings")
+    if isinstance(value, dict):
+        for item in value.values():
+            _no_binary_floats(item)
+    elif isinstance(value, list):
+        for item in value:
+            _no_binary_floats(item)
+
+
+def canonical(value: dict) -> bytes:
+    """Encode a JSON-compatible value into stable UTF-8 bytes."""
+    _no_binary_floats(value)
+    return json.dumps(
+        value, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _instant(value: str, field: str) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be an ISO timestamp")
+    text = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"{field} must be an ISO timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError(f"{field} must include a timezone")
+    return parsed.astimezone(timezone.utc)
+
+
+def _ref(ref: Any) -> dict:
+    if not isinstance(ref, dict) or not _REF_FIELDS.issubset(ref):
+        raise ValueError("ref must include id, source, effective, received and digest")
+    for field in ("id", "source", "digest"):
+        if not isinstance(ref[field], str) or not ref[field]:
+            raise ValueError(f"ref.{field} must be a non-empty string")
+    _instant(ref["effective"], "ref.effective")
+    _instant(ref["received"], "ref.received")
+    result = dict(ref)
+    if "supersedes" in result and (not isinstance(result["supersedes"], str) or not result["supersedes"]):
+        raise ValueError("ref.supersedes must be a non-empty digest")
+    return result
+
+
+def _validate_decimal_fields(item: dict, fields: tuple[str, ...]) -> None:
+    for field in fields:
+        if field in item and item[field] is not None:
+            dec(item[field])
+
+
+def _unique_versions(items: list[dict], label: str, issues: list[str]) -> list[dict]:
+    """Deduplicate page overlap and apply only unambiguous digest correction chains."""
+    by_id: dict[str, dict[str, dict]] = {}
+    for item in items:
+        ref = item["ref"]
+        bucket = by_id.setdefault(ref["id"], {})
+        digest = ref["digest"]
+        encoded = canonical(item)
+        if digest in bucket:
+            if canonical(bucket[digest]) != encoded:
+                issues.append(f"conflicting duplicate {label} ref {ref['id']} digest {digest}")
+            continue
+        bucket[digest] = item
+
+    result: list[dict] = []
+    for ref_id, versions in sorted(by_id.items()):
+        if len(versions) == 1:
+            result.extend(versions.values())
+            continue
+        superseded: dict[str, list[str]] = {}
+        for digest, item in versions.items():
+            previous = item["ref"].get("supersedes")
+            if previous:
+                superseded.setdefault(previous, []).append(digest)
+        roots = [digest for digest, item in versions.items() if not item["ref"].get("supersedes")]
+        leaves = [digest for digest in versions if digest not in superseded]
+        valid = len(roots) == 1 and len(leaves) == 1
+        if valid:
+            cursor = leaves[0]
+            visited: set[str] = set()
+            while cursor not in visited:
+                visited.add(cursor)
+                previous = versions[cursor]["ref"].get("supersedes")
+                if previous is None:
+                    break
+                if previous not in versions or len(superseded.get(previous, [])) != 1:
+                    valid = False
+                    break
+                cursor = previous
+            valid = valid and len(visited) == len(versions) and cursor == roots[0]
+        if valid:
+            result.append(versions[leaves[0]])
+        else:
+            issues.append(f"unresolved correction chain for {label} ref {ref_id}")
+            result.extend(versions[digest] for digest in sorted(versions))
+    return result
+
+
+def _event_key(event: dict) -> tuple:
+    return (
+        _instant(event["ref"]["effective"], "event.effective"),
+        int(event["sequence"]), event["account"], event["ref"]["source"],
+        event["ref"]["id"], event["ref"]["digest"],
+    )
+
+
+def _normalize_boundary(boundary: dict, accounts: set[str], label: str, issues: list[str]) -> dict:
+    if not isinstance(boundary, dict) or "at" not in boundary:
+        raise ValueError(f"{label} boundary is malformed")
+    _instant(boundary["at"], f"{label}.at")
+    result = dict(boundary)
+    result["at"] = boundary["at"]
+    for name in ("cash", "positions", "marks", "bankNav"):
+        rows = boundary.get(name, [])
+        if not isinstance(rows, list):
+            raise ValueError(f"{label}.{name} must be a list")
+        normalized = []
+        for raw in rows:
+            if not isinstance(raw, dict):
+                raise ValueError(f"{label}.{name} rows must be objects")
+            row = dict(raw)
+            row["ref"] = _ref(row.get("ref"))
+            if name != "marks":
+                if row.get("account") not in accounts:
+                    raise ValueError(f"{label}.{name} row references an unselected account")
+            _validate_decimal_fields(row, {
+                "cash": ("amount",), "positions": ("quantity",),
+                "marks": ("price",), "bankNav": ("amount",),
+            }[name])
+            for field in ("currency", "uid"):
+                if field in row and (not isinstance(row[field], str) or not row[field]):
+                    raise ValueError(f"{label}.{name}.{field} must be non-empty")
+            normalized.append(row)
+        row_keys = {
+            "cash": lambda x: (x.get("account", ""), x.get("currency", ""), x["ref"]["id"]),
+            "positions": lambda x: (x.get("account", ""), x.get("uid", ""), x["ref"]["id"]),
+            "marks": lambda x: (x.get("uid", ""), x.get("ref", {}).get("id", "")),
+            "bankNav": lambda x: (x.get("account", ""), x.get("currency", ""), x["ref"]["id"]),
+        }
+        result[name] = sorted(normalized, key=row_keys[name])
+    return result
+
+
+def normalize(snapshot: dict) -> dict:
+    """Validate and deterministically normalize a P10 snapshot.
+
+    Ambiguous data is retained with explicit issues so consumers can show known
+    values while refusing to publish a total.
+    """
+    if not isinstance(snapshot, dict) or snapshot.get("schema") != 1:
+        raise ValueError("unsupported snapshot schema")
+    if snapshot.get("env") not in ("sandbox", "live"):
+        raise ValueError("env must be sandbox or live")
+    accounts = snapshot.get("accounts")
+    if not isinstance(accounts, list) or not accounts or any(not isinstance(a, str) or not a for a in accounts):
+        raise ValueError("accounts must be a non-empty list of aliases")
+    if len(set(accounts)) != len(accounts):
+        raise ValueError("accounts must not contain duplicates")
+    account_set = set(accounts)
+    issues = list(snapshot.get("issues", []))
+    if any(not isinstance(issue, str) for issue in issues):
+        raise ValueError("issues must be strings")
+
+    result = dict(snapshot)
+    result["accounts"] = sorted(accounts)
+    result["issues"] = sorted(set(issues))
+    result["a"] = _normalize_boundary(snapshot.get("a"), account_set, "a", issues)
+    result["b"] = _normalize_boundary(snapshot.get("b"), account_set, "b", issues)
+    if _instant(result["a"]["at"], "a.at") > _instant(result["b"]["at"], "b.at"):
+        raise ValueError("snapshot boundary a must not follow boundary b")
+
+    events = snapshot.get("events", [])
+    if not isinstance(events, list):
+        raise ValueError("events must be a list")
+    normalized_events = []
+    for raw in events:
+        if not isinstance(raw, dict):
+            raise ValueError("events must be objects")
+        event = dict(raw)
+        event["ref"] = _ref(event.get("ref"))
+        if event.get("account") not in account_set:
+            raise ValueError("event references an unselected account")
+        if event.get("kind") not in _EVENT_KINDS:
+            raise ValueError(f"unknown event kind {event.get('kind')!r}")
+        if event["kind"] == "unsupported":
+            issues.append(f"unsupported event {event['ref']['id']}")
+        if not isinstance(event.get("currency"), str) or not event["currency"]:
+            raise ValueError("event currency is required")
+        if not isinstance(event.get("sequence"), str) or not _SEQUENCE.fullmatch(event["sequence"]):
+            raise ValueError("event sequence must be a canonical non-negative integer string")
+        dec(event.get("cash"))
+        if "quantity" in event:
+            dec(event["quantity"])
+        if "price" in event:
+            dec(event["price"])
+        if event["kind"] == "fill":
+            if not event.get("uid") or "quantity" not in event or "price" not in event:
+                raise ValueError("fill requires uid, signed quantity and price")
+            qty, price, cash = dec(event["quantity"]), dec(event["price"]), dec(event["cash"])
+            if qty.is_zero() or price.is_zero():
+                raise ValueError("fill quantity and price must be non-zero")
+            if cash != -(qty * price):
+                raise ValueError("fill cash must equal negative signed quantity times price")
+            if qty < 0 and event.get("shortConfirmed") is not True:
+                issues.append(f"unconfirmed short fill {event['ref']['id']}")
+        if event["kind"] in ("fee", "tax") and dec(event["cash"]) > 0 and not event.get("link"):
+            issues.append(f"positive {event['kind']} must be a linked refund {event['ref']['id']}")
+        _instant(event["ref"]["effective"], "event.effective")
+        normalized_events.append(event)
+    normalized_events = _unique_versions(normalized_events, "event", issues)
+    normalized_events.sort(key=_event_key)
+    tied: dict[tuple, list[dict]] = {}
+    for event in normalized_events:
+        tie = (_instant(event["ref"]["effective"], "event.effective"), event["account"], event["sequence"])
+        tied.setdefault(tie, []).append(event)
+    for rows in tied.values():
+        if len(rows) > 1:
+            issues.append("ambiguous event ordering for " + ", ".join(sorted(x["ref"]["id"] for x in rows)))
+    linked: dict[tuple[str, str], list[dict]] = {}
+    for event in normalized_events:
+        if event["kind"] in ("transfer", "fx", "securityTransfer"):
+            if not event.get("link"):
+                issues.append(f"unlinked {event['kind']} event {event['ref']['id']}")
+            else:
+                linked.setdefault((event["kind"], event["link"]), []).append(event)
+    for (kind, link), rows in linked.items():
+        if len(rows) != 2:
+            issues.append(f"unmatched {kind} pair {link}")
+            continue
+        if kind == "transfer" and (rows[0]["currency"] != rows[1]["currency"] or dec(rows[0]["cash"]) + dec(rows[1]["cash"]) != 0):
+            issues.append(f"unbalanced transfer pair {link}")
+        if kind == "securityTransfer":
+            if rows[0].get("uid") != rows[1].get("uid") or dec(rows[0].get("quantity", "0")) + dec(rows[1].get("quantity", "0")) != 0:
+                issues.append(f"unbalanced security transfer pair {link}")
+    normalized_events.sort(key=_event_key)
+
+    rates = snapshot.get("rates", [])
+    if not isinstance(rates, list):
+        raise ValueError("rates must be a list")
+    normalized_rates = []
+    for raw in rates:
+        rate = dict(raw)
+        rate["ref"] = _ref(rate.get("ref"))
+        if not isinstance(rate.get("currency"), str) or not rate["currency"]:
+            raise ValueError("rate currency is required")
+        _instant(rate.get("date"), "rate.date")
+        nominal, value = dec(rate.get("nominal")), dec(rate.get("value"))
+        if nominal <= 0 or value <= 0:
+            raise ValueError("rate nominal and value must be positive")
+        normalized_rates.append(rate)
+    normalized_rates = _unique_versions(normalized_rates, "rate", issues)
+    normalized_rates.sort(key=lambda r: (r["date"], r["currency"], r["ref"]["id"], r["ref"]["digest"]))
+
+    coverage = snapshot.get("coverage", [])
+    if not isinstance(coverage, list):
+        raise ValueError("coverage must be a list")
+    normalized_coverage = []
+    for raw in coverage:
+        row = dict(raw)
+        row["ref"] = _ref(row.get("ref"))
+        if row.get("account") not in account_set or not isinstance(row.get("stream"), str) or not row["stream"]:
+            raise ValueError("coverage requires a selected account and stream")
+        start, end = _instant(row.get("from"), "coverage.from"), _instant(row.get("to"), "coverage.to")
+        if end < start or not isinstance(row.get("complete"), bool):
+            raise ValueError("coverage interval or completeness flag is invalid")
+        if "opened" in row:
+            _instant(row["opened"], "coverage.opened")
+        normalized_coverage.append(row)
+    normalized_coverage = _unique_versions(normalized_coverage, "coverage", issues)
+    normalized_coverage.sort(key=lambda r: (r["account"], r["stream"], r["from"], r["to"], r["ref"]["id"]))
+
+    result["events"] = normalized_events
+    result["rates"] = normalized_rates
+    result["coverage"] = normalized_coverage
+    result["issues"] = sorted(set(issues))
+    return result
