@@ -257,6 +257,8 @@ namespace PurpleFlow.ProcessOwner
         static volatile bool stopRequested;
         static string stopReason;
         static string activeRequestId;
+        static string receiptRoot, profileId, ownerId;
+        static bool receiptPublished;
         static readonly HashSet<string> SafeErrors = new HashSet<string>(StringComparer.Ordinal)
         {
             "CREATE_JOB_FAILED", "SET_JOB_LIMITS_FAILED", "FRAME_TOO_LARGE", "BAD_STOP_FRAME", "CONTROL_EOF",
@@ -265,16 +267,55 @@ namespace PurpleFlow.ProcessOwner
             "JOB_LIST_ATTRIBUTE_FAILED", "HANDLE_LIST_ATTRIBUTE_FAILED", "CREATE_PROCESS_FAILED", "VERIFY_JOB_FAILED",
             "PROCESS_NOT_IN_JOB", "RESUME_FAILED", "WAIT_PROCESS_FAILED", "PROCESS_EXIT_UNVERIFIED", "GET_EXIT_CODE_FAILED",
             "OUTPUT_DRAIN_TIMEOUT", "JOB_NOT_EMPTY", "TERMINATE_JOB_FAILED", "QUERY_JOB_FAILED", "INPUT_REQUIRED",
-            "BAD_CONTROL_FRAME", "CONTROL_ERROR", "OWNER_INTERNAL"
+            "BAD_CONTROL_FRAME", "CONTROL_ERROR", "BAD_RECEIPT_ARGS", "RECEIPT_FAILED", "OWNER_INTERNAL"
         };
 
-        static int Main()
+        static int Main(string[] args)
         {
-            try { Execute(); return 0; }
+            try
+            {
+                if (args.Length != 0)
+                {
+                    if (args.Length != 4 || args[0] != "--receipt-v1") throw new InvalidDataException("BAD_RECEIPT_ARGS");
+                    receiptRoot = Path.GetFullPath(args[1]); profileId = args[2]; ownerId = args[3];
+                    if (!Path.IsPathRooted(args[1]) || !Directory.Exists(receiptRoot) ||
+                        (File.GetAttributes(receiptRoot) & FileAttributes.ReparsePoint) != 0 ||
+                        !IsUuid(profileId) || !IsUuid(ownerId)) throw new InvalidDataException("BAD_RECEIPT_ARGS");
+                }
+                Execute(); return 0;
+            }
             catch (Exception ex)
             {
                 SendDone(new DoneMessage { requestId = activeRequestId, localStop = "unverified", stopReason = stopReason, errorCode = SafeError(ex) });
                 return 2;
+            }
+        }
+
+        static bool IsUuid(string value)
+        {
+            Guid parsed;
+            return Guid.TryParseExact(value, "D", out parsed) && parsed != Guid.Empty && parsed.ToString("D") == value;
+        }
+
+        static void PublishReceipt()
+        {
+            if (receiptRoot == null || receiptPublished) return;
+            if (!IsUuid(activeRequestId)) throw new InvalidDataException("BAD_RECEIPT_ARGS");
+            string finalPath = Path.Combine(receiptRoot, activeRequestId + ".json");
+            string tempPath = Path.Combine(receiptRoot, "." + activeRequestId + "." + Guid.NewGuid().ToString("N") + ".tmp");
+            byte[] bytes = new UTF8Encoding(false, true).GetBytes("{\"version\":1,\"profileId\":\"" + profileId + "\",\"attemptId\":\"" + activeRequestId + "\",\"ownerId\":\"" + ownerId + "\",\"localStop\":\"verified\"}");
+            if (bytes.Length > 4096) throw new InvalidDataException("RECEIPT_FAILED");
+            try
+            {
+                using (var stream = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                { stream.Write(bytes, 0, bytes.Length); stream.Flush(true); }
+                File.Move(tempPath, finalPath);
+                receiptPublished = true;
+            }
+            catch
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                throw new InvalidDataException("RECEIPT_FAILED");
             }
         }
 
@@ -336,6 +377,7 @@ namespace PurpleFlow.ProcessOwner
                 if (startFrame == null || startFrame[0] != START) throw new InvalidDataException("START_REQUIRED");
                 var request = ParseStart(new UTF8Encoding(false, true).GetString(Payload(startFrame)));
                 Validate(request);
+                if (receiptRoot != null && !IsUuid(request.requestId)) throw new InvalidDataException("BAD_START");
                 activeRequestId = request.requestId;
                 RunChild(job, request);
             }
@@ -393,7 +435,10 @@ namespace PurpleFlow.ProcessOwner
             if (r.argv == null || r.argv.Length > 256 || r.argv.Any(x => x == null || x.IndexOf('\0') >= 0)) throw new InvalidDataException("BAD_ARGV");
             if (r.timeoutMs < 1 || r.timeoutMs > 24 * 60 * 60 * 1000 || r.maxBytes < 1 || r.maxBytes > MAX_FRAME) throw new InvalidDataException("BAD_LIMITS");
             if (r.env == null || !r.env.ContainsKey("SystemRoot") || String.IsNullOrEmpty(r.env["SystemRoot"])) throw new InvalidDataException("BAD_ENV");
-            var allowedEnv = new HashSet<string>(new[] { "SystemRoot", "TEMP", "TMP", "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE" }, StringComparer.Ordinal);
+            var allowedNames = receiptRoot == null
+                ? new[] { "SystemRoot", "TEMP", "TMP", "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE" }
+                : new[] { "SystemRoot", "TEMP", "TMP", "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE", "PATH", "PYTHONPATH", "PYTHONHOME" };
+            var allowedEnv = new HashSet<string>(allowedNames, StringComparer.Ordinal);
             foreach (var item in r.env)
                 if (!allowedEnv.Contains(item.Key) || item.Key.IndexOf('=') >= 0 || item.Key.IndexOf('\0') >= 0 || item.Value == null || item.Value.IndexOf('\0') >= 0)
                     throw new InvalidDataException("BAD_ENV");
@@ -404,7 +449,7 @@ namespace PurpleFlow.ProcessOwner
             SafeKernelHandle childStdin = null, parentStdin = null, parentStdout = null, childStdout = null, parentStderr = null, childStderr = null;
             IntPtr attributeList = IntPtr.Zero; UIntPtr attrSize = UIntPtr.Zero; IntPtr jobList = IntPtr.Zero; IntPtr handleList = IntPtr.Zero;
             SafeKernelHandle process = null, thread = null;
-            bool attrsInitialized = false; bool started = false; bool verified = false; int? exitCode = null;
+            bool attrsInitialized = false; bool started = false; bool verified = false; bool parentExited = false; int? exitCode = null;
             var elapsed = Stopwatch.StartNew();
             try
             {
@@ -470,7 +515,9 @@ namespace PurpleFlow.ProcessOwner
                 uint processWait = Native.WaitForSingleObject(process, waitMilliseconds);
                 if (processWait == Native.WAIT_FAILED) throw Native.Win32("WAIT_PROCESS_FAILED");
                 if (processWait != Native.WAIT_OBJECT_0) throw new InvalidOperationException("PROCESS_EXIT_UNVERIFIED");
+                parentExited = true;
                 uint code; if (!Native.GetExitCodeProcess(process, out code)) throw Native.Win32("GET_EXIT_CODE_FAILED"); exitCode = unchecked((int)code);
+                PublishReceipt();
                 if (parentStdin != null) parentStdin.Dispose(); parentStdin = null;
                 int drainRemaining = Math.Max(0, 5000 - (int)cleanup.ElapsedMilliseconds);
                 if (!Task.WaitAll(new[] { stdoutTask, stderrTask }, drainRemaining)) throw new InvalidOperationException("OUTPUT_DRAIN_TIMEOUT");
@@ -483,6 +530,12 @@ namespace PurpleFlow.ProcessOwner
                 if (started && Active(job) > 0) Native.TerminateJobObject(job, 0xE0000001);
                 var cleanup = Stopwatch.StartNew(); while (Active(job) > 0 && cleanup.Elapsed < TimeSpan.FromSeconds(5)) Thread.Sleep(10);
                 verified = Active(job) == 0;
+                if (verified && !parentExited && process != null)
+                {
+                    uint wait = Native.WaitForSingleObject(process, (uint)Math.Max(0, 5000 - (int)cleanup.ElapsedMilliseconds));
+                    parentExited = wait == Native.WAIT_OBJECT_0;
+                }
+                if (verified && parentExited) PublishReceipt();
                 throw;
             }
             finally
@@ -548,7 +601,10 @@ namespace PurpleFlow.ProcessOwner
         static byte[] BuildEnvironment(Dictionary<string, string> values)
         {
             var result = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var key in new[] { "SystemRoot", "TEMP", "TMP", "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE" })
+            var envNames = receiptRoot == null
+                ? new[] { "SystemRoot", "TEMP", "TMP", "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE" }
+                : new[] { "SystemRoot", "TEMP", "TMP", "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE", "PATH", "PYTHONPATH", "PYTHONHOME" };
+            foreach (var key in envNames)
             {
                 string value; if (values != null && values.TryGetValue(key, out value)) result[key] = value;
             }

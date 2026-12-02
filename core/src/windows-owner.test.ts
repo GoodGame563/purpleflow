@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runWindowsOwned } from './windows-owner.js';
+import { createLocalOwnerPort } from './windows-receipts.js';
 
 const scratch = new Set<string>();
 const fixtures = new Set<ChildProcess>();
@@ -126,6 +127,136 @@ function frameReader(stream: NodeJS.ReadableStream) {
     return result;
   };
 }
+
+test(
+  'receipt-v1 publishes only a verified local stop and lookup binds every identifier',
+  { skip: process.platform !== 'win32', timeout: 15_000 },
+  async () => {
+    const cwd = await fixtureDir();
+    const profileDir = await fixtureDir();
+    const profileId = 'c61c81c2-a731-48a3-890a-6f22ed3501cc';
+    const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+    const helperPath = resolve(repositoryRoot, 'app/native-bin/win32-x64/ProcessOwner.exe');
+    assert.ok(existsSync(helperPath), 'build:windows-owner must run before Windows ownership tests');
+    const binary = { exe: helperPath, sha256: createHash('sha256').update(readFileSync(helperPath)).digest('hex') };
+    const port = createLocalOwnerPort(profileDir, profileId, binary);
+    const prepared = port.prepare();
+    let admitted = 0;
+    const result = await runWindowsOwned({
+      executable: nodePath(),
+      cwd,
+      argv: ['-e', 'process.stdout.write("ok")'],
+      timeoutMs: 5000,
+      maxBytes: 1024,
+      owned: {
+        ...prepared,
+        beforeSpawn: () => {
+          admitted++;
+        },
+      },
+    });
+    assert.equal(admitted, 1);
+    assert.equal(result.requestId, prepared.target.ref.attemptId);
+    assert.equal(result.localStop, 'verified');
+    assert.equal(port.lookup(prepared.target.ref), 'verified');
+    assert.equal(port.lookup({ ...prepared.target.ref, ownerId: randomUUID() }), 'unverified');
+    assert.equal(result.stdout.toString('utf8'), 'ok');
+    const invalidReceiptArgs = spawnSync(helperPath, ['--receipt-v1', 'relative-SECRET-path', profileId, prepared.target.ref.ownerId], {
+      cwd,
+      env: { SystemRoot: process.env.SystemRoot },
+      windowsHide: true,
+      encoding: 'buffer',
+      maxBuffer: 8192,
+    });
+    assert.equal(invalidReceiptArgs.status, 2);
+    assert.equal(invalidReceiptArgs.stdout[0], 7, 'invalid receipt args fail before READY');
+    assert.equal(invalidReceiptArgs.stdout.includes(Buffer.from('SECRET')), false, 'invalid arguments are never echoed');
+    const conflicted = port.prepare();
+    writeFileSync(join(conflicted.target.root, `${conflicted.target.ref.attemptId}.json`), '{}');
+    let callbackCalled = false;
+    await assert.rejects(
+      runWindowsOwned({
+        executable: nodePath(),
+        cwd,
+        argv: ['-e', 'process.exit(0)'],
+        timeoutMs: 5000,
+        maxBytes: 1024,
+        owned: {
+          ...conflicted,
+          beforeSpawn: () => {
+            callbackCalled = true;
+          },
+        },
+      }),
+      (error: Error) => error.message === 'OWNER_UNAVAILABLE',
+    );
+    assert.equal(callbackCalled, false, 'existing final receipt blocks START admission');
+    const rejected = port.prepare();
+    const neverStarted = join(cwd, 'rejected-gate-started');
+    await assert.rejects(
+      runWindowsOwned({
+        executable: nodePath(),
+        cwd,
+        argv: ['-e', `require("fs").writeFileSync(${JSON.stringify(neverStarted)}, "started")`],
+        timeoutMs: 5000,
+        maxBytes: 1024,
+        owned: { ...rejected, beforeSpawn: () => Promise.reject(new Error('synthetic-secret')) },
+      }),
+      (error: Error) => error.message === 'OWNER_CALLBACK_FAILED' && !error.message.includes('synthetic-secret'),
+    );
+    assert.equal(existsSync(neverStarted), false);
+    assert.equal(port.lookup(rejected.target.ref), 'unverified');
+    const changedTrust = port.prepare();
+    const changedBinary = { ...changedTrust.binary };
+    await assert.rejects(
+      runWindowsOwned({
+        executable: nodePath(),
+        cwd,
+        argv: ['-e', `require("fs").writeFileSync(${JSON.stringify(neverStarted)}, "started")`],
+        timeoutMs: 5000,
+        maxBytes: 1024,
+        owned: {
+          ...changedTrust,
+          binary: changedBinary,
+          beforeSpawn: () => {
+            changedBinary.sha256 = '0'.repeat(64);
+          },
+        },
+      }),
+      (error: Error) => error.message === 'OWNER_UNAVAILABLE',
+    );
+    assert.equal(existsSync(neverStarted), false, 'changed owner trust blocks START');
+    const revoked = port.prepare();
+    const revokeController = new AbortController();
+    await assert.rejects(
+      runWindowsOwned({
+        executable: nodePath(),
+        cwd,
+        argv: ['-e', `require("fs").writeFileSync(${JSON.stringify(neverStarted)}, "started")`],
+        timeoutMs: 5000,
+        maxBytes: 1024,
+        signal: revokeController.signal,
+        owned: { ...revoked, beforeSpawn: () => revokeController.abort() },
+      }),
+      (error: Error) => error.message === 'OWNER_ABORTED',
+    );
+    assert.equal(existsSync(neverStarted), false);
+    assert.equal(port.lookup(revoked.target.ref), 'unverified');
+    const failedReceipt = port.prepare();
+    const failedPath = join(failedReceipt.target.root, `${failedReceipt.target.ref.attemptId}.json`);
+    const receiptFailure = await runWindowsOwned({
+      executable: nodePath(),
+      cwd,
+      argv: ['-e', 'require("fs").writeFileSync(process.argv[1], "{}")', failedPath],
+      timeoutMs: 5000,
+      maxBytes: 1024,
+      owned: { ...failedReceipt, beforeSpawn() {} },
+    });
+    assert.equal(receiptFailure.errorCode, 'RECEIPT_FAILED');
+    assert.equal(receiptFailure.localStop, 'unverified');
+    assert.equal(port.lookup(failedReceipt.target.ref), 'unverified');
+  },
+);
 
 test(
   'Windows process owner preserves argv, allowlisted env, stdin, stdout, and stderr',
@@ -550,17 +681,26 @@ test(
   { skip: process.platform !== 'win32', timeout: 15_000 },
   async () => {
     const cwd = await fixtureDir();
+    const profileDir = await fixtureDir();
     const marker = join(cwd, 'owned-process.pid');
     const hostScript = join(cwd, 'host.mjs');
     const ownerUrl = new URL('./windows-owner.ts', import.meta.url).href;
+    const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+    const helperPath = join(repositoryRoot, 'app', 'native-bin', 'win32-x64', 'ProcessOwner.exe');
+    const binary = { exe: helperPath, sha256: createHash('sha256').update(readFileSync(helperPath)).digest('hex') };
+    const profileId = 'c61c81c2-a731-48a3-890a-6f22ed3501cc';
+    const attemptId = randomUUID();
+    const ownerId = randomUUID();
+    const receiptRoot = join(profileDir, 'adapters', 'local-stops');
+    mkdirSync(receiptRoot, { recursive: true });
+    const receiptPath = join(receiptRoot, `${attemptId}.json`);
     const childCode = `require('fs').writeFileSync(${JSON.stringify(marker)}, String(process.pid));setInterval(()=>{},1000)`;
     writeFileSync(
       hostScript,
-      `import { runWindowsOwned } from ${JSON.stringify(ownerUrl)};\nawait runWindowsOwned({ executable: ${JSON.stringify(nodePath())}, cwd: ${JSON.stringify(cwd)}, argv: ['-e', ${JSON.stringify(childCode)}], timeoutMs: 20000 });\n`,
+      `import { runWindowsOwned } from ${JSON.stringify(ownerUrl)};\nawait runWindowsOwned({ executable: ${JSON.stringify(nodePath())}, cwd: ${JSON.stringify(cwd)}, argv: ['-e', ${JSON.stringify(childCode)}], timeoutMs: 20000, maxBytes: 1024, owned: { binary: ${JSON.stringify(binary)}, target: { root: ${JSON.stringify(receiptRoot)}, ref: { profileId: ${JSON.stringify(profileId)}, attemptId: ${JSON.stringify(attemptId)}, ownerId: ${JSON.stringify(ownerId)} } }, beforeSpawn() {} } });\n`,
       'utf8',
     );
 
-    const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
     const host = spawn(nodePath(), ['--import', 'tsx', hostScript], { cwd: repositoryRoot, windowsHide: true, stdio: 'ignore' });
     fixtures.add(host);
     let ownedPid: number | undefined;
@@ -595,10 +735,20 @@ test(
       await delay(50);
     }
     assert.equal(ownedAlive, false, `owned PID ${ownedPid} survived host death`);
+    const receiptDeadline = Date.now() + 5000;
+    while (!existsSync(receiptPath) && Date.now() < receiptDeadline) await delay(20);
+    assert.ok(existsSync(receiptPath), 'the helper publishes the receipt after control EOF');
+    assert.deepEqual(JSON.parse(readFileSync(receiptPath, 'utf8')), {
+      version: 1,
+      profileId,
+      attemptId,
+      ownerId,
+      localStop: 'verified',
+    });
   },
 );
 
-test('READY, outer deadline, and abort bound a silent helper', { skip: process.platform !== 'win32', timeout: 15_000 }, async () => {
+test('READY, outer deadline, and abort bound a silent helper', { skip: process.platform !== 'win32', timeout: 30_000 }, async () => {
   const cwd = await fixtureDir();
   const beforeReady = compileCSharp(
     cwd,
@@ -646,7 +796,7 @@ test('READY, outer deadline, and abort bound a silent helper', { skip: process.p
     runWindowsOwned({ executable: nodePath(), cwd, argv: [], timeoutMs: 100, helperPath: beforeReady }),
     (error: Error) => error.message === 'OWNER_READY_TIMEOUT',
   );
-  assert.ok(Date.now() - readyStarted < 3500);
+  assert.ok(Date.now() - readyStarted < 6500);
 
   for (const [label, helperPath] of [
     ['zero', readyLengthZero],
@@ -666,7 +816,7 @@ test('READY, outer deadline, and abort bound a silent helper', { skip: process.p
     runWindowsOwned({ executable: nodePath(), cwd, argv: [], timeoutMs: 100, helperPath: afterReady }),
     (error: Error) => error.message === 'OWNER_OUTER_DEADLINE',
   );
-  assert.ok(Date.now() - outerStarted < 8500);
+  assert.ok(Date.now() - outerStarted < 12_000);
 });
 
 test(

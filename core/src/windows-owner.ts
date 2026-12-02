@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
+import fs from 'node:fs';
 import { resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ownerBinaryMatches, type OwnedLaunch } from './windows-receipts.js';
 
 const READY = 4;
 const STDOUT = 5;
@@ -11,7 +13,7 @@ const MAX_FRAME = 1024 * 1024;
 const MAX_DONE = 4096;
 const MAX_OUTPUT_CHUNK = 65536;
 const MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000;
-const READY_TIMEOUT_MS = 2000;
+const READY_TIMEOUT_MS = 5000;
 const CLEANUP_TIMEOUT_MS = 5000;
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const SAFE_HELPER_ERRORS = new Set([
@@ -48,6 +50,8 @@ const SAFE_HELPER_ERRORS = new Set([
   'INPUT_REQUIRED',
   'BAD_CONTROL_FRAME',
   'CONTROL_ERROR',
+  'BAD_RECEIPT_ARGS',
+  'RECEIPT_FAILED',
 ]);
 const STOP_REASONS = new Set(['TIMEOUT', 'LIMIT', 'STOP', 'EOF', 'CONTROL_ERROR']);
 
@@ -164,6 +168,30 @@ function ownerFailure(code: string): OwnerFailure {
   return new OwnerFailure(code);
 }
 
+function verifyOwnedTarget(target: OwnedLaunch['target'], cwd: string): void {
+  const { root: receiptRoot, ref } = target;
+  const isId = (value: string) =>
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value) &&
+    value !== '00000000-0000-0000-0000-000000000000';
+  if (!fullyQualifiedWindowsPath(receiptRoot) || !isId(ref.profileId) || !isId(ref.attemptId) || !isId(ref.ownerId))
+    throw ownerFailure('OWNER_BAD_OPTIONS');
+  const isWithin = (base: string, candidate: string) => {
+    const relative = win32.relative(base, candidate);
+    return relative === '' || (!win32.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${win32.sep}`));
+  };
+  if (isWithin(cwd, receiptRoot) || isWithin(root, receiptRoot)) throw ownerFailure('OWNER_BAD_OPTIONS');
+  try {
+    const stat = fs.lstatSync(receiptRoot);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || fs.realpathSync.native(receiptRoot) !== receiptRoot)
+      throw ownerFailure('OWNER_BAD_OPTIONS');
+    fs.lstatSync(resolve(receiptRoot, `${ref.attemptId}.json`));
+    throw ownerFailure('OWNER_UNAVAILABLE');
+  } catch (error) {
+    if (error instanceof OwnerFailure) throw error;
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw ownerFailure('OWNER_BAD_OPTIONS');
+  }
+}
+
 export interface OwnedProcessOptions {
   executable: string;
   cwd: string;
@@ -174,6 +202,8 @@ export interface OwnedProcessOptions {
   maxBytes?: number;
   signal?: AbortSignal;
   helperPath?: string;
+  owned?: OwnedLaunch;
+  onHelper?: (child: ChildProcess) => void;
   onStdout?: (chunk: Buffer) => void;
   onStderr?: (chunk: Buffer) => void;
 }
@@ -279,8 +309,15 @@ async function settleWithin<T>(
   }
 }
 
-function safeEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  const allowed = ['SystemRoot', 'TEMP', 'TMP', 'PYTHONUTF8', 'PYTHONDONTWRITEBYTECODE'];
+function safeEnv(env: NodeJS.ProcessEnv = process.env, adapterMode = false): Record<string, string> {
+  const allowed = [
+    'SystemRoot',
+    'TEMP',
+    'TMP',
+    'PYTHONUTF8',
+    'PYTHONDONTWRITEBYTECODE',
+    ...(adapterMode ? ['PATH', 'PYTHONPATH', 'PYTHONHOME'] : []),
+  ];
   const result: Record<string, string> = {};
   for (const key of allowed) {
     const value = env[key];
@@ -289,6 +326,7 @@ function safeEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
       result[key] = value;
     }
   }
+  if (adapterMode) for (const key of ['PATH', 'PYTHONPATH', 'PYTHONHOME']) result[key] ??= '';
   if (!result.SystemRoot) throw ownerFailure('OWNER_BAD_OPTIONS');
   return result;
 }
@@ -349,7 +387,7 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
   let helperPath: string;
   let helperEnv: NodeJS.ProcessEnv;
   let startEnv: Record<string, string>;
-  const requestId = randomUUID();
+  const requestId = options.owned?.target.ref.attemptId ?? randomUUID();
   try {
     if (!fullyQualifiedWindowsPath(options.executable) || !fullyQualifiedWindowsPath(options.cwd)) throw ownerFailure('OWNER_BAD_OPTIONS');
     if (
@@ -366,8 +404,14 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
       throw ownerFailure('OWNER_BAD_OPTIONS');
     input = Buffer.from(options.input ?? '');
     if (input.length > MAX_FRAME) throw ownerFailure('OWNER_INPUT_TOO_LARGE');
-    helperPath = options.helperPath ?? resolve(root, 'app/native-bin/win32-x64/ProcessOwner.exe');
-    startEnv = safeEnv({ ...process.env, ...(options.env ?? {}) });
+    helperPath = options.owned?.binary.exe ?? options.helperPath ?? resolve(root, 'app/native-bin/win32-x64/ProcessOwner.exe');
+    if (options.owned) {
+      if (!fullyQualifiedWindowsPath(options.owned.binary.exe)) throw ownerFailure('OWNER_UNAVAILABLE');
+      if (!/^[0-9a-f]{64}$/.test(options.owned.binary.sha256)) throw ownerFailure('OWNER_UNAVAILABLE');
+      if (!ownerBinaryMatches(options.owned.binary)) throw ownerFailure('OWNER_UNAVAILABLE');
+      verifyOwnedTarget(options.owned.target, options.cwd);
+    }
+    startEnv = safeEnv({ ...process.env, ...(options.env ?? {}) }, options.owned !== undefined);
     helperEnv = safeEnv();
     const json = Buffer.from(
       JSON.stringify({
@@ -390,7 +434,16 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
   }
   let child: ChildProcess;
   try {
-    child = spawn(helperPath, [], { cwd: root, env: helperEnv, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const args = options.owned
+      ? ['--receipt-v1', options.owned.target.root, options.owned.target.ref.profileId, options.owned.target.ref.ownerId]
+      : [];
+    child = spawn(helperPath, args, {
+      cwd: resolve(helperPath, '..'),
+      env: helperEnv,
+      windowsHide: true,
+      detached: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
   } catch {
     throw ownerFailure('OWNER_UNAVAILABLE');
   }
@@ -413,6 +466,7 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
   let stdoutBytes = 0;
   let stderrBytes = 0;
   let helperSpawnError = false;
+  let helperRegistrationFailed = false;
   let streamError = false;
   let outerDeadlineExpired = false;
   let startSent = false;
@@ -421,6 +475,12 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
   child.on('error', () => {
     helperSpawnError = true;
   });
+  try {
+    options.onHelper?.(child);
+  } catch {
+    helperSpawnError = true;
+    helperRegistrationFailed = true;
+  }
   child.stdin?.on('error', () => {
     streamError = true;
   });
@@ -468,14 +528,52 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
       throw ownerFailure('OWNER_NOT_READY');
     }
     if (readyVersion[0] !== 1) throw ownerFailure('OWNER_NOT_READY');
+    if (helperRegistrationFailed) throw ownerFailure('OWNER_UNAVAILABLE');
     if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
-    await writeFrame(child, startFrame);
+    if (options.owned) {
+      verifyOwnedTarget(options.owned.target, options.cwd);
+      if (!ownerBinaryMatches(options.owned.binary)) throw ownerFailure('OWNER_UNAVAILABLE');
+      let callbackResult: unknown;
+      try {
+        callbackResult = options.owned.beforeSpawn();
+      } catch {
+        throw ownerFailure('OWNER_CALLBACK_FAILED');
+      }
+      let thenable = false;
+      try {
+        thenable =
+          callbackResult != null &&
+          (typeof callbackResult === 'object' || typeof callbackResult === 'function') &&
+          typeof (callbackResult as PromiseLike<unknown>).then === 'function';
+      } catch {
+        thenable = true;
+      }
+      if (thenable) {
+        void Promise.resolve(callbackResult).catch(() => undefined);
+        throw ownerFailure('OWNER_CALLBACK_FAILED');
+      }
+      if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
+      if (Date.now() > readyDeadline || !ownerBinaryMatches(options.owned.binary)) throw ownerFailure('OWNER_UNAVAILABLE');
+    }
+    if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
+    // Calling write is the admission point; do it synchronously after READY and the final checks.
+    const control = child.stdin;
+    if (!control || control.destroyed) throw ownerFailure('OWNER_CONTROL_CLOSED');
     startSent = true;
+    if (!control.write(startFrame))
+      await new Promise<void>((ok, fail) => {
+        control.once('drain', ok);
+        control.once('error', fail);
+      });
     if (options.signal?.aborted) stop();
     else await writeFrame(child, inputFrame);
 
+    const remainingOverall = () => Math.max(0, overallDeadline - Date.now());
     while (true) {
-      const header = await reader.read(5);
+      const header = await readWithin(reader, 5, remainingOverall(), () => {
+        outerDeadlineExpired = true;
+        if (!child.killed) child.kill();
+      });
       if (!header) {
         if (outerDeadlineExpired) throw ownerFailure('OWNER_OUTER_DEADLINE');
         if (helperSpawnError) throw ownerFailure('OWNER_UNAVAILABLE');
@@ -498,7 +596,10 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
       } else {
         throw ownerFailure('OWNER_BAD_FRAME');
       }
-      const payload = await reader.read(length);
+      const payload = await readWithin(reader, length, remainingOverall(), () => {
+        outerDeadlineExpired = true;
+        if (!child.killed) child.kill();
+      });
       if (!payload) throw ownerFailure('OWNER_TRUNCATED_FRAME');
       if (kind === STDOUT || kind === STDERR) {
         if (callbackFailed) continue;
