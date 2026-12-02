@@ -362,6 +362,84 @@ test('transcript выдаёт производную после проверки
   assert.deepEqual(item?.requires, [cRef]);
 });
 
+test('appendOwn сохраняет transcript lineage и скрывает урок после отзыва зависимости', (t) => {
+  const dir = tempDir(t);
+  const cRef = ref('C', 'lesson:c1:1', 'source C marker');
+  const registry = trackedRegistry({
+    dataDir: dir,
+    readTranscript: () => [
+      {
+        id: 'm1',
+        text: 'synthetic B message derived from C',
+        origin: [cRef],
+        requires: [cRef],
+      },
+    ],
+  });
+  const c = registry.openLease('C', 'c1');
+  assert.deepEqual(registry.appendOwn(c, 1, 'source C marker'), cRef);
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'transcript' });
+  registry.setGrant(registry.revision, 'A', 'C', { mode: 'selected', refs: [cRef] });
+
+  const a = registry.openLease('A', 'a1');
+  const message = registry.select(a, 'synthetic B message').items[0];
+  assert.deepEqual(message?.origin, [cRef]);
+  assert.deepEqual(message?.requires, [cRef]);
+  registry.appendOwn(a, 1, 'derived A lesson');
+  const derived = registry.select(a, 'derived A lesson').items[0];
+  assert.ok(derived?.origin.some((source) => source.source === 'C'));
+  assert.ok(derived?.requires.some((source) => source.source === 'C'));
+
+  registry.setGrant(registry.revision, 'A', 'C', { mode: 'deny' });
+  const afterRevocation = registry.openLease('A', 'a2');
+  assert.deepEqual(registry.select(afterRevocation, 'derived A lesson').items, []);
+  registry.close();
+});
+
+test('appendOwn rejects transcript lineage revoked by a callback after disclosure', (t) => {
+  const dir = tempDir(t);
+  const cRef = ref('C', 'lesson:c1:1', 'source C marker');
+  let revokeOnRead = false;
+  const transcriptReadHook: { current?: () => void } = {};
+  const registry = trackedRegistry({
+    dataDir: dir,
+    readTranscript: () => {
+      transcriptReadHook.current?.();
+      return [
+        {
+          id: 'm1',
+          text: 'synthetic B message derived from C',
+          origin: [cRef],
+          requires: [cRef],
+        },
+      ];
+    },
+  });
+  const c = registry.openLease('C', 'c1');
+  registry.appendOwn(c, 1, 'source C marker');
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'transcript' });
+  registry.setGrant(registry.revision, 'A', 'C', { mode: 'selected', refs: [cRef] });
+  const a = registry.openLease('A', 'a1');
+  assert.equal(registry.select(a, 'synthetic B message').items.length, 1);
+
+  transcriptReadHook.current = () => {
+    if (revokeOnRead) {
+      revokeOnRead = false;
+      registry.setGrant(registry.revision, 'A', 'C', { mode: 'deny' });
+    }
+  };
+  revokeOnRead = true;
+  assert.throws(() => registry.appendOwn(a, 1, 'must not retain stale C access'), /access|lease|stale|revision/i);
+  const stored = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as {
+    entries: Array<{ ref: Ref }>;
+  };
+  assert.equal(
+    stored.entries.some((entry) => entry.ref.source === 'A'),
+    false,
+  );
+  registry.close();
+});
+
 test('transcript callback без provenance блокируется', (t) => {
   const dir = tempDir(t);
   const registry = trackedRegistry({

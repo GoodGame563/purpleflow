@@ -42,7 +42,7 @@ interface State {
 interface LeaseState {
   reader: string;
   attempt: string;
-  exposed: Map<string, MemoryRef>;
+  exposed: Map<string, MemoryItem>;
 }
 
 export interface MemoryRegistryOptions {
@@ -353,7 +353,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       validateRef(ref);
       if (!lease.exposed.has(refKey(ref))) throw new Error('Provenance ref was not disclosed to this lease');
     }
-    const refs = [...lease.exposed.values()];
+    const items = [...lease.exposed.values()];
     const origin = new Map<string, MemoryRef>();
     const requires = new Map<string, MemoryRef>();
     const addLineage = (ref: MemoryRef, visited = new Set<string>()) => {
@@ -361,18 +361,17 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       if (visited.has(key)) return;
       visited.add(key);
       origin.set(key, ref);
-      if (ref.kind === 'entry') {
-        const entry = entryFor(ref);
-        if (entry) {
-          for (const inherited of entry.origin) origin.set(refKey(inherited), inherited);
-          for (const required of entry.requires) {
-            requires.set(refKey(required), required);
-            addLineage(required, visited);
-          }
+      const item = lease.exposed.get(key) ?? (ref.kind === 'entry' ? entryFor(ref) : undefined);
+      if (item) {
+        for (const inherited of item.origin) origin.set(refKey(inherited), inherited);
+        for (const required of item.requires) {
+          requires.set(refKey(required), required);
+          addLineage(required, visited);
         }
       }
     };
-    for (const ref of refs) {
+    for (const item of items) {
+      const ref = item.ref;
       requires.set(refKey(ref), ref);
       addLineage(ref);
     }
@@ -463,7 +462,6 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         });
       const pageSize = Math.max(1, Math.min(options.pageSize ?? PAGE_SIZE, PAGE_SIZE));
       const selected = filtered.slice(offset, offset + pageSize);
-      for (const item of selected) session.exposed.set(refKey(item.ref), clone(item.ref));
       const nextOffset = offset + selected.length;
       const next =
         nextOffset < filtered.length
@@ -481,10 +479,12 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       if (state.rev !== selectionRevision || leaseFor(lease) !== session) {
         throw new Error('Memory selection became stale before return');
       }
+      for (const item of selected) session.exposed.set(refKey(item.ref), clone(item));
       return { items: clone(selected), ...(next ? { next } : {}) };
     },
     appendOwn(lease, ordinal, text, provenance) {
       const session = leaseFor(lease);
+      const operationRevision = state.rev;
       if (!Number.isSafeInteger(ordinal) || ordinal < 0 || typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT)
         throw new Error('Invalid lesson');
       const existing = state.entries.find(
@@ -495,10 +495,22 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         return clone(existing.ref);
       }
       const lineage = collectProvenance(session, provenance?.requires);
+      const transcriptCache = new Map<string, MemoryItem[]>();
+      for (const item of session.exposed.values()) {
+        if (!resolveReadable(session.reader, item.ref, new Set(), transcriptCache)) {
+          throw new Error('Memory source access is no longer valid');
+        }
+      }
+      for (const ref of lineage.requires) {
+        if (!resolveReadable(session.reader, ref, new Set(), transcriptCache)) {
+          throw new Error('Memory provenance access is no longer valid');
+        }
+      }
+      assertCurrentOperation(lease, session, operationRevision);
       const id = `lesson:${session.attempt}:${ordinal}`;
       if (!validId(id)) throw new Error('Attempt id is too long for a lesson ref');
       const ref: MemoryRef = { source: session.reader, kind: 'entry', id, version: 1, hash: digest(text) };
-      transact(state.rev, (next) => {
+      transact(operationRevision, (next) => {
         next.entries.push({
           ref,
           text,
