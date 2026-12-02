@@ -51,6 +51,31 @@ test('receipt lookup rejects truncated and extended receipts', (t) => {
   assert.equal(port.lookup(target.ref), 'unverified');
 });
 
+test('receipt lookup rejects duplicate decoded keys and invalid UTF-8', (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-receipt-'));
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const port = createLocalOwnerPort(dataDir, profileId, { exe: path.join(dataDir, 'owner.exe'), sha256: 'c'.repeat(64) });
+  const { target } = port.prepare();
+  const file = path.join(target.root, `${target.ref.attemptId}.json`);
+  const valid = `{"version":1,"profileId":"${profileId}","attemptId":"${target.ref.attemptId}","ownerId":"${target.ref.ownerId}","localStop":"verified"}`;
+  fs.writeFileSync(file, valid.replace('"localStop"', '"localStop":"unverified","localStop"'));
+  assert.equal(port.lookup(target.ref), 'unverified');
+  fs.writeFileSync(file, Buffer.from([0xff]));
+  assert.equal(port.lookup(target.ref), 'unverified');
+});
+
+test('owner receipt root must be outside every Git ancestor before data creation', (t) => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-git-root-'));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(parent, '.git'), 'gitdir: synthetic-worktree');
+  const dataDir = path.join(parent, 'profile', 'private');
+  assert.throws(
+    () => createLocalOwnerPort(dataDir, profileId, { exe: path.join(parent, 'owner.exe'), sha256: 'd'.repeat(64) }),
+    /OWNER_UNAVAILABLE/,
+  );
+  assert.equal(fs.existsSync(path.join(dataDir, 'adapters')), false);
+});
+
 test('owner binary trust is bound to the exact regular-file bytes', (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-binary-'));
   t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
