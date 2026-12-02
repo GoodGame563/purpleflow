@@ -183,6 +183,7 @@ export type CoreMethod = keyof CoreApi;
  */
 export const CORE_METHODS: Record<CoreMethod, true> = {
   getHarnessWorkflow: true,
+  previewHarnessWorkflow: true,
   saveHarnessWorkflow: true,
   startHarnessRun: true,
   listHarnessRuns: true,

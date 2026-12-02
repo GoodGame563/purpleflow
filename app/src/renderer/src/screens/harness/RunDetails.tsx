@@ -21,16 +21,34 @@ const date = (value?: string) => (value ? new Date(value).toLocaleString('ru-RU'
 function EvidenceForm({
   run,
   stageId,
+  stageTitle,
+  executionId,
   submit,
   disabled,
 }: {
   run: HarnessRun;
   stageId: string;
+  stageTitle: string;
+  executionId?: string;
   submit: (stageId: string, evidence: HarnessEvidence) => Promise<void>;
   disabled: boolean;
 }) {
   const [text, setText] = useState(() =>
-    JSON.stringify({ cycle: run.cycle, actor: '', model: '', effort: '', sha: '', verdict: 'pass', summary: '', artifacts: [] }, null, 2),
+    JSON.stringify(
+      {
+        cycle: run.cycle,
+        ...(executionId ? { executionId } : {}),
+        actor: '',
+        model: '',
+        effort: '',
+        sha: '',
+        verdict: 'pass',
+        summary: '',
+        artifacts: [],
+      },
+      null,
+      2,
+    ),
   );
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -46,8 +64,11 @@ function EvidenceForm({
     }
   };
   return (
-    <section className="harness-evidence">
+    <section className="harness-evidence" aria-label={`Форма отчёта · ${stageTitle} · ${executionId ?? stageId}`}>
       <h3>Передать внешний отчёт</h3>
+      <p className="harness-meta">
+        {stageTitle} · выполнение {executionId ?? stageId}
+      </p>
       <p className="harness-note">
         Вставьте JSON из реальной сессии исполнителя. actor — её уникальный ID, sha — полный коммит. Ядро сверяет цикл, ревизию и
         независимость участников; содержание и условия внешней работы требуют проверки аудитором.
@@ -93,7 +114,7 @@ export function RunDetails({
       <div className="harness-meta">
         Создан {date(run.createdAt)} · обновлён {date(run.updatedAt)}
       </div>
-      {['failed', 'blocked', 'interrupted'].includes(run.status) && (
+      {['failed', 'blocked', 'interrupted'].includes(run.status) && !(run.status === 'interrupted' && run.workflow.version === 2) && (
         <div className="harness-retry">
           <Button icon={<RotateCcw size={15} />} disabled={run.cycle >= 6} busy={busy} onClick={retry}>
             Новый цикл
@@ -105,14 +126,55 @@ export function RunDetails({
           </span>
         </div>
       )}
+      {run.status === 'interrupted' && run.workflow.version === 2 && (
+        <p className="harness-error" role="status">
+          Неизвестный исход остановил граф. Сверьте эффекты вручную перед отдельным запуском; автоматический повтор недоступен
+        </p>
+      )}
+      {run.workflow.version === 2 && (
+        <details className="harness-snapshot">
+          <summary>Схема графа этого запуска</summary>
+          <p className="harness-note">Неизменяемый снимок, сохранённый вместе с результатами</p>
+          <ol className="harness-run-graph-nodes">
+            {run.workflow.stages.map((stage, index) => (
+              <li key={stage.id}>
+                <span className="mono">{index + 1}</span>
+                <strong>{stage.title}</strong>
+                <code>{stage.id}</code>
+              </li>
+            ))}
+          </ol>
+          <ul className="harness-run-graph-edges">
+            {run.workflow.edges.map((edge, index) => (
+              <li key={`${index}:${edge.from}:${edge.to}`}>
+                {run.workflow.stages.find((stage) => stage.id === edge.from)?.title ?? edge.from} →{' '}
+                {run.workflow.stages.find((stage) => stage.id === edge.to)?.title ?? edge.to} ·{' '}
+                {'maxReturns' in edge
+                  ? `возврат после отказа, до ${edge.maxReturns} раз`
+                  : edge.on === 'pass'
+                    ? 'после успеха'
+                    : 'после отказа'}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {run.attempts.map((attempt) => (
         <section className="harness-attempt" key={attempt.cycle}>
           <h3>Цикл {attempt.cycle}</h3>
           <ol className="harness-timeline">
-            {attempt.stages.map((result) => {
+            {attempt.stages.map((result, resultIndex) => {
               const stage = run.workflow.stages.find((s) => s.id === result.stageId);
+              const rowId = result.executionId ?? result.stageId;
+              const pass = attempt.stages.slice(0, resultIndex + 1).filter((row) => row.stageId === result.stageId).length;
+              const canSubmit =
+                attempt.cycle === run.cycle &&
+                !run.stop &&
+                result.status === 'waiting' &&
+                stage?.kind === 'external' &&
+                (run.status === 'waiting' || (run.workflow.version === 2 && run.status === 'running'));
               return (
-                <li className={`harness-result is-${result.status}`} key={result.stageId}>
+                <li className={`harness-result is-${result.status}`} key={`${result.stageId}:${rowId}`}>
                   <div className="harness-section-head">
                     <div>
                       <h4>{stage?.title ?? result.stageId}</h4>
@@ -136,6 +198,12 @@ export function RunDetails({
                     </div>
                   )}
                   <dl className="harness-facts">
+                    {run.workflow.version === 2 && (
+                      <div>
+                        <dt>Проход</dt>
+                        <dd>{pass}</dd>
+                      </div>
+                    )}
                     <div>
                       <dt>Начало</dt>
                       <dd>{date(result.startedAt)}</dd>
@@ -169,6 +237,8 @@ export function RunDetails({
                     </div>
                   )}
                   {result.message && <pre className="harness-output">{result.message}</pre>}
+                  {result.executionId && <div className="harness-meta mono harness-wrap">ID выполнения: {result.executionId}</div>}
+                  {result.returned && <div className="harness-notice">Отказ обработан возвратом по графу</div>}
                   {result.stdout && (
                     <div className="harness-output-group">
                       <span className="harness-meta">Стандартный вывод</span>
@@ -228,11 +298,13 @@ export function RunDetails({
                       </ul>
                     </details>
                   )}
-                  {attempt.cycle === run.cycle && run.status === 'waiting' && result.status === 'waiting' && stage?.kind === 'external' && (
+                  {canSubmit && stage?.kind === 'external' && (
                     <EvidenceForm
-                      key={`${run.id}:${attempt.cycle}:${stage.id}`}
+                      key={`${run.id}:${attempt.cycle}:${stage.id}:${rowId}`}
                       run={run}
                       stageId={stage.id}
+                      stageTitle={stage.title}
+                      executionId={result.executionId}
                       submit={submit}
                       disabled={busy}
                     />

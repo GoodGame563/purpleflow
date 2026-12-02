@@ -9,7 +9,8 @@ import { decide } from './gates.js';
 import { detectTools, which } from './env.js';
 import { Git } from './git.js';
 import { Kernel } from './kernel.js';
-import { HarnessService } from './harness.js';
+import { HarnessService, validateHarnessWorkflow } from './harness.js';
+import { compileGraph } from './harness-graph.js';
 import type { HarnessEvidence, HarnessWorkflow } from './model/harness.js';
 import type { CoreOptions, Listener } from './runtime.js';
 import { getAttachment } from './services/attachments.js';
@@ -77,6 +78,10 @@ export class Orchestrator implements CoreApi {
 
   getHarnessWorkflow(projectPath: string) {
     return this.harness.getWorkflow(projectPath);
+  }
+  async previewHarnessWorkflow(workflow: HarnessWorkflow): Promise<string[]> {
+    const validated = validateHarnessWorkflow(workflow);
+    return validated.version === 2 ? compileGraph(validated).order : validated.stages.map((stage) => stage.id);
   }
   saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow) {
     return this.harness.saveWorkflow(projectPath, workflow);

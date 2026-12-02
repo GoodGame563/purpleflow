@@ -4,8 +4,20 @@ import { ArrowDown, ArrowUp, FolderOpen, Plus, Play, Save, Trash2, Workflow } fr
 import { Button, Empty, Field, Input, TextArea, Topbar } from '../../components/ui';
 import { Select } from '../../components/Dropdown';
 import { bridge, cleanErr } from '../../lib/api';
-import { buildWorkflow, ROLE_OPTIONS, type StageDraft, type WorkflowDraft, workflowDraft } from './draft';
+import {
+  buildWorkflow,
+  canConvertLinearChecks,
+  graphRunBounds,
+  linearChecksToGraph,
+  newGraphDraft,
+  removeStageAndEdges,
+  ROLE_OPTIONS,
+  type StageDraft,
+  type WorkflowDraft,
+  workflowDraft,
+} from './draft';
 import { KIND_OPTIONS, StageEditor } from './StageEditor';
+import { GraphEditor } from './GraphEditor';
 import { RunDetails, STATUS } from './RunDetails';
 import { HarnessOperations, type HarnessOperation } from './operations';
 
@@ -28,6 +40,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [reload, setReload] = useState(0);
   const [historyReload, setHistoryReload] = useState(0);
   const [notice, setNotice] = useState('');
+  const [preview, setPreview] = useState<{ key: string; order: string[]; error: string } | null>(null);
   const mounted = useRef(true);
   const operations = useRef(new HarnessOperations(initialProject ?? ''));
   useEffect(() => {
@@ -133,6 +146,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   }, [runId]);
 
   const dirty = !!draft && JSON.stringify(draft) !== saved;
+  const draftKey = draft ? `${project}\u0000${JSON.stringify(draft)}` : '';
   const programs = draft?.stages.filter((stage) => stage.kind === 'program') ?? [];
   let validation = '';
   if (draft) {
@@ -142,6 +156,39 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       validation = cleanErr(e);
     }
   }
+  const previewReady = !draft?.edges || (!!preview && preview.key === draftKey && !preview.error);
+  const previewError = preview?.key === draftKey ? preview.error : '';
+  const invalidStageIds =
+    previewError && draft ? draft.stages.filter((stage) => previewError.includes(stage.id)).map((stage) => stage.id) : [];
+  const unsupportedGraphStages = draft?.edges
+    ? draft.stages.filter(
+        (stage) => stage.role !== 'checks' || stage.kind === 'agent' || (stage.kind === 'program' && stage.isolation !== 'trusted-host'),
+      )
+    : [];
+  const runBounds = draft ? graphRunBounds(draft) : new Map<string, number>();
+
+  useEffect(() => {
+    setPreview(null);
+    if (!project || !draft || draft.edges === undefined) return;
+    let active = true;
+    const key = `${project}\u0000${JSON.stringify(draft)}`;
+    try {
+      const workflow = buildWorkflow(draft);
+      void bridge.core
+        .previewHarnessWorkflow(workflow)
+        .then((order) => {
+          if (active) setPreview({ key, order, error: '' });
+        })
+        .catch((e) => {
+          if (active) setPreview({ key, order: [], error: cleanErr(e) });
+        });
+    } catch (e) {
+      setPreview({ key, order: [], error: cleanErr(e) });
+    }
+    return () => {
+      active = false;
+    };
+  }, [project, draft]);
   const selected = draft?.stages.find((stage) => stage.id === stageId);
   const updateStage = (stage: StageDraft) => {
     if (draft) setDraft({ ...draft, stages: draft.stages.map((item) => (item.id === stage.id ? stage : item)) });
@@ -172,7 +219,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     const stage: StageDraft = {
       id: crypto.randomUUID(),
       title: 'Новый этап',
-      role: 'executor',
+      role: draft.edges === undefined ? 'executor' : 'checks',
       kind: 'external',
       seconds: '600',
       command: '',
@@ -197,9 +244,9 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   };
   const deleteStage = () => {
     if (!draft) return;
-    const stages = draft.stages.filter((stage) => stage.id !== stageId);
-    setDraft({ ...draft, stages });
-    setStageId(stages[0]?.id ?? '');
+    const next = removeStageAndEdges(draft, stageId);
+    setDraft(next);
+    setStageId(next.stages[0]?.id ?? '');
   };
   const acceptRun = (next: HarnessRun, operation: HarnessOperation, requireRun = false) => {
     if (!mounted.current || !operations.current.isCurrent(operation, requireRun) || (requireRun && next.id !== operation.runId)) return;
@@ -316,7 +363,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                     </div>
                     <Button
                       icon={<Save size={15} />}
-                      disabled={!!validation || (!dirty && !programs.length)}
+                      disabled={!!validation || !previewReady || !!previewError || (!dirty && !programs.length)}
                       busy={busy}
                       onClick={() => void save()}
                     >
@@ -324,9 +371,55 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                     </Button>
                   </div>
                   <fieldset disabled={busy} className="harness-fieldset">
+                    <div className="harness-workflow-modes">
+                      <Button
+                        disabled={busy}
+                        icon={<Workflow size={15} />}
+                        onClick={() => {
+                          if (
+                            dirty &&
+                            !window.confirm(
+                              'Заменить текущий черновик новым пустым графом проверок? Несохранённые изменения будут потеряны.',
+                            )
+                          )
+                            return;
+                          const next = newGraphDraft();
+                          setDraft(next);
+                          setStageId(next.stages[0]?.id ?? '');
+                        }}
+                      >
+                        Новый граф проверок
+                      </Button>
+                      {draft.edges === undefined && canConvertLinearChecks(draft) && (
+                        <Button
+                          disabled={busy}
+                          onClick={() => {
+                            try {
+                              const next = linearChecksToGraph(draft);
+                              setDraft(next);
+                              setStageId(next.stages[0]?.id ?? '');
+                            } catch (e) {
+                              setError(cleanErr(e));
+                            }
+                          }}
+                        >
+                          Преобразовать в граф
+                        </Button>
+                      )}
+                    </div>
                     <Field label="Название сценария">
                       <Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
                     </Field>
+                    {draft.edges !== undefined && (
+                      <GraphEditor
+                        draft={draft}
+                        order={preview?.key === draftKey && !preview.error ? preview.order : draft.stages.map((stage) => stage.id)}
+                        selectedId={stageId}
+                        invalidIds={invalidStageIds}
+                        onSelect={setStageId}
+                        onChange={(edges) => setDraft({ ...draft, edges })}
+                      />
+                    )}
                     <div className="harness-editor-layout">
                       <div className="harness-stage-list">
                         <ol aria-label="Последовательность этапов">
@@ -396,6 +489,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                         <div key={stage.id}>
                           <div className="harness-meta">
                             {stage.title} · {stage.isolation === 'trusted-host' ? 'Доверенный хост' : 'Только проект'}
+                            {draft.edges !== undefined && ` · не более ${runBounds.get(stage.id) ?? 6} запусков за прогон`}
                           </div>
                           <pre className="harness-output">
                             {stage.command}
@@ -409,6 +503,22 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                   {validation && (
                     <p className="harness-error" role="status">
                       {validation}
+                    </p>
+                  )}
+                  {draft.edges !== undefined && !validation && !previewReady && !previewError && (
+                    <p className="harness-note" role="status">
+                      Проверка графа…
+                    </p>
+                  )}
+                  {previewError && (
+                    <p className="harness-error" role="alert">
+                      Граф не прошёл проверку: {previewError}
+                    </p>
+                  )}
+                  {!!unsupportedGraphStages.length && (
+                    <p className="harness-error" role="status">
+                      Запуск графа пока ограничен этапами роли «Проверки» с доверенной программой или внешним отчётом. Исправьте:{' '}
+                      {unsupportedGraphStages.map((stage) => `${stage.title} (${stage.id})`).join(', ')}
                     </p>
                   )}
                 </section>
@@ -432,7 +542,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                       tone="primary"
                       icon={<Play size={15} />}
                       busy={busy}
-                      disabled={!!validation || !request.trim()}
+                      disabled={!!validation || !previewReady || !!previewError || !!unsupportedGraphStages.length || !request.trim()}
                       onClick={() => void start()}
                     >
                       Запустить

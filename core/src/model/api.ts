@@ -54,6 +54,7 @@ export interface ChangeDocs {
 
 export interface CoreApi {
   getHarnessWorkflow(projectPath: string): Promise<HarnessWorkflow>;
+  previewHarnessWorkflow(workflow: HarnessWorkflow): Promise<string[]>;
   saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow): Promise<HarnessWorkflow>;
   startHarnessRun(projectPath: string, request: string, workflow?: HarnessWorkflow): Promise<HarnessRun>;
   listHarnessRuns(projectPath: string): Promise<HarnessRun[]>;

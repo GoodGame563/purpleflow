@@ -1,7 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { HarnessWorkflow } from '@purpleflow/core';
-import { buildWorkflow, parseEvidence, stringArray, workflowDraft } from './draft';
+import {
+  addGraphEdge,
+  buildWorkflow,
+  canConvertLinearChecks,
+  graphLayers,
+  graphRunBounds,
+  linearChecksToGraph,
+  parseEvidence,
+  removeGraphEdge,
+  removeStageAndEdges,
+  stringArray,
+  updateGraphEdge,
+  workflowDraft,
+} from './draft';
 
 const workflow: HarnessWorkflow = {
   version: 1,
@@ -46,6 +59,75 @@ const workflow: HarnessWorkflow = {
 
 test('workflow editing round trip preserves exact arguments, instructions, profiles and fractional seconds', () => {
   assert.deepEqual(buildWorkflow(workflowDraft(workflow)), workflow);
+});
+
+test('an edgeless graph stays parallel on reopen and edge rows edit one shared list', () => {
+  const stages = ['a', 'b'].map((id) => ({
+    id,
+    title: id,
+    role: 'checks' as const,
+    kind: 'program' as const,
+    command: 'python',
+    args: ['-V'],
+    timeoutMs: 1000,
+    isolation: 'trusted-host' as const,
+  }));
+  const graph: HarnessWorkflow = { version: 2, name: 'Проверки', stages, edges: [] };
+  assert.deepEqual(buildWorkflow(workflowDraft(graph)), graph);
+  let edges = addGraphEdge([], { from: 'a', to: 'b', on: 'pass' });
+  edges = updateGraphEdge(edges, 0, { from: 'a', to: 'b', on: 'fail', maxReturns: 2 });
+  assert.deepEqual(edges, [{ from: 'a', to: 'b', on: 'fail', maxReturns: 2 }]);
+  assert.deepEqual(removeGraphEdge(edges, 0), []);
+});
+
+test('linear checks convert to pass edges; deleting a stage removes incident edges', () => {
+  const draft = workflowDraft({ ...workflow, stages: workflow.stages.slice(0, 1).map((stage) => ({ ...stage, role: 'checks' })) });
+  draft.stages.push({ ...draft.stages[0], id: 'check-2', title: 'Вторая проверка' });
+  const graphDraft = linearChecksToGraph(draft);
+  assert.deepEqual(graphDraft.edges, [{ from: 'check', to: 'check-2', on: 'pass' }]);
+  assert.equal(buildWorkflow(graphDraft).version, 2);
+  const withBranches = { ...graphDraft, edges: [...graphDraft.edges!, { from: 'check-2', to: 'check', on: 'fail' as const }] };
+  const deleted = removeStageAndEdges(withBranches, 'check-2');
+  assert.equal(deleted.stages.length, 1);
+  assert.deepEqual(deleted.edges, []);
+  assert.equal(canConvertLinearChecks(draft), true);
+  draft.stages[0].isolation = 'project-only';
+  assert.equal(canConvertLinearChecks(draft), false);
+});
+
+test('graph canvas layers branch peers together and cycles fall back to draft order', () => {
+  const draft = {
+    name: 'graph',
+    stages: ['gate', 'left', 'right', 'join'].map((id) => ({ ...workflowDraft(workflow).stages[0], id, title: id })),
+    edges: [
+      { from: 'gate', to: 'left', on: 'pass' as const },
+      { from: 'gate', to: 'right', on: 'pass' as const },
+      { from: 'left', to: 'join', on: 'pass' as const },
+      { from: 'right', to: 'join', on: 'pass' as const },
+    ],
+  };
+  assert.deepEqual(graphLayers(draft, ['gate', 'left', 'right', 'join']), [['gate'], ['left', 'right'], ['join']]);
+  draft.edges.push({ from: 'join', to: 'gate', on: 'pass' });
+  assert.deepEqual(graphLayers(draft), [['gate', 'left', 'right', 'join']]);
+});
+
+test('return allowance applies to each node in its contiguous pass segment', () => {
+  const source = workflowDraft(workflow);
+  source.stages = ['first', 'middle', 'last', 'outside'].map((id) => ({ ...source.stages[0], id, title: id, role: 'checks' }));
+  source.edges = [
+    { from: 'first', to: 'middle', on: 'pass' },
+    { from: 'middle', to: 'last', on: 'pass' },
+    { from: 'last', to: 'first', on: 'fail', maxReturns: 3 },
+  ];
+  assert.deepEqual(
+    [...graphRunBounds(source)],
+    [
+      ['first', 9],
+      ['middle', 9],
+      ['last', 9],
+      ['outside', 6],
+    ],
+  );
 });
 
 test('millisecond timeout round trips without binary floating point loss', () => {
@@ -116,4 +198,8 @@ test('external report requires real actor, model, full SHA, verdict and typed ar
   }
   assert.throws(() => parseEvidence('[]'), /JSON-объект/);
   assert.throws(() => parseEvidence('{'), /неверный JSON/);
+});
+
+test('external report preserves an explicitly supplied execution ID', () => {
+  assert.equal(parseEvidence(JSON.stringify({ ...evidence, executionId: 'old-execution-7' })).executionId, 'old-execution-7');
 });
