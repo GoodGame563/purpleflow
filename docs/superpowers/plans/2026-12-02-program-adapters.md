@@ -14,10 +14,11 @@
 - Подготовка Astra 6.2, код Luna 6 в отдельной ветке/worktree, ревью Sol 6.1, аудит другой сессией Astra 6.2, экран проверяет Terra 6.1.
 - Для каждой части сохранить SHA, результаты тестов, замечания, номер цикла. После исправлений повторить независимые проверки. Первый цикл входит в шесть. После шестого отказа остановиться с причинами.
 - Порядок задач последовательный. Коммитить только явно перечисленные изменённые файлы задачи после просмотра diff. Тесты ядра размещать в корне `core/src` по glob проекта.
-- Команды PowerShell из корня worktree. Перед началом проверить `node -v`, `python --version`, `git status -sb` и `npm ci`. Для каждой команды требовать exit 0, кроме ожидаемой красной проверки.
+- Команды PowerShell из корня worktree. Сначала применить PATH ниже и проверить `node -v` (v22.23.5), `python --version`, `git status -sb` и `npm ci`. Под Node 20 есть сбой glob тестов. Требовать exit 0 кроме ожидаемой красной проверки.
 - В блоках тестов `assert` из `node:assert/strict`. Функции стенда определены в задачах 2–4. Все его файлы и профили создавать во временной папке вне репозитория.
 
 ```powershell
+$env:Path = "$HOME\.codex\tools\node-v22.23.5-win-x64;$env:Path"
 function U($name) { npx --no-install tsx --test "core/src/adapter-$name.test.ts" }
 function E { npm run test:e2e -w @purpleflow/app -- program-adapters.spec.ts }
 ```
@@ -46,7 +47,7 @@ assert.equal(canonical({b:[2,1],a:false}), '{"a":false,"b":[2,1]}')
   "dependencies":[],"secretNames":[],
   "config":{"type":"object","properties":{},"required":[],"additionalProperties":false},
   "operations":[{
-    "id":"add","title":"Сложить","access":"read",
+    "id":"add","title":"Сложить","access":"read","capability":"generic.read",
     "input":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"],"additionalProperties":false},
     "output":{"type":"object","properties":{"sum":{"type":"integer"}},"required":["sum"],"additionalProperties":false},
     "secrets":{"preflight":[],"execute":[],"status":[]},
@@ -58,6 +59,8 @@ assert.equal(canonical({b:[2,1],a:false}), '{"a":false,"b":[2,1]}')
 
 - [ ] `parseManifest(bytes:Uint8Array):Manifest` отклоняет невалидный UTF-8, повтор ключа JSON, лишние поля, неизвестные значения и ссылки на отсутствующие ID. Возвращать код и JSON Pointer без значения.
   `access=read|write`, `idempotency=none|key`, события из задачи 2. Отмена указывает на иной write с обязательным строковым `targetKey`. Проверять принадлежность целевой операции и адресата.
+  Обязательная `capability` для read имеет формат `<domain>.read`. Домены `generic, git, site, mail, trade`. Для write допустимы `git.push, git.pr, git.ci, git.merge, trade.submit, trade.cancel` либо `generic.<id>, site.<id>, mail.<id>` кроме read.
+  Проверять соответствие access, домена и действия. Для неизвестного сервиса применим generic, для известного доменного действия подмена на generic запрещена. Владелец подтверждает назначение при выдаче доверия. Ложь доверенного процесса о своих действиях программно не исключена.
   `dependencies` — уникальные строковые ID проверок пакета. `timeoutMs` от 100 до 3600000 на процесс, `intervalMs` от 1000 до 60000, `limit` от 0 до 5 дополнительных попыток.
 - [ ] `validate(schema:unknown,value:unknown):Issue|null` проверяет обе структуры по закрытому подмножеству из спеки. Запретить prototype-ключи, небезопасные integer, NaN, Infinity, повтор required, глубину выше 16.
   `canonical(value:Json):string` рекурсивно кодирует отсортированные пары, без localeCompare. В массивах порядок исходный. `Json` — конечное дерево JSON.
@@ -95,9 +98,13 @@ for (const lang of ['python','node'] as const) {
 type Method = 'preflight'|'execute'|'status'
 type Envelope = { protocol:1; method:Method; key:string; operation:string }
 type Request = Envelope & { destination:string; config:Json; input:Json;
-  externalId?:string; secrets:Record<string,string> }
+  externalId?:string; facts?:Facts; secrets:Record<string,string> }
+type TradeTarget = {account:string; instrument:string}
+type Facts = {destination:string; capability:string; trade?:TradeTarget & (
+  {units:string; priceCeiling:string; currency:string; margin:boolean; short:boolean} |
+  {orderId:string})}
 type Reply = Envelope & {externalId?:string; url?:string} & (
-  {state:'ready'; checked:string[]} | {state:'unavailable'; reason:'dependency'|'access'|'unsupported'} |
+  {state:'ready'; checked:string[]; facts?:Facts} | {state:'unavailable'; reason:'dependency'|'access'|'unsupported'} |
   {state:'succeeded'; output:Json; artifacts:Record<string,string>} |
   {state:'pending'|'rejected'|'absent'|'unknown'})
 type Notice = {id:string; key:string; kind:'sent'|'accepted'|'started'; externalId?:string; url?:string}
@@ -160,10 +167,19 @@ interface Operations {
 - [ ] Сканировать журнал до допуска запросов, проверить формат, имена, ссылки, seq и уникальность. При повреждении неизвестной области закрыть весь запуск. Писатель доступен только основному desktop-host, без разрешающей зависимости в CoreOptions сервис недоступен.
   Профиль с другим живым host не открывать на запись. Восстановление начинать после подтверждённого завершения прежнего host и учтённых дочерних процессов. Не считать сбой чтения пустой историей.
 - [ ] Резервировать синхронно на весь профиль. Индекс намерения — проект, источник, стабильный principalId и intent. Прежний Binding возвращает ту же запись, другой — `INTENT_CONFLICT`.
-  До создания записи write искать незавершённый эквивалент по адресату, ID пакета, операции и canonical(input), независимо от проекта, подключения, ревизии и источника. Вернуть `CONFLICT` без данных чужого проекта.
+  До создания записи write искать незавершённый эквивалент по адресату, capability и canonical(input) во всём профиле. Для generic добавить ID пакета и операции. Проверить конфликт одинакового доменного действия двух пакетов. Вернуть `CONFLICT` без данных чужого проекта.
   Привязка адресата — проверенная владельцем идентичность контура/аккаунта. Произвольные алиасы, разные семантически эквивалентные входы и самостоятельная отправка вне Harness этой проверкой не покрываются.
-- [ ] Проверить project, scope, доверие, ревизию, тип входа и политику до запуска preflight. Запрет завершает заявку, Ask сохраняется до решения владельца. Automatic проверяет точный список входов.
-  Доменный запрет имеет приоритет. Пока нет доменного модуля, универсальная регистрация не выдаёт никаких встроенных полномочий. Параметры согласия включают цель, key, inputHash, revision, policyEpoch и номер отправки.
+- [ ] До preflight проверить project, scope, доверие, revision, схему и права. При write в ready обязательно Facts. Сверить destination и capability с привязкой владельца, передать те же facts в execute. Пакет обязан отказаться до отправки при изменении условий.
+  Область права — проект, подключение, revision, destination, operation и capability. Внутри неё Automatic допускает любой новый валидный вход. Необязательный `allowedInputs?:Json[]` дополнительно сужает область, пустой список запрещает все входы.
+  Независимые действия Git получают режим проекта по D-03, торговые — режим сценария по D-07. Для сайта и почты действует режим операции подключения. Применимые режимы пересекаются, forbidden сильнее ask, ask сильнее automatic. По умолчанию каждый write — ask.
+  Хранить проектные правила и торговые сценарии с epoch в одном `adapters/policies/<projectHash>.json` через writeAtomic. Если в интеграционной базе уже есть проектные правила, использовать их единственный источник. Отсутствие области блокирует запуск.
+  Согласие связывает key, inputHash, назначение, revision, все применимые epoch и номер отправки. Для торговли до Ask получить facts, показать их и привязать хеш. После решения повторить preflight. При изменении фактов запросить новое решение.
+- [ ] Для `trade.submit` требовать в input поля account, instrument, units, priceCeiling и currency. Для `trade.cancel` требовать account, instrument и orderId. Сопоставить их с facts.trade по текущим данным подключения, при отмене проверить принадлежность реальной заявки. Пустые или несовпадающие факты блокируют вызов.
+  Правило сценария `{account,instruments,maxOrderAmount:{value,currency},submit,cancel,marginOptIn}`. Для обоих действий проверить счёт, инструмент, полноту настроек и отдельный режим. Снимок правил включить в запись, актуальные правила проверить до spawn.
+  Для отправки на стенде сравнить `units × priceCeiling ≤ maxOrderAmount.value` в валюте лимита через масштабированные BigInt из положительных десятичных строк. units выражено в штуках. Непроверяемая верхняя цена или валюта блокирует отправку. Реальные типы заявок требуют отдельной методики P10.
+  При текущем margin либо short требовать сохранённый marginOptIn. По умолчанию false. Включение отдельной подтверждённой owner-командой с проверкой epoch. После выключения нужно новое подтверждение, при рестарте и перед каждой заявкой повторять его не нужно.
+- [ ] В `U service` подключить пакеты стенда по одному контракту. Для site.reply в Automatic без списка два новых ID дают два эффекта, site.apply остаётся Ask. Список из одного входа блокирует другой. Запрет git.merge проекта действует и для второго пакета.
+  На торговом стенде проверить сумму ровно на пределе и на 0.01 выше, иную валюту, счёт, инструмент, отсутствие фактов, чужую отмену, смену правил после preflight, margin и short до и после включения. В каждом отказе счётчик execute не меняется.
 - [ ] Не держать блокировку прав в ожидании процесса, секрета или владельца. После последнего await внутри invoke, непосредственно до spawn, вызвать синхронный `beforeSpawn():void`. Он передаётся пятым аргументом транспорта.
   Повторно проверить актуальный доступ и отзыв. Для execute атомарно записать dispatching, счётчик и потребление решения. Между записью и spawn нет await. После ошибки сохранения не запускать процесс.
 - [ ] Для каждой попытки сохранять время начала/окончания, метод, событие с временем наблюдения и код завершения. Дедупликация по key + id. Несовпадение externalId или содержания дубля блокирует результат.
@@ -211,12 +227,14 @@ for (const source of ['agent','stage','schedule'] as const) {
 - [ ] Передать `Kernel.adapters` в HarnessService третьим необязательным параметром. В recover Orchestrator сначала восстановить журнал, затем выполнять восстановление графов. Существующую обработку PID в engine согласовать с моментом старта очереди.
   CoreApi и CORE_METHODS дополняются `adapterOwner(project:string, command:OwnerCommand):Promise<OwnerReply>`. Проверять закрытый union на входе, канонический зарегистрированный проект, отправителя main frame и актуальную область.
 - [ ] Контракт команд ниже. Reply для изменяющих операций — актуальная публичная сущность, для list — подключения и история, для detail — Row, события и попытки, для artifact — текст. Preview хранить в host, GUI получает идентификатор и публичные сведения.
-  `settings` содержит destination, config, read, список прав `{operation,mode,allowedInputs}`. Изменение config создаёт новую ревизию без доверия и секретов. `policy` меняет только read и права с проверкой epoch.
+  `settings` содержит destination, config, read, scenarioId для торговли и права `{operation,capability,mode,allowedInputs?}`. Смена привязки или config создаёт новую ревизию без доверия и секретов. `policy` меняет только read и права с проверкой epoch.
+  `projectPolicy` редактирует режимы Git и торговые сценарии без права включать marginOptIn. Для включения `margin` main запрашивает отдельное подтверждение владельца, привязанное к сценарию и epoch.
 
 ```text
 list | inspect(directory,runtimePath) | install(previewId,settings,connectionId?)
 trust(connectionId,revision,digest) | revoke(connectionId,revision)
 policy(connectionId,revision,epoch,read,rights) | preflight(binding)
+projectPolicy(epoch,git,scenarios) | margin(scenarioId,epoch,enabled)
 submit(call) | detail(key) | artifact(key,id) | decide(key,seq,approve)
 reconcile(key) | retry(key,seq) | stop(key)
 ```
@@ -256,7 +274,8 @@ await expect(page.getByTestId('adapter-artifact')).toHaveText('7')
 ```
 
 - [ ] Добавить вкладку «Подключения» текущего проекта. Отобразить шаги выбора папки, проверки файлов и runtime, ввода настроек, адресата, доверия Windows-коду, привязки секретов, настройки прав, preflight и запуска.
-  Не предлагать project-only. Поля секретов очищать после привязки и закрытия формы. Для каждого write выбрать режим и сохранить отдельный список точных входов через ту же форму.
+  Не предлагать project-only. Очищать поля секретов. Показать действие, адресата, область, итоговый режим и источник ограничения. Точный список входов включается отдельно, по умолчанию выключен.
+  Дать владельцу редактировать режимы Git проекта, права каждой операции сайта и почты, торговый сценарий и допуск маржи/шортов. Пройти в E2E регистрацию второго доменного пакета без пересборки и отправку новых входов в Automatic.
 - [ ] `SchemaForm({schema,value,onChange})` строит вложенные fieldset, список с добавлением и удалением, select для enum, boolean checkbox, число и строку. Обязательность проверять отдельно от значения.
   `decodeDraft(schema,draft)` возвращает Json либо Issue с путём. Optional имеет переключатель присутствия. Ошибки у поля, фокус на первой ошибке. Названия и текстовые артефакты выводить как текст.
 - [ ] Зафиксировать один owner intent до первой отправки кнопкой. Повтор после потери IPC использует тот же intent. Новая операция требует явного отдельного действия. Смена проекта сбрасывает формы и игнорирует запоздавшие ответы.
