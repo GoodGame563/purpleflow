@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import date, datetime, timezone
@@ -92,7 +93,31 @@ def _validate_decimal_fields(item: dict, fields: tuple[str, ...]) -> None:
             item[field] = decimal_text(dec(item[field]))
 
 
-def _unique_versions(items: list[dict], label: str, issues: list[str]) -> list[dict]:
+def _record_conflict(conflicts: list[dict] | None, label: str, scope: tuple[str, str, str],
+                     variants: list[dict], reasons: list[str]) -> None:
+    if conflicts is None:
+        return
+    entries = []
+    for item in variants:
+        ref = item["ref"]
+        fingerprint = hashlib.sha256(canonical(item)).hexdigest()
+        account, source, ref_id = scope
+        reference = "|".join(part for part in (account, source, ref_id, ref["digest"]) if part)
+        entries.append({"reference": f"{reference}#sha256={fingerprint}", "contentHash": fingerprint})
+    key = (label, *scope)
+    current = next((row for row in conflicts if (row["label"], *row["scope"]) == key), None)
+    if current is None:
+        conflicts.append({"label": label, "scope": list(scope), "reasons": sorted(set(reasons)),
+                          "variants": sorted(entries, key=lambda row: row["contentHash"])})
+        return
+    current["reasons"] = sorted(set(current["reasons"]) | set(reasons))
+    merged = {row["contentHash"]: row for row in current["variants"]}
+    merged.update({row["contentHash"]: row for row in entries})
+    current["variants"] = [merged[digest] for digest in sorted(merged)]
+
+
+def _unique_versions(items: list[dict], label: str, issues: list[str],
+                     conflicts: list[dict] | None = None) -> list[dict]:
     """Deduplicate page overlap and apply only unambiguous digest correction chains."""
     by_id: dict[tuple[str, str, str], dict[str, dict[bytes, dict]]] = {}
     def add(item: dict, *, include_proof: bool = True) -> None:
@@ -126,16 +151,23 @@ def _unique_versions(items: list[dict], label: str, issues: list[str]) -> list[d
         versions = {digest: next(iter(variants.values())) for digest, variants in digest_variants.items()}
         conflicted = {digest for digest, variants in digest_variants.items() if len(variants) > 1}
         if conflicted:
+            reasons = [f"conflicting duplicate {label} digest {digest}" for digest in sorted(conflicted)]
             for digest, variants in sorted(digest_variants.items()):
                 result.extend(variants[key] for key in sorted(variants))
             if len(versions) > 1 or any(item["ref"].get("supersedes") for variants in digest_variants.values() for item in variants.values()):
                 issues.append(f"unresolved correction chain for {label} ref {display_id}")
+                reasons.append("unresolved correction chain")
+            issues.extend(f"conflicting duplicate {label} ref {display_id} digest {digest}" for digest in sorted(conflicted))
+            _record_conflict(conflicts, label, (account, source, ref_id),
+                             [item for variants in digest_variants.values() for item in variants.values()], reasons)
             continue
         if len(versions) == 1:
             digest, item = next(iter(versions.items()))
             predecessor = item["ref"].get("supersedes")
             if predecessor is not None:
                 issues.append(f"unresolved correction predecessor for {label} ref {display_id}: {predecessor}")
+                _record_conflict(conflicts, label, (account, source, ref_id), [item],
+                                 [f"missing correction predecessor {predecessor}"])
             result.append(item)
             continue
         superseded: dict[str, list[str]] = {}
@@ -165,6 +197,14 @@ def _unique_versions(items: list[dict], label: str, issues: list[str]) -> list[d
             result.append(selected)
         else:
             issues.append(f"unresolved correction chain for {label} ref {display_id}")
+            reasons = []
+            if len(roots) != 1:
+                reasons.append("missing or multiple correction roots")
+            if len(leaves) != 1:
+                reasons.append("correction chain branches or has no leaf")
+            if not valid:
+                reasons.append("correction chain is cyclic, disconnected, or has a missing predecessor")
+            _record_conflict(conflicts, label, (account, source, ref_id), list(versions.values()), reasons or ["unresolved correction chain"])
             result.extend(versions[digest] for digest in sorted(versions))
     return result
 
@@ -177,7 +217,8 @@ def _event_key(event: dict) -> tuple:
     )
 
 
-def _normalize_boundary(boundary: dict, accounts: set[str], label: str, issues: list[str]) -> dict:
+def _normalize_boundary(boundary: dict, accounts: set[str], label: str, issues: list[str],
+                        conflicts: list[dict]) -> dict:
     if not isinstance(boundary, dict) or "at" not in boundary:
         raise ValueError(f"{label} boundary is malformed")
     _instant(boundary["at"], f"{label}.at")
@@ -212,7 +253,7 @@ def _normalize_boundary(boundary: dict, accounts: set[str], label: str, issues: 
                 if field in row and (not isinstance(row[field], str) or not row[field]):
                     raise ValueError(f"{label}.{name}.{field} must be non-empty")
             normalized.append(row)
-        normalized = _unique_versions(normalized, f"{label}.{name}", issues)
+        normalized = _unique_versions(normalized, f"{label}.{name}", issues, conflicts)
         if name == "marks":
             by_uid: dict[str, set[tuple[str, str]]] = {}
             for row in normalized:
@@ -247,14 +288,15 @@ def _normalize(snapshot: dict) -> dict:
         raise ValueError("accounts must not contain duplicates")
     account_set = set(accounts)
     issues = list(snapshot.get("issues", []))
+    conflicts: list[dict] = []
     if any(not isinstance(issue, str) for issue in issues):
         raise ValueError("issues must be strings")
 
     result = dict(snapshot)
     result["accounts"] = sorted(accounts)
     result["issues"] = sorted(set(issues))
-    result["a"] = _normalize_boundary(snapshot.get("a"), account_set, "a", issues)
-    result["b"] = _normalize_boundary(snapshot.get("b"), account_set, "b", issues)
+    result["a"] = _normalize_boundary(snapshot.get("a"), account_set, "a", issues, conflicts)
+    result["b"] = _normalize_boundary(snapshot.get("b"), account_set, "b", issues, conflicts)
     if _instant(result["a"]["at"], "a.at") > _instant(result["b"]["at"], "b.at"):
         raise ValueError("snapshot boundary a must not follow boundary b")
 
@@ -307,7 +349,7 @@ def _normalize(snapshot: dict) -> dict:
             issues.append(f"positive {event['kind']} must be a linked refund {event['ref']['id']}")
         _instant(event["ref"]["effective"], "event.effective")
         normalized_events.append(event)
-    normalized_events = _unique_versions(normalized_events, "event", issues)
+    normalized_events = _unique_versions(normalized_events, "event", issues, conflicts)
     normalized_events.sort(key=_event_key)
     tied: dict[tuple, list[dict]] = {}
     for event in normalized_events:
@@ -365,7 +407,7 @@ def _normalize(snapshot: dict) -> dict:
             raise ValueError("rate nominal and value must be positive")
         rate["nominal"], rate["value"] = decimal_text(nominal), decimal_text(value)
         normalized_rates.append(rate)
-    normalized_rates = _unique_versions(normalized_rates, "rate", issues)
+    normalized_rates = _unique_versions(normalized_rates, "rate", issues, conflicts)
     normalized_rates.sort(key=lambda r: (r["date"], r["currency"], r["ref"]["id"], r["ref"]["digest"], canonical(r)))
 
     coverage = snapshot.get("coverage", [])
@@ -383,7 +425,7 @@ def _normalize(snapshot: dict) -> dict:
         if "opened" in row:
             _instant(row["opened"], "coverage.opened")
         normalized_coverage.append(row)
-    normalized_coverage = _unique_versions(normalized_coverage, "coverage", issues)
+    normalized_coverage = _unique_versions(normalized_coverage, "coverage", issues, conflicts)
     normalized_coverage.sort(key=lambda r: (r["account"], r["stream"], r["from"], r["to"], r["ref"]["id"], canonical(r)))
 
     initial_lots = snapshot.get("initialLots", [])
@@ -407,13 +449,16 @@ def _normalize(snapshot: dict) -> dict:
         if "currency" in lot and (not isinstance(lot["currency"], str) or not lot["currency"]):
             raise ValueError("initial lot currency must be non-empty")
         normalized_lots.append(lot)
-    normalized_lots = _unique_versions(normalized_lots, "initial lot", issues)
+    normalized_lots = _unique_versions(normalized_lots, "initial lot", issues, conflicts)
     normalized_lots.sort(key=lambda r: (r["account"], r["uid"], r["acquired"], r["ref"]["id"], canonical(r)))
 
     result["events"] = normalized_events
     result["rates"] = normalized_rates
     result["coverage"] = normalized_coverage
     result["initialLots"] = normalized_lots
+    result.pop("versionConflicts", None)
+    if conflicts:
+        result["versionConflicts"] = sorted(conflicts, key=lambda row: (row["label"], *row["scope"]))
     result["issues"] = sorted(set(issues))
     return result
 

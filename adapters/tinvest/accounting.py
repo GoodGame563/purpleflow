@@ -397,10 +397,51 @@ def _metric(value: Decimal | None, formula: str, refs: list[str] | None = None, 
     return {"value": _s(value), "formula": formula, "refs": sorted(set(refs or [])), "issues": sorted(set(issues or []))}
 
 
+def _ambiguous_version_report(normalized: dict, digest: str) -> dict:
+    conflicts = normalized["versionConflicts"]
+    refs = sorted({variant["reference"] for group in conflicts for variant in group["variants"]})
+    report_issues = list(normalized["issues"])
+    for group in conflicts:
+        scope = "|".join(part for part in group["scope"] if part)
+        variants = ", ".join(row["reference"] for row in group["variants"])
+        causes = ", ".join(group["reasons"])
+        report_issues.append(f"ambiguous {group['label']} fact {scope}: {causes}; variants: {variants}")
+    formulas = {
+        "closed": "FIFO realized quantity × signed price difference in RUB",
+        "openStart": "signed boundary quantity × (boundary mark RUB − FIFO unit basis RUB)",
+        "openEnd": "signed boundary quantity × (boundary mark RUB − FIFO unit basis RUB)",
+        "dividends": "sum gross dividend postings converted at each effective-date rate",
+        "coupons": "sum gross coupon postings converted at each effective-date rate",
+        "fees": "negative of signed fee postings; linked refunds reduce fees",
+        "taxes": "negative of actually withheld tax postings; linked refunds reduce taxes",
+        "cashFx": "opening cash × rate change + signed cash flows × (end rate − event rate) + exchange legs valued in RUB at event rates",
+        "navStart": "independent cash plus marked securities at boundary a in RUB",
+        "navEnd": "independent cash plus marked securities at boundary b in RUB",
+        "funding": "positive selected-account external funding in RUB",
+        "withdrawals": "positive selected-account external withdrawals in RUB",
+        "detail": "closed + openEnd − openStart + dividends + coupons − fees − taxes + cashFx",
+        "control": "navEnd − navStart − funding + withdrawals",
+        "delta": "detail − control; exact value must be zero",
+        "bankNavStart": "broker-reported estimate at a",
+        "bankNavEnd": "broker-reported estimate at b",
+    }
+    metrics = {name: {"value": None, "displayRub": None, "formula": formula,
+                      "refs": refs, "issues": sorted(set(report_issues))}
+               for name, formula in formulas.items()}
+    return {
+        "method": "fifo-rub-1", "snapshotHash": digest, "allTime": False,
+        "totalRub": None, "metrics": metrics, "issues": sorted(set(report_issues)),
+        "displayTotalRub": None, "displayAdjustmentRub": None,
+        "holdings": [], "cashReconciliation": [], "versionConflicts": conflicts,
+    }
+
+
 def calculate(snapshot: dict) -> dict:
     """Calculate an exact, evidence-linked report from a normalized snapshot."""
     normalized = normalize(snapshot)
     digest = hashlib.sha256(canonical(normalized)).hexdigest()
+    if normalized.get("versionConflicts"):
+        return _ambiguous_version_report(normalized, digest)
     with localcontext() as ctx:
         ctx.prec = 160
         ctx.traps[Inexact] = True

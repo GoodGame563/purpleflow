@@ -1,3 +1,4 @@
+import itertools
 import json
 import subprocess
 import sys
@@ -5,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from adapters.tinvest.accounting import calculate, replay
+from adapters.tinvest.history import canonical, normalize
 
 
 FIXTURES = Path(__file__).with_name("fixtures")
@@ -169,19 +171,95 @@ class IncompleteAndExactnessTests(unittest.TestCase):
         self.assertFalse(result["allTime"])
         self.assertTrue(any("unsupported event unsupported-1" in issue for issue in result["issues"]))
 
-    def test_conflicting_duplicate_event_pages_have_stable_money_and_hash(self):
+    def test_conflicting_duplicate_versions_fail_closed_and_preserve_every_variant(self):
         snapshot = load("partial")
-        conflict = dict(snapshot["events"][6])
-        conflict["cash"] = "-6"
-        snapshot["events"].append(conflict)
-        first = calculate(snapshot)
-        snapshot["events"].reverse()
-        second = calculate(snapshot)
+        original = snapshot["events"][6]
+        alternate = dict(original, cash="-6")
+        variants = [original, alternate, dict(original)]
+        reports = []
+        for order in itertools.permutations(variants):
+            candidate = dict(snapshot, events=[*snapshot["events"][:6], *order, *snapshot["events"][7:]])
+            normalized = normalize(candidate)
+            self.assertEqual(canonical(normalized), canonical(normalize(normalized)))
+            reports.append(calculate(candidate))
+        first = reports[0]
+        self.assertTrue(all(canonical(report) == canonical(first) for report in reports))
+        self.assertEqual(len(first["versionConflicts"][0]["variants"]), 2)
+        self.assertEqual(first["metrics"]["fees"]["value"], None)
+        self.assertEqual(first["metrics"]["detail"]["value"], None)
+        self.assertEqual(first["metrics"]["control"]["value"], None)
+        self.assertEqual(first["metrics"]["delta"]["value"], None)
+        self.assertTrue(all(metric["value"] is None for metric in first["metrics"].values()))
         self.assertIsNone(first["totalRub"])
-        self.assertEqual(first["metrics"]["fees"]["value"], "10")
-        self.assertEqual(first["metrics"]["fees"]["value"], second["metrics"]["fees"]["value"])
-        self.assertEqual(first["snapshotHash"], second["snapshotHash"])
+        self.assertIsNone(first["displayTotalRub"])
+        self.assertIsNone(first["displayAdjustmentRub"])
+        self.assertFalse(first["allTime"])
+        self.assertEqual(first["holdings"], [])
+        self.assertEqual(first["cashReconciliation"], [])
+        self.assertEqual(set(first["metrics"]["fees"]["refs"]), {row["reference"] for row in first["versionConflicts"][0]["variants"]})
         self.assertTrue(any("conflicting duplicate event" in issue for issue in first["issues"]))
+
+    def test_branch_orphan_and_cycle_versions_fail_closed(self):
+        snapshot = load("partial")
+        original = snapshot["events"][6]
+        first = dict(original, ref=dict(original["ref"], digest="f2a", supersedes="f2"), cash="-5")
+        second = dict(original, ref=dict(original["ref"], digest="f2b", supersedes="f2"), cash="-6")
+        branch_reports = []
+        for order in itertools.permutations([original, first, second]):
+            candidate = dict(snapshot, events=[*snapshot["events"][:6], *order, *snapshot["events"][7:]])
+            branch_reports.append(calculate(candidate))
+        self.assertTrue(all(canonical(row) == canonical(branch_reports[0]) for row in branch_reports))
+        branch_snapshot = dict(snapshot, events=[*snapshot["events"][:6], original, first, second, *snapshot["events"][7:]])
+        branch_normalized = normalize(branch_snapshot)
+        self.assertEqual(canonical(branch_normalized), canonical(normalize(branch_normalized)))
+        self.assertEqual(len(branch_reports[0]["versionConflicts"][0]["variants"]), 3)
+        self.assertIsNone(branch_reports[0]["metrics"]["fees"]["value"])
+        self.assertEqual(len(branch_reports[0]["metrics"]["fees"]["refs"]), 3)
+
+        orphan = load("partial")
+        orphan["events"][6]["supersedes"] = "missing-digest"
+        orphan_report = calculate(orphan)
+        self.assertIsNone(orphan_report["metrics"]["fees"]["value"])
+        self.assertTrue(any("missing correction predecessor" in issue for issue in orphan_report["issues"]))
+
+        cycle = load("partial")
+        root = dict(cycle["events"][6], ref=dict(cycle["events"][6]["ref"], digest="cycle-a", supersedes="cycle-b"))
+        leaf = dict(cycle["events"][6], ref=dict(cycle["events"][6]["ref"], digest="cycle-b", supersedes="cycle-a"), cash="-6")
+        cycle["events"][6] = root
+        cycle["events"].append(leaf)
+        cycle_report = calculate(cycle)
+        self.assertIsNone(cycle_report["metrics"]["fees"]["value"])
+        self.assertTrue(any("cyclic" in reason for reason in cycle_report["versionConflicts"][0]["reasons"]))
+        cycle_normalized = normalize(cycle)
+        self.assertEqual(canonical(cycle_normalized), canonical(normalize(cycle_normalized)))
+
+    def test_valid_single_correction_chain_selects_revised_fee(self):
+        snapshot = load("partial")
+        original = snapshot["events"][6]
+        revised = dict(original, ref=dict(original["ref"], digest="f2-corrected", supersedes="f2"), cash="-6")
+        snapshot["events"].append(revised)
+        snapshot["b"]["cash"][0]["amount"] = "706"
+        snapshot["b"]["bankNav"][0]["amount"] = "956"
+        report = calculate(snapshot)
+        self.assertNotIn("versionConflicts", normalize(snapshot))
+        self.assertEqual(report["metrics"]["fees"]["value"], "6")
+        self.assertEqual(report["totalRub"], "156")
+
+    def test_conflicting_fee_and_fill_fail_without_fifo_numbers(self):
+        snapshot = load("partial")
+        fee = dict(snapshot["events"][6], cash="-6")
+        fill = dict(snapshot["events"][3], cash="520", quantity="-4")
+        snapshot["events"].extend([fee, fill])
+        report = calculate(snapshot)
+        self.assertEqual({row["label"] for row in report["versionConflicts"]}, {"event"})
+        self.assertEqual(len(report["versionConflicts"]), 2)
+        self.assertTrue(all(len(group["variants"]) == 2 for group in report["versionConflicts"]))
+        self.assertTrue(any("fee-1" in issue for issue in report["issues"]))
+        self.assertTrue(any("sell-1" in issue for issue in report["issues"]))
+        self.assertTrue(all(metric["value"] is None for metric in report["metrics"].values()))
+        self.assertEqual(report["holdings"], [])
+        self.assertEqual(report["cashReconciliation"], [])
+        self.assertIsNone(report["totalRub"])
 
     def test_orphaned_correction_blocks_report_total(self):
         snapshot = load("partial")
@@ -345,6 +423,20 @@ class DeterministicCliTests(unittest.TestCase):
         self.assertEqual(first.stdout, second.stdout)
         report = json.loads(first.stdout)
         self.assertEqual(report["totalRub"], "158")
+
+    def test_conflict_cli_is_canonical_and_order_independent(self):
+        snapshot = load("partial")
+        original = snapshot["events"][6]
+        alternate = dict(original, cash="-6")
+        one = dict(snapshot, events=[*snapshot["events"], alternate])
+        two = dict(snapshot, events=[*snapshot["events"], alternate, dict(original)])
+        first = subprocess.run([sys.executable, "-B", "-m", "adapters.tinvest.accounting"],
+                               input=json.dumps(one).encode(), cwd=ROOT, capture_output=True, check=True)
+        second = subprocess.run([sys.executable, "-B", "-m", "adapters.tinvest.accounting"],
+                                input=json.dumps(two).encode(), cwd=ROOT, capture_output=True, check=True)
+        self.assertEqual(first.stdout, second.stdout)
+        self.assertEqual(first.stdout, canonical(calculate(one)))
+        self.assertEqual(normalize(one)["events"], normalize(two)["events"])
 
 
 if __name__ == "__main__":
