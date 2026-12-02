@@ -130,9 +130,14 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       try {
         const next = await bridge.core.getHarnessRun(runId);
         if (!active || !operations.current.isSelectedRun(runId)) return;
-        setRun((current) => (!current || !next || next.updatedAt >= current.updatedAt ? next : current));
+        setRun((current) => (!current || !next || next.quarantineReason || next.updatedAt >= current.updatedAt ? next : current));
         setPollError(next ? '' : 'Прогон не найден. Обновите историю');
-        if (next) setRuns((items) => items?.map((item) => (item.id === next.id ? next : item)) ?? items);
+        if (next)
+          setRuns(
+            (items) =>
+              items?.map((item) => (item.id === next.id && (next.quarantineReason || next.updatedAt >= item.updatedAt) ? next : item)) ??
+              items,
+          );
       } catch (e) {
         if (active && operations.current.isSelectedRun(runId)) setPollError(cleanErr(e));
       }
@@ -146,6 +151,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   }, [runId]);
 
   const dirty = !!draft && JSON.stringify(draft) !== saved;
+  const quarantinedRunSelected = Boolean(run && run.id === runId && run.quarantineReason);
   const draftKey = draft ? `${project}\u0000${JSON.stringify(draft)}` : '';
   const programs = draft?.stages.filter((stage) => stage.kind === 'program') ?? [];
   let validation = '';
@@ -568,7 +574,14 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                       tone="primary"
                       icon={<Play size={15} />}
                       busy={busy}
-                      disabled={!!validation || !previewReady || !!previewError || !!unsupportedGraphStages.length || !request.trim()}
+                      disabled={
+                        !!validation ||
+                        !previewReady ||
+                        !!previewError ||
+                        !!unsupportedGraphStages.length ||
+                        !request.trim() ||
+                        quarantinedRunSelected
+                      }
                       onClick={() => void start()}
                     >
                       Запустить
@@ -621,9 +634,14 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                           }}
                         >
                           <strong>{item.request}</strong>
-                          <span className={`harness-status is-${item.status}`}>{STATUS[item.status]}</span>
+                          <span className={`harness-status ${item.quarantineReason ? 'is-quarantined' : `is-${item.status}`}`}>
+                            {item.quarantineReason ? 'Карантин' : STATUS[item.status]}
+                          </span>
                           <small>
-                            {new Date(item.createdAt).toLocaleString('ru-RU')} · цикл {item.cycle}/6
+                            {new Date(item.createdAt).toLocaleString('ru-RU')} ·{' '}
+                            {item.quarantineReason
+                              ? `последний сохранённый статус: ${STATUS[item.status]} (не подтверждён)`
+                              : `цикл ${item.cycle}/6`}
                           </small>
                         </button>
                       ))}

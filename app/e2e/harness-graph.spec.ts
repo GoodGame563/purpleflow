@@ -644,3 +644,164 @@ test('Harness P2a UI: invalid cycles keep an editable route and narrow stage for
     box.cleanup();
   }
 });
+
+test('Harness P2a UI: persisted graph quarantine survives restart and disables run effects', async () => {
+  const box = makeSandbox();
+  let l = await launch(box, { HARNESS_TEST_PYTHON: python });
+  let appOpen = true;
+  const fence = (id: string) => path.join(box.profile, 'data', 'harness', 'runs', `${id}.json.dirty`);
+  const runFile = (id: string) => path.join(box.profile, 'data', 'harness', 'runs', `${id}.json`);
+  const holdBackEffect = path.join(box.root, 'must-remain-absent.txt');
+  const failureCount = path.join(box.root, 'failure-count.txt');
+  const passCount = path.join(box.root, 'pass-count.txt');
+  const jsonPath = (value: string) => JSON.stringify(value).slice(1, -1);
+  const capture = async (name: string) => {
+    const directory = process.env.P2A_UI_QUARANTINE_VISUAL;
+    if (!directory) return;
+    fs.mkdirSync(directory, { recursive: true });
+    await l.page.screenshot({ path: path.join(directory, name), fullPage: true });
+  };
+  let waitingRun: HarnessRun;
+  let failedRun: HarnessRun;
+  let passedRun: HarnessRun;
+  let waitingFileBefore: string;
+  let failedFileBefore: string;
+  let passedFileBefore: string;
+  try {
+    await openHarness(l.page);
+    const waitingWorkflow = graph(
+      'Карантин внешнего отчёта',
+      [
+        external('receipt', 'Подтверждение ревизии'),
+        program('effect', 'Следующая команда', `import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('unexpected')`, [holdBackEffect]),
+      ],
+      [{ from: 'receipt', to: 'effect', on: 'pass' }],
+    );
+    waitingRun = await startOnProject(l, box.repo, waitingWorkflow, 'Quarantine waiting report');
+    waitingRun = await waitForRun(l.page, waitingRun.id, (run) => run.status === 'waiting', 'External report should be waiting');
+    waitingFileBefore = fs.readFileSync(runFile(waitingRun.id), 'utf8');
+    fs.writeFileSync(fence(waitingRun.id), 'test fixture: unresolved graph storage write after receipt\n');
+
+    const failedWorkflow = graph(
+      'Карантин после отказа команды',
+      [
+        program(
+          'failure',
+          'Команда с известным отказом',
+          `import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text()+'x' if p.exists() else 'x'); raise SystemExit(9)`,
+          [failureCount],
+        ),
+        external('afterFailure', 'Проверка после отказа'),
+      ],
+      [{ from: 'failure', to: 'afterFailure', on: 'pass' }],
+    );
+    failedRun = await startOnProject(l, box.repo, failedWorkflow, 'Quarantine failed program');
+    failedRun = await waitForRun(l.page, failedRun.id, (run) => run.status === 'failed', 'Program failure should be saved');
+    failedFileBefore = fs.readFileSync(runFile(failedRun.id), 'utf8');
+    fs.writeFileSync(fence(failedRun.id), 'test fixture: unresolved graph storage write after failure\n');
+
+    const passedWorkflow = graph(
+      'Карантин после успешной команды',
+      [
+        external('receipt', 'Подтверждение перед успешной командой'),
+        program(
+          'passed',
+          'Успешная команда',
+          `import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text()+'x' if p.exists() else 'x')`,
+          [passCount],
+        ),
+      ],
+      [{ from: 'receipt', to: 'passed', on: 'pass' }],
+    );
+    passedRun = await startOnProject(l, box.repo, passedWorkflow, 'Quarantine passed program');
+    passedRun = await waitForRun(l.page, passedRun.id, (run) => run.status === 'waiting', 'External report should be waiting');
+    await submitEvidence(l, passedRun.id, 'receipt', receipt(passedRun, 'receipt', 'quarantine-test', passedRun.baseSha!));
+    passedRun = await waitForRun(l.page, passedRun.id, (run) => run.status === 'passed', 'Program success should be saved');
+    passedFileBefore = fs.readFileSync(runFile(passedRun.id), 'utf8');
+    await l.page.getByRole('button', { name: 'Обновить', exact: true }).click();
+    const passedChoice = l.page.locator('.harness-run-choice').filter({ hasText: 'Quarantine passed program' });
+    await expect(passedChoice).toContainText('Пройдено');
+    let startButton = l.page.getByRole('button', { name: 'Запустить', exact: true });
+    await l.page.getByLabel('Задача для этого запуска').fill('Проверить обновление выбранного прогона');
+    await passedChoice.click();
+    const liveDetail = l.page.getByRole('region', { name: 'Детали прогона' });
+    await expect(liveDetail.locator('.harness-status.is-passed').first()).toHaveText('Пройдено');
+    await expect(startButton).toBeEnabled();
+    fs.writeFileSync(fence(passedRun.id), 'test fixture: unresolved graph storage write after success\n');
+    const liveQuarantine = liveDetail.getByRole('status', { name: 'Прогон в карантине' });
+    await expect(liveQuarantine).toContainText('unresolved graph storage write after success');
+    await expect(liveQuarantine).toContainText('Последний сохранённый статус: Пройдено');
+    await expect(liveDetail.locator('.harness-status.is-quarantined')).toHaveText('Карантин');
+    await expect(passedChoice).toContainText('Карантин');
+    await expect(passedChoice).toContainText('последний сохранённый статус: Пройдено (не подтверждён)');
+    await expect(startButton).toBeDisabled();
+    await capture('passed-quarantine.png');
+
+    const quarantined = await l.page.evaluate(async (project) => {
+      const core = (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core;
+      return core.listHarnessRuns(project);
+    }, box.repo);
+    expect(quarantined.find((run) => run.id === waitingRun.id)?.quarantineReason).toContain('unresolved graph storage write after receipt');
+    expect(quarantined.find((run) => run.id === failedRun.id)?.quarantineReason).toContain('unresolved graph storage write after failure');
+    expect(quarantined.find((run) => run.id === passedRun.id)?.quarantineReason).toContain('unresolved graph storage write after success');
+    expect(fs.readFileSync(runFile(waitingRun.id), 'utf8')).toBe(waitingFileBefore);
+    expect(fs.readFileSync(runFile(failedRun.id), 'utf8')).toBe(failedFileBefore);
+    expect(fs.readFileSync(runFile(passedRun.id), 'utf8')).toBe(passedFileBefore);
+    await quit(l);
+    appOpen = false;
+
+    l = await launch(box, { HARNESS_TEST_PYTHON: python });
+    appOpen = true;
+    await openHarness(l.page);
+    startButton = l.page.getByRole('button', { name: 'Запустить', exact: true });
+    const failedChoice = l.page.locator('.harness-run-choice').filter({ hasText: 'Quarantine failed program' });
+    const waitingChoice = l.page.locator('.harness-run-choice').filter({ hasText: 'Quarantine waiting report' });
+    await expect(failedChoice).toContainText('Карантин');
+    await expect(failedChoice).toContainText('последний сохранённый статус: Ошибка (не подтверждён)');
+
+    await l.page.getByLabel('Задача для этого запуска').fill('Нельзя запускать из выбранного карантинного снимка');
+    await failedChoice.click();
+    const detail = l.page.getByRole('region', { name: 'Детали прогона' });
+    const quarantine = detail.getByRole('status', { name: 'Прогон в карантине' });
+    await expect(quarantine).toContainText('unresolved graph storage write after failure');
+    await expect(quarantine).toContainText('Последний сохранённый статус: Ошибка');
+    await expect(quarantine).toContainText('не подтверждает, какие эффекты уже произошли');
+    await expect(quarantine).toContainText(result(failedRun, 'failure').executionId!);
+    await expect(quarantine).toContainText(python);
+    await expect(quarantine).toContainText(jsonPath(failureCount));
+    await expect(detail.locator('.harness-status.is-quarantined')).toHaveText('Карантин');
+    await expect(detail.getByRole('button', { name: 'Новый цикл' })).toBeDisabled();
+    await expect(startButton).toBeDisabled();
+    await capture('failed-quarantine.png');
+
+    const passedChoiceAfterRestart = l.page.locator('.harness-run-choice').filter({ hasText: 'Quarantine passed program' });
+    await passedChoiceAfterRestart.click();
+    await expect(quarantine).toContainText('unresolved graph storage write after success');
+    await expect(quarantine).toContainText('Последний сохранённый статус: Пройдено');
+    await expect(quarantine).toContainText(result(passedRun, 'passed').executionId!);
+    await expect(detail.locator('.harness-status.is-quarantined')).toHaveText('Карантин');
+    await expect(startButton).toBeDisabled();
+    await expect(l.page.getByRole('button', { name: 'Новый цикл' })).toHaveCount(0);
+    expect(fs.readFileSync(passCount, 'utf8')).toBe('x');
+    await capture('passed-quarantine-restarted.png');
+
+    await waitingChoice.click();
+    await expect(quarantine).toContainText('unresolved graph storage write after receipt');
+    await expect(quarantine).toContainText(result(waitingRun, 'receipt').executionId!);
+    await expect(quarantine).toContainText(result(waitingRun, 'effect').executionId!);
+    await expect(quarantine).toContainText(jsonPath(holdBackEffect));
+    await expect(detail.getByRole('button', { name: 'Передать отчёт', exact: true })).toBeDisabled();
+    await expect(detail.getByLabel('Отчёт · JSON')).toBeDisabled();
+    await expect(startButton).toBeDisabled();
+    expect(fs.existsSync(holdBackEffect)).toBe(false);
+    expect(fs.readFileSync(failureCount, 'utf8')).toBe('x');
+    expect(fs.readFileSync(passCount, 'utf8')).toBe('x');
+    expect(fs.readFileSync(runFile(waitingRun.id), 'utf8')).toBe(waitingFileBefore);
+    expect(fs.readFileSync(runFile(failedRun.id), 'utf8')).toBe(failedFileBefore);
+    expect(fs.readFileSync(runFile(passedRun.id), 'utf8')).toBe(passedFileBefore);
+    expect(l.errors).toEqual([]);
+  } finally {
+    if (appOpen) await quit(l);
+    box.cleanup();
+  }
+});

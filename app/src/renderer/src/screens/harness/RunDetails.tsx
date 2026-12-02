@@ -25,6 +25,7 @@ function EvidenceForm({
   executionId,
   submit,
   disabled,
+  quarantined,
 }: {
   run: HarnessRun;
   stageId: string;
@@ -32,6 +33,7 @@ function EvidenceForm({
   executionId?: string;
   submit: (stageId: string, evidence: HarnessEvidence) => Promise<void>;
   disabled: boolean;
+  quarantined: boolean;
 }) {
   const [text, setText] = useState(() =>
     JSON.stringify(
@@ -73,6 +75,11 @@ function EvidenceForm({
         Вставьте JSON из реальной сессии исполнителя. actor — её уникальный ID, sha — полный коммит. Ядро сверяет цикл, ревизию и
         независимость участников; содержание и условия внешней работы требуют проверки аудитором.
       </p>
+      {quarantined && (
+        <p className="harness-error" role="status">
+          Передача отчёта отключена: состояние этого прогона находится в карантине
+        </p>
+      )}
       <Field label="Отчёт · JSON">
         <TextArea className="mono" rows={12} value={text} disabled={busy || disabled} onChange={(e) => setText(e.target.value)} />
       </Field>
@@ -99,6 +106,15 @@ export function RunDetails({
   retry: () => void;
   submit: (stageId: string, evidence: HarnessEvidence) => Promise<void>;
 }) {
+  const quarantineRows = run.quarantineReason
+    ? run.attempts.flatMap((attempt) =>
+        attempt.stages.map((result) => ({
+          attempt,
+          result,
+          stage: run.workflow.stages.find((item) => item.id === result.stageId),
+        })),
+      )
+    : [];
   return (
     <section className="harness-run-detail" aria-label="Детали прогона">
       <div className="harness-section-head">
@@ -108,15 +124,54 @@ export function RunDetails({
             {run.id} · цикл {run.cycle}/6
           </span>
         </div>
-        <span className={`harness-status is-${run.status}`}>{STATUS[run.status]}</span>
+        {run.quarantineReason ? (
+          <span className="harness-status is-quarantined">Карантин</span>
+        ) : (
+          <span className={`harness-status is-${run.status}`}>{STATUS[run.status]}</span>
+        )}
       </div>
       <p className="harness-request">{run.request}</p>
       <div className="harness-meta">
         Создан {date(run.createdAt)} · обновлён {date(run.updatedAt)}
       </div>
+      {run.quarantineReason && (
+        <aside className="harness-quarantine" role="status" aria-label="Прогон в карантине">
+          <h3>Результат не подтверждён</h3>
+          <p>
+            <strong>Причина:</strong> {run.quarantineReason}
+          </p>
+          <p>
+            Последний сохранённый статус: <strong>{STATUS[run.status]}</strong> · он не подтверждает, какие эффекты уже произошли. Не
+            повторяйте команды и не принимайте внешние отчёты до ручной сверки.
+          </p>
+          <details className="harness-quarantine-records" open>
+            <summary>Команды и ID выполнений из сохранённого снимка</summary>
+            <ol>
+              {quarantineRows.map(({ attempt, result, stage }) => (
+                <li key={`${attempt.cycle}:${result.stageId}:${result.executionId ?? 'no-id'}`}>
+                  <strong>{stage?.title ?? result.stageId}</strong> · цикл {attempt.cycle} · {STATUS[result.status]}
+                  <div className="harness-meta mono harness-wrap">
+                    ID выполнения: {result.executionId ?? 'не сохранён'} · этап {result.stageId}
+                  </div>
+                  {stage?.kind === 'program' && (
+                    <div className="harness-command">
+                      <span className="harness-meta">Команда из снимка · без запуска</span>
+                      <pre className="harness-output">
+                        {stage.command}
+                        {'\n'}
+                        {JSON.stringify(stage.args, null, 2)}
+                      </pre>
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ol>
+          </details>
+        </aside>
+      )}
       {['failed', 'blocked', 'interrupted'].includes(run.status) && !(run.status === 'interrupted' && run.workflow.version === 2) && (
         <div className="harness-retry">
-          <Button icon={<RotateCcw size={15} />} disabled={run.cycle >= 6} busy={busy} onClick={retry}>
+          <Button icon={<RotateCcw size={15} />} disabled={run.cycle >= 6 || Boolean(run.quarantineReason)} busy={busy} onClick={retry}>
             Новый цикл
           </Button>
           <span className="harness-meta">
@@ -167,12 +222,13 @@ export function RunDetails({
               const stage = run.workflow.stages.find((s) => s.id === result.stageId);
               const rowId = result.executionId ?? result.stageId;
               const pass = attempt.stages.slice(0, resultIndex + 1).filter((row) => row.stageId === result.stageId).length;
-              const canSubmit =
+              const awaitingExternal =
                 attempt.cycle === run.cycle &&
                 !run.stop &&
                 result.status === 'waiting' &&
                 stage?.kind === 'external' &&
                 (run.status === 'waiting' || (run.workflow.version === 2 && run.status === 'running'));
+              const canSubmit = awaitingExternal && !run.quarantineReason;
               return (
                 <li className={`harness-result is-${result.status}`} key={`${result.stageId}:${rowId}`}>
                   <div className="harness-section-head">
@@ -298,7 +354,7 @@ export function RunDetails({
                       </ul>
                     </details>
                   )}
-                  {canSubmit && stage?.kind === 'external' && (
+                  {(canSubmit || (awaitingExternal && Boolean(run.quarantineReason))) && stage?.kind === 'external' && (
                     <EvidenceForm
                       key={`${run.id}:${attempt.cycle}:${stage.id}:${rowId}`}
                       run={run}
@@ -306,7 +362,8 @@ export function RunDetails({
                       stageTitle={stage.title}
                       executionId={result.executionId}
                       submit={submit}
-                      disabled={busy}
+                      disabled={busy || Boolean(run.quarantineReason)}
+                      quarantined={Boolean(run.quarantineReason)}
                     />
                   )}
                 </li>
