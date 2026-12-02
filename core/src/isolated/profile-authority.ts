@@ -32,7 +32,6 @@ type BaseRegistration = {
 
 const roots = new Map<string, BaseRegistration>();
 const OWNER_MARKER = '.harness-profile-base-owner';
-const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const HEX = /^[a-f\d]{64}$/;
 
 function normalized(p: typeof path.win32, value: string): string {

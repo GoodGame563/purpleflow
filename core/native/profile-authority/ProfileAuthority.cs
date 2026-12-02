@@ -28,6 +28,7 @@ internal static class ProfileAuthority
     private const uint GenericWrite = 0x40000000;
     private const uint ObjectInherit = 1;
     private const uint ContainerInherit = 2;
+    private const uint NoPropagateInherit = 4;
 
     private static readonly Guid ProfileFolder = new Guid("5E6C858F-0E22-4760-9AFE-EA3317B67173");
     private static readonly Guid LocalAppDataFolder = new Guid("F1B32785-6FBA-4FCF-9D55-7B8E7F157091");
@@ -161,7 +162,8 @@ internal static class ProfileAuthority
                 {
                     if (!TrustedSid(sid, current)) throw new InvalidOperationException("PRIVATE_GRANT_DENIED");
                     uint inheritance = (uint)common.AceFlags & (ObjectInherit | ContainerInherit);
-                    if (inheritance != (ObjectInherit | ContainerInherit)) throw new InvalidOperationException("PRIVATE_INHERITANCE_DENIED");
+                    if (inheritance != (ObjectInherit | ContainerInherit) || ((uint)common.AceFlags & NoPropagateInherit) != 0)
+                        throw new InvalidOperationException("PRIVATE_INHERITANCE_DENIED");
                 }
                 else if (!TrustedSid(sid, current))
                 {
