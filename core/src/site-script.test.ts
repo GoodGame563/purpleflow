@@ -42,6 +42,18 @@ test('accepts a bounded read operation and a write operation', () => {
   ok(write);
 });
 
+test('accepts a write capability that differs from the operation ID', () => {
+  assert.equal(parse({ ...write, operation: 'reply', capability: 'site.send' }).ok, true);
+});
+
+test('allows read as an operation ID with an independent write capability', () => {
+  assert.equal(parse({ ...write, operation: 'read', capability: 'site.send' }).ok, true);
+});
+
+test('does not allow site.read for a write operation', () => {
+  assert.equal(parse({ ...write, operation: 'reply', capability: 'site.read' }).ok, false);
+});
+
 test('accepts JSON.stringify and two-space JSON with an optional newline', () => {
   const json = JSON.stringify(read, null, 2).replaceAll('\n', '\r\n') + '\r\n';
   assert.equal(parseSiteScript(json).ok, true);

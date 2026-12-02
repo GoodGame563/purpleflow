@@ -170,7 +170,7 @@ const validateRoutesAndEffects = (script: SiteScript): Problem | null => {
 
   if (script.access === 'read') {
     if (script.capability !== 'site.read') return problem('EFFECT', '$.capability');
-  } else if (script.capability !== `site.${script.operation}` || script.operation === 'read') {
+  } else if (script.capability === 'site.read') {
     return problem('EFFECT', '$.capability');
   }
 
