@@ -34,16 +34,16 @@ test('policy snapshot is deep, immutable, and revocation is checked on every aut
   const p = policy();
   const saved = freezePolicy(p, registered);
   p.tools.length = 0;
-  assert.deepEqual(authorize(saved, ref.id, '1'), ref);
-  assert.throws(() => authorize(saved, ref.id, '2'), /revoked/);
-  assert.throws(() => authorize(freezePolicy(p, registered), ref.id, '1'), /denied/);
+  assert.deepEqual(authorize(saved, 'tool', ref.id, '1'), ref);
+  assert.throws(() => authorize(saved, 'tool', ref.id, '2'), /revoked/);
+  assert.throws(() => authorize(freezePolicy(p, registered), 'tool', ref.id, '1'), /denied/);
   assert.ok(Object.isFrozen(saved) && Object.isFrozen(saved.tools));
 });
 
 test('empty arrays clear inherited grants and do not authorize unknown tools', () => {
   const saved = freezePolicy({ ...policy(), tools: [] }, registered);
   assert.deepEqual(saved.tools, []);
-  assert.throws(() => authorize(saved, ref.id, '1'), /denied/);
+  assert.throws(() => authorize(saved, 'tool', ref.id, '1'), /denied/);
 });
 
 test('rejects duplicate, unknown, malformed, and unregistered policy entries', () => {
@@ -56,6 +56,54 @@ test('rejects duplicate, unknown, malformed, and unregistered policy entries', (
     () => validateRegistrations(freezePolicy({ ...policy(), tools: [] }), { ...registered, models: new Set() }),
     /unregistered model/,
   );
+});
+
+test('authorization is category-specific and duplicate IDs across categories are rejected', () => {
+  const toolRef = { id: 'tool-a', digest: '1'.repeat(64) };
+  const skillRef = { id: 'skill-a', digest: '2'.repeat(64) };
+  const saved = freezePolicy({
+    ...policy(),
+    tools: [toolRef],
+    skills: [skillRef],
+  });
+  assert.deepEqual(authorize(saved, 'tool', toolRef.id, '1'), toolRef);
+  assert.deepEqual(authorize(saved, 'skill', skillRef.id, '1'), skillRef);
+  assert.throws(() => authorize(saved, 'tool', skillRef.id, '1'), /denied/);
+  assert.throws(() => authorize(saved, 'skill', toolRef.id, '1'), /denied/);
+
+  const kinds = ['tool', 'skill', 'instruction', 'memory'] as const;
+  const refIn = (kind: (typeof kinds)[number], id: string) => {
+    if (kind === 'tool') return { tools: [{ id, digest: '3'.repeat(64) }] };
+    if (kind === 'skill') return { skills: [{ id, digest: '3'.repeat(64) }] };
+    if (kind === 'instruction') return { instructions: [{ id, digest: '3'.repeat(64), level: 'stage' as const }] };
+    return { memory: [{ id, digest: '3'.repeat(64), sourceId: 'source', grantId: 'grant' }] };
+  };
+  for (const left of kinds)
+    for (const right of kinds) {
+      if (left === right) continue;
+      assert.throws(
+        () => freezePolicy({ ...policy(), ...refIn(left, 'collision'), ...refIn(right, 'collision') }),
+        /duplicate ID across categories/,
+      );
+    }
+});
+
+test('validates every selected category before invoking any resolver', () => {
+  const p = freezePolicy({
+    ...policy(),
+    skills: [{ id: 'skill-a', digest: 'b'.repeat(64) }],
+    instructions: [{ id: 'stage-a', digest: 'c'.repeat(64), level: 'stage' }],
+    memory: [{ id: 'memo-a', digest: 'd'.repeat(64), sourceId: 'source-a', grantId: 'grant-a' }],
+  });
+  let calls = 0;
+  const resolver = () => {
+    calls++;
+    return undefined;
+  };
+  assert.throws(() => resolveSelectedContext(p, '1', { skills: ['skill-a'], instructions: ['not-an-instruction'] }, resolver), /denied/);
+  assert.equal(calls, 0);
+  assert.throws(() => resolveSelectedContext(p, '1', { skills: ['skill-a'], memory: ['memo-a'] }, resolver), /P4M_NOT_CONNECTED/);
+  assert.equal(calls, 0);
 });
 
 test('resolves only selected skill content, validates digest, and never accepts parent context', () => {
@@ -102,5 +150,5 @@ test('instruction order is stage, project, global and memory requires a real res
     ['stage', 'project', 'global'],
   );
   assert.deepEqual(result.memory, []);
-  assert.throws(() => resolveSelectedContext(p, '1', { memory: ['memo-a'] }, () => undefined), /unavailable/);
+  assert.throws(() => resolveSelectedContext(p, '1', { memory: ['memo-a'] }, () => undefined), /P4M_NOT_CONNECTED/);
 });

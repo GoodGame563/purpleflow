@@ -24,6 +24,7 @@ export type Registrations = Readonly<{
 
 export type ResolvedText = Readonly<{ id: string; digest: string; text: string }>;
 export type SourceResolver = (kind: 'skill' | 'instruction' | 'memory', ref: Ref & Record<string, string>) => ResolvedText | undefined;
+export type Kind = 'tool' | 'skill' | 'instruction' | 'memory';
 
 const DIGEST = /^[a-f\d]{64}$/;
 const SHA = /^(?:[a-f\d]{40}|[a-f\d]{64})$/;
@@ -102,6 +103,7 @@ export function freezePolicy(input: Policy, registrations?: Registrations): Isol
   assertUnique(tools, 'tool');
   assertUnique(memory, 'memory');
   assertUnique(instructions, 'instruction');
+  assertUniqueAcrossCategories({ tool: tools, skill: skills, instruction: instructions, memory });
   const copied: Policy = {
     version: 1,
     executionId: string(p.executionId, 'executionId', ID),
@@ -128,11 +130,21 @@ function refArray(value: unknown, label: string): Ref[] {
 function assertUnique(refs: readonly Ref[], label: string): void {
   if (new Set(refs.map((r) => r.id)).size !== refs.length) throw new Error(`duplicate ${label}`);
 }
+function assertUniqueAcrossCategories(categories: Readonly<Record<Kind, readonly Ref[]>>): void {
+  const seen = new Set<string>();
+  for (const [kind, refs] of Object.entries(categories) as [Kind, readonly Ref[]][]) {
+    for (const item of refs) {
+      if (seen.has(item.id)) throw new Error(`duplicate ID across categories: ${item.id} (${kind})`);
+      seen.add(item.id);
+    }
+  }
+}
 
-/** Verify the epoch and return exactly the granted content-addressed reference. */
-export function authorize(p: IsolatedPolicy, id: string, currentEpoch: string): Ref {
+/** Verify the epoch and exact category before returning the granted reference. */
+export function authorize(p: IsolatedPolicy, kind: Kind, id: string, currentEpoch: string): Ref {
   if (p.epoch !== currentEpoch) throw new Error('revoked: policy epoch changed');
-  const found = [...p.tools, ...p.skills, ...p.memory, ...p.instructions].find((r) => r.id === id);
+  const refs = kind === 'tool' ? p.tools : kind === 'skill' ? p.skills : kind === 'memory' ? p.memory : p.instructions;
+  const found = refs.find((r) => r.id === id);
   if (!found) throw new Error(`denied: ${id}`);
   return { id: found.id, digest: found.digest };
 }
@@ -144,34 +156,40 @@ export function resolveSelectedContext(
   selection: Readonly<{ skills?: readonly string[]; instructions?: readonly string[]; memory?: readonly string[] }>,
   resolve: SourceResolver,
 ): Readonly<{ skills: readonly ResolvedText[]; instructions: readonly ResolvedText[]; memory: readonly ResolvedText[] }> {
-  const materialize = (kind: 'skill' | 'instruction' | 'memory', ids: readonly string[] = []) =>
-    ids.map((id) => {
-      const authorized = authorize(p, id, currentEpoch);
-      const source = [...p.skills, ...p.instructions, ...p.memory].find((x) => x.id === id)!;
-      const metadata = { ...source } as Ref & Record<string, string>;
-      if (kind === 'memory' && !('sourceId' in metadata && 'grantId' in metadata)) throw new Error(`denied: ${id} is not granted memory`);
-      const result = resolve(kind, metadata);
+  const idsFor = (kind: 'skill' | 'instruction' | 'memory', ids?: readonly string[]) =>
+    ids ?? (kind === 'skill' ? [] : kind === 'memory' ? [] : p.instructions.map((r) => r.id));
+  const selections = {
+    skill: idsFor('skill', selection.skills),
+    instruction: idsFor('instruction', selection.instructions),
+    memory: idsFor('memory', selection.memory),
+  };
+  for (const kind of ['skill', 'instruction', 'memory'] as const) {
+    const ids = selections[kind];
+    if (new Set(ids).size !== ids.length) throw new Error(`duplicate selected ${kind}`);
+    for (const id of ids) authorize(p, kind, id, currentEpoch);
+  }
+  if (selections.memory.length)
+    throw new Error('P4M_NOT_CONNECTED: memory selection is blocked until current grant provenance is available');
+  const materialize = (kind: 'skill' | 'instruction', refs: readonly Ref[]) =>
+    refs.map((source) => {
+      const authorized = authorize(p, kind, source.id, currentEpoch);
+      const result = resolve(kind, { ...source });
       if (!result || result.id !== authorized.id || result.digest !== authorized.digest)
-        throw new Error(`source unavailable or changed: ${id}`);
+        throw new Error(`source unavailable or changed: ${source.id}`);
       return Object.freeze({ ...result });
     });
+  const skillRefs = selections.skill.map((id) => p.skills.find((r) => r.id === id)!);
+  const priority = { stage: 0, project: 1, global: 2 } as const;
+  const chosenInstructionIds = new Set(selections.instruction);
+  const instructionRefs = p.instructions
+    .map((ref, index) => ({ ref, index }))
+    .filter(({ ref }) => chosenInstructionIds.has(ref.id))
+    .sort((a, b) => priority[a.ref.level] - priority[b.ref.level] || a.index - b.index)
+    .map(({ ref }) => ref);
   return Object.freeze({
-    skills: Object.freeze(materialize('skill', selection.skills)),
-    // Keep instructions in policy order: stage, then project, then global.
-    instructions: Object.freeze(
-      selection.instructions
-        ? materialize('instruction', selection.instructions)
-        : [...p.instructions]
-            .sort((a, b) => ['stage', 'project', 'global'].indexOf(a.level) - ['stage', 'project', 'global'].indexOf(b.level))
-            .map((r) => {
-              authorize(p, r.id, currentEpoch);
-              const result = resolve('instruction', { ...r });
-              if (!result || result.id !== r.id || result.digest !== r.digest) throw new Error(`source unavailable or changed: ${r.id}`);
-              return Object.freeze({ ...result });
-            }),
-    ),
-    // A non-empty memory selection requires a resolver which returns the same granted source version.
-    memory: Object.freeze(materialize('memory', selection.memory)),
+    skills: Object.freeze(materialize('skill', skillRefs)),
+    instructions: Object.freeze(materialize('instruction', instructionRefs)),
+    memory: Object.freeze([]),
   });
 }
 
