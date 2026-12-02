@@ -64,7 +64,7 @@ export function createLocalOwnerPort(dataDir: string, profileId: string, binary:
       try {
         assertRoot();
         const entries = fs.readdirSync(normalizedRoot);
-        if (entries.some((name) => name.endsWith('.tmp'))) return 'unverified';
+        if (entries.some((name) => name.startsWith(`.${ref.attemptId}.`) && name.endsWith('.tmp'))) return 'unverified';
         const file = path.join(normalizedRoot, `${ref.attemptId}.json`);
         const stat = fs.lstatSync(file);
         if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) return 'unverified';

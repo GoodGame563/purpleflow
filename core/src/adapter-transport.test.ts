@@ -1,9 +1,21 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { fixture, type FixtureMode } from './adapters/testing/fixture.js';
 import type { AdapterMethod } from './model/adapters.js';
+import { createLocalOwnerPort } from './windows-receipts.js';
+
+function localOwner(preview: { dataDir: string }) {
+  if (process.platform !== 'win32') return undefined;
+  const exe = fileURLToPath(new URL('../../app/native-bin/win32-x64/ProcessOwner.exe', import.meta.url));
+  return createLocalOwnerPort(preview.dataDir, '4f44fbc2-f6c4-48b5-a605-bda2a89a4403', {
+    exe,
+    sha256: createHash('sha256').update(fs.readFileSync(exe)).digest('hex'),
+  });
+}
 
 for (const runtime of ['python', 'node'] as const) {
   test(`bounded adapter protocol runs a real ${runtime} process`, async (t) => {
@@ -17,6 +29,39 @@ for (const runtime of ['python', 'node'] as const) {
     }
   });
 }
+
+test(
+  'Windows adapter transport refuses a missing trusted owner before the admission callback',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t, 'node');
+    let gateCalled = false;
+    const { invoke: transportInvoke } = await import('./adapters/transport.js');
+    await assert.rejects(
+      transportInvoke(
+        f.preview,
+        {
+          protocol: 1,
+          method: 'preflight',
+          key: 'missing-owner',
+          operation: 'add',
+          connectionId: '4f44fbc2-f6c4-48b5-a605-bda2a89a4403',
+          destination: 'local-fixture',
+          config: {},
+          input: { x: 1, y: 2 },
+          secrets: {},
+        },
+        'adapter-fixture',
+        () => {},
+        () => {
+          gateCalled = true;
+        },
+      ),
+      (error: unknown) => (error as { code?: string }).code === 'OWNER_UNAVAILABLE',
+    );
+    assert.equal(gateCalled, false);
+  },
+);
 
 test('transport buffers fragmented event prefixes, CRLF and Unicode before publishing notices', async (t) => {
   const f = await fixture(t, 'node', 'event-fragment');
@@ -119,7 +164,8 @@ test('Python imports an immutable neighboring module across repeated runs withou
   assert.equal(fs.existsSync(path.join(installed, '__pycache__')), false);
 });
 
-test('bounded timeout and output limit report local process stop as unverified', async (t) => {
+test('bounded timeout and output limit preserve local stop proof', async (t) => {
+  const expectedLocalStop = process.platform === 'win32' ? undefined : 'unverified';
   for (const [mode, code] of [
     ['timeout', 'TIMEOUT'],
     ['stdout-overflow', 'LIMIT'],
@@ -128,7 +174,7 @@ test('bounded timeout and output limit report local process stop as unverified',
     await assert.rejects(
       f.invoke('execute', { x: 1, y: 2 }),
       (error: unknown) =>
-        (error as { code?: string; localStop?: string }).code === code && (error as { localStop?: string }).localStop === 'unverified',
+        (error as { code?: string; localStop?: string }).code === code && (error as { localStop?: string }).localStop === expectedLocalStop,
     );
   }
 });
@@ -162,6 +208,7 @@ test('transport enforces the request byte limit and the synchronous pre-spawn ga
         spawned = true;
         throw new Error('denied');
       },
+      localOwner(f.preview),
     ),
     (error: unknown) => (error as { code?: string }).code === 'ACCESS',
   );
@@ -254,6 +301,7 @@ test('transport checks the installed snapshot again after the synchronous pre-sp
         fs.chmodSync(entry, 0o666);
         fs.appendFileSync(entry, '\n// changed during the gate');
       },
+      localOwner(f.preview),
     ),
     (error: unknown) => (error as { code?: string }).code === 'PACKAGE_CHANGED',
   );

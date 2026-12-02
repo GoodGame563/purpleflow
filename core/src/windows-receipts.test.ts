@@ -23,7 +23,9 @@ test('receipt lookup requires exact profile, attempt and owner identifiers', (t)
   assert.equal(port.lookup(ref), 'verified');
   assert.equal(port.lookup({ ...ref, ownerId: randomUUID() }), 'unverified');
   assert.equal(port.lookup({ ...ref, profileId: randomUUID() }), 'unverified');
-  fs.writeFileSync(path.join(target.root, '.stale.tmp'), 'partial');
+  fs.writeFileSync(path.join(target.root, '.unrelated-attempt.crash.tmp'), 'partial');
+  assert.equal(port.lookup(ref), 'verified');
+  fs.writeFileSync(path.join(target.root, `.${ref.attemptId}.crash.tmp`), 'partial');
   assert.equal(port.lookup(ref), 'unverified');
 });
 

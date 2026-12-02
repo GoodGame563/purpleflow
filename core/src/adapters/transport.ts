@@ -14,6 +14,7 @@ import type {
 import { parseUniqueJson } from './manifest.js';
 import { canonical, validate } from './schema.js';
 import { verifyInstalledPackage } from './packages.js';
+import type { LocalOwnerPort } from '../windows-receipts.js';
 
 export const ADAPTER_LIMIT_BYTES = 1024 * 1024;
 const messages: Record<string, string> = {
@@ -30,6 +31,8 @@ const messages: Record<string, string> = {
   ARTIFACT: 'Адаптер не вернул обязательный артефакт.',
   SECRET_ECHO: 'В потоке адаптера обнаружено значение секрета.',
   EVENT_CONFLICT: 'Событие адаптера конфликтует с журналом.',
+  RECEIPT_FAILED: 'Не удалось сохранить подтверждение локальной остановки.',
+  OWNER_UNAVAILABLE: 'Владелец локального процесса Windows недоступен.',
 };
 export class AdapterTransportError extends Error {
   constructor(
@@ -263,6 +266,7 @@ export async function invoke(
   group: string,
   onEvent: (notice: AdapterNotice) => void,
   beforeSpawn: () => void,
+  localOwner?: LocalOwnerPort,
 ): Promise<AdapterReply> {
   if (
     !preview.installedPath ||
@@ -320,6 +324,7 @@ export async function invoke(
   const seen = new Map<string, { canonical: string; notice: AdapterNotice }>();
   const secrets = Object.values(request.secrets).filter(Boolean);
   let eventFailureCode: string | null = null;
+  let admissionFailureCode: string | null = null;
   const publishNotice = (notice: AdapterNotice) => {
     try {
       const callbackResult = onEvent(notice) as unknown;
@@ -377,32 +382,79 @@ export async function invoke(
     PYTHONPATH: '',
     PYTHONHOME: '',
   };
-  try {
-    const gate = beforeSpawn() as unknown;
-    if (gate && typeof (gate as { then?: unknown }).then === 'function') fail('ACCESS');
-  } catch {
-    fail('ACCESS');
-  }
-  try {
-    verifyInstalledPackage(preview);
-  } catch (error) {
-    if ((error as { code?: string }).code === 'RUNTIME') fail('RUNTIME');
-    fail('PACKAGE_CHANGED');
-  }
+  const admission = () => {
+    try {
+      verifyInstalledPackage(preview);
+    } catch (error) {
+      admissionFailureCode = (error as { code?: string }).code === 'RUNTIME' ? 'RUNTIME' : 'PACKAGE_CHANGED';
+      fail(admissionFailureCode);
+    }
+    let gate: unknown;
+    try {
+      gate = beforeSpawn() as unknown;
+    } catch {
+      admissionFailureCode = 'ACCESS';
+      fail('ACCESS');
+    }
+    let thenable = false;
+    try {
+      thenable =
+        gate != null && (typeof gate === 'object' || typeof gate === 'function') && typeof (gate as { then?: unknown }).then === 'function';
+    } catch {
+      void Promise.resolve(gate).catch(() => undefined);
+      admissionFailureCode = 'ACCESS';
+      fail('ACCESS');
+    }
+    if (thenable) {
+      void Promise.resolve(gate as PromiseLike<unknown>).catch(() => undefined);
+      admissionFailureCode = 'ACCESS';
+      fail('ACCESS');
+    }
+    try {
+      verifyInstalledPackage(preview);
+    } catch (error) {
+      admissionFailureCode = (error as { code?: string }).code === 'RUNTIME' ? 'RUNTIME' : 'PACKAGE_CHANGED';
+      fail(admissionFailureCode);
+    }
+  };
+  let prepared: ReturnType<LocalOwnerPort['prepare']> | undefined;
+  if (process.platform === 'win32') {
+    if (!localOwner) fail('OWNER_UNAVAILABLE');
+    try {
+      prepared = localOwner!.prepare();
+    } catch {
+      fail('OWNER_UNAVAILABLE');
+    }
+  } else admission();
+  const owned = prepared
+    ? {
+        ...prepared,
+        beforeSpawn: admission,
+      }
+    : undefined;
   const result = await run(executable, args, {
     cwd: workDirectory,
     env,
     input,
     maxBytes: stdoutLimit,
+    mode: 'adapter',
+    ...(owned ? { owned } : {}),
     timeoutMs: operation.timeoutMs,
     group,
     onStderr: processStderr,
   });
-  if (result.limitExceeded) fail('LIMIT', 'unverified');
+  if (eventFailureCode) fail(eventFailureCode);
+  if (result.spawnError?.startsWith('OWNER_')) {
+    if (admissionFailureCode) fail(admissionFailureCode, result.localStop === 'unverified' ? 'unverified' : undefined);
+    if (result.spawnError === 'OWNER_CALLBACK_FAILED') fail('ACCESS', result.localStop === 'unverified' ? 'unverified' : undefined);
+    if (result.spawnError === 'OWNER_UNAVAILABLE' || result.spawnError === 'OWNER_BAD_OPTIONS') fail('OWNER_UNAVAILABLE');
+    if (result.spawnError === 'RECEIPT_FAILED') fail('RECEIPT_FAILED', 'unverified');
+    fail('EXIT', result.localStop === 'unverified' ? 'unverified' : undefined);
+  }
+  if (result.limitExceeded) fail('LIMIT', result.localStop === 'verified' ? undefined : 'unverified');
   if (result.encodingError) fail('JSON');
   if (result.spawnError) fail(preview.manifest.runtime === 'native' ? 'SPAWN' : 'RUNTIME');
-  if (result.timedOut) fail('TIMEOUT', 'unverified');
-  if (eventFailureCode) fail(eventFailureCode);
+  if (result.timedOut) fail('TIMEOUT', result.localStop === 'verified' ? undefined : 'unverified');
   if (result.callbackError) fail('EVENT_CONFLICT');
   if (stderrPending) {
     let notice: AdapterNotice | null;

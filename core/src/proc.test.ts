@@ -1,5 +1,12 @@
 import { test } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { createLocalOwnerPort } from './windows-receipts.js';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { killGroup, killPid, liveCount, parseEtime, run, setPidTracker } from './proc.js';
 
@@ -141,6 +148,85 @@ test('bounded run limits each byte stream and rejects invalid UTF-8', async () =
   const input = await run(process.execPath, ['-e', 'process.stdin.resume()'], { cwd, env, input: '12345', maxBytes: 4, timeoutMs: 5000 });
   assert.equal(input.limitExceeded, 'stdin');
 });
+
+test(
+  'Windows owned runs require explicit mode and killGroup aborts the registered helper',
+  { skip: process.platform !== 'win32', timeout: 15_000 },
+  async (t) => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-owner-profile-'));
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const helper = fileURLToPath(new URL('../../app/native-bin/win32-x64/ProcessOwner.exe', import.meta.url));
+    assert.ok(fs.existsSync(helper), 'build:windows-owner must run first');
+    const owner = createLocalOwnerPort(dataDir, 'c61c81c2-a731-48a3-890a-6f22ed3501cc', {
+      exe: helper,
+      sha256: createHash('sha256').update(fs.readFileSync(helper)).digest('hex'),
+    });
+    const cwd = process.cwd();
+    const env = { SystemRoot: process.env.SystemRoot };
+    const legacy = await run(process.execPath, ['-e', 'process.stdout.write("legacy")'], { cwd, env, maxBytes: 32, timeoutMs: 5000 });
+    assert.equal(legacy.stdout, 'legacy', 'maxBytes alone keeps the existing launch path');
+    const missingMode = await run(process.execPath, ['-e', 'process.exit(0)'], {
+      cwd,
+      env,
+      maxBytes: 32,
+      owned: { ...owner.prepare(), beforeSpawn() {} },
+      timeoutMs: 5000,
+    });
+    assert.equal(missingMode.spawnError, 'owned launch requires adapter mode');
+    const unavailable = await run(process.execPath, ['-e', 'process.exit(0)'], {
+      cwd,
+      env,
+      maxBytes: 32,
+      mode: 'adapter',
+      timeoutMs: 5000,
+    });
+    assert.equal(unavailable.spawnError, 'OWNER_UNAVAILABLE');
+    const invalidLimit = await run(process.execPath, ['-e', 'process.exit(0)'], {
+      cwd,
+      env,
+      maxBytes: 0,
+      mode: 'adapter',
+      owned: { ...owner.prepare(), beforeSpawn() {} },
+      timeoutMs: 5000,
+    });
+    assert.equal(invalidLimit.spawnError, 'OWNER_UNAVAILABLE');
+
+    const group = 'owned-proc-group';
+    const resultPromise = run(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      cwd,
+      env,
+      input: '',
+      maxBytes: 128,
+      mode: 'adapter',
+      owned: { ...owner.prepare(), beforeSpawn() {} },
+      timeoutMs: 10_000,
+      group,
+    });
+    const until = Date.now() + 5000;
+    while (liveCount(group) === 0 && Date.now() < until) await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+    assert.equal(liveCount(group), 1, 'helper is registered before READY wait');
+    await killGroup(group);
+    const result = await resultPromise;
+    assert.equal(result.localStop, 'verified');
+    assert.equal(result.killed, true);
+    assert.equal(liveCount(group), 0);
+  },
+);
+
+test(
+  'Windows killPid never signals a process without instance proof',
+  { skip: process.platform !== 'win32', timeout: 10_000 },
+  async () => {
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { windowsHide: true, stdio: 'ignore' });
+    assert.ok(child.pid);
+    await new Promise((resolveStart) => setTimeout(resolveStart, 200));
+    await killPid(child.pid!, Date.now());
+    assert.equal(child.exitCode, null, 'the synthetic fixture process remains alive');
+    const closed = new Promise<void>((resolveClose) => child.once('close', () => resolveClose()));
+    child.kill();
+    await closed;
+  },
+);
 
 test('killPid: процесс, начавшийся после записи PID, чужой — его не трогаем', { skip: process.platform === 'win32' }, async () => {
   const p = run('sleep', ['30'], { cwd: process.cwd(), env: process.env, group: 'g-pid' });

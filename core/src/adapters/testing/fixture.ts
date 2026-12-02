@@ -1,8 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { TestContext } from 'node:test';
 import type { AdapterMethod, AdapterNotice, AdapterPreview, AdapterRequest } from '../../model/adapters.js';
+import { createHash } from 'node:crypto';
+import { createLocalOwnerPort } from '../../windows-receipts.js';
+import type { LocalOwnerPort } from '../../windows-receipts.js';
 import { inspect, install } from '../packages.js';
 import { invoke } from '../transport.js';
 
@@ -114,7 +118,12 @@ function pythonPath(): string {
   throw new Error('python.exe not found on PATH');
 }
 
-export async function fixture(t: TestContext, runtime: 'python' | 'node', mode: FixtureMode = 'normal') {
+export async function fixture(
+  t: TestContext,
+  runtime: 'python' | 'node',
+  mode: FixtureMode = 'normal',
+  options: { localOwner?: LocalOwnerPort } = {},
+) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `adapter-${runtime}-`));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const sourceDir = path.join(root, 'package');
@@ -131,6 +140,15 @@ export async function fixture(t: TestContext, runtime: 'python' | 'node', mode: 
   await install(preview);
   preview.workDirectory = path.join(dataDir, 'adapters', 'work', '4f44fbc2-f6c4-48b5-a605-bda2a89a4403');
   let serial = 0;
+  const helperPath = fileURLToPath(new URL('../../../../app/native-bin/win32-x64/ProcessOwner.exe', import.meta.url));
+  const generatedOwner =
+    process.platform === 'win32' && fs.existsSync(helperPath)
+      ? createLocalOwnerPort(dataDir, '4f44fbc2-f6c4-48b5-a605-bda2a89a4403', {
+          exe: helperPath,
+          sha256: createHash('sha256').update(fs.readFileSync(helperPath)).digest('hex'),
+        })
+      : undefined;
+  const localOwner = options.localOwner ?? generatedOwner;
   return {
     preview,
     invoke: (
@@ -156,6 +174,7 @@ export async function fixture(t: TestContext, runtime: 'python' | 'node', mode: 
         'adapter-fixture',
         onEvent,
         () => {},
+        localOwner,
       ),
   };
 }

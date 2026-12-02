@@ -4,6 +4,8 @@ import type { ChildProcess } from 'node:child_process';
 import type { Writable } from 'node:stream';
 import treeKill from 'tree-kill';
 import { trace } from './trace.js';
+import { runWindowsOwned } from './windows-owner.js';
+import type { OwnedLaunch } from './windows-receipts.js';
 
 export interface RunOptions {
   cwd: string;
@@ -29,6 +31,9 @@ export interface RunOptions {
   waitForOutput?: boolean;
   /** Максимум байт отдельно на stdin, stdout и stderr; включает строгую UTF-8 декодировку. */
   maxBytes?: number;
+  /** Explicitly opt adapter calls into the Windows Job Object owner. */
+  mode?: 'adapter';
+  owned?: OwnedLaunch;
 }
 
 export interface RunResult {
@@ -45,6 +50,7 @@ export interface RunResult {
   limitExceeded?: 'stdin' | 'stdout' | 'stderr';
   encodingError?: boolean;
   callbackError?: boolean;
+  localStop?: 'verified' | 'unverified';
 }
 
 const MAX_BUFFER = 4 * 1024 * 1024;
@@ -100,6 +106,10 @@ async function startedAfter(pid: number, recordedAt: number): Promise<boolean> {
  * recordedAt — когда PID записан: за время простоя и после перезагрузки номер мог перейти к чужому процессу.
  */
 export async function killPid(pid: number, recordedAt?: number): Promise<void> {
+  if (process.platform === 'win32') {
+    trace('proc: Windows PID остановка пропущена без доказательства принадлежности инстанции', { pid, recordedAt });
+    return;
+  }
   try {
     process.kill(pid, 0);
   } catch {
@@ -113,6 +123,8 @@ export async function killPid(pid: number, recordedAt?: number): Promise<void> {
 const live = new Map<string, Set<ChildProcess>>();
 const killedByUs = new WeakSet<ChildProcess>();
 const serverControls = new WeakMap<ChildProcess, Writable>();
+const ownedAbort = new WeakMap<ChildProcess, AbortController>();
+const ownedCompletion = new WeakMap<ChildProcess, Promise<unknown>>();
 
 function closeOutput(child: ChildProcess) {
   child.stdout?.destroy();
@@ -120,6 +132,15 @@ function closeOutput(child: ChildProcess) {
 }
 
 function killTree(child: ChildProcess): Promise<void> {
+  const abort = ownedAbort.get(child);
+  if (abort) {
+    killedByUs.add(child);
+    abort.abort();
+    return (ownedCompletion.get(child) ?? Promise.resolve()).then(
+      () => undefined,
+      () => undefined,
+    );
+  }
   return new Promise((resolve) => {
     const pid = child.pid;
     if (pid == null) return resolve();
@@ -180,6 +201,117 @@ function append(buf: string, chunk: string): string {
 
 export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunResult> {
   const started = Date.now();
+  if (opts.owned && opts.mode !== 'adapter')
+    return Promise.resolve({
+      code: null,
+      signal: null,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      killed: false,
+      durationMs: 0,
+      spawnError: 'owned launch requires adapter mode',
+    });
+  if (process.platform === 'win32' && opts.mode === 'adapter') {
+    const maxBytes = opts.maxBytes;
+    if (
+      !opts.owned ||
+      typeof maxBytes !== 'number' ||
+      !Number.isSafeInteger(maxBytes) ||
+      maxBytes < 1 ||
+      maxBytes > 1024 * 1024 ||
+      opts.shell ||
+      opts.onStdin
+    )
+      return Promise.resolve({
+        code: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        killed: false,
+        durationMs: 0,
+        spawnError: 'OWNER_UNAVAILABLE',
+      });
+    if (Buffer.byteLength(opts.input ?? '', 'utf8') > maxBytes)
+      return Promise.resolve({
+        code: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        killed: false,
+        durationMs: 0,
+        limitExceeded: 'stdin',
+      });
+    const controller = new AbortController();
+    let helper: ChildProcess | undefined;
+    const result = runWindowsOwned({
+      executable: cmd,
+      cwd: opts.cwd,
+      argv: args,
+      env: opts.env,
+      input: opts.input,
+      timeoutMs: opts.timeoutMs ?? 60_000,
+      maxBytes,
+      owned: opts.owned,
+      signal: controller.signal,
+      onStdout: (b) => opts.onStdout?.(b.toString('utf8')),
+      onStderr: (b) => opts.onStderr?.(b.toString('utf8')),
+      onHelper: (child) => {
+        helper = child;
+        const group = opts.group ?? '_default';
+        if (!live.has(group)) live.set(group, new Set());
+        live.get(group)!.add(child);
+        ownedAbort.set(child, controller);
+      },
+    });
+    if (helper) ownedCompletion.set(helper, result);
+    return result.then(
+      (r) => {
+        const group = opts.group ?? '_default';
+        const set = live.get(group);
+        if (helper) set?.delete(helper);
+        if (set && !set.size) live.delete(group);
+        const stdout = r.stdout.toString('utf8');
+        const stderr = r.stderr.toString('utf8');
+        return {
+          code: r.code,
+          signal: null,
+          stdout,
+          stderr,
+          timedOut: r.stopReason === 'TIMEOUT',
+          killed: killedByUs.has(helper!),
+          durationMs: Date.now() - started,
+          ...(r.errorCode ? { spawnError: r.errorCode } : {}),
+          ...(r.stopReason === 'LIMIT' ? { limitExceeded: 'stdout' as const } : {}),
+          ...(r.localStop ? { localStop: r.localStop } : {}),
+        };
+      },
+      (error) => {
+        if (helper) {
+          const group = opts.group ?? '_default';
+          const set = live.get(group);
+          set?.delete(helper);
+          if (set && !set.size) live.delete(group);
+        }
+        const message = (error as { message?: string }).message;
+        return {
+          code: null,
+          signal: null,
+          stdout: '',
+          stderr: '',
+          timedOut: false,
+          killed: killedByUs.has(helper!),
+          durationMs: Date.now() - started,
+          spawnError: typeof message === 'string' && /^OWNER_[A-Z_]+$/.test(message) ? message : 'OWNER_FAILED',
+          ...(message === 'OWNER_CALLBACK_FAILED'
+            ? {}
+            : { localStop: message === 'OWNER_ABORTED' ? ('verified' as const) : ('unverified' as const) }),
+        };
+      },
+    );
+  }
   const inputBytes = opts.input == null ? 0 : Buffer.byteLength(opts.input, 'utf8');
   if (opts.maxBytes != null && (!Number.isSafeInteger(opts.maxBytes) || opts.maxBytes < 0 || inputBytes > opts.maxBytes))
     return Promise.resolve({
