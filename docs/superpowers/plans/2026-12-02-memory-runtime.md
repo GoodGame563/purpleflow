@@ -81,6 +81,38 @@ function matches(g: Grant | undefined, r: Ref): boolean {
 - [ ] Проверить в временном каталоге A ← B, пустую выдачу C и B ← A, производную B от запрещённого C, совпадение без доступных результатов, отказ прямой записи и принятие предложения только B. Воспроизвести конкурирующую правку, рестарт, удаление, порчу файла и неуспешную фиксацию.
 - [ ] Повторить модульный тест и `node --import tsx --test core/src/store.test.ts`. Коммит `feat: persist directed memory grants and versioned proposals`.
 
+#### Регрессия повторной выдачи для цикла 5 из 6
+
+В `core/src/memory.test.ts` на базе `17887fbd` уже есть `trackedRegistry` и `tempDir`. Проверка ниже для варианта с отказом, на этой базе второй вызов не выбрасывает ошибку. Для монотонного объединения заменить проверку отказа утверждением, что второй результат содержит C в обоих множествах.
+
+```ts
+test('повторная выдача не стирает источник C', t => {
+  const m = { id: 'm1', text: 'B-marker', origin: [] as Ref[], requires: [] as Ref[] };
+  const r = trackedRegistry({ dataDir: tempDir(t), readTranscript: () => [m] });
+  const c = r.appendOwn(r.openLease('C', 'seed'), 1, 'C-data');
+  r.setGrant(r.revision, 'A', 'B', { mode: 'transcript' });
+  r.setGrant(r.revision, 'A', 'C', { mode: 'saved' });
+  const a = r.openLease('A', 'read');
+  m.origin.push(c);
+  m.requires.push(c);
+  const first = r.select(a, 'B-marker').items[0];
+  first.requires[0].source = 'mutated';
+  first.origin.length = 0;
+  m.origin.length = m.requires.length = 0;
+  assert.throws(() => r.select(a, 'B-marker'), /provenance/i);
+  m.origin.push(c);
+  m.requires.push(c);
+  r.appendOwn(a, 1, 'derived');
+  const saved = r.select(a, 'derived').items[0];
+  assert.ok(saved.origin.some(x => x.kind === 'entry' && x.source === 'C' && x.id === c.id));
+  assert.ok(saved.requires.some(x => x.kind === 'entry' && x.source === 'C' && x.id === c.id));
+});
+```
+
+- [ ] Запустить `node --import tsx --test core/src/memory.test.ts`. Проверить отдельно изменение только `origin`, только `requires`, снятие зависимости перед `appendOwn/propose` без нового `select`, вложенное сообщение и порядок результатов X → Y → X для одного ключа. Изменённые метки не вытесняют прежние. Перестановка одинакового множества допустима.
+- [ ] В `select` подготовить отдельные копии страницы и транзитивных зависимостей. После всех callback сверить ревизию, допуск и актуальные снимки, затем синхронно зарегистрировать всю выдачу. Не заменять прежний снимок последним ответом. Вложенные ссылки хранить отдельно от непосредственно выданных.
+- [ ] После сохранения и рестарта проверить двух читателей A с доступом к переписке B. При отсутствии права на C урок скрыт даже после очистки меток в callback B. При исходных метках и действующих правах на C он доступен. Добавить A неиспользованный источник D и проверить, что читателю не нужен D. Исправление учитывается в текущем цикле Task 1.
+
 ### Задача 2. Снимок инструкций и блокировка действия
 
 Создать `core/src/services/instructions.ts`, `core/src/instructions.test.ts`.
@@ -168,6 +200,28 @@ async function receive<T>(reply: Promise<T>, live: () => boolean, commit: (value
 - [ ] При изменении политики фиксировать поколение в той же транзакции. `invalidate` останавливает затронутые процессы и ожидает подтверждения. Рестарт без подтверждённой очистки среды запрещает новый запуск. При удалении чата сначала аннулировать источник.
 - [ ] В тестовом адаптере записать фактические входы. Проверить маркеры родителя, выбранной и невыбранной записи, отзыв во время генерации и вложенное делегирование. Следующая попытка получает новый ID. Проверить запрет старой сводки и позднего эффекта, отсутствие маркеров в логах и публичном `run.json`.
 - [ ] Повторить тест и `node --import tsx --test core/src/chat.test.ts core/src/agents.test.ts core/src/services.test.ts`. Коммит `feat: bind strict sessions to revocable memory access`.
+
+#### Порт данных для Task 2 и P4
+
+В `core/src/model/memory.ts` расширить тип элементов `origin/requires` до `Dependency`, сохранив `Ref` для чатовых объектов и `Grant`. В `services/memory.ts` использовать существующие транзакции, учёт выдач и проверку замыкания. Миграция сохраняет все прежние ссылки. Старый читатель схемы должен отклонять неизвестные виды.
+
+```ts
+type ExternalRef = {
+  kind: 'external'; source: string; account: string; resource: string;
+  version: string; hash: string;
+};
+type Dependency = Ref | ExternalRef;
+interface ExternalPolicy {
+  allowed(lease: Lease, ref: ExternalRef, purpose: 'read' | 'publish'): boolean;
+}
+interface ExternalExposure {
+  recordRead(lease: Lease, ref: ExternalRef, requires: Dependency[]): void;
+}
+```
+
+- [ ] `Kernel` связывает `ExternalPolicy` с действующей политикой подключения/инструмента и областью задания. ID непрозрачны, без секретов. При отсутствии актуального удостоверенного решения вернуть отказ. Запросить обновление у адаптера вне транзакции, перед выдачей сверить поколение. Не применять к внешним ссылкам исключение для своего чата.
+- [ ] `dispatch` проверяет правила Task 2 до действия. Посредник P4 проверяет право до запроса, получает ссылку с хешем фактического результата от доверенного адаптера, вызывает `recordRead` до выдачи каждого результата. Метод сверяет права, версию и снимки. Ошибка подавляет выдачу. Агент и IPC владельца не задают метки. Изменить обработку `requires` в сообщениях, предложениях и публикациях, включая проверку исходной политики при чтении и переносе.
+- [ ] В `core/src/memorySession.test.ts` использовать синтетический ресурс X и доступный, но непрочитанный Y. После чтения X урок требует X, не требует Y. Право на чат без X не открывает урок, при праве на X урок доступен. Проверить отзыв между запросом и ответом, смену аккаунта, отсутствие адаптера и обратный порядок завершения двух чтений. Без разрешения на перенос X кандидат остаётся приватным.
 
 ### Задача 4. Публикация через независимого куратора
 
