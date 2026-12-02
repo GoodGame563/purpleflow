@@ -1,0 +1,355 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { createInstructionService, strongest, type InstructionSnapshotRequest } from './services/instructions.js';
+
+const services = new Set<ReturnType<typeof createInstructionService>>();
+
+function fixture(t: TestContext, analyze?: Parameters<typeof createInstructionService>[0]['analyze']) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-instructions-'));
+  const service = createInstructionService({ dataDir: dir, analyze });
+  services.add(service);
+  t.after(() => {
+    service.close();
+    services.delete(service);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir, service };
+}
+
+const request = (overrides: Partial<InstructionSnapshotRequest> = {}): InstructionSnapshotRequest => ({
+  attempt: 'attempt-1',
+  project: 'project-1',
+  order: 'Create a report',
+  plan: 'write-report then test-report',
+  stages: [
+    {
+      id: 'write-report',
+      enabled: [],
+      disabled: [],
+      extra: '',
+      tools: ['file.write'],
+      skills: ['writing'],
+    },
+  ],
+  ...overrides,
+});
+
+test('strongest applies stage over project over global independent of input order', () => {
+  const global = { doc: 'g', version: 1, level: 'global' as const, key: 'format', scope: 'report', value: 'txt', quote: 'format txt' };
+  const project = { ...global, doc: 'p', level: 'project' as const, value: 'json' };
+  const stage = { ...global, doc: 's', level: 'stage' as const, value: 'md' };
+  assert.deepEqual(strongest([stage, global, project]), [stage]);
+});
+
+test('snapshots inherit global and project docs, allow disabling inherited docs, and bind per-stage tools and skills', (t) => {
+  const { service } = fixture(t);
+  const global = service.saveDocument(service.revision, {
+    id: 'global-style',
+    level: 'global',
+    owner: 'global',
+    text: 'Use plain language.',
+    rules: [],
+  });
+  const project = service.saveDocument(service.revision, {
+    id: 'project-format',
+    level: 'project',
+    owner: 'project-1',
+    text: 'Format is markdown.',
+    rules: [],
+  });
+  const stage = service.saveDocument(service.revision, {
+    id: 'stage-private',
+    level: 'stage',
+    owner: 'project-1',
+    stage: 'write-report',
+    text: 'Use the approved template.',
+    rules: [],
+  });
+  const snapshot = service.createSnapshot(
+    service.revision,
+    request({
+      stages: [
+        {
+          id: 'write-report',
+          enabled: [],
+          disabled: ['global-style'],
+          extra: 'Keep it concise.',
+          tools: ['file.write'],
+          skills: ['writing', 'reporting'],
+        },
+        {
+          id: 'test-report',
+          enabled: [],
+          disabled: [],
+          extra: '',
+          tools: ['shell.readonly'],
+          skills: ['checking'],
+        },
+      ],
+    }),
+  );
+  const frozen = service.getSnapshot(snapshot.id);
+  const write = frozen.stages.find((item) => item.id === 'write-report')!;
+  const check = frozen.stages.find((item) => item.id === 'test-report')!;
+  assert.deepEqual(
+    write.activeDocs.map((doc) => doc.id).sort(),
+    [project.document.id, stage.document.id, write.activeDocs.find((doc) => doc.id.startsWith('custom:'))!.id].sort(),
+  );
+  assert.deepEqual(write.tools, ['file.write']);
+  assert.deepEqual(write.skills, ['writing', 'reporting']);
+  assert.deepEqual(check.activeDocs.map((doc) => doc.id).sort(), [global.document.id, project.document.id].sort());
+  assert.deepEqual(check.tools, ['shell.readonly']);
+  assert.deepEqual(check.skills, ['checking']);
+  assert.equal(
+    write.activeDocs.some((doc) => doc.id === global.document.id),
+    false,
+  );
+  assert.equal(
+    write.activeDocs.some((doc) => doc.id === project.document.id),
+    true,
+  );
+  assert.equal(write.activeDocs.find((doc) => doc.id === stage.document.id)?.version, 1);
+});
+
+test('document edits create versions while existing snapshots keep their exact text and hashes', (t) => {
+  const { service } = fixture(t);
+  const first = service.saveDocument(service.revision, {
+    id: 'project-policy',
+    level: 'project',
+    owner: 'project-1',
+    text: 'First version.',
+    rules: [],
+  });
+  const frozen = service.createSnapshot(service.revision, request());
+  const second = service.saveDocument(service.revision, {
+    id: 'project-policy',
+    level: 'project',
+    owner: 'project-1',
+    text: 'Second version.',
+    rules: [],
+  });
+  assert.equal(first.document.version, 1);
+  assert.equal(second.document.version, 2);
+  assert.equal(service.getSnapshot(frozen.id).stages[0]?.activeDocs[0]?.text, 'First version.');
+});
+
+test('compatible free text creates no question and distinct actions proceed without human answers', (t) => {
+  const { service } = fixture(t, () => ({ status: 'checked', conflicts: [] }));
+  const snapshot = service.createSnapshot(service.revision, request());
+  const first = service.gate({
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'write-1',
+    scope: 'report',
+    effect: { format: 'md' },
+  });
+  const second = service.gate({
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'write-2',
+    scope: 'report',
+    effect: { format: 'md' },
+  });
+  assert.deepEqual(first, { state: 'ready' });
+  assert.deepEqual(second, { state: 'ready' });
+  service.consume({
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'write-1',
+    scope: 'report',
+    effect: { format: 'md' },
+  });
+  assert.deepEqual(
+    service.gate({
+      attempt: 'attempt-1',
+      snapshot: snapshot.id,
+      stage: 'write-report',
+      actionId: 'write-1',
+      scope: 'report',
+      effect: { format: 'md' },
+    }),
+    { state: 'denied', reason: 'action-already-consumed' },
+  );
+});
+
+test('a cited conflict waits for its affected action, can be allowed once, and cannot be replayed', (t) => {
+  let shouldConflict = true;
+  const { service } = fixture(t, (input) => ({
+    status: 'checked',
+    conflicts: shouldConflict
+      ? [
+          {
+            document: { id: 'global-policy', version: 1, hash: input.documents.find((doc) => doc.id === 'global-policy')!.hash },
+            quote: 'Do not publish externally.',
+            reason: 'This action sends the report to a public destination.',
+            affectedActions: [input.action.actionId],
+          },
+        ]
+      : [],
+  }));
+  service.saveDocument(service.revision, {
+    id: 'global-policy',
+    level: 'global',
+    owner: 'global',
+    text: 'Do not publish externally.',
+    rules: [],
+  });
+  const snapshot = service.createSnapshot(service.revision, request());
+  const action = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'publish-1',
+    scope: 'report',
+    effect: { destination: 'public' },
+  };
+  const gate = service.gate(action);
+  assert.equal(gate.state, 'waiting');
+  if (gate.state !== 'waiting') throw new Error('Expected conflict question');
+  assert.match(gate.question.conflicts[0]?.quote ?? '', /Do not publish externally/);
+  assert.deepEqual(gate.question.affectedActions, ['publish-1']);
+  service.answer(service.revision, gate.question.id, true);
+  assert.deepEqual(service.gate(action), { state: 'ready' });
+  service.consume(action);
+  assert.deepEqual(service.gate(action), { state: 'denied', reason: 'action-already-consumed' });
+  assert.throws(() => service.answer(service.revision, gate.question.id, true), /answered/i);
+
+  shouldConflict = false;
+  const changedAction = { ...action, effect: { destination: 'internal' } };
+  assert.deepEqual(service.gate(changedAction), { state: 'ready' });
+});
+
+test('a follow-rule answer is persisted and remains scoped to the exact action after restart', (t) => {
+  const { dir, service } = fixture(t, (input) => ({
+    status: 'checked',
+    conflicts: [
+      {
+        document: { id: 'global-policy', version: 1, hash: input.documents.find((doc) => doc.id === 'global-policy')!.hash },
+        quote: 'Do not publish externally.',
+        reason: 'Public destination conflicts with the instruction.',
+        affectedActions: [input.action.actionId],
+      },
+    ],
+  }));
+  service.saveDocument(service.revision, {
+    id: 'global-policy',
+    level: 'global',
+    owner: 'global',
+    text: 'Do not publish externally.',
+    rules: [],
+  });
+  const snapshot = service.createSnapshot(service.revision, request());
+  const action = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'publish-once',
+    scope: 'report',
+    effect: { destination: 'public' },
+  };
+  const gate = service.gate(action);
+  assert.equal(gate.state, 'waiting');
+  if (gate.state !== 'waiting') throw new Error('Expected conflict question');
+  service.close();
+
+  const reloaded = createInstructionService({ dataDir: dir, analyze: () => ({ status: 'checked', conflicts: [] }) });
+  services.add(reloaded);
+  t.after(() => {
+    reloaded.close();
+    services.delete(reloaded);
+  });
+  assert.equal(reloaded.gate(action).state, 'waiting');
+  reloaded.answer(reloaded.revision, gate.question.id, false);
+  assert.deepEqual(reloaded.gate(action), { state: 'denied', reason: 'owner-followed-rule' });
+  assert.deepEqual(reloaded.gate({ ...action, effect: { destination: 'internal' } }), { state: 'ready' });
+  reloaded.close();
+});
+
+test('invalid citations and missing analyzers remain unavailable instead of creating false permission', (t) => {
+  const bad = fixture(t, (input) => ({
+    status: 'checked',
+    conflicts: [
+      {
+        document: { id: 'missing', version: 1, hash: '0'.repeat(64) },
+        quote: 'not in snapshot',
+        reason: 'invalid citation',
+        affectedActions: [input.action.actionId],
+      },
+    ],
+  }));
+  const snapshot = bad.service.createSnapshot(bad.service.revision, request());
+  const action = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'action-1',
+    scope: 'report',
+    effect: { write: true },
+  };
+  assert.equal(bad.service.gate(action).state, 'unavailable');
+
+  const absent = fixture(t);
+  const absentSnapshot = absent.service.createSnapshot(absent.service.revision, request());
+  assert.equal(absent.service.gate({ ...action, snapshot: absentSnapshot.id }).state, 'unavailable');
+});
+
+test('same-level formal conflicts ask only when the action depends on that key', (t) => {
+  const { service } = fixture(t, () => ({ status: 'checked', conflicts: [] }));
+  service.saveDocument(service.revision, {
+    id: 'stage-format-a',
+    level: 'stage',
+    owner: 'project-1',
+    stage: 'write-report',
+    text: 'Use Markdown.',
+    rules: [{ key: 'format', scope: 'report', value: 'md', quote: 'Use Markdown.' }],
+  });
+  service.saveDocument(service.revision, {
+    id: 'stage-format-b',
+    level: 'stage',
+    owner: 'project-1',
+    stage: 'write-report',
+    text: 'Use plain text.',
+    rules: [{ key: 'format', scope: 'report', value: 'txt', quote: 'Use plain text.' }],
+  });
+  const snapshot = service.createSnapshot(service.revision, request());
+  const base = { attempt: 'attempt-1', snapshot: snapshot.id, stage: 'write-report', scope: 'report' };
+  const unrelated = service.gate({ ...base, actionId: 'unrelated', effect: { filename: 'report.txt' } });
+  assert.deepEqual(unrelated, { state: 'ready' });
+  const dependent = service.gate({ ...base, actionId: 'format-report', effect: { format: 'md' } });
+  assert.equal(dependent.state, 'waiting');
+});
+
+test('snapshot selection rejects unknown, duplicate, or conflicting enable/disable IDs', (t) => {
+  const { service } = fixture(t);
+  service.saveDocument(service.revision, {
+    id: 'project-policy',
+    level: 'project',
+    owner: 'project-1',
+    text: 'Project rule.',
+    rules: [],
+  });
+  assert.throws(
+    () =>
+      service.createSnapshot(
+        service.revision,
+        request({ stages: [{ id: 'write-report', enabled: ['unknown'], disabled: [], extra: '', tools: [], skills: [] }] }),
+      ),
+    /document/i,
+  );
+  assert.throws(
+    () =>
+      service.createSnapshot(
+        service.revision,
+        request({
+          stages: [{ id: 'write-report', enabled: ['project-policy'], disabled: ['project-policy'], extra: '', tools: [], skills: [] }],
+        }),
+      ),
+    /overlap/i,
+  );
+});

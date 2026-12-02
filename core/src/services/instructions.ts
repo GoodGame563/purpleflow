@@ -1,0 +1,688 @@
+import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { acquireMemoryWriterLock, type MemoryWriterLock } from './memoryLock.js';
+
+export type InstructionLevel = 'stage' | 'project' | 'global';
+
+export interface InstructionRuleInput {
+  key: string;
+  scope: string;
+  value: string;
+  quote: string;
+}
+
+export interface InstructionRule extends InstructionRuleInput {
+  doc: string;
+  version: number;
+  level: InstructionLevel;
+}
+
+export interface InstructionDocumentInput {
+  id: string;
+  level: InstructionLevel;
+  owner: string;
+  stage?: string;
+  defaultEnabled?: boolean;
+  text: string;
+  rules: InstructionRuleInput[];
+}
+
+export interface InstructionDocument extends InstructionDocumentInput {
+  version: number;
+  hash: string;
+  defaultEnabled: boolean;
+  rules: InstructionRule[];
+}
+
+export interface InstructionStageChoice {
+  id: string;
+  enabled: string[];
+  disabled: string[];
+  extra: string;
+  tools: string[];
+  skills: string[];
+}
+
+export interface InstructionSnapshotRequest {
+  attempt: string;
+  project: string;
+  order: string;
+  plan: string;
+  stages: InstructionStageChoice[];
+}
+
+export interface InstructionStageSnapshot extends InstructionStageChoice {
+  activeDocs: InstructionDocument[];
+  rules: InstructionRule[];
+}
+
+export interface InstructionSnapshot extends InstructionSnapshotRequest {
+  id: string;
+  orderHash: string;
+  planHash: string;
+  stages: InstructionStageSnapshot[];
+  createdAt: string;
+}
+
+export interface InstructionAction {
+  attempt: string;
+  snapshot: string;
+  stage: string;
+  actionId: string;
+  scope: string;
+  effect: unknown;
+}
+
+export interface InstructionConflict {
+  document: { id: string; version: number; hash: string };
+  quote: string;
+  reason: string;
+  affectedActions: string[];
+}
+
+export interface InstructionAnalysisInput {
+  snapshot: InstructionSnapshot;
+  documents: InstructionDocument[];
+  order: string;
+  plan: string;
+  action: InstructionAction;
+  orderHash: string;
+  planHash: string;
+  effectHash: string;
+}
+
+export type InstructionAnalysis = { status: 'checked'; conflicts: InstructionConflict[] } | { status: 'unavailable'; reason: string };
+
+export type InstructionGate =
+  | { state: 'ready' }
+  | { state: 'denied'; reason: 'action-already-consumed' | 'owner-followed-rule' }
+  | { state: 'waiting'; question: InstructionQuestion }
+  | { state: 'unavailable'; reason: string };
+
+export interface InstructionQuestion {
+  id: string;
+  attempt: string;
+  snapshot: string;
+  stage: string;
+  actionId: string;
+  scope: string;
+  effectHash: string;
+  orderHash: string;
+  planHash: string;
+  conflicts: InstructionConflict[];
+  affectedActions: string[];
+  status: 'pending' | 'allowed-once' | 'follow-rule';
+}
+
+export interface InstructionServiceOptions {
+  dataDir: string;
+  /** Trusted semantic checker supplied by the strict adapter; absence fails closed. */
+  analyze?: (input: InstructionAnalysisInput) => InstructionAnalysis;
+}
+
+export interface InstructionService {
+  readonly revision: number;
+  saveDocument(rev: number, input: InstructionDocumentInput): { rev: number; document: InstructionDocument };
+  createSnapshot(rev: number, request: InstructionSnapshotRequest): { rev: number; id: string };
+  getSnapshot(id: string): InstructionSnapshot;
+  gate(action: InstructionAction): InstructionGate;
+  answer(rev: number, question: string, allowOnce: boolean): number;
+  /** Durably consumes a ready decision before the caller starts the external effect. */
+  consume(action: InstructionAction): number;
+  close(): void;
+}
+
+interface InstructionState {
+  schema: 1;
+  rev: number;
+  documents: InstructionDocument[];
+  snapshots: InstructionSnapshot[];
+  questions: InstructionQuestion[];
+  consumed: string[];
+}
+
+const FORMAT = 1;
+const MAX_TEXT = 100_000;
+const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const HASH = /^[a-f0-9]{64}$/;
+const RANK: Record<InstructionLevel, number> = { global: 0, project: 1, stage: 2 };
+const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+const hash = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
+
+function canonical(value: unknown): string {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return JSON.stringify(value);
+  if (typeof value === 'number' && Number.isFinite(value)) return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`)
+      .join(',')}}`;
+  }
+  throw new Error('Instruction action effect must be finite JSON data');
+}
+
+function validId(value: unknown): value is string {
+  return typeof value === 'string' && ID.test(value);
+}
+
+function validScope(value: unknown): value is string {
+  return validId(value);
+}
+
+function validateRuleInput(rule: InstructionRuleInput, text: string): void {
+  if (!validId(rule.key) || !validScope(rule.scope) || typeof rule.value !== 'string' || !rule.value.trim()) {
+    throw new Error('Invalid instruction rule');
+  }
+  if (typeof rule.quote !== 'string' || !rule.quote.trim() || !text.includes(rule.quote)) {
+    throw new Error('Instruction rule quote must exist in its document');
+  }
+}
+
+function documentHash(doc: InstructionDocumentInput): string {
+  return hash(
+    canonical({
+      id: doc.id,
+      level: doc.level,
+      owner: doc.owner,
+      ...(doc.stage ? { stage: doc.stage } : {}),
+      defaultEnabled: doc.defaultEnabled ?? true,
+      text: doc.text,
+      rules: doc.rules,
+    }),
+  );
+}
+
+function strongest(group: InstructionRule[]): InstructionRule[] {
+  const best = group.reduce((level, rule) => Math.max(level, RANK[rule.level]), -1);
+  return group.filter((rule) => RANK[rule.level] === best);
+}
+
+export { strongest };
+
+function writeDurable(file: string, data: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, data, 'utf8');
+    fs.fsyncSync(fd);
+  } catch (error) {
+    fs.closeSync(fd);
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+  fs.closeSync(fd);
+  try {
+    fs.renameSync(temp, file);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+function validateDocument(value: unknown): asserts value is InstructionDocument {
+  if (!value || typeof value !== 'object') throw new Error('Invalid persisted instruction document');
+  const doc = value as InstructionDocument;
+  if (
+    Object.keys(doc).some((key) => !['id', 'level', 'owner', 'stage', 'version', 'hash', 'defaultEnabled', 'text', 'rules'].includes(key))
+  )
+    throw new Error('Unknown persisted instruction document fields');
+  if (!validId(doc.id) || !validId(doc.owner) || !['global', 'project', 'stage'].includes(doc.level))
+    throw new Error('Invalid persisted instruction identity');
+  if (doc.level === 'global' && (doc.owner !== 'global' || doc.stage !== undefined)) throw new Error('Invalid global instruction scope');
+  if (doc.level === 'project' && doc.stage !== undefined) throw new Error('Invalid project instruction scope');
+  if (doc.level === 'stage' && !validId(doc.stage)) throw new Error('Invalid stage instruction scope');
+  if (!Number.isSafeInteger(doc.version) || doc.version < 1 || typeof doc.text !== 'string' || doc.text.length > MAX_TEXT)
+    throw new Error('Invalid instruction document version or text');
+  if (typeof doc.defaultEnabled !== 'boolean' || !HASH.test(doc.hash) || !Array.isArray(doc.rules))
+    throw new Error('Invalid instruction document metadata');
+  for (const rule of doc.rules) {
+    if (rule.doc !== doc.id || rule.version !== doc.version || rule.level !== doc.level)
+      throw new Error('Instruction rule binding mismatch');
+    validateRuleInput(rule, doc.text);
+  }
+  const expected = documentHash({
+    id: doc.id,
+    level: doc.level,
+    owner: doc.owner,
+    ...(doc.stage ? { stage: doc.stage } : {}),
+    defaultEnabled: doc.defaultEnabled,
+    text: doc.text,
+    rules: doc.rules.map(({ key, scope, value, quote }) => ({ key, scope, value, quote })),
+  });
+  if (expected !== doc.hash) throw new Error('Instruction document hash mismatch');
+}
+
+function validateState(value: unknown): asserts value is InstructionState {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid instruction registry schema');
+  const state = value as InstructionState;
+  if (state.schema !== FORMAT || !Number.isSafeInteger(state.rev) || state.rev < 0) throw new Error('Invalid instruction registry schema');
+  if (Object.keys(state).some((key) => !['schema', 'rev', 'documents', 'snapshots', 'questions', 'consumed'].includes(key)))
+    throw new Error('Unknown instruction registry fields');
+  if (
+    !Array.isArray(state.documents) ||
+    !Array.isArray(state.snapshots) ||
+    !Array.isArray(state.questions) ||
+    !Array.isArray(state.consumed)
+  )
+    throw new Error('Invalid instruction registry schema');
+  const versions = new Set<string>();
+  const chains = new Map<string, number[]>();
+  for (const doc of state.documents) {
+    validateDocument(doc);
+    const key = `${doc.id}\0${doc.version}`;
+    if (versions.has(key)) throw new Error('Duplicate instruction document version');
+    versions.add(key);
+    const chain = chains.get(doc.id) ?? [];
+    chain.push(doc.version);
+    chains.set(doc.id, chain);
+  }
+  for (const chain of chains.values()) {
+    chain.sort((left, right) => left - right);
+    if (chain.some((version, index) => version !== index + 1)) throw new Error('Invalid instruction document version sequence');
+  }
+  const ids = new Set<string>();
+  for (const snapshot of state.snapshots) {
+    if (
+      !validId(snapshot.id) ||
+      !validId(snapshot.attempt) ||
+      !validId(snapshot.project) ||
+      !HASH.test(snapshot.orderHash) ||
+      !HASH.test(snapshot.planHash)
+    )
+      throw new Error('Invalid instruction snapshot');
+    if (snapshot.orderHash !== hash(snapshot.order) || snapshot.planHash !== hash(snapshot.plan))
+      throw new Error('Instruction snapshot hash mismatch');
+    if (ids.has(snapshot.id)) throw new Error('Duplicate instruction snapshot');
+    ids.add(snapshot.id);
+    for (const stage of snapshot.stages) {
+      if (!validId(stage.id) || !Array.isArray(stage.activeDocs) || !Array.isArray(stage.rules))
+        throw new Error('Invalid instruction stage snapshot');
+      for (const doc of stage.activeDocs) validateDocument(doc);
+      for (const rule of stage.rules) {
+        if (!stage.activeDocs.some((doc) => doc.id === rule.doc && doc.version === rule.version))
+          throw new Error('Instruction rule has no active document');
+        validateRuleInput(rule, stage.activeDocs.find((doc) => doc.id === rule.doc)!.text);
+      }
+    }
+  }
+  const questions = new Set<string>();
+  for (const question of state.questions) {
+    if (!validId(question.id) || !ids.has(question.snapshot) || !['pending', 'allowed-once', 'follow-rule'].includes(question.status))
+      throw new Error('Invalid instruction question');
+    const snapshot = state.snapshots.find((candidate) => candidate.id === question.snapshot)!;
+    const stage = snapshot.stages.find((candidate) => candidate.id === question.stage);
+    if (
+      !stage ||
+      question.attempt !== snapshot.attempt ||
+      !validId(question.actionId) ||
+      !validId(question.scope) ||
+      !HASH.test(question.effectHash) ||
+      question.orderHash !== snapshot.orderHash ||
+      question.planHash !== snapshot.planHash ||
+      !Array.isArray(question.conflicts) ||
+      !Array.isArray(question.affectedActions) ||
+      !question.affectedActions.includes(question.actionId)
+    )
+      throw new Error('Invalid instruction question binding');
+    for (const conflict of question.conflicts) {
+      const doc = stage.activeDocs.find((candidate) => candidate.id === conflict.document?.id);
+      if (
+        !doc ||
+        doc.version !== conflict.document.version ||
+        doc.hash !== conflict.document.hash ||
+        typeof conflict.quote !== 'string' ||
+        !doc.text.includes(conflict.quote) ||
+        !conflict.affectedActions.includes(question.actionId)
+      )
+        throw new Error('Invalid persisted instruction citation');
+    }
+    if (questions.has(question.id)) throw new Error('Duplicate instruction question');
+    questions.add(question.id);
+  }
+  if (state.consumed.some((key) => typeof key !== 'string' || key.length > 1024)) throw new Error('Invalid consumed action key');
+  if (new Set(state.consumed).size !== state.consumed.length) throw new Error('Duplicate consumed action key');
+}
+
+function actionKey(snapshot: InstructionSnapshot, action: InstructionAction): string {
+  return hash(
+    canonical({
+      attempt: action.attempt,
+      snapshot: snapshot.id,
+      orderHash: snapshot.orderHash,
+      planHash: snapshot.planHash,
+      stage: action.stage,
+      actionId: action.actionId,
+      scope: action.scope,
+      effectHash: hash(canonical(action.effect)),
+    }),
+  );
+}
+
+function applicable(doc: InstructionDocument, project: string, stage: string): boolean {
+  if (doc.level === 'global') return doc.owner === 'global';
+  if (doc.owner !== project) return false;
+  return doc.level === 'project' || (doc.level === 'stage' && doc.stage === stage);
+}
+
+export function createInstructionService(options: InstructionServiceOptions): InstructionService {
+  if (!options.dataDir || !path.isAbsolute(options.dataDir)) throw new Error('Instruction dataDir must be an absolute path');
+  const dir = path.join(options.dataDir, 'instructions');
+  fs.mkdirSync(dir, { recursive: true });
+  const dataFile = path.join(dir, 'v1.json');
+  const markerFile = path.join(dir, '.initialized');
+  const lock: MemoryWriterLock = acquireMemoryWriterLock(path.join(dir, 'owner.sqlite'));
+  let state: InstructionState;
+  try {
+    const hasData = fs.existsSync(dataFile);
+    const initialized = fs.existsSync(markerFile);
+    if (!hasData && initialized) throw new Error('Initialized instruction registry snapshot is missing');
+    if (hasData && !initialized) throw new Error('Instruction registry initialization marker is missing');
+    if (hasData) {
+      const marker: unknown = JSON.parse(fs.readFileSync(markerFile, 'utf8'));
+      if (!marker || typeof marker !== 'object' || Array.isArray(marker)) throw new Error('Instruction registry marker is corrupt');
+      const record = marker as Record<string, unknown>;
+      if (
+        record.schema !== FORMAT ||
+        record.initialized !== true ||
+        Object.keys(record).some((key) => !['schema', 'initialized'].includes(key))
+      )
+        throw new Error('Instruction registry marker is corrupt');
+      const parsed: unknown = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+      validateState(parsed);
+      state = parsed;
+    } else {
+      state = { schema: FORMAT, rev: 0, documents: [], snapshots: [], questions: [], consumed: [] };
+      validateState(state);
+      writeDurable(markerFile, JSON.stringify({ schema: FORMAT, initialized: true }));
+      writeDurable(dataFile, JSON.stringify(state, null, 2) + '\n');
+    }
+  } catch (error) {
+    lock.close();
+    throw new Error('Instruction registry is corrupt or unavailable; execution is blocked', { cause: error });
+  }
+
+  let closed = false;
+  const transact = (expected: number, mutate: (next: InstructionState) => void): number => {
+    if (closed) throw new Error('Instruction service is closed');
+    if (expected !== state.rev) throw new Error(`Instruction revision conflict: expected ${state.rev}, received ${expected}`);
+    const next = clone(state);
+    mutate(next);
+    next.rev = state.rev + 1;
+    validateState(next);
+    writeDurable(dataFile, JSON.stringify(next, null, 2) + '\n');
+    state = next;
+    return next.rev;
+  };
+  const currentDocs = () => {
+    const latest = new Map<string, InstructionDocument>();
+    for (const doc of state.documents) {
+      const prior = latest.get(doc.id);
+      if (!prior || prior.version < doc.version) latest.set(doc.id, doc);
+    }
+    return [...latest.values()];
+  };
+  const snapshotFor = (action: InstructionAction): InstructionSnapshot => {
+    if (
+      !validId(action.attempt) ||
+      !validId(action.snapshot) ||
+      !validId(action.stage) ||
+      !validId(action.actionId) ||
+      !validId(action.scope)
+    )
+      throw new Error('Invalid instruction action identity');
+    const snapshot = state.snapshots.find((candidate) => candidate.id === action.snapshot && candidate.attempt === action.attempt);
+    if (!snapshot) throw new Error('Instruction snapshot is unavailable or belongs to another attempt');
+    if (!snapshot.stages.some((stage) => stage.id === action.stage)) throw new Error('Instruction stage is missing from snapshot');
+    canonical(action.effect);
+    return snapshot;
+  };
+  const validateConflicts = (conflicts: InstructionConflict[], documents: InstructionDocument[], action: InstructionAction): void => {
+    if (!Array.isArray(conflicts)) throw new Error('Instruction analyzer returned invalid conflicts');
+    for (const conflict of conflicts) {
+      if (
+        !conflict ||
+        typeof conflict.reason !== 'string' ||
+        !conflict.reason.trim() ||
+        typeof conflict.quote !== 'string' ||
+        !conflict.quote.trim()
+      )
+        throw new Error('Instruction analyzer returned incomplete conflict evidence');
+      const doc = documents.find((candidate) => candidate.id === conflict.document?.id);
+      if (!doc || doc.version !== conflict.document.version || doc.hash !== conflict.document.hash || !doc.text.includes(conflict.quote))
+        throw new Error('Instruction analyzer citation is stale or invalid');
+      if (!Array.isArray(conflict.affectedActions) || !conflict.affectedActions.includes(action.actionId))
+        throw new Error('Instruction conflict is not scoped to the current action');
+      if (conflict.affectedActions.some((id) => !validId(id))) throw new Error('Invalid affected instruction action');
+    }
+  };
+  const formalConflicts = (stage: InstructionStageSnapshot, action: InstructionAction): InstructionConflict[] => {
+    const effect =
+      action.effect && typeof action.effect === 'object' && !Array.isArray(action.effect) ? (action.effect as Record<string, unknown>) : {};
+    const groups = new Map<string, InstructionRule[]>();
+    for (const rule of stage.rules) {
+      if (rule.scope !== action.scope) continue;
+      const key = JSON.stringify([rule.key, rule.scope]);
+      const group = groups.get(key) ?? [];
+      group.push(rule);
+      groups.set(key, group);
+    }
+    const conflicts: InstructionConflict[] = [];
+    for (const rules of groups.values()) {
+      const values = new Set(rules.map((rule) => rule.value));
+      const value = effect[rules[0]!.key];
+      if (value === undefined) continue;
+      if (values.size === 1 && String(value) === rules[0]!.value) continue;
+      for (const rule of rules) {
+        const doc = stage.activeDocs.find((candidate) => candidate.id === rule.doc && candidate.version === rule.version)!;
+        conflicts.push({
+          document: { id: doc.id, version: doc.version, hash: doc.hash },
+          quote: rule.quote,
+          reason:
+            values.size > 1
+              ? 'Conflicting rules at the same level affect this action.'
+              : `Action value for ${rule.key} conflicts with the instruction.`,
+          affectedActions: [action.actionId],
+        });
+      }
+    }
+    return conflicts;
+  };
+  const evaluate = (action: InstructionAction): InstructionGate => {
+    const revision = state.rev;
+    const snapshot = snapshotFor(action);
+    const key = actionKey(snapshot, action);
+    if (state.consumed.includes(key)) return { state: 'denied', reason: 'action-already-consumed' };
+    const prior = state.questions.find((question) => question.id === key);
+    if (prior?.status === 'pending') return { state: 'waiting', question: clone(prior) };
+    if (prior?.status === 'follow-rule') return { state: 'denied', reason: 'owner-followed-rule' };
+    if (prior?.status === 'allowed-once') return { state: 'ready' };
+    if (!options.analyze) return { state: 'unavailable', reason: 'strict-instruction-analyzer-unavailable' };
+    const stage = snapshot.stages.find((candidate) => candidate.id === action.stage)!;
+    const documents = clone(stage.activeDocs);
+    let analysis: InstructionAnalysis;
+    try {
+      analysis = options.analyze({
+        snapshot: clone(snapshot),
+        documents,
+        order: snapshot.order,
+        plan: snapshot.plan,
+        action: clone(action),
+        orderHash: snapshot.orderHash,
+        planHash: snapshot.planHash,
+        effectHash: hash(canonical(action.effect)),
+      });
+    } catch (error) {
+      return { state: 'unavailable', reason: `strict-instruction-analysis-failed: ${(error as Error).message}` };
+    }
+    if (state.rev !== revision) return { state: 'unavailable', reason: 'instruction-state-changed-during-analysis' };
+    if (analysis.status === 'unavailable') return { state: 'unavailable', reason: analysis.reason };
+    try {
+      const conflicts = [...formalConflicts(stage, action), ...analysis.conflicts];
+      validateConflicts(conflicts, documents, action);
+      if (!conflicts.length) return { state: 'ready' };
+      const byKey = new Map(conflicts.map((conflict) => [canonical(conflict), conflict]));
+      const unique = [...byKey.values()];
+      const question: InstructionQuestion = {
+        id: key,
+        attempt: action.attempt,
+        snapshot: snapshot.id,
+        stage: action.stage,
+        actionId: action.actionId,
+        scope: action.scope,
+        effectHash: hash(canonical(action.effect)),
+        orderHash: snapshot.orderHash,
+        planHash: snapshot.planHash,
+        conflicts: unique,
+        affectedActions: [...new Set(unique.flatMap((conflict) => conflict.affectedActions))],
+        status: 'pending',
+      };
+      const nextRev = transact(revision, (next) => next.questions.push(question));
+      if (nextRev !== revision + 1) return { state: 'unavailable', reason: 'instruction-question-commit-failed' };
+      return { state: 'waiting', question: clone(question) };
+    } catch (error) {
+      return { state: 'unavailable', reason: `invalid-instruction-analysis: ${(error as Error).message}` };
+    }
+  };
+
+  return {
+    get revision() {
+      return state.rev;
+    },
+    saveDocument(rev, input) {
+      if (!validId(input.id) || !['global', 'project', 'stage'].includes(input.level) || !validId(input.owner))
+        throw new Error('Invalid instruction document identity');
+      if (input.level === 'global' && (input.owner !== 'global' || input.stage !== undefined))
+        throw new Error('Invalid global instruction scope');
+      if (input.level === 'project' && input.stage !== undefined) throw new Error('Invalid project instruction scope');
+      if (input.level === 'stage' && !validId(input.stage)) throw new Error('Invalid stage instruction scope');
+      if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > MAX_TEXT || !Array.isArray(input.rules))
+        throw new Error('Invalid instruction document');
+      for (const rule of input.rules) validateRuleInput(rule, input.text);
+      const version = state.documents.filter((doc) => doc.id === input.id).reduce((max, doc) => Math.max(max, doc.version), 0) + 1;
+      const rules = input.rules.map((rule) => ({ ...clone(rule), doc: input.id, version, level: input.level }));
+      const document: InstructionDocument = {
+        id: input.id,
+        level: input.level,
+        owner: input.owner,
+        ...(input.stage ? { stage: input.stage } : {}),
+        defaultEnabled: input.defaultEnabled ?? true,
+        version,
+        text: input.text,
+        rules,
+        hash: documentHash(input),
+      };
+      const committed = transact(rev, (next) => next.documents.push(document));
+      return { rev: committed, document: clone(document) };
+    },
+    createSnapshot(rev, input) {
+      if (
+        !validId(input.attempt) ||
+        !validId(input.project) ||
+        typeof input.order !== 'string' ||
+        !input.order.trim() ||
+        typeof input.plan !== 'string' ||
+        !input.plan.trim()
+      )
+        throw new Error('Invalid instruction snapshot request');
+      if (!Array.isArray(input.stages) || !input.stages.length) throw new Error('Instruction snapshot requires stages');
+      const latest = currentDocs();
+      const stageIds = new Set<string>();
+      const snapshotId = randomBytes(18).toString('hex');
+      const stages = input.stages.map((choice): InstructionStageSnapshot => {
+        if (!validId(choice.id) || stageIds.has(choice.id)) throw new Error('Invalid or duplicate instruction stage');
+        stageIds.add(choice.id);
+        for (const list of [choice.enabled, choice.disabled, choice.tools, choice.skills]) {
+          if (!Array.isArray(list) || list.some((item) => !validId(item)) || new Set(list).size !== list.length)
+            throw new Error('Invalid instruction stage selection');
+        }
+        if (typeof choice.extra !== 'string' || choice.extra.length > MAX_TEXT) throw new Error('Invalid custom stage instruction');
+        const overlap = choice.enabled.filter((id) => choice.disabled.includes(id));
+        if (overlap.length) throw new Error('Enabled and disabled instruction documents overlap');
+        const eligible = latest.filter((doc) => applicable(doc, input.project, choice.id));
+        const byId = new Map(eligible.map((doc) => [doc.id, doc]));
+        for (const id of [...choice.enabled, ...choice.disabled])
+          if (!byId.has(id)) throw new Error(`Unknown or inapplicable instruction document: ${id}`);
+        const enabled = new Set(choice.enabled);
+        const disabled = new Set(choice.disabled);
+        const activeDocs = eligible.filter((doc) => (doc.defaultEnabled || enabled.has(doc.id)) && !disabled.has(doc.id)).map(clone);
+        if (choice.extra.trim()) {
+          const extra: InstructionDocumentInput = {
+            id: `custom:${hash(`${snapshotId}:${choice.id}`).slice(0, 40)}`,
+            level: 'stage',
+            owner: input.project,
+            stage: choice.id,
+            defaultEnabled: true,
+            text: choice.extra,
+            rules: [],
+          };
+          activeDocs.push({
+            ...extra,
+            defaultEnabled: true,
+            version: 1,
+            hash: documentHash(extra),
+            rules: [],
+          });
+        }
+        const grouped = new Map<string, InstructionRule[]>();
+        for (const doc of activeDocs)
+          for (const rule of doc.rules) {
+            const key = JSON.stringify([rule.key, rule.scope]);
+            const group = grouped.get(key) ?? [];
+            group.push(rule);
+            grouped.set(key, group);
+          }
+        const rules = [...grouped.values()].flatMap(strongest);
+        return { ...clone(choice), activeDocs, rules };
+      });
+      const snapshot: InstructionSnapshot = {
+        ...clone(input),
+        id: snapshotId,
+        orderHash: hash(input.order),
+        planHash: hash(input.plan),
+        stages,
+        createdAt: new Date().toISOString(),
+      };
+      const committed = transact(rev, (next) => next.snapshots.push(snapshot));
+      return { rev: committed, id: snapshot.id };
+    },
+    getSnapshot(id) {
+      const found = state.snapshots.find((snapshot) => snapshot.id === id);
+      if (!found) throw new Error('Instruction snapshot not found');
+      return clone(found);
+    },
+    gate(action) {
+      try {
+        return evaluate(action);
+      } catch (error) {
+        return { state: 'unavailable', reason: `instruction-gate-failed: ${(error as Error).message}` };
+      }
+    },
+    answer(rev, questionId, allowOnce) {
+      if (!validId(questionId) || typeof allowOnce !== 'boolean') throw new Error('Invalid instruction answer');
+      return transact(rev, (next) => {
+        const question = next.questions.find((candidate) => candidate.id === questionId);
+        if (!question || question.status !== 'pending') throw new Error('Instruction question is missing or already answered');
+        question.status = allowOnce ? 'allowed-once' : 'follow-rule';
+      });
+    },
+    consume(action) {
+      const gate = evaluate(action);
+      if (gate.state !== 'ready') throw new Error(`Instruction action is not ready: ${gate.state}`);
+      const snapshot = snapshotFor(action);
+      const key = actionKey(snapshot, action);
+      return transact(state.rev, (next) => {
+        if (next.consumed.includes(key)) throw new Error('Instruction action authorization was already consumed');
+        next.consumed.push(key);
+      });
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      lock.close();
+    },
+  };
+}
