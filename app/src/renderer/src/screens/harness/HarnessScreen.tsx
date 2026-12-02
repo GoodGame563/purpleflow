@@ -441,6 +441,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                         order={preview?.key === draftKey && !preview.error ? preview.order : draft.stages.map((stage) => stage.id)}
                         selectedId={stageId}
                         invalidIds={invalidStageIds}
+                        invalidLayout={Boolean(previewError)}
                         onSelect={setStageId}
                         onChange={(edges) => setDraft({ ...draft, edges })}
                       />

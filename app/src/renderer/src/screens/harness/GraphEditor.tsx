@@ -20,6 +20,7 @@ export function GraphEditor({
   order,
   selectedId,
   invalidIds = [],
+  invalidLayout = false,
   onSelect,
   onChange,
 }: {
@@ -27,6 +28,7 @@ export function GraphEditor({
   order: string[];
   selectedId: string;
   invalidIds?: string[];
+  invalidLayout?: boolean;
   onSelect: (id: string) => void;
   onChange: (edges: HarnessEdge[]) => void;
 }) {
@@ -34,16 +36,47 @@ export function GraphEditor({
   const [to, setTo] = useState(draft.stages[1]?.id ?? draft.stages[0]?.id ?? '');
   const [kind, setKind] = useState('pass');
   const [limit, setLimit] = useState('1');
-  const layers = useMemo(() => graphLayers(draft, order), [draft, order]);
+  const stageIds = useMemo(() => draft.stages.map((stage) => stage.id), [draft.stages]);
+  const layers = useMemo(() => (invalidLayout ? [stageIds] : graphLayers(draft, order)), [draft, invalidLayout, order, stageIds]);
   const bounds = useMemo(() => graphRunBounds(draft), [draft]);
   const labels = new Map(draft.stages.map((stage) => [stage.id, stage.title || stage.id]));
   const options = draft.stages.map((stage) => ({ value: stage.id, label: stage.title || stage.id }));
-  const positions = new Map<string, { x: number; y: number }>();
-  layers.forEach((ids, column) => ids.forEach((id, row) => positions.set(id, { x: 24 + column * 248, y: 28 + row * 100 })));
-  const canvasWidth = Math.max(320, 48 + layers.length * 248);
-  const canvasHeight = Math.max(100, 56 + Math.max(0, ...layers.map((layer) => layer.length)) * 100);
   const direct = (draft.edges ?? []).filter((edge) => !('maxReturns' in edge));
   const returns = (draft.edges ?? []).filter((edge) => 'maxReturns' in edge);
+  const nodeWidth = 192;
+  const nodeHeight = 92;
+  const edgeLaneGap = 88;
+  const positions = new Map<string, { x: number; y: number }>();
+  layers.forEach((ids, column) =>
+    ids.forEach((id, row) =>
+      positions.set(id, {
+        x: 24 + column * 248,
+        y: invalidLayout ? 24 + row * 112 : 28 + row * 100,
+      }),
+    ),
+  );
+  const outerRouteWidth = invalidLayout ? 24 + nodeWidth + 32 + direct.length * edgeLaneGap + 48 : 0;
+  const canvasWidth = Math.max(320, 48 + layers.length * 248, outerRouteWidth);
+  const canvasHeight = Math.max(
+    100,
+    invalidLayout ? 48 + Math.max(1, stageIds.length) * 112 : 56 + Math.max(0, ...layers.map((layer) => layer.length)) * 100,
+  );
+  const outgoing = new Map<string, number[]>();
+  const incoming = new Map<string, number[]>();
+  direct.forEach((edge, index) => {
+    outgoing.set(edge.from, [...(outgoing.get(edge.from) ?? []), index]);
+    incoming.set(edge.to, [...(incoming.get(edge.to) ?? []), index]);
+  });
+  const portY = (stageId: string, edgeIndex: number, direction: 'out' | 'in') => {
+    const point = positions.get(stageId)!;
+    const edges = (direction === 'out' ? outgoing : incoming).get(stageId) ?? [];
+    const slot = edges.indexOf(edgeIndex);
+    const count = Math.max(1, edges.length);
+    const low = direction === 'out' ? 18 : 54;
+    const high = direction === 'out' ? 38 : 74;
+    const offset = count === 1 ? (low + high) / 2 : low + ((high - low) * slot) / (count - 1);
+    return point.y + offset;
+  };
   const append = () => {
     if (!from || !to) return;
     const edge: HarnessEdge =
@@ -119,7 +152,12 @@ export function GraphEditor({
           {draft.stages.length} блоков · {draft.edges?.length ?? 0} связей
         </span>
       </div>
-      <div className="harness-graph-scroller" tabIndex={0} aria-label="Схема графа, прокручиваемая по горизонтали">
+      <div
+        className={`harness-graph-scroller ${invalidLayout ? 'is-invalid-layout' : ''}`}
+        tabIndex={0}
+        aria-label="Схема графа, прокручиваемая по горизонтали"
+        data-layout={invalidLayout ? 'invalid-route' : 'dag'}
+      >
         <div className="harness-graph-canvas" style={{ width: canvasWidth, minHeight: canvasHeight }}>
           <svg className="harness-graph-lines" width={canvasWidth} height={canvasHeight} aria-hidden="true">
             <defs>
@@ -131,6 +169,31 @@ export function GraphEditor({
               const a = positions.get(edge.from);
               const b = positions.get(edge.to);
               if (!a || !b) return null;
+              if (invalidLayout) {
+                const startX = a.x + nodeWidth;
+                const endX = b.x + nodeWidth + 2;
+                const startY = portY(edge.from, index, 'out');
+                const endY = portY(edge.to, index, 'in');
+                const laneX = 24 + nodeWidth + 32 + (index + 1) * edgeLaneGap;
+                const labelY = (startY + endY) / 2;
+                const label = edge.on === 'pass' ? 'Успех' : 'Отказ';
+                const labelWidth = label.length * 7.5 + 16;
+                return (
+                  <g className={`harness-edge-line is-${edge.on} is-invalid-route`} key={`${edge.from}:${edge.to}:${index}`}>
+                    <path
+                      d={`M ${startX} ${startY} C ${startX + 16} ${startY}, ${laneX - 18} ${startY}, ${laneX} ${startY} L ${laneX} ${endY} C ${laneX - 18} ${endY}, ${endX + 16} ${endY}, ${endX} ${endY}`}
+                      markerEnd="url(#harness-edge-arrow)"
+                      data-edge-route={`${edge.from}:${edge.to}:${edge.on}`}
+                    />
+                    <g className="harness-edge-label" data-edge-label={`${edge.from}:${edge.to}:${edge.on}`}>
+                      <rect x={laneX - labelWidth / 2} y={labelY - 12} width={labelWidth} height={22} rx="4" />
+                      <text x={laneX} y={labelY + 4}>
+                        {label}
+                      </text>
+                    </g>
+                  </g>
+                );
+              }
               const x1 = a.x + 192;
               const y1 = a.y + 40;
               const x2 = b.x;
@@ -155,7 +218,7 @@ export function GraphEditor({
                   key={id}
                   type="button"
                   className={`harness-graph-node ${selectedId === id ? 'is-selected' : ''} ${invalidIds.includes(id) ? 'is-invalid' : ''}`}
-                  style={{ left: point.x, top: point.y }}
+                  style={{ left: point.x, top: point.y, ...(invalidLayout ? { height: nodeHeight } : {}) }}
                   aria-pressed={selectedId === id}
                   aria-label={`Блок ${labels.get(id) ?? id}, ID ${id}${invalidIds.includes(id) ? ', ошибка графа' : ''}`}
                   onClick={() => onSelect(id)}
