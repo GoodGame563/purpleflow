@@ -14,6 +14,7 @@ export const STATUS: Record<HarnessRun['status'] | HarnessStageResult['status'],
   failed: 'Ошибка',
   blocked: 'Заблокировано',
   interrupted: 'Прервано',
+  skipped: 'Пропущено',
 };
 const date = (value?: string) => (value ? new Date(value).toLocaleString('ru-RU') : '—');
 

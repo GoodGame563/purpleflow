@@ -1,4 +1,4 @@
-import type { HarnessEdge, HarnessGraph } from './model/harness.js';
+import type { HarnessEdge, HarnessGraph, HarnessRun, HarnessStageResult } from './model/harness.js';
 
 export interface GraphIndex {
   order: string[];
@@ -109,4 +109,43 @@ export function compileGraph(g: HarnessGraph): GraphIndex {
     loops.set(edge.from, path);
   }
   return { order, loops };
+}
+
+const terminal = new Set(['passed', 'failed', 'skipped']);
+
+/** Compute ready and newly skipped nodes without mutating persisted stage rows. */
+export function frontier(g: HarnessGraph, rows: HarnessStageResult[]): { ready: string[]; skipped: string[] } {
+  const { order } = compileGraph(g);
+  const states = new Map(rows.map((row) => [row.stageId, row.status]));
+  const direct = g.edges.filter((edge) => !Object.hasOwn(edge, 'maxReturns'));
+  const ready: string[] = [];
+  const skipped: string[] = [];
+  for (const id of order) {
+    if (states.get(id) !== 'pending') continue;
+    const incoming = direct.filter((edge) => edge.to === id);
+    if (!incoming.length) {
+      ready.push(id);
+      continue;
+    }
+    if (!incoming.every((edge) => terminal.has(states.get(edge.from) ?? ''))) continue;
+    const selected = incoming.some((edge) => states.get(edge.from) === (edge.on === 'pass' ? 'passed' : 'failed'));
+    if (selected) ready.push(id);
+    else {
+      skipped.push(id);
+      states.set(id, 'skipped');
+    }
+  }
+  return { ready, skipped };
+}
+
+/** Return the full retry segment if this run has not consumed its graph-wide allowance. */
+export function returnPath(g: HarnessGraph, attempts: HarnessRun['attempts'], source: string): string[] {
+  const edge = g.edges.find((item) => item.from === source && Object.hasOwn(item, 'maxReturns'));
+  if (!edge || !Object.hasOwn(edge, 'maxReturns') || typeof edge.maxReturns !== 'number') return [];
+  const count = attempts.reduce(
+    (total, attempt) => total + attempt.stages.filter((row) => row.stageId === source && row.returned).length,
+    0,
+  );
+  if (count >= edge.maxReturns) return [];
+  return compileGraph(g).loops.get(source) ?? [];
 }
