@@ -47,6 +47,51 @@ function compileCSharp(dir: string, name: string, source: string): string {
   return executablePath;
 }
 
+const protocolFixtureSource = [
+  'using System;',
+  'using System.Collections.Generic;',
+  'using System.IO;',
+  'using System.Linq;',
+  'using System.Reflection;',
+  'using System.Text;',
+  'using System.Threading;',
+  'using System.Web.Script.Serialization;',
+  'class ProtocolFixture {',
+  '  static Stream input = Console.OpenStandardInput();',
+  '  static Stream output = Console.OpenStandardOutput();',
+  '  static JavaScriptSerializer json = new JavaScriptSerializer();',
+  '  static byte[] Frame(byte kind, byte[] bytes) { byte[] result = new byte[5 + bytes.Length]; result[0] = kind; Buffer.BlockCopy(BitConverter.GetBytes((uint)bytes.Length),0,result,1,4); Buffer.BlockCopy(bytes,0,result,5,bytes.Length); return result; }',
+  '  static void Send(byte kind, byte[] bytes) { byte[] frame = Frame(kind, bytes); output.Write(frame,0,frame.Length); output.Flush(); }',
+  '  static byte[] Read(int size) { byte[] bytes = new byte[size]; int offset=0; while(offset<size) { int n=input.Read(bytes,offset,size-offset); if(n==0) throw new EndOfStreamException(); offset+=n; } return bytes; }',
+  '  static byte[] ReadFrame() { int kind=input.ReadByte(); if(kind<0) throw new EndOfStreamException(); uint size=BitConverter.ToUInt32(Read(4),0); return new byte[] { (byte)kind }.Concat(Read((int)size)).ToArray(); }',
+  '  static byte[] Payload(byte[] frame) { byte[] value=new byte[frame.Length-1]; Buffer.BlockCopy(frame,1,value,0,value.Length); return value; }',
+  '  static int Main() {',
+  '    Send(4,new byte[]{1});',
+  '    byte[] start=ReadFrame(); if(start[0]!=1) return 4;',
+  '    var request=json.DeserializeObject(Encoding.UTF8.GetString(Payload(start))) as Dictionary<string,object>;',
+  '    string id=(string)request["requestId"];',
+  '    byte[] inputFrame=ReadFrame(); if(inputFrame[0]!=2) return 5;',
+  '    string mode=File.ReadAllText(Path.ChangeExtension(Assembly.GetExecutingAssembly().Location,".mode"));',
+  '    string done="{\\"requestId\\":\\""+id+"\\",\\"localStop\\":\\"verified\\",\\"code\\":0,\\"exitCode\\":0}";',
+  '    if(mode=="outputcap") { Send(5,Encoding.UTF8.GetBytes("ab")); Send(5,Encoding.UTF8.GetBytes("cd")); }',
+  '    if(mode=="outputcapstderr") { Send(6,Encoding.UTF8.GetBytes("ab")); Send(6,Encoding.UTF8.GetBytes("cd")); }',
+  '    if(mode=="outputboundary") Send(5,Encoding.UTF8.GetBytes("abc"));',
+  '    if(mode=="outputmixed") { Send(5,Encoding.UTF8.GetBytes("abc")); Send(6,Encoding.UTF8.GetBytes("def")); }',
+  '    byte[] bytes=Encoding.UTF8.GetBytes(done);',
+  '    if(mode=="duplicatejson") bytes=Encoding.UTF8.GetBytes("{\\"requestId\\":\\""+id+"\\",\\"requestId\\":\\""+id+"\\",\\"localStop\\":\\"verified\\",\\"code\\":0,\\"exitCode\\":0}");',
+  '    if(mode=="unknownjson") bytes=Encoding.UTF8.GetBytes("{\\"requestId\\":\\""+id+"\\",\\"localStop\\":\\"verified\\",\\"code\\":0,\\"exitCode\\":0,\\"extra\\":1}");',
+  '    if(mode=="contradictory") bytes=Encoding.UTF8.GetBytes("{\\"requestId\\":\\""+id+"\\",\\"localStop\\":\\"verified\\",\\"code\\":0,\\"exitCode\\":9}");',
+  '    if(mode=="serviceerror") bytes=Encoding.UTF8.GetBytes("{\\"requestId\\":\\""+id+"\\",\\"localStop\\":\\"unverified\\",\\"code\\":null,\\"exitCode\\":null,\\"errorCode\\":\\"BAD_CWD\\"}");',
+  '    if(mode=="padded4096" || mode=="oversized4097") { int target=mode=="padded4096"?4096:4097; Array.Resize(ref bytes,target); for(int i=done.Length;i<bytes.Length;i++) bytes[i]=(byte)\' \'; }',
+  '    Send(7,bytes);',
+  '    if(mode=="duplicate") Send(7,Encoding.UTF8.GetBytes(done));',
+  '    if(mode=="trailing") { output.WriteByte(255); output.Flush(); }',
+  '    if(mode=="hang") Thread.Sleep(1500);',
+  '    return mode=="serviceerror"?2:(mode=="wrongexit"?9:0);',
+  '  }',
+  '}',
+].join('\n');
+
 function makeFrame(kind: number, payload: Buffer): Buffer {
   const header = Buffer.alloc(5);
   header[0] = kind;
@@ -119,6 +164,7 @@ test(
     });
     assert.equal(result.localStop, 'verified');
     assert.equal(result.code, 0);
+    assert.equal(result.errorCode, undefined);
     assert.equal(result.stderr.toString('utf8'), 'stderr Ω');
     const child = JSON.parse(result.stdout.toString('utf8')) as {
       argv: string[];
@@ -142,6 +188,84 @@ test(
     assert.equal(child.forbidden, null);
     assert.equal(child.path, null);
     assert.equal(child.data, input);
+  },
+);
+
+test(
+  'wrapper rejects malformed DONE, trailing frames, helper exit mismatch, and over-cap output',
+  { skip: process.platform !== 'win32', timeout: 15_000 },
+  async () => {
+    const cwd = await fixtureDir();
+    const helperPath = compileCSharp(cwd, 'ProtocolFixture', protocolFixtureSource);
+    const modePath = helperPath.replace(/\.exe$/i, '.mode');
+    const setMode = (mode: string) => writeFileSync(modePath, mode, 'utf8');
+    const invoke = (maxBytes = 1024 * 1024, onStdout?: (chunk: Buffer) => void) =>
+      runWindowsOwned({
+        executable: nodePath(),
+        cwd,
+        argv: ['-e', 'process.exit(0)'],
+        timeoutMs: 2000,
+        maxBytes,
+        helperPath,
+        onStdout,
+      });
+    const rejectedModes: Array<[string, string]> = [
+      ['duplicatejson', 'OWNER_BAD_JSON'],
+      ['unknownjson', 'OWNER_BAD_DONE_STATE'],
+      ['contradictory', 'OWNER_BAD_DONE_STATE'],
+      ['oversized4097', 'OWNER_BAD_DONE_STATE'],
+      ['duplicate', 'OWNER_TRAILING_DATA'],
+      ['trailing', 'OWNER_TRAILING_DATA'],
+      ['wrongexit', 'OWNER_HELPER_EXIT_FAILED'],
+      ['hang', 'OWNER_TERMINAL_TIMEOUT'],
+    ];
+    for (const [mode, code] of rejectedModes) {
+      setMode(mode);
+      await assert.rejects(invoke(), (error: Error) => error.message === code, mode);
+    }
+
+    setMode('padded4096');
+    const exactDone = await invoke();
+    assert.equal(exactDone.localStop, 'verified');
+    assert.equal(exactDone.code, 0);
+
+    setMode('serviceerror');
+    const serviceFailure = await invoke();
+    assert.equal(serviceFailure.localStop, 'unverified');
+    assert.equal(serviceFailure.errorCode, 'BAD_CWD');
+
+    setMode('outputcap');
+    let published = 0;
+    await assert.rejects(
+      invoke(3, () => published++),
+      (error: Error) => error.message === 'OWNER_OUTPUT_LIMIT',
+    );
+    assert.equal(published, 1, 'frame beyond the aggregate cap reached the callback');
+
+    setMode('outputcapstderr');
+    let publishedStderr = 0;
+    await assert.rejects(
+      runWindowsOwned({
+        executable: nodePath(),
+        cwd,
+        argv: ['-e', 'process.exit(0)'],
+        timeoutMs: 2000,
+        maxBytes: 3,
+        helperPath,
+        onStderr: () => publishedStderr++,
+      }),
+      (error: Error) => error.message === 'OWNER_OUTPUT_LIMIT',
+    );
+    assert.equal(publishedStderr, 1, 'stderr frame beyond its aggregate cap reached the callback');
+
+    setMode('outputboundary');
+    const exactOutput = await invoke(3);
+    assert.equal(exactOutput.stdout.toString('utf8'), 'abc');
+
+    setMode('outputmixed');
+    const independentCaps = await invoke(3);
+    assert.equal(independentCaps.stdout.toString('utf8'), 'abc');
+    assert.equal(independentCaps.stderr.toString('utf8'), 'def');
   },
 );
 
@@ -278,6 +402,7 @@ test(
         maxBytes: 4096,
       });
       assertStopped(result, 'LIMIT');
+      assert.equal(result.stdout.length, 4096, 'native owner should publish only bytes within the per-channel limit');
     });
 
     await t.test('STOP', async () => {
@@ -327,7 +452,26 @@ test('helper spawn errors and event callback rejections are contained and redact
       timeoutMs: 5000,
       helperPath: join(cwd, 'missing-owner.exe'),
     }),
-    (error: Error) => error.message === 'OWNER_SPAWN_FAILED',
+    (error: Error) => error.message === 'OWNER_UNAVAILABLE',
+  );
+  await assert.rejects(
+    runWindowsOwned({
+      executable: nodePath(),
+      cwd,
+      argv: [],
+      timeoutMs: 5000,
+      helperPath: `${nodePath()}\0MOCK_SECRET`,
+    }),
+    (error: Error) => error.message === 'OWNER_UNAVAILABLE' && !error.message.includes('MOCK_SECRET'),
+  );
+  await assert.rejects(
+    runWindowsOwned({
+      executable: nodePath(),
+      cwd: `${cwd}\0MOCK_SECRET`,
+      argv: [],
+      timeoutMs: 5000,
+    }),
+    (error: Error) => error.message === 'OWNER_BAD_OPTIONS' && !error.message.includes('MOCK_SECRET'),
   );
 
   const result = await runWindowsOwned({
@@ -357,6 +501,48 @@ test('helper spawn errors and event callback rejections are contained and redact
   assert.equal(neverSettling.localStop, 'verified');
   assert.equal(neverSettling.stopReason, 'STOP');
   assert.equal(neverSettling.errorCode, 'OWNER_CALLBACK_FAILED');
+
+  const stderrAsyncRejection = await runWindowsOwned({
+    executable: nodePath(),
+    cwd,
+    argv: ['-e', "process.stderr.write('stderr callback chunk');setInterval(()=>{},1000)"],
+    timeoutMs: 5000,
+    onStderr: async () => {
+      await delay(1);
+      throw new Error('REVIEW_STDERR_CALLBACK_SECRET');
+    },
+  });
+  assert.equal(stderrAsyncRejection.localStop, 'verified');
+  assert.equal(stderrAsyncRejection.stopReason, 'STOP');
+  assert.equal(stderrAsyncRejection.errorCode, 'OWNER_CALLBACK_FAILED');
+
+  const stderrNeverSettling = await runWindowsOwned({
+    executable: nodePath(),
+    cwd,
+    argv: ['-e', "process.stderr.write('stderr callback chunk');setInterval(()=>{},1000)"],
+    timeoutMs: 5000,
+    onStderr: () => new Promise<void>(() => {}),
+  });
+  assert.equal(stderrNeverSettling.localStop, 'verified');
+  assert.equal(stderrNeverSettling.stopReason, 'STOP');
+  assert.equal(stderrNeverSettling.errorCode, 'OWNER_CALLBACK_FAILED');
+
+  const synchronousThrow = await runWindowsOwned({
+    executable: nodePath(),
+    cwd,
+    argv: ['-e', "process.stdout.write('sync callback chunk');setInterval(()=>{},1000)"],
+    timeoutMs: 5000,
+    onStdout: () => {
+      throw new Error('REVIEW_SYNC_CALLBACK_SECRET');
+    },
+  });
+  assert.equal(synchronousThrow.localStop, 'verified');
+  assert.equal(synchronousThrow.stopReason, 'STOP');
+  assert.equal(synchronousThrow.errorCode, 'OWNER_CALLBACK_FAILED');
+
+  const recovery = await runWindowsOwned({ executable: nodePath(), cwd, argv: ['-e', 'process.exit(0)'], timeoutMs: 2000 });
+  assert.equal(recovery.code, 0);
+  assert.equal(recovery.errorCode, undefined);
 });
 
 test(
@@ -541,6 +727,83 @@ test(
     } finally {
       helper.stdin?.destroy();
       if (helper.exitCode === null) helper.kill();
+    }
+  },
+);
+
+test(
+  'native START rejects malformed schema without reflecting requestId or launching the target',
+  { skip: process.platform !== 'win32', timeout: 15_000 },
+  async () => {
+    const cwd = await fixtureDir();
+    const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+    const helperPath = join(repositoryRoot, 'app', 'native-bin', 'win32-x64', 'ProcessOwner.exe');
+    const targetMarker = join(cwd, 'target-started.marker');
+    const base = {
+      protocol: 1,
+      requestId: randomUUID(),
+      executable: nodePath(),
+      cwd,
+      argv: ['-e', `require('fs').writeFileSync(${JSON.stringify(targetMarker)}, 'started')`],
+      env: { SystemRoot: process.env.SystemRoot },
+      timeoutMs: 2000,
+      maxBytes: 1024 * 1024,
+    };
+    const validJson = JSON.stringify(base);
+    const malformed: Array<[string, string]> = [
+      ['non UUID', JSON.stringify({ ...base, requestId: 'not-a-uuid' })],
+      ['oversized attempted id', JSON.stringify({ ...base, requestId: 'X'.repeat(5000) })],
+      ['boolean protocol', JSON.stringify({ ...base, protocol: true })],
+      ['string timeout', JSON.stringify({ ...base, timeoutMs: '2000' })],
+      ['fractional maxBytes', JSON.stringify({ ...base, maxBytes: 1.5 })],
+      ['environment array', JSON.stringify({ ...base, env: [process.env.SystemRoot] })],
+      ['missing SystemRoot', JSON.stringify({ ...base, env: {} })],
+      ['empty SystemRoot', JSON.stringify({ ...base, env: { SystemRoot: '' } })],
+      ['unknown environment key', JSON.stringify({ ...base, env: { SystemRoot: process.env.SystemRoot, PATH: 'not-allowed' } })],
+      ['unknown field', JSON.stringify({ ...base, extra: 'unexpected' })],
+      ['relative executable', JSON.stringify({ ...base, executable: 'node.exe' })],
+      ['NUL cwd', JSON.stringify({ ...base, cwd: `${cwd}\0` })],
+      ['non-string argv', JSON.stringify({ ...base, argv: ['-e', 7] })],
+      ['duplicate key', validJson.replace('"protocol":1', '"protocol":1,"protocol":1')],
+    ];
+
+    for (const [label, json] of malformed) {
+      assert.equal(existsSync(targetMarker), false, `${label}: marker leaked from prior case`);
+      const helper = spawn(helperPath, [], {
+        cwd,
+        env: { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP },
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      fixtures.add(helper);
+      helper.stderr?.resume();
+      const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose) => {
+        helper.once('close', (code, signal) => resolveClose({ code, signal }));
+      });
+      const read = frameReader(helper.stdout!);
+      try {
+        const readyHeader = await read(5);
+        assert.equal(readyHeader[0], 4, `${label}: READY frame kind`);
+        assert.equal(readyHeader.readUInt32LE(1), 1, `${label}: READY frame size`);
+        assert.equal((await read(1))[0], 1, `${label}: protocol version`);
+        helper.stdin!.write(makeFrame(1, Buffer.from(json, 'utf8')));
+        const doneHeader = await read(5);
+        assert.equal(doneHeader[0], 7, `${label}: expected safe DONE`);
+        const doneBytes = await read(doneHeader.readUInt32LE(1));
+        assert.ok(doneBytes.length <= 4096, `${label}: oversized diagnostic`);
+        const done = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(doneBytes)) as Record<string, unknown>;
+        assert.equal(done.requestId, null, `${label}: rejected requestId was reflected`);
+        assert.equal(done.localStop, 'unverified');
+        assert.equal(typeof done.errorCode, 'string');
+        helper.stdin!.end();
+        const terminal = await closed;
+        assert.equal(terminal.code, 2, `${label}: helper should exit through the safe validation error path`);
+        assert.equal(terminal.signal, null);
+        assert.equal(existsSync(targetMarker), false, `${label}: malformed START launched the target`);
+      } finally {
+        helper.stdin?.destroy();
+        if (helper.exitCode === null) helper.kill();
+      }
     }
   },
 );

@@ -34,6 +34,137 @@ namespace PurpleFlow.ProcessOwner
         public string errorCode { get; set; }
     }
 
+    internal sealed class JsonStructureValidator
+    {
+        readonly string text;
+        readonly JavaScriptSerializer serializer;
+        int index;
+
+        internal JsonStructureValidator(string value, JavaScriptSerializer json)
+        {
+            text = value ?? "";
+            serializer = json;
+        }
+
+        internal void Validate()
+        {
+            Value();
+            White();
+            if (index != text.Length) Fail();
+        }
+
+        void White() { while (index < text.Length && (text[index] == ' ' || text[index] == '\t' || text[index] == '\r' || text[index] == '\n')) index++; }
+        void Fail() { throw new InvalidDataException("BAD_START"); }
+        bool Take(char c) { if (index < text.Length && text[index] == c) { index++; return true; } return false; }
+
+        void Value()
+        {
+            White();
+            if (index >= text.Length) Fail();
+            char c = text[index];
+            if (c == '{') Object();
+            else if (c == '[') Array();
+            else if (c == '"') StringToken();
+            else if (c == 't') Literal("true");
+            else if (c == 'f') Literal("false");
+            else if (c == 'n') Literal("null");
+            else if (c == '-' || (c >= '0' && c <= '9')) Number();
+            else Fail();
+        }
+
+        void Object()
+        {
+            index++;
+            White();
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            if (Take('}')) return;
+            while (true)
+            {
+                White();
+                if (index >= text.Length || text[index] != '"') Fail();
+                string key = serializer.Deserialize<string>(StringToken());
+                if (!keys.Add(key)) Fail();
+                White();
+                if (!Take(':')) Fail();
+                Value();
+                White();
+                if (Take('}')) return;
+                if (!Take(',')) Fail();
+            }
+        }
+
+        void Array()
+        {
+            index++;
+            White();
+            if (Take(']')) return;
+            while (true)
+            {
+                Value();
+                White();
+                if (Take(']')) return;
+                if (!Take(',')) Fail();
+            }
+        }
+
+        string StringToken()
+        {
+            int start = index;
+            if (!Take('"')) Fail();
+            while (index < text.Length)
+            {
+                char c = text[index++];
+                if (c == '"') return text.Substring(start, index - start);
+                if (c < 0x20) Fail();
+                if (c == '\\')
+                {
+                    if (index >= text.Length) Fail();
+                    char escaped = text[index++];
+                    if (escaped == 'u')
+                    {
+                        for (int n = 0; n < 4; n++)
+                        {
+                            if (index >= text.Length || !Uri.IsHexDigit(text[index++])) Fail();
+                        }
+                    }
+                }
+            }
+            Fail();
+            return null;
+        }
+
+        void Number()
+        {
+            Take('-');
+            if (Take('0'))
+            {
+                if (index < text.Length && text[index] >= '0' && text[index] <= '9') Fail();
+            }
+            else
+            {
+                if (index >= text.Length || text[index] < '1' || text[index] > '9') Fail();
+                while (index < text.Length && text[index] >= '0' && text[index] <= '9') index++;
+            }
+            if (Take('.'))
+            {
+                if (index >= text.Length || text[index] < '0' || text[index] > '9') Fail();
+                while (index < text.Length && text[index] >= '0' && text[index] <= '9') index++;
+            }
+            if (Take('e') || Take('E'))
+            {
+                if (!Take('+')) Take('-');
+                if (index >= text.Length || text[index] < '0' || text[index] > '9') Fail();
+                while (index < text.Length && text[index] >= '0' && text[index] <= '9') index++;
+            }
+        }
+
+        void Literal(string value)
+        {
+            if (index + value.Length > text.Length || String.CompareOrdinal(text, index, value, 0, value.Length) != 0) Fail();
+            index += value.Length;
+        }
+    }
+
     internal sealed class SafeKernelHandle : SafeHandleZeroOrMinusOneIsInvalid
     {
         public SafeKernelHandle() : base(true) { }
@@ -119,6 +250,16 @@ namespace PurpleFlow.ProcessOwner
         static volatile bool stopRequested;
         static string stopReason;
         static string activeRequestId;
+        static readonly HashSet<string> SafeErrors = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "CREATE_JOB_FAILED", "SET_JOB_LIMITS_FAILED", "FRAME_TOO_LARGE", "BAD_STOP_FRAME", "CONTROL_EOF",
+            "START_REQUIRED", "BAD_START", "BAD_EXECUTABLE", "BAD_CWD", "BAD_ARGV", "BAD_LIMITS", "BAD_ENV",
+            "CREATE_PIPE_FAILED", "PIPE_NONINHERIT_FAILED", "ATTR_SIZE_QUERY_FAILED", "ATTR_LIST_INIT_FAILED",
+            "JOB_LIST_ATTRIBUTE_FAILED", "HANDLE_LIST_ATTRIBUTE_FAILED", "CREATE_PROCESS_FAILED", "VERIFY_JOB_FAILED",
+            "PROCESS_NOT_IN_JOB", "RESUME_FAILED", "WAIT_PROCESS_FAILED", "PROCESS_EXIT_UNVERIFIED", "GET_EXIT_CODE_FAILED",
+            "OUTPUT_DRAIN_TIMEOUT", "JOB_NOT_EMPTY", "TERMINATE_JOB_FAILED", "QUERY_JOB_FAILED", "INPUT_REQUIRED",
+            "BAD_CONTROL_FRAME", "CONTROL_ERROR", "OWNER_INTERNAL"
+        };
 
         static int Main()
         {
@@ -132,12 +273,10 @@ namespace PurpleFlow.ProcessOwner
 
         static string SafeError(Exception ex)
         {
-            // Error messages intentionally contain only internal operation codes, never command or environment values.
             var message = ex.Message ?? "OWNER_INTERNAL";
             var colon = message.IndexOf(':');
             var code = colon < 0 ? message : message.Substring(0, colon);
-            if (code.Length > 0 && code.Length <= 80 && code.All(c => (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return code;
-            return "OWNER_INTERNAL";
+            return SafeErrors.Contains(code) ? code : "OWNER_INTERNAL";
         }
         static byte[] ReadFrame(Stream stream, int maximum)
         {
@@ -162,7 +301,16 @@ namespace PurpleFlow.ProcessOwner
                 ControlOut.WriteByte(kind); ControlOut.Write(BitConverter.GetBytes((uint)bytes.Length), 0, 4); if (bytes.Length > 0) ControlOut.Write(bytes, 0, bytes.Length); ControlOut.Flush();
             }
         }
-        static void SendDone(DoneMessage done) { try { Send(DONE, new UTF8Encoding(false, true).GetBytes(Json.Serialize(done))); } catch { } }
+        static void SendDone(DoneMessage done)
+        {
+            try
+            {
+                var bytes = new UTF8Encoding(false, true).GetBytes(Json.Serialize(done));
+                if (bytes.Length > 4096) bytes = new UTF8Encoding(false, true).GetBytes(Json.Serialize(new DoneMessage { requestId = null, localStop = "unverified", errorCode = "OWNER_INTERNAL" }));
+                Send(DONE, bytes);
+            }
+            catch { }
+        }
 
         static void Execute()
         {
@@ -178,44 +326,68 @@ namespace PurpleFlow.ProcessOwner
                 var startFrame = ReadFrame(ControlIn, MAX_FRAME);
                 if (startFrame == null || startFrame[0] != START) throw new InvalidDataException("START_REQUIRED");
                 var request = ParseStart(new UTF8Encoding(false, true).GetString(Payload(startFrame)));
-                activeRequestId = request == null ? null : request.requestId;
                 Validate(request);
+                activeRequestId = request.requestId;
                 RunChild(job, request);
             }
         }
 
         static StartRequest ParseStart(string json)
         {
+            new JsonStructureValidator(json, Json).Validate();
             var data = Json.DeserializeObject(json) as Dictionary<string, object>;
             if (data == null) throw new InvalidDataException("BAD_START");
+            var expected = new HashSet<string>(new[] { "protocol", "requestId", "executable", "cwd", "argv", "env", "timeoutMs", "maxBytes" }, StringComparer.Ordinal);
+            if (data.Count != expected.Count || data.Keys.Any(key => !expected.Contains(key))) throw new InvalidDataException("BAD_START");
             var request = new StartRequest();
-            object value;
-            if (data.TryGetValue("protocol", out value)) request.protocol = Convert.ToInt32(value);
-            if (data.TryGetValue("requestId", out value)) request.requestId = value as string;
-            if (data.TryGetValue("executable", out value)) request.executable = value as string;
-            if (data.TryGetValue("cwd", out value)) request.cwd = value as string;
-            if (data.TryGetValue("timeoutMs", out value)) request.timeoutMs = Convert.ToInt32(value);
-            if (data.TryGetValue("maxBytes", out value)) request.maxBytes = Convert.ToInt32(value);
-            object[] argv;
-            if (data.TryGetValue("argv", out value))
+            request.protocol = RequireInt32(data["protocol"], "BAD_START");
+            request.requestId = data["requestId"] as string;
+            request.executable = data["executable"] as string;
+            request.cwd = data["cwd"] as string;
+            request.timeoutMs = RequireInt32(data["timeoutMs"], "BAD_LIMITS");
+            request.maxBytes = RequireInt32(data["maxBytes"], "BAD_LIMITS");
+            var argv = data["argv"] as object[];
+            if (argv != null) request.argv = argv.Select(x => x as string).ToArray();
+            var rawEnv = data["env"] as Dictionary<string, object>;
+            if (rawEnv != null)
             {
-                argv = value as object[];
-                if (argv != null) request.argv = argv.Select(x => x as string).ToArray();
+                request.env = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var item in rawEnv)
+                {
+                    if (!(item.Value is string)) throw new InvalidDataException("BAD_ENV");
+                    request.env.Add(item.Key, (string)item.Value);
+                }
             }
-            var rawEnv = data.ContainsKey("env") ? data["env"] as Dictionary<string, object> : null;
-            if (rawEnv != null) request.env = rawEnv.ToDictionary(x => x.Key, x => x.Value as string);
             return request;
+        }
+
+        static int RequireInt32(object value, string errorCode)
+        {
+            if (value is int) return (int)value;
+            if (value is long && (long)value >= Int32.MinValue && (long)value <= Int32.MaxValue) return (int)(long)value;
+            throw new InvalidDataException(errorCode);
+        }
+
+        static bool IsFullyQualifiedLocalPath(string value)
+        {
+            return !String.IsNullOrEmpty(value) && value.IndexOf('\0') < 0 && value.Length >= 3 &&
+                ((value[0] >= 'A' && value[0] <= 'Z') || (value[0] >= 'a' && value[0] <= 'z')) && value[1] == ':' &&
+                (value[2] == '\\' || value[2] == '/');
         }
 
         static void Validate(StartRequest r)
         {
-            if (r == null || r.protocol != 1 || String.IsNullOrWhiteSpace(r.requestId) || r.requestId.Length > 80) throw new InvalidDataException("BAD_START");
-            if (String.IsNullOrWhiteSpace(r.executable) || !Path.IsPathRooted(r.executable) || !File.Exists(r.executable)) throw new InvalidDataException("BAD_EXECUTABLE");
-            if (String.IsNullOrWhiteSpace(r.cwd) || !Path.IsPathRooted(r.cwd) || !Directory.Exists(r.cwd)) throw new InvalidDataException("BAD_CWD");
+            Guid requestId;
+            if (r == null || r.protocol != 1 || !Guid.TryParseExact(r.requestId, "D", out requestId) || requestId.ToString("D") != r.requestId) throw new InvalidDataException("BAD_START");
+            if (!IsFullyQualifiedLocalPath(r.executable) || !File.Exists(r.executable)) throw new InvalidDataException("BAD_EXECUTABLE");
+            if (!IsFullyQualifiedLocalPath(r.cwd) || !Directory.Exists(r.cwd)) throw new InvalidDataException("BAD_CWD");
             if (r.argv == null || r.argv.Length > 256 || r.argv.Any(x => x == null || x.IndexOf('\0') >= 0)) throw new InvalidDataException("BAD_ARGV");
             if (r.timeoutMs < 1 || r.timeoutMs > 24 * 60 * 60 * 1000 || r.maxBytes < 1 || r.maxBytes > MAX_FRAME) throw new InvalidDataException("BAD_LIMITS");
-            var env = r.env ?? new Dictionary<string, string>();
-            foreach (var item in env) if (item.Key.IndexOf('=') >= 0 || item.Key.IndexOf('\0') >= 0 || item.Value == null || item.Value.IndexOf('\0') >= 0) throw new InvalidDataException("BAD_ENV");
+            if (r.env == null || !r.env.ContainsKey("SystemRoot") || String.IsNullOrEmpty(r.env["SystemRoot"])) throw new InvalidDataException("BAD_ENV");
+            var allowedEnv = new HashSet<string>(new[] { "SystemRoot", "TEMP", "TMP", "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE" }, StringComparer.Ordinal);
+            foreach (var item in r.env)
+                if (!allowedEnv.Contains(item.Key) || item.Key.IndexOf('=') >= 0 || item.Key.IndexOf('\0') >= 0 || item.Value == null || item.Value.IndexOf('\0') >= 0)
+                    throw new InvalidDataException("BAD_ENV");
         }
 
         static void RunChild(SafeKernelHandle job, StartRequest request)
@@ -347,7 +519,13 @@ namespace PurpleFlow.ProcessOwner
             while ((n = await input.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
             {
                 int next = kind == STDOUT ? Interlocked.Add(ref stdoutBytes, n) : Interlocked.Add(ref stderrBytes, n);
-                if (next > maxBytes) { limitReached = true; stopRequested = true; stopReason = "LIMIT"; continue; }
+                if (next > maxBytes)
+                {
+                    int allowed = Math.Max(0, maxBytes - (next - n));
+                    if (allowed > 0) Send(kind, buffer.Take(allowed).ToArray());
+                    limitReached = true; stopRequested = true; stopReason = "LIMIT";
+                    continue;
+                }
                 Send(kind, buffer.Take(n).ToArray());
             }
             input.Dispose();

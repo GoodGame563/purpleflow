@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { resolve } from 'node:path';
+import { resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const READY = 4;
@@ -8,11 +8,14 @@ const STDOUT = 5;
 const STDERR = 6;
 const DONE = 7;
 const MAX_FRAME = 1024 * 1024;
+const MAX_DONE = 4096;
+const MAX_OUTPUT_CHUNK = 65536;
 const MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const READY_TIMEOUT_MS = 2000;
 const CLEANUP_TIMEOUT_MS = 5000;
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const SAFE_HELPER_ERRORS = new Set([
+  'OWNER_INTERNAL',
   'CREATE_JOB_FAILED',
   'SET_JOB_LIMITS_FAILED',
   'FRAME_TOO_LARGE',
@@ -45,11 +48,117 @@ const SAFE_HELPER_ERRORS = new Set([
   'INPUT_REQUIRED',
   'BAD_CONTROL_FRAME',
   'CONTROL_ERROR',
-  'OWNER_INTERNAL',
 ]);
 const STOP_REASONS = new Set(['TIMEOUT', 'LIMIT', 'STOP', 'EOF', 'CONTROL_ERROR']);
 
 class OwnerFailure extends Error {}
+
+type DoneResult = Omit<OwnedProcessResult, 'stdout' | 'stderr'>;
+
+function parseStrictJson(bytes: Buffer): unknown {
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  let index = 0;
+  const whitespace = () => {
+    while (text[index] === ' ' || text[index] === '\t' || text[index] === '\r' || text[index] === '\n') index++;
+  };
+  const fail = (): never => {
+    throw ownerFailure('OWNER_BAD_JSON');
+  };
+  const stringToken = (): string => {
+    const start = index;
+    if (text[index++] !== '"') return fail();
+    while (index < text.length) {
+      const code = text.charCodeAt(index++);
+      if (code === 34) return JSON.parse(text.slice(start, index)) as string;
+      if (code < 0x20) return fail();
+      if (code === 92) {
+        if (index >= text.length) return fail();
+        if (text[index++] === 'u') {
+          for (let i = 0; i < 4; i++) {
+            if (!/[0-9a-f]/i.test(text[index++] ?? '')) return fail();
+          }
+        }
+      }
+    }
+    return fail();
+  };
+  const value = (): void => {
+    whitespace();
+    const current = text[index];
+    if (current === '{') {
+      index++;
+      whitespace();
+      const keys = new Set<string>();
+      if (text[index] === '}') {
+        index++;
+        return;
+      }
+      while (true) {
+        whitespace();
+        if (text[index] !== '"') fail();
+        const key = stringToken();
+        if (keys.has(key)) fail();
+        keys.add(key);
+        whitespace();
+        if (text[index++] !== ':') fail();
+        value();
+        whitespace();
+        if (text[index] === '}') {
+          index++;
+          return;
+        }
+        if (text[index++] !== ',') fail();
+      }
+    }
+    if (current === '[') {
+      index++;
+      whitespace();
+      if (text[index] === ']') {
+        index++;
+        return;
+      }
+      while (true) {
+        value();
+        whitespace();
+        if (text[index] === ']') {
+          index++;
+          return;
+        }
+        if (text[index++] !== ',') fail();
+      }
+    }
+    if (current === '"') {
+      stringToken();
+      return;
+    }
+    for (const literal of ['true', 'false', 'null']) {
+      if (text.startsWith(literal, index)) {
+        index += literal.length;
+        return;
+      }
+    }
+    if (current === '-' || (current !== undefined && current >= '0' && current <= '9')) {
+      const rest = text.slice(index);
+      const match = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(rest);
+      if (!match) fail();
+      index += match![0].length;
+      return;
+    }
+    fail();
+  };
+  value();
+  whitespace();
+  if (index !== text.length) fail();
+  return JSON.parse(text) as unknown;
+}
+
+function int32(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= -0x80000000 && value <= 0x7fffffff;
+}
+
+function fullyQualifiedWindowsPath(value: unknown): value is string {
+  return typeof value === 'string' && !value.includes('\0') && /^[A-Za-z]:[\\/]/.test(value) && win32.isAbsolute(value);
+}
 
 function ownerFailure(code: string): OwnerFailure {
   return new OwnerFailure(code);
@@ -65,8 +174,8 @@ export interface OwnedProcessOptions {
   maxBytes?: number;
   signal?: AbortSignal;
   helperPath?: string;
-  onStdout?: (chunk: Buffer) => void | Promise<void>;
-  onStderr?: (chunk: Buffer) => void | Promise<void>;
+  onStdout?: (chunk: Buffer) => void;
+  onStderr?: (chunk: Buffer) => void;
 }
 
 export interface OwnedProcessResult {
@@ -151,14 +260,79 @@ async function readWithin(reader: ByteReader, size: number, timeoutMs: number, o
   }
 }
 
+async function settleWithin<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => void,
+): Promise<{ timedOut: true } | { timedOut: false; value: T }> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<{ timedOut: true }>((resolveTimeout) => {
+    timer = setTimeout(() => {
+      onTimeout();
+      resolveTimeout({ timedOut: true });
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([promise.then((value) => ({ timedOut: false as const, value })), timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 function safeEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
   const allowed = ['SystemRoot', 'TEMP', 'TMP', 'PYTHONUTF8', 'PYTHONDONTWRITEBYTECODE'];
   const result: Record<string, string> = {};
   for (const key of allowed) {
     const value = env[key];
-    if (value !== undefined) result[key] = value;
+    if (value !== undefined) {
+      if (typeof value !== 'string' || value.includes('\0')) throw ownerFailure('OWNER_BAD_OPTIONS');
+      result[key] = value;
+    }
   }
+  if (!result.SystemRoot) throw ownerFailure('OWNER_BAD_OPTIONS');
   return result;
+}
+
+function parseDone(bytes: Buffer, requestId: string): DoneResult {
+  const parsed = parseStrictJson(bytes);
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw ownerFailure('OWNER_BAD_DONE_STATE');
+  const done = parsed as Record<string, unknown>;
+  const keys = new Set(['requestId', 'localStop', 'code', 'exitCode', 'stopReason', 'errorCode']);
+  const required = ['requestId', 'localStop', 'code', 'exitCode'];
+  if (Object.keys(done).some((key) => !keys.has(key)) || required.some((key) => !Object.hasOwn(done, key)))
+    throw ownerFailure('OWNER_BAD_DONE_STATE');
+  if (done.requestId !== requestId || (done.localStop !== 'verified' && done.localStop !== 'unverified'))
+    throw ownerFailure('OWNER_BAD_DONE_STATE');
+  if (done.code !== null && !int32(done.code)) throw ownerFailure('OWNER_BAD_DONE_STATE');
+  if (done.exitCode !== null && !int32(done.exitCode)) throw ownerFailure('OWNER_BAD_DONE_STATE');
+  const stopReason = done.stopReason == null ? undefined : done.stopReason;
+  if (stopReason !== undefined && (typeof stopReason !== 'string' || !STOP_REASONS.has(stopReason)))
+    throw ownerFailure('OWNER_BAD_DONE_STATE');
+  const errorCode = done.errorCode == null ? undefined : done.errorCode;
+  if (errorCode !== undefined && (typeof errorCode !== 'string' || !SAFE_HELPER_ERRORS.has(errorCode)))
+    throw ownerFailure('OWNER_BAD_DONE_STATE');
+
+  if (errorCode === undefined) {
+    if (done.localStop !== 'verified' || done.exitCode === null) throw ownerFailure('OWNER_BAD_DONE_STATE');
+    if (stopReason === undefined) {
+      if (done.code === null || done.code !== done.exitCode) throw ownerFailure('OWNER_BAD_DONE_STATE');
+    } else if (done.code !== null) {
+      throw ownerFailure('OWNER_BAD_DONE_STATE');
+    }
+  } else {
+    if (done.code !== null) throw ownerFailure('OWNER_BAD_DONE_STATE');
+    if (done.localStop === 'verified' && done.exitCode === null) throw ownerFailure('OWNER_BAD_DONE_STATE');
+    if (done.localStop === 'unverified' && done.exitCode !== null) throw ownerFailure('OWNER_BAD_DONE_STATE');
+  }
+
+  return {
+    requestId,
+    code: done.code,
+    exitCode: done.exitCode,
+    localStop: done.localStop,
+    ...(stopReason ? { stopReason } : {}),
+    ...(errorCode ? { errorCode } : {}),
+  } as DoneResult;
 }
 
 /**
@@ -168,19 +342,76 @@ function safeEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
 export async function runWindowsOwned(options: OwnedProcessOptions): Promise<OwnedProcessResult> {
   if (process.platform !== 'win32') throw ownerFailure('OWNER_WINDOWS_ONLY');
   if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
-  if (!Number.isInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > MAX_TIMEOUT_MS)
-    throw ownerFailure('OWNER_BAD_LIMITS');
-  const maxBytes = options.maxBytes ?? MAX_FRAME;
-  if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_FRAME) throw ownerFailure('OWNER_BAD_LIMITS');
-  const input = Buffer.from(options.input ?? '');
-  if (input.length > MAX_FRAME) throw ownerFailure('OWNER_INPUT_TOO_LARGE');
-  const helperPath = options.helperPath ?? resolve(root, 'app/native-bin/win32-x64/ProcessOwner.exe');
-  const helperEnv = safeEnv();
-  const child = spawn(helperPath, [], { cwd: options.cwd, env: helperEnv, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-  const reader = new ByteReader(child.stdout!);
+  let maxBytes: number;
+  let input: Buffer;
+  let startFrame: Buffer;
+  let inputFrame: Buffer;
+  let helperPath: string;
+  let helperEnv: NodeJS.ProcessEnv;
+  let startEnv: Record<string, string>;
   const requestId = randomUUID();
+  try {
+    if (!fullyQualifiedWindowsPath(options.executable) || !fullyQualifiedWindowsPath(options.cwd)) throw ownerFailure('OWNER_BAD_OPTIONS');
+    if (
+      !Array.isArray(options.argv) ||
+      options.argv.length > 256 ||
+      options.argv.some((arg) => typeof arg !== 'string' || arg.includes('\0'))
+    )
+      throw ownerFailure('OWNER_BAD_OPTIONS');
+    if (!Number.isInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > MAX_TIMEOUT_MS)
+      throw ownerFailure('OWNER_BAD_LIMITS');
+    maxBytes = options.maxBytes ?? MAX_FRAME;
+    if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_FRAME) throw ownerFailure('OWNER_BAD_LIMITS');
+    if (options.env !== undefined && (options.env === null || typeof options.env !== 'object' || Array.isArray(options.env)))
+      throw ownerFailure('OWNER_BAD_OPTIONS');
+    input = Buffer.from(options.input ?? '');
+    if (input.length > MAX_FRAME) throw ownerFailure('OWNER_INPUT_TOO_LARGE');
+    helperPath = options.helperPath ?? resolve(root, 'app/native-bin/win32-x64/ProcessOwner.exe');
+    startEnv = safeEnv({ ...process.env, ...(options.env ?? {}) });
+    helperEnv = safeEnv();
+    const json = Buffer.from(
+      JSON.stringify({
+        protocol: 1,
+        requestId,
+        executable: options.executable,
+        cwd: options.cwd,
+        argv: options.argv,
+        env: startEnv,
+        timeoutMs: options.timeoutMs,
+        maxBytes,
+      }),
+      'utf8',
+    );
+    startFrame = frame(1, json);
+    inputFrame = frame(2, input);
+  } catch (error) {
+    if (error instanceof OwnerFailure) throw error;
+    throw ownerFailure('OWNER_BAD_OPTIONS');
+  }
+  let child: ChildProcess;
+  try {
+    child = spawn(helperPath, [], { cwd: root, env: helperEnv, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  } catch {
+    throw ownerFailure('OWNER_UNAVAILABLE');
+  }
+  if (!child.stdout || !child.stdin) {
+    child.kill();
+    throw ownerFailure('OWNER_UNAVAILABLE');
+  }
+  const reader = new ByteReader(child.stdout);
+  let helperCloseInfo: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+  let resolveHelperClose!: (info: { code: number | null; signal: NodeJS.Signals | null }) => void;
+  const helperClosed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose) => {
+    resolveHelperClose = resolveClose;
+  });
+  child.once('close', (code, signal) => {
+    helperCloseInfo = { code, signal };
+    resolveHelperClose(helperCloseInfo);
+  });
   const stdoutChunks: Buffer[] = [];
   const stderrChunks: Buffer[] = [];
+  let stdoutBytes = 0;
+  let stderrBytes = 0;
   let helperSpawnError = false;
   let streamError = false;
   let outerDeadlineExpired = false;
@@ -212,51 +443,52 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
   };
   options.signal?.addEventListener('abort', stop, { once: true });
   if (options.signal?.aborted) stop();
-  const overallTimer = setTimeout(
-    () => {
-      outerDeadlineExpired = true;
-      if (!child.killed) child.kill();
-    },
-    READY_TIMEOUT_MS + options.timeoutMs + CLEANUP_TIMEOUT_MS,
-  );
+  const overallBudget = READY_TIMEOUT_MS + options.timeoutMs + CLEANUP_TIMEOUT_MS;
+  const overallDeadline = Date.now() + overallBudget;
+  const overallTimer = setTimeout(() => {
+    outerDeadlineExpired = true;
+    if (!child.killed) child.kill();
+  }, overallBudget);
   try {
     const readyFrame = await readWithin(reader, 6, READY_TIMEOUT_MS, () => {
       if (!child.killed) child.kill();
     });
     if (!readyFrame) {
       if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
-      if (helperSpawnError) throw ownerFailure('OWNER_SPAWN_FAILED');
+      if (helperSpawnError) throw ownerFailure('OWNER_UNAVAILABLE');
       throw ownerFailure('OWNER_READY_TIMEOUT');
     }
     if (readyFrame[0] !== READY || readyFrame.readUInt32LE(1) !== 1 || readyFrame[5] !== 1) throw ownerFailure('OWNER_NOT_READY');
     if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
-    const start = {
-      protocol: 1,
-      requestId,
-      executable: resolve(options.executable),
-      cwd: resolve(options.cwd),
-      argv: options.argv,
-      env: safeEnv({ ...process.env, ...options.env }),
-      timeoutMs: options.timeoutMs,
-      maxBytes,
-    };
-    const json = Buffer.from(JSON.stringify(start), 'utf8');
-    await writeFrame(child, frame(1, json));
+    await writeFrame(child, startFrame);
     startSent = true;
     if (options.signal?.aborted) stop();
-    else await writeFrame(child, frame(2, input));
+    else await writeFrame(child, inputFrame);
 
     while (true) {
       const header = await reader.read(5);
       if (!header) {
         if (outerDeadlineExpired) throw ownerFailure('OWNER_OUTER_DEADLINE');
-        if (helperSpawnError) throw ownerFailure('OWNER_SPAWN_FAILED');
+        if (helperSpawnError) throw ownerFailure('OWNER_UNAVAILABLE');
         if (streamError) throw ownerFailure('OWNER_STREAM_FAILED');
         throw ownerFailure('OWNER_DONE_MISSING');
       }
       const kind = header[0]!;
       const length = header.readUInt32LE(1);
-      if (length > MAX_FRAME) throw ownerFailure('OWNER_BAD_FRAME');
+      if (kind === STDOUT || kind === STDERR) {
+        if (length < 1 || length > MAX_OUTPUT_CHUNK) throw ownerFailure('OWNER_BAD_FRAME');
+        if (kind === STDOUT) {
+          if (length > maxBytes - stdoutBytes) throw ownerFailure('OWNER_OUTPUT_LIMIT');
+          stdoutBytes += length;
+        } else {
+          if (length > maxBytes - stderrBytes) throw ownerFailure('OWNER_OUTPUT_LIMIT');
+          stderrBytes += length;
+        }
+      } else if (kind === DONE) {
+        if (length < 1 || length > MAX_DONE) throw ownerFailure('OWNER_BAD_DONE_STATE');
+      } else {
+        throw ownerFailure('OWNER_BAD_FRAME');
+      }
       const payload = await reader.read(length);
       if (!payload) throw ownerFailure('OWNER_TRUNCATED_FRAME');
       if (kind === STDOUT || kind === STDERR) {
@@ -289,27 +521,25 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
         chunks.push(payload);
         continue;
       }
-      if (kind !== DONE) throw ownerFailure('OWNER_BAD_FRAME');
-      const done = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload)) as Partial<OwnedProcessResult>;
-      if (done.requestId !== requestId) throw ownerFailure('OWNER_BAD_DONE_ID');
-      if (done.localStop !== 'verified' && done.localStop !== 'unverified') throw ownerFailure('OWNER_BAD_DONE_STATE');
-      if (done.code !== null && !Number.isInteger(done.code)) throw ownerFailure('OWNER_BAD_DONE_STATE');
-      if (done.exitCode !== null && !Number.isInteger(done.exitCode)) throw ownerFailure('OWNER_BAD_DONE_STATE');
-      if (done.stopReason != null && !STOP_REASONS.has(done.stopReason)) throw ownerFailure('OWNER_BAD_DONE_STATE');
-      const errorCode = callbackFailed
-        ? 'OWNER_CALLBACK_FAILED'
-        : done.errorCode == null
-          ? undefined
-          : SAFE_HELPER_ERRORS.has(done.errorCode)
-            ? done.errorCode
-            : 'OWNER_HELPER_ERROR';
+      const done = parseDone(payload, requestId);
+      const terminalDeadline = Math.min(Date.now() + 1000, overallDeadline);
+      const remaining = () => Math.max(0, terminalDeadline - Date.now());
+      const eof = await settleWithin(reader.read(1), remaining(), () => {
+        if (!child.killed) child.kill();
+      });
+      if (eof.timedOut) throw ownerFailure('OWNER_TERMINAL_TIMEOUT');
+      if (eof.value !== null) throw ownerFailure('OWNER_TRAILING_DATA');
+      const closed = await settleWithin(helperClosed, remaining(), () => {
+        if (!child.killed) child.kill();
+      });
+      if (closed.timedOut) throw ownerFailure('OWNER_TERMINAL_TIMEOUT');
+      const expectedHelperExit = done.errorCode ? 2 : 0;
+      if (closed.value.signal !== null || closed.value.code !== expectedHelperExit) throw ownerFailure('OWNER_HELPER_EXIT_FAILED');
+      if (outerDeadlineExpired || Date.now() > overallDeadline) throw ownerFailure('OWNER_OUTER_DEADLINE');
+      const errorCode = callbackFailed ? 'OWNER_CALLBACK_FAILED' : done.errorCode;
       resolved = true;
       return {
-        requestId,
-        code: done.code ?? null,
-        exitCode: done.exitCode ?? null,
-        localStop: done.localStop,
-        ...(done.stopReason ? { stopReason: done.stopReason } : {}),
+        ...done,
         ...(errorCode ? { errorCode } : {}),
         stdout: Buffer.concat(stdoutChunks),
         stderr: Buffer.concat(stderrChunks),
@@ -318,7 +548,7 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
   } catch (error) {
     if (!child.killed) child.kill();
     if (options.signal?.aborted) throw ownerFailure(startSent ? 'OWNER_ABORT_UNVERIFIED' : 'OWNER_ABORTED');
-    if (helperSpawnError) throw ownerFailure('OWNER_SPAWN_FAILED');
+    if (helperSpawnError) throw ownerFailure('OWNER_UNAVAILABLE');
     if (error instanceof OwnerFailure) throw error;
     // The underlying process error can include data that must not appear in owner diagnostics.
     throw ownerFailure(outerDeadlineExpired ? 'OWNER_OUTER_DEADLINE' : 'OWNER_FAILED');
