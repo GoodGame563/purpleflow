@@ -7,7 +7,7 @@ import { dueSlot } from './schedule.js';
 import { validatePage } from './import.js';
 
 const MINUTE = 60_000;
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 function safeInteger(value: number, label: string): void {
   if (!Number.isSafeInteger(value)) throw new RangeError(`${label} must be a safe integer`);
@@ -80,7 +80,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       this.db = openedDb;
       this.db.exec('PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
       const currentVersion = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
-      if (currentVersion !== 0 && currentVersion !== SCHEMA_VERSION) {
+      if (currentVersion !== 0 && currentVersion !== 1 && currentVersion !== SCHEMA_VERSION) {
         throw new Error(`Unsupported background journal schema ${currentVersion}`);
       }
       this.db.exec('BEGIN IMMEDIATE');
@@ -111,7 +111,8 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         );
         CREATE TABLE IF NOT EXISTS import_passes (
           stream TEXT NOT NULL REFERENCES streams(stream), pass_id TEXT NOT NULL,
-          done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(stream, pass_id)
+          done INTEGER NOT NULL DEFAULT 0, owner_run_id TEXT, owner_generation TEXT,
+          PRIMARY KEY(stream, pass_id)
         );
         CREATE TABLE IF NOT EXISTS current_imports (
           stream TEXT PRIMARY KEY REFERENCES streams(stream), pass_id TEXT NOT NULL,
@@ -130,6 +131,15 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         );
         PRAGMA user_version=${SCHEMA_VERSION};
         `);
+        if (currentVersion === 1) {
+          const columns = this.db.prepare('PRAGMA table_info(import_passes)').all() as { name: string }[];
+          if (!columns.some((column) => column.name === 'owner_run_id')) {
+            this.db.exec('ALTER TABLE import_passes ADD COLUMN owner_run_id TEXT');
+          }
+          if (!columns.some((column) => column.name === 'owner_generation')) {
+            this.db.exec('ALTER TABLE import_passes ADD COLUMN owner_generation TEXT');
+          }
+        }
         this.db.exec('COMMIT');
       } catch (error) {
         this.db.exec('ROLLBACK');
@@ -300,14 +310,21 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       const cursor = (this.db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string | null }).cursor;
       const active = this.db
         .prepare(
-          `SELECT p.pass_id,p.done FROM current_imports c
+          `SELECT p.pass_id,p.done,p.owner_run_id,p.owner_generation FROM current_imports c
           JOIN import_passes p ON p.stream=c.stream AND p.pass_id=c.pass_id WHERE c.stream=?`,
         )
-        .get(stream) as { pass_id: string; done: number } | undefined;
-      if (active && !active.done) return { passId: active.pass_id, cursor };
+        .get(stream) as { pass_id: string; done: number; owner_run_id: string | null; owner_generation: string | null } | undefined;
+      if (active && !active.done) {
+        if (active.owner_run_id !== claim.runId || active.owner_generation !== claim.generation) {
+          throw new Error('Import stream is busy or requires explicit recovery');
+        }
+        return { passId: active.pass_id, cursor };
+      }
 
       const passId = randomUUID();
-      this.db.prepare('INSERT INTO import_passes(stream,pass_id,done) VALUES(?,?,0)').run(stream, passId);
+      this.db
+        .prepare('INSERT INTO import_passes(stream,pass_id,done,owner_run_id,owner_generation) VALUES(?,?,0,?,?)')
+        .run(stream, passId, claim.runId, claim.generation);
       this.db
         .prepare(
           `INSERT INTO current_imports(stream,pass_id) VALUES(?,?)
@@ -326,12 +343,12 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     return this.transaction(() => {
       this.requireCurrentClaim(claim);
       const pass = this.db
-        .prepare(
-          `SELECT p.done FROM current_imports c JOIN import_passes p
-          ON p.stream=c.stream AND p.pass_id=c.pass_id WHERE c.stream=? AND c.pass_id=?`,
-        )
-        .get(stream, passId) as { done: number } | undefined;
-      if (!pass) throw new Error('Import pass is no longer current');
+        .prepare('SELECT done,owner_run_id,owner_generation FROM import_passes WHERE stream=? AND pass_id=?')
+        .get(stream, passId) as { done: number; owner_run_id: string | null; owner_generation: string | null } | undefined;
+      if (!pass) throw new Error('Import pass does not exist');
+      if (pass.owner_run_id !== claim.runId || pass.owner_generation !== claim.generation) {
+        throw new Error('Import pass does not belong to this claim and generation');
+      }
       const previousKey = this.cursorKey(previous);
       const checkpoint = page.done ? previous : page.nextCursor;
       const checkpointKey = this.cursorKey(checkpoint);
@@ -350,6 +367,9 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         this.verifyPageValues(stream, page);
         return 0;
       }
+      const currentPass = this.db.prepare('SELECT pass_id FROM current_imports WHERE stream=?').get(stream) as
+        { pass_id: string } | undefined;
+      if (currentPass?.pass_id !== passId) throw new Error('Import pass is no longer current');
       if (pass.done) throw new Error('Import pass is already complete');
       const state = this.db.prepare('SELECT cursor,done FROM streams WHERE stream=?').get(stream) as
         { cursor: string | null; done: number } | undefined;

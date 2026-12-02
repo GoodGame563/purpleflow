@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { once } from 'node:events';
 import { afterEach, test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import { SqliteBackgroundJournal } from './background/store.js';
 import { canonicalStreamKey } from './background/import.js';
 import { dueSlot } from './background/schedule.js';
@@ -171,6 +172,15 @@ test('pages atomically persist records, canonical deduplication and final empty 
   const followingPass = j.beginImport(claim, stream);
   assert.notEqual(followingPass.passId, pass.passId);
   assert.equal(followingPass.cursor, 'cursor-1');
+  assert.equal(
+    j.page(claim, stream, pass.passId, 'cursor-1', {
+      records: [{ id: 'new', version: '1', value: 7 }],
+      nextCursor: null,
+      done: true,
+    }),
+    0,
+  );
+  assert.equal(j.page(claim, stream, followingPass.passId, 'cursor-1', { records: [], nextCursor: 'cursor-2', done: false }), 0);
 });
 
 test('an immediate final-page replay is idempotent and changed replay payload is rejected', () => {
@@ -214,13 +224,84 @@ test('a later scheduled import starts a fresh pass at the durable checkpoint', (
   const firstPass = j.beginImport(firstClaim, stream);
   assert.equal(j.page(firstClaim, stream, firstPass.passId, null, { records: [], nextCursor: 'c1', done: false }), 0);
   assert.equal(j.page(firstClaim, stream, firstPass.passId, 'c1', { records: [], nextCursor: null, done: true }), 0);
+  assert.equal(j.page(firstClaim, stream, firstPass.passId, 'c1', { records: [], nextCursor: null, done: true }), 0);
   j.finish(firstClaim.runId, 'passed');
 
   const nextClaim = j.claim('id', 120_000, 'timer')!;
   const nextPass = j.beginImport(nextClaim, stream);
   assert.notEqual(nextPass.passId, firstPass.passId);
   assert.equal(nextPass.cursor, 'c1');
+  assert.throws(() => j.page(nextClaim, stream, firstPass.passId, 'c1', { records: [], nextCursor: null, done: true }), /does not belong/);
   assert.equal(j.page(nextClaim, stream, nextPass.passId, 'c1', { records: [], nextCursor: 'c2', done: false }), 0);
+});
+
+test('one claim owns a whole stream pass and another active schedule cannot join or write it', () => {
+  const j = journal();
+  j.addSchedule(schedule('first'));
+  j.addSchedule(schedule('second'));
+  const firstClaim = j.claim('first', 60_000, 'timer')!;
+  const secondClaim = j.claim('second', 60_000, 'timer')!;
+  const stream = canonicalStreamKey('p', 's', 'a', 'f');
+  const firstPass = j.beginImport(firstClaim, stream);
+  assert.equal(j.beginImport(firstClaim, stream).passId, firstPass.passId);
+  assert.equal(j.page(firstClaim, stream, firstPass.passId, null, { records: [], nextCursor: 'c1', done: false }), 0);
+
+  assert.throws(() => j.beginImport(secondClaim, stream), /busy|recovery/i);
+  assert.throws(
+    () =>
+      j.page(secondClaim, stream, firstPass.passId, 'c1', {
+        records: [{ id: 'foreign', version: '1', value: true }],
+        nextCursor: 'c2',
+        done: false,
+      }),
+    /does not belong/,
+  );
+  assert.equal(j.page(firstClaim, stream, firstPass.passId, 'c1', { records: [], nextCursor: null, done: true }), 0);
+});
+
+test('a new generation cannot silently adopt a legacy unresolved import pass', () => {
+  const dir = tempDir();
+  const legacyDb = new DatabaseSync(path.join(dir, 'background.sqlite'));
+  const stream = canonicalStreamKey('p', 's', 'a', 'f');
+  legacyDb.exec(`
+    CREATE TABLE streams (stream TEXT PRIMARY KEY, cursor TEXT, done INTEGER NOT NULL DEFAULT 0, generation TEXT NOT NULL);
+    CREATE TABLE import_passes (stream TEXT NOT NULL REFERENCES streams(stream), pass_id TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(stream,pass_id));
+    CREATE TABLE current_imports (stream TEXT PRIMARY KEY REFERENCES streams(stream), pass_id TEXT NOT NULL,
+      FOREIGN KEY(stream,pass_id) REFERENCES import_passes(stream,pass_id));
+  `);
+  legacyDb.prepare('INSERT INTO streams(stream,cursor,done,generation) VALUES(?,?,0,?)').run(stream, 'c1', 'old-generation');
+  legacyDb.prepare('INSERT INTO import_passes(stream,pass_id,done) VALUES(?,?,0)').run(stream, 'legacy-pass');
+  legacyDb.prepare('INSERT INTO current_imports(stream,pass_id) VALUES(?,?)').run(stream, 'legacy-pass');
+  legacyDb.exec('PRAGMA user_version=1');
+  legacyDb.close();
+
+  const j = journal(dir);
+  j.addSchedule(schedule('new-schedule'));
+  const freshClaim = j.claim('new-schedule', 60_000, 'timer')!;
+  assert.throws(() => j.beginImport(freshClaim, stream), /busy|recovery/i);
+  assert.throws(() => j.page(freshClaim, stream, 'legacy-pass', 'c1', { records: [], nextCursor: 'c2', done: false }), /does not belong/);
+});
+
+test('a fresh claim from another schedule cannot resume an unresolved pass owned by the prior generation', () => {
+  const dir = tempDir();
+  const oldJournal = journal(dir);
+  oldJournal.addSchedule(schedule('original'));
+  oldJournal.addSchedule(schedule('independent'));
+  const oldClaim = oldJournal.claim('original', 60_000, 'timer')!;
+  const stream = canonicalStreamKey('p', 's', 'a', 'f');
+  const oldPass = oldJournal.beginImport(oldClaim, stream);
+  assert.equal(oldJournal.page(oldClaim, stream, oldPass.passId, null, { records: [], nextCursor: 'c1', done: false }), 0);
+  oldJournal.close();
+  journals.splice(journals.indexOf(oldJournal), 1);
+
+  const recovered = journal(dir);
+  const freshClaim = recovered.claim('independent', 60_000, 'timer')!;
+  assert.throws(() => recovered.beginImport(freshClaim, stream), /busy|recovery/i);
+  assert.throws(
+    () => recovered.page(freshClaim, stream, oldPass.passId, 'c1', { records: [], nextCursor: 'c2', done: false }),
+    /does not belong/,
+  );
+  assert.throws(() => recovered.finish(oldClaim.runId, 'passed'), /current generation/);
 });
 
 test('a claim from an earlier owner generation cannot write after recovery', () => {
