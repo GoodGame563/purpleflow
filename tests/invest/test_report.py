@@ -17,6 +17,16 @@ def load(name):
     return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
 
 
+def add_lot_census(snapshot, account):
+    at = snapshot["a"]["at"]
+    snapshot["coverage"].append({
+        "ref": {"id": f"lot-census-{account}", "source": "fixture", "effective": at,
+                "received": at, "digest": "complete-census"},
+        "account": account, "stream": "initialLots", "from": "2025-11-01T00:00:00Z",
+        "to": at, "complete": True,
+    })
+
+
 class HandCheckedExamples(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -143,7 +153,7 @@ class IncompleteAndExactnessTests(unittest.TestCase):
         next(rate for rate in snapshot["rates"] if rate["date"] == "2026-01-02")["nominal"] = "3"
         result = calculate(snapshot)
         self.assertIsNone(result["totalRub"])
-        self.assertTrue(any("FX table unavailable" in issue for issue in result["issues"]))
+        self.assertTrue(any("precision failure" in issue for issue in result["issues"]))
 
     def test_unconfirmed_short_and_incomplete_coverage_do_not_publish_total(self):
         snapshot = load("short")
@@ -292,6 +302,9 @@ class IncompleteAndExactnessTests(unittest.TestCase):
         snapshot["a"]["cash"][0]["amount"] = "0"
         snapshot["a"]["bankNav"][0]["amount"] = "200"
         snapshot["initialLots"] = [{"ref":{"id":"opening-lot","source":"fixture","effective":"2026-01-01T00:00:00Z","received":"2026-01-01T00:00:00Z","digest":"1"},"account":"acct-a","uid":"share-1","quantity":"2","unitRub":"100","acquired":"2025-12-01T00:00:00Z","currency":"RUB"}]
+        for row in snapshot["coverage"]:
+            row["opened"] = "2025-12-01T00:00:00Z"
+        add_lot_census(snapshot, "acct-a")
         snapshot["b"]["positions"][0]["quantity"] = "4"
         snapshot["b"]["bankNav"][0]["amount"] = "1208"
         # Two prior units at RUB 100 plus current buys, then sale of five leaves four.
@@ -324,7 +337,7 @@ class IncompleteAndExactnessTests(unittest.TestCase):
             {"ref":ref("sec-out",tm),"account":"acct-a","sequence":"2","currency":"RUB","kind":"securityTransfer","cash":"0","uid":"share-x","quantity":"-2","link":"st-1"},
             {"ref":ref("sec-in",tm),"account":"acct-b","sequence":"2","currency":"RUB","kind":"securityTransfer","cash":"0","uid":"share-x","quantity":"2","link":"st-1"},
         ]
-        snapshot["coverage"] = [dict(row, **{"from":"2025-12-30T00:00:00Z"}) for row in snapshot["coverage"]]
+        snapshot["coverage"] = [dict(row, **{"from":"2025-12-30T00:00:00Z", "opened":"2025-12-30T00:00:00Z"}) for row in snapshot["coverage"]]
         result = calculate(snapshot)
         self.assertEqual(result["totalRub"], "40")
         self.assertEqual(result["holdings"][0]["account"], "acct-b")
@@ -401,6 +414,8 @@ class IncompleteAndExactnessTests(unittest.TestCase):
             {"ref":ref("old-a","2025-12-01T00:00:00Z"),"account":"acct-a","uid":"X","quantity":"2","unitRub":"100","acquired":"2025-12-01T00:00:00Z","currency":"RUB"},
             {"ref":ref("new-b","2025-12-02T00:00:00Z"),"account":"acct-b","uid":"X","quantity":"2","unitRub":"200","acquired":"2025-12-02T00:00:00Z","currency":"RUB"},
         ]
+        add_lot_census(snapshot, "acct-a")
+        add_lot_census(snapshot, "acct-b")
         for row in snapshot["coverage"]:
             row["from"] = "2025-11-30T00:00:00Z"
             row["opened"] = row["from"]
@@ -412,6 +427,188 @@ class IncompleteAndExactnessTests(unittest.TestCase):
     def test_rate_sources_are_in_metric_evidence(self):
         result = calculate(load("fx"))
         self.assertTrue(any("rate-2026-01-04" in ref for ref in result["metrics"]["openEnd"]["refs"]))
+
+    def test_missing_pre_a_coverage_makes_opening_inventory_unknown(self):
+        snapshot = load("window")
+        a = snapshot["a"]["at"]
+        for row in snapshot["coverage"]:
+            if row["stream"] == "events":
+                row["from"] = a
+        report = calculate(snapshot)
+        self.assertIsNone(report["totalRub"])
+        self.assertIsNone(report["metrics"]["closed"]["value"])
+        self.assertIsNone(report["metrics"]["openStart"]["value"])
+        self.assertFalse(report["allTime"])
+        self.assertTrue(any("continuous event history or initial lot census" in issue for issue in report["issues"]))
+
+    def test_complete_initial_lot_census_proves_window_opening_without_double_replay(self):
+        snapshot = load("window")
+        a = snapshot["a"]["at"]
+        snapshot["initialLots"] = [
+            {"ref":{"id":"lot-4","source":"fixture","effective":"2026-01-01T02:00:00Z","received":a,"digest":"1"},
+             "account":"acct-a","uid":"share-1","quantity":"4","unitRub":"100","acquired":"2026-01-01T02:00:00Z","currency":"RUB"},
+            {"ref":{"id":"lot-3","source":"fixture","effective":"2026-01-01T03:00:00Z","received":a,"digest":"1"},
+             "account":"acct-a","uid":"share-1","quantity":"3","unitRub":"120","acquired":"2026-01-01T03:00:00Z","currency":"RUB"},
+        ]
+        add_lot_census(snapshot, "acct-a")
+        for row in snapshot["coverage"]:
+            if row["stream"] == "events":
+                row["from"] = a
+        report = calculate(snapshot)
+        self.assertEqual(report["totalRub"], "148")
+        self.assertEqual(report["metrics"]["openStart"]["value"], "10")
+        self.assertEqual(report["metrics"]["closed"]["value"], "130")
+
+    def test_future_and_conflicting_open_dates_are_not_all_time(self):
+        for change in ("future", "conflict"):
+            with self.subTest(change=change):
+                snapshot = load("partial")
+                event_rows = [row for row in snapshot["coverage"] if row["stream"] == "events"]
+                if change == "future":
+                    for row in snapshot["coverage"]:
+                        row["opened"] = "2099-01-01T00:00:00Z"
+                else:
+                    event_rows[0]["opened"] = "2025-12-31T00:00:00Z"
+                report = calculate(snapshot)
+                self.assertIsNone(report["totalRub"])
+                self.assertFalse(report["allTime"])
+                self.assertTrue(any("opening" in issue or "precedes" in issue for issue in report["issues"]))
+
+    def test_refund_requires_unique_prior_charge_and_cumulative_limit(self):
+        orphan = load("partial")
+        tax = orphan["events"][7]
+        tax["cash"], tax["link"] = "3", "missing-tax-charge"
+        orphan["b"]["cash"][0]["amount"] = "714"
+        orphan["b"]["bankNav"][0]["amount"] = "964"
+        report = calculate(orphan)
+        self.assertIsNone(report["metrics"]["taxes"]["value"])
+        self.assertIsNone(report["totalRub"])
+        self.assertTrue(any("unique preceding charge" in issue for issue in report["issues"]))
+
+        valid = load("partial")
+        charge = valid["events"][7]
+        charge["link"] = "tax-charge"
+        for n, amount, at in ((10, "1", "2026-01-01T09:30:00Z"), (11, "2", "2026-01-01T09:45:00Z")):
+            valid["events"].append({"ref":{"id":f"refund-{n}","source":"fixture","effective":at,
+                "received":at,"digest":str(n)},"account":"acct-a","sequence":str(n),
+                "currency":"RUB","kind":"tax","cash":amount,"link":"tax-charge"})
+        valid["b"]["cash"][0]["amount"] = "711"
+        valid["b"]["bankNav"][0]["amount"] = "961"
+        report = calculate(valid)
+        self.assertEqual(report["metrics"]["taxes"]["value"], "0")
+        self.assertFalse(any("refund" in issue for issue in report["issues"]))
+
+        over = load("partial")
+        charge = over["events"][7]
+        charge["link"] = "tax-charge"
+        over["events"].extend([
+            {"ref":{"id":f"refund-{n}","source":"fixture","effective":f"2026-01-01T09:{n}0:00Z","received":f"2026-01-01T09:{n}0:00Z","digest":str(n)},
+             "account":"acct-a","sequence":str(n),"currency":"RUB","kind":"tax","cash":"2","link":"tax-charge"}
+            for n in (1, 2)
+        ])
+        report = calculate(over)
+        self.assertIsNone(report["metrics"]["taxes"]["value"])
+        self.assertIsNone(report["totalRub"])
+        prior_charge = {"ref":{"id":"prior-tax-charge","source":"fixture","effective":"2025-12-30T00:00:00Z",
+            "received":"2025-12-30T00:00:00Z","digest":"old"},"account":"acct-a","sequence":"20",
+            "currency":"RUB","kind":"tax","cash":"-3","link":"old-tax-charge"}
+        prior_refund = {"ref":{"id":"prior-tax-refund","source":"fixture","effective":"2025-12-31T00:00:00Z",
+            "received":"2025-12-31T00:00:00Z","digest":"old-refund"},"account":"acct-a","sequence":"21",
+            "currency":"RUB","kind":"tax","cash":"2","link":"old-tax-charge"}
+        current_refund = {"ref":{"id":"current-tax-refund","source":"fixture","effective":"2026-01-01T09:30:00Z",
+            "received":"2026-01-01T09:30:00Z","digest":"current-refund"},"account":"acct-a","sequence":"22",
+            "currency":"RUB","kind":"tax","cash":"2","link":"old-tax-charge"}
+        prior = load("partial")
+        prior["events"].extend((prior_charge, prior_refund, current_refund))
+        for row in prior["coverage"]:
+            row["from"] = "2025-12-29T00:00:00Z"
+            row["opened"] = "2025-12-29T00:00:00Z"
+        report = calculate(prior)
+        self.assertIsNone(report["metrics"]["taxes"]["value"])
+        self.assertTrue(any("refunds exceed" in issue for issue in report["issues"]))
+
+    def test_future_boundary_evidence_and_nonpositive_share_prices_are_unknown(self):
+        for boundary_name, group in (("a", "cash"), ("a", "positions"), ("a", "marks"), ("a", "bankNav"),
+                                     ("b", "cash"), ("b", "positions"), ("b", "marks"), ("b", "bankNav")):
+            with self.subTest(boundary=boundary_name, group=group):
+                future = load("window")
+                row = future[boundary_name][group][0]
+                row["ref"]["effective"] = "2099-01-01T00:00:00Z"
+                row["ref"]["received"] = "2099-01-01T00:00:00Z"
+                report = calculate(future)
+                self.assertIsNone(report["totalRub"])
+                if boundary_name == "a":
+                    self.assertIsNone(report["metrics"]["navStart"]["value"])
+                else:
+                    self.assertIsNone(report["metrics"]["navEnd"]["value"])
+                self.assertEqual(report["cashReconciliation"], [])
+                self.assertTrue(any("invalid or future boundary evidence" in issue for issue in report["issues"]))
+
+        for price in ("0", "-125"):
+            with self.subTest(price=price):
+                snapshot = load("partial")
+                snapshot["b"]["marks"][0]["price"] = price
+                report = calculate(snapshot)
+                self.assertIsNone(report["totalRub"])
+                self.assertIsNone(report["metrics"]["navEnd"]["value"])
+                self.assertIsNone(report["metrics"]["openEnd"]["value"])
+                self.assertTrue(any("non-positive share mark" in issue for issue in report["issues"]))
+
+        negative_fill = load("partial")
+        negative_fill["events"][1]["price"] = "-100"
+        negative_fill["events"][1]["cash"] = "400"
+        negative_fill["b"]["cash"][0]["amount"] = "1508"
+        negative_fill["b"]["bankNav"][0]["amount"] = "1758"
+        report = calculate(negative_fill)
+        self.assertIsNone(report["totalRub"])
+        self.assertTrue(any("non-positive ordinary share execution price" in issue for issue in report["issues"]))
+
+        invalid_basis = load("window")
+        invalid_basis["initialLots"] = [{"ref":{"id":"bad-basis","source":"fixture","effective":"2026-01-01T02:00:00Z",
+            "received":invalid_basis["a"]["at"],"digest":"1"},"account":"acct-a","uid":"share-1","quantity":"7",
+            "unitRub":"0","acquired":"2026-01-01T02:00:00Z","currency":"RUB"}]
+        add_lot_census(invalid_basis, "acct-a")
+        report = calculate(invalid_basis)
+        self.assertIsNone(report["totalRub"])
+        self.assertIsNone(report["metrics"]["openStart"]["value"])
+        self.assertTrue(any("non-positive initial share basis" in issue for issue in report["issues"]))
+
+    def test_timestamp_and_impossible_fx_dates_are_rejected(self):
+        for value in ("2026-01-02T23:00:00Z", "2026-02-30"):
+            with self.subTest(value=value):
+                snapshot = load("fx")
+                next(row for row in snapshot["rates"] if row["date"] == "2026-01-03")["date"] = value
+                report = calculate(snapshot)
+                self.assertIsNone(report["totalRub"])
+                self.assertTrue(any("invalid FX calendar date" in issue for issue in report["issues"]))
+
+        moscow = load("fx")
+        purchase = next(row for row in moscow["events"] if row["ref"]["id"] == "fx-buy")
+        purchase["ref"]["effective"] = "2026-01-02T23:00:00Z"
+        purchase["ref"]["received"] = "2026-01-02T23:00:00Z"
+        report = calculate(moscow)
+        self.assertEqual(report["holdings"][0]["basisRub"]["value"], "540")
+
+    def test_precision_failures_are_structured_and_cli_is_byte_stable(self):
+        snapshot = load("fx")
+        snapshot["rates"][0]["nominal"] = "42535295865117307932921825928971026432"
+        snapshot["rates"][0]["value"] = "1"
+        snapshot["rates"][-1]["value"] = "99999999999999999999999999999999999999"
+        snapshot["b"]["bankNav"] = []
+        report = calculate(snapshot)
+        self.assertIsNone(report["totalRub"])
+        self.assertFalse(report["allTime"])
+        self.assertTrue(any("precision failure" in issue for issue in report["issues"]))
+        self.assertEqual(report["holdings"], [])
+        self.assertEqual(report["cashReconciliation"], [])
+
+        payload = canonical(snapshot)
+        command = [sys.executable, "-B", "-m", "adapters.tinvest.accounting"]
+        first = subprocess.run(command, input=payload, cwd=ROOT, capture_output=True, check=True)
+        second = subprocess.run(command, input=payload, cwd=ROOT, capture_output=True, check=True)
+        self.assertEqual(first.stdout, second.stdout)
+        self.assertEqual(first.stdout, canonical(calculate(snapshot)))
+        self.assertTrue(any("precision failure" in issue for issue in json.loads(first.stdout)["issues"]))
 
 
 class DeterministicCliTests(unittest.TestCase):

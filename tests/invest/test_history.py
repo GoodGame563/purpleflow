@@ -110,12 +110,10 @@ class NormalizeTests(unittest.TestCase):
     def test_external_cash_flow_signs_are_validated(self):
         source = load_partial()
         source["events"][0]["cash"] = "-1000"
-        with self.assertRaisesRegex(ValueError, "fund cash"):
-            normalize(source)
+        self.assertTrue(any("funding must be strictly positive" in issue for issue in normalize(source)["issues"]))
         source = load_partial()
         source["events"][-1]["cash"] = "201"
-        with self.assertRaisesRegex(ValueError, "withdraw cash"):
-            normalize(source)
+        self.assertTrue(any("withdrawal must be strictly negative" in issue for issue in normalize(source)["issues"]))
 
     def test_unmatched_transfers_and_ambiguous_orders_are_issues(self):
         source = load_partial()

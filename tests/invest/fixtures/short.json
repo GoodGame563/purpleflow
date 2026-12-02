@@ -154,7 +154,7 @@
         "id": "cov-acct-short-events",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-short",
@@ -169,7 +169,7 @@
         "id": "cov-acct-short-cash",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-short",
@@ -184,7 +184,7 @@
         "id": "cov-acct-short-positions",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-short",
@@ -199,7 +199,7 @@
         "id": "cov-acct-short-marks",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-short",

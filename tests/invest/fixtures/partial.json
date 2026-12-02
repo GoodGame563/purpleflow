@@ -254,7 +254,7 @@
         "id": "cov-events",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:01Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "ce"
       },
       "account": "acct-a",
@@ -269,7 +269,7 @@
         "id": "cov-balances",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:01Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "cb"
       },
       "account": "acct-a",
@@ -284,7 +284,7 @@
         "id": "cov-cash",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:01Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "c-cash"
       },
       "account": "acct-a",
@@ -299,7 +299,7 @@
         "id": "cov-positions",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:01Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "c-positions"
       },
       "account": "acct-a",
@@ -314,7 +314,7 @@
         "id": "cov-marks",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:01Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "c-marks"
       },
       "account": "acct-a",

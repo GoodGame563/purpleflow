@@ -5,8 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import date, datetime, timezone
-from decimal import Decimal, Inexact, localcontext
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, DecimalException, Inexact, localcontext
 from typing import Any
 
 
@@ -242,6 +242,12 @@ def _normalize_boundary(boundary: dict, accounts: set[str], label: str, issues: 
                 raise ValueError(f"{label}.{name} row is missing required fields")
             row = dict(raw)
             row["ref"] = _ref(row.get("ref"))
+            effective = _instant(row["ref"]["effective"], f"{label}.{name}.ref.effective")
+            received = _instant(row["ref"]["received"], f"{label}.{name}.ref.received")
+            if received < effective:
+                issues.append(f"invalid boundary evidence time for {label}.{name} ref {row['ref']['id']}: received before effective")
+            if effective != _instant(boundary["at"], f"{label}.at"):
+                issues.append(f"boundary evidence does not match {label} time for {name} ref {row['ref']['id']}")
             if name != "marks":
                 if row.get("account") not in accounts:
                     raise ValueError(f"{label}.{name} row references an unselected account")
@@ -249,6 +255,8 @@ def _normalize_boundary(boundary: dict, accounts: set[str], label: str, issues: 
                 "cash": ("amount",), "positions": ("quantity",),
                 "marks": ("price",), "bankNav": ("amount",),
             }[name])
+            if name == "marks" and dec(row["price"]) <= 0:
+                issues.append(f"unsupported non-positive share mark for {row['uid']} at {label}")
             for field in ("currency", "uid"):
                 if field in row and (not isinstance(row[field], str) or not row[field]):
                     raise ValueError(f"{label}.{name}.{field} must be non-empty")
@@ -337,17 +345,26 @@ def _normalize(snapshot: dict) -> dict:
             if not event.get("uid") or "quantity" not in event or "price" not in event:
                 raise ValueError("fill requires uid, signed quantity and price")
             qty, price, cash = dec(event["quantity"]), dec(event["price"]), dec(event["cash"])
-            if qty.is_zero() or price.is_zero():
-                raise ValueError("fill quantity and price must be non-zero")
-            if cash != -(qty * price):
-                raise ValueError("fill cash must equal negative signed quantity times price")
-        if event["kind"] == "fund" and dec(event["cash"]) < 0:
-            raise ValueError("fund cash must be non-negative")
-        if event["kind"] == "withdraw" and dec(event["cash"]) > 0:
-            raise ValueError("withdraw cash must be non-positive")
+            if qty.is_zero():
+                raise ValueError("fill quantity must be non-zero")
+            if price <= 0:
+                issues.append(f"unsupported non-positive ordinary share execution price for {event['ref']['id']}")
+            try:
+                expected_cash = -(qty * price)
+            except DecimalException:
+                issues.append(f"precision failure validating fill {event['ref']['id']}")
+            else:
+                if cash != expected_cash:
+                    raise ValueError("fill cash must equal negative signed quantity times price")
+        if event["kind"] == "fund" and dec(event["cash"]) <= 0:
+            issues.append(f"funding must be strictly positive for {event['ref']['id']}")
+        if event["kind"] == "withdraw" and dec(event["cash"]) >= 0:
+            issues.append(f"withdrawal must be strictly negative for {event['ref']['id']}")
         if event["kind"] in ("fee", "tax") and dec(event["cash"]) > 0 and not event.get("link"):
             issues.append(f"positive {event['kind']} must be a linked refund {event['ref']['id']}")
         _instant(event["ref"]["effective"], "event.effective")
+        if _instant(event["ref"]["received"], "event.received") < _instant(event["ref"]["effective"], "event.effective"):
+            issues.append(f"invalid event evidence time for {event['ref']['id']}: received before effective")
         normalized_events.append(event)
     normalized_events = _unique_versions(normalized_events, "event", issues, conflicts)
     normalized_events.sort(key=_event_key)
@@ -397,11 +414,23 @@ def _normalize(snapshot: dict) -> dict:
             raise ValueError("rate currency is required")
         rate_date = rate.get("date")
         if not isinstance(rate_date, str):
-            raise ValueError("rate.date must be an ISO date")
+            issues.append(f"invalid FX calendar date for rate {rate.get('ref', {}).get('id', '?')}")
+            continue
         try:
-            date.fromisoformat(rate_date[:10]) if len(rate_date) == 10 else _instant(rate_date, "rate.date")
-        except ValueError as exc:
-            raise ValueError("rate.date must be an ISO date or timestamp") from exc
+            if len(rate_date) != 10 or date.fromisoformat(rate_date).isoformat() != rate_date:
+                raise ValueError
+        except ValueError:
+            issues.append(f"invalid FX calendar date for rate {rate.get('ref', {}).get('id', '?')}: expected YYYY-MM-DD")
+            continue
+        effective = _instant(rate["ref"]["effective"], "rate.ref.effective")
+        effective_moscow_date = (effective + timedelta(hours=3)).date().isoformat()
+        if rate_date != effective_moscow_date:
+            issues.append(f"FX calendar date does not match effective Moscow date for rate {rate['ref']['id']}")
+            continue
+        report_end_moscow = (_instant(result["b"]["at"], "b.at") + timedelta(hours=3)).date().isoformat()
+        if rate_date > report_end_moscow:
+            issues.append(f"future FX rate {rate['ref']['id']} is outside report period")
+            continue
         nominal, value = dec(rate.get("nominal")), dec(rate.get("value"))
         if nominal <= 0 or value <= 0:
             raise ValueError("rate nominal and value must be positive")
@@ -420,8 +449,12 @@ def _normalize(snapshot: dict) -> dict:
         if row.get("account") not in account_set or not isinstance(row.get("stream"), str) or not row["stream"]:
             raise ValueError("coverage requires a selected account and stream")
         start, end = _instant(row.get("from"), "coverage.from"), _instant(row.get("to"), "coverage.to")
-        if end < start or not isinstance(row.get("complete"), bool):
-            raise ValueError("coverage interval or completeness flag is invalid")
+        if not isinstance(row.get("complete"), bool):
+            raise ValueError("coverage completeness flag is invalid")
+        if end < start:
+            issues.append(f"invalid coverage interval for {row['account']} {row['stream']}: from after to")
+        if _instant(row["ref"]["received"], "coverage.received") < end:
+            issues.append(f"incomplete coverage evidence for {row['account']} {row['stream']}: data received before window end")
         if "opened" in row:
             _instant(row["opened"], "coverage.opened")
         normalized_coverage.append(row)
@@ -440,12 +473,19 @@ def _normalize(snapshot: dict) -> dict:
         if lot.get("account") not in account_set or not isinstance(lot.get("uid"), str) or not lot["uid"]:
             raise ValueError("initial lot requires a selected account and UID")
         quantity, unit_rub = dec(lot.get("quantity")), dec(lot.get("unitRub"))
-        if quantity == 0 or unit_rub < 0:
-            raise ValueError("initial lot quantity must be non-zero and basis non-negative")
+        if quantity == 0:
+            raise ValueError("initial lot quantity must be non-zero")
+        if unit_rub <= 0:
+            issues.append(f"unsupported non-positive initial share basis for {lot['ref']['id']}")
         if quantity < 0 and lot.get("shortConfirmed") is not True:
             issues.append(f"unconfirmed initial short lot {lot['ref']['id']}")
         lot["quantity"], lot["unitRub"] = decimal_text(quantity), decimal_text(unit_rub)
-        _instant(lot.get("acquired"), "initialLot.acquired")
+        acquired = _instant(lot.get("acquired"), "initialLot.acquired")
+        effective = _instant(lot["ref"]["effective"], "initialLot.ref.effective")
+        if _instant(lot["ref"]["received"], "initialLot.ref.received") < effective:
+            issues.append(f"invalid initial lot evidence time for {lot['ref']['id']}: received before effective")
+        if acquired > effective or effective > _instant(result["a"]["at"], "a.at"):
+            issues.append(f"invalid initial lot acquisition evidence for {lot['ref']['id']}")
         if "currency" in lot and (not isinstance(lot["currency"], str) or not lot["currency"]):
             raise ValueError("initial lot currency must be non-empty")
         normalized_lots.append(lot)

@@ -59,7 +59,7 @@
           "id": "fx-b-cash",
           "source": "fixture",
           "effective": "2026-01-04T20:00:00Z",
-          "received": "2026-01-02T00:00:00Z",
+          "received": "2026-01-04T20:00:00Z",
           "digest": "1"
         },
         "account": "acct-fx",
@@ -73,7 +73,7 @@
           "id": "fx-b-pos",
           "source": "fixture",
           "effective": "2026-01-04T20:00:00Z",
-          "received": "2026-01-02T00:00:00Z",
+          "received": "2026-01-04T20:00:00Z",
           "digest": "1"
         },
         "account": "acct-fx",
@@ -87,7 +87,7 @@
           "id": "fx-b-mark",
           "source": "fixture",
           "effective": "2026-01-04T20:00:00Z",
-          "received": "2026-01-02T00:00:00Z",
+          "received": "2026-01-04T20:00:00Z",
           "digest": "1"
         },
         "uid": "usd-share",
@@ -101,7 +101,7 @@
           "id": "fx-b-nav",
           "source": "fixture",
           "effective": "2026-01-04T20:00:00Z",
-          "received": "2026-01-02T00:00:00Z",
+          "received": "2026-01-04T20:00:00Z",
           "digest": "1"
         },
         "account": "acct-fx",
@@ -130,7 +130,7 @@
         "id": "fx-buy",
         "source": "fixture",
         "effective": "2026-01-02T00:00:00Z",
-        "received": "2026-01-01T02:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-fx",
@@ -147,7 +147,7 @@
         "id": "fx-withdraw",
         "source": "fixture",
         "effective": "2026-01-03T00:00:00Z",
-        "received": "2026-01-01T03:00:00Z",
+        "received": "2026-01-03T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-fx",
@@ -217,7 +217,7 @@
         "id": "cov-acct-fx-events",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-04T20:00:00Z",
         "digest": "1"
       },
       "account": "acct-fx",
@@ -232,7 +232,7 @@
         "id": "cov-acct-fx-cash",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-04T20:00:00Z",
         "digest": "1"
       },
       "account": "acct-fx",
@@ -247,7 +247,7 @@
         "id": "cov-acct-fx-positions",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-04T20:00:00Z",
         "digest": "1"
       },
       "account": "acct-fx",
@@ -262,7 +262,7 @@
         "id": "cov-acct-fx-marks",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-04T20:00:00Z",
         "digest": "1"
       },
       "account": "acct-fx",

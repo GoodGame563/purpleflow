@@ -159,7 +159,7 @@
         "id": "cov-acct-a-events",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-a",
@@ -174,7 +174,7 @@
         "id": "cov-acct-a-cash",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-a",
@@ -189,7 +189,7 @@
         "id": "cov-acct-a-positions",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-a",
@@ -204,7 +204,7 @@
         "id": "cov-acct-a-marks",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-a",
@@ -219,7 +219,7 @@
         "id": "cov-acct-b-events",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-b",
@@ -234,7 +234,7 @@
         "id": "cov-acct-b-cash",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-b",
@@ -249,7 +249,7 @@
         "id": "cov-acct-b-positions",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-b",
@@ -264,7 +264,7 @@
         "id": "cov-acct-b-marks",
         "source": "fixture",
         "effective": "2026-01-01T00:00:00Z",
-        "received": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
         "digest": "1"
       },
       "account": "acct-b",
