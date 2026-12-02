@@ -608,6 +608,16 @@ test('READY, outer deadline, and abort bound a silent helper', { skip: process.p
   const afterReadySource =
     'using System; using System.IO; using System.Threading; class SilentAfterReady { static int Main() { byte[] b = new byte[] { 4, 1, 0, 0, 0, 1 }; Stream s = Console.OpenStandardOutput(); s.Write(b, 0, b.Length); s.Flush(); Thread.Sleep(20000); return 0; } }';
   const afterReady = compileCSharp(cwd, 'SilentAfterReady', afterReadySource);
+  const readyLengthZero = compileCSharp(
+    cwd,
+    'ReadyLengthZero',
+    'using System; using System.IO; using System.Threading; class ReadyLengthZero { static int Main() { byte[] b = new byte[] { 4, 0, 0, 0, 0 }; Stream s = Console.OpenStandardOutput(); s.Write(b, 0, b.Length); s.Flush(); Thread.Sleep(5000); return 0; } }',
+  );
+  const readyLengthTwo = compileCSharp(
+    cwd,
+    'ReadyLengthTwo',
+    'using System; using System.IO; using System.Threading; class ReadyLengthTwo { static int Main() { byte[] b = new byte[] { 4, 2, 0, 0, 0 }; Stream s = Console.OpenStandardOutput(); s.Write(b, 0, b.Length); s.Flush(); Thread.Sleep(5000); return 0; } }',
+  );
 
   const abort = new AbortController();
   const earlyTarget = join(cwd, 'early-target-started');
@@ -637,6 +647,19 @@ test('READY, outer deadline, and abort bound a silent helper', { skip: process.p
     (error: Error) => error.message === 'OWNER_READY_TIMEOUT',
   );
   assert.ok(Date.now() - readyStarted < 3500);
+
+  for (const [label, helperPath] of [
+    ['zero', readyLengthZero],
+    ['two', readyLengthTwo],
+  ] as const) {
+    const started = Date.now();
+    await assert.rejects(
+      runWindowsOwned({ executable: nodePath(), cwd, argv: [], timeoutMs: 100, helperPath }),
+      (error: Error) => error.message === 'OWNER_NOT_READY',
+      label,
+    );
+    assert.ok(Date.now() - started < 1000, `${label}: invalid READY header waited for a version byte`);
+  }
 
   const outerStarted = Date.now();
   await assert.rejects(
@@ -691,7 +714,7 @@ test(
           },
           timeoutMs: 5000,
           maxBytes: 1024 * 1024,
-        }),
+        }).replace('"protocol":1', '"\\u0070rotocol":1'),
         'utf8',
       );
       const input = Buffer.from('fragmented Ω', 'utf8');
@@ -750,21 +773,39 @@ test(
       maxBytes: 1024 * 1024,
     };
     const validJson = JSON.stringify(base);
+    const replaceRootField = (field: keyof typeof base, rawValue: string) =>
+      validJson.replace(`"${field}":${JSON.stringify(base[field])}`, `"${field}":${rawValue}`);
+    const slash = String.fromCharCode(92);
+    const deepArray = '['.repeat(70) + '0' + ']'.repeat(70);
+    const invalidEscapeArgv = `["${slash}'",${JSON.stringify(base.argv[0])},${JSON.stringify(base.argv[1])}]`;
+    const deepArgv = `[${deepArray},${JSON.stringify(base.argv[0])},${JSON.stringify(base.argv[1])}]`;
+    const duplicateEscapedProtocol = validJson.replace('"protocol":1', `"protocol":1,"${slash}u0070rotocol":1`);
     const malformed: Array<[string, string]> = [
-      ['non UUID', JSON.stringify({ ...base, requestId: 'not-a-uuid' })],
-      ['oversized attempted id', JSON.stringify({ ...base, requestId: 'X'.repeat(5000) })],
-      ['boolean protocol', JSON.stringify({ ...base, protocol: true })],
-      ['string timeout', JSON.stringify({ ...base, timeoutMs: '2000' })],
-      ['fractional maxBytes', JSON.stringify({ ...base, maxBytes: 1.5 })],
-      ['environment array', JSON.stringify({ ...base, env: [process.env.SystemRoot] })],
-      ['missing SystemRoot', JSON.stringify({ ...base, env: {} })],
-      ['empty SystemRoot', JSON.stringify({ ...base, env: { SystemRoot: '' } })],
-      ['unknown environment key', JSON.stringify({ ...base, env: { SystemRoot: process.env.SystemRoot, PATH: 'not-allowed' } })],
+      ['non UUID', replaceRootField('requestId', '"not-a-uuid"')],
+      ['empty UUID', replaceRootField('requestId', '"00000000-0000-0000-0000-000000000000"')],
+      ['braced UUID', replaceRootField('requestId', `"{${base.requestId}}"`)],
+      ['padded UUID', replaceRootField('requestId', `" ${base.requestId}"`)],
+      ['oversized attempted id', replaceRootField('requestId', `"${'X'.repeat(5000)}"`)],
+      ['boolean protocol', replaceRootField('protocol', 'true')],
+      ['string timeout', replaceRootField('timeoutMs', '"2000"')],
+      ['fractional maxBytes', replaceRootField('maxBytes', '1.5')],
+      ['decimal timeout', replaceRootField('timeoutMs', '2000.0')],
+      ['environment array', replaceRootField('env', `[${JSON.stringify(process.env.SystemRoot)}]`)],
+      ['missing SystemRoot', replaceRootField('env', '{}')],
+      ['empty SystemRoot', replaceRootField('env', '{"SystemRoot":""}')],
+      ['unknown environment key', replaceRootField('env', `{"SystemRoot":${JSON.stringify(process.env.SystemRoot)},"PATH":"not-allowed"}`)],
       ['unknown field', JSON.stringify({ ...base, extra: 'unexpected' })],
-      ['relative executable', JSON.stringify({ ...base, executable: 'node.exe' })],
-      ['NUL cwd', JSON.stringify({ ...base, cwd: `${cwd}\0` })],
-      ['non-string argv', JSON.stringify({ ...base, argv: ['-e', 7] })],
+      ['relative executable', replaceRootField('executable', '"node.exe"')],
+      ['NUL cwd', replaceRootField('cwd', JSON.stringify(`${cwd}\0`))],
+      ['non-string argv', replaceRootField('argv', '["-e",7]')],
+      ['invalid escape', replaceRootField('argv', invalidEscapeArgv)],
+      [
+        'invalid hex escape',
+        replaceRootField('argv', ` ["${slash}u12G4",${JSON.stringify(base.argv[0])},${JSON.stringify(base.argv[1])}]`),
+      ],
+      ['deep nesting', replaceRootField('argv', deepArgv)],
       ['duplicate key', validJson.replace('"protocol":1', '"protocol":1,"protocol":1')],
+      ['duplicate escaped key', duplicateEscapedProtocol],
     ];
 
     for (const [label, json] of malformed) {
@@ -804,6 +845,191 @@ test(
         helper.stdin?.destroy();
         if (helper.exitCode === null) helper.kill();
       }
+    }
+
+    for (const timeoutMs of [1, 86_400_000]) {
+      const bounded = await runWindowsOwned({
+        executable: nodePath(),
+        cwd,
+        argv: ['-e', 'process.exit(0)'],
+        timeoutMs,
+        maxBytes: 1,
+      });
+      assert.equal(bounded.localStop, 'verified', `timeout boundary ${timeoutMs} was rejected`);
+      assert.equal(bounded.errorCode, undefined);
+      if (timeoutMs === 86_400_000) assert.equal(bounded.code, 0);
+    }
+  },
+);
+
+test(
+  'native validates control frame headers before waiting for a body',
+  { skip: process.platform !== 'win32', timeout: 12_000 },
+  async () => {
+    const cwd = await fixtureDir();
+    const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+    const helperPath = join(repositoryRoot, 'app', 'native-bin', 'win32-x64', 'ProcessOwner.exe');
+    const header = (kind: number, size: number) => {
+      const bytes = Buffer.alloc(5);
+      bytes[0] = kind;
+      bytes.writeUInt32LE(size, 1);
+      return bytes;
+    };
+    const startOwner = () => {
+      const helper = spawn(helperPath, [], {
+        cwd,
+        env: { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP },
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      fixtures.add(helper);
+      helper.stderr?.resume();
+      const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose) => {
+        helper.once('close', (code, signal) => resolveClose({ code, signal }));
+      });
+      return { helper, read: frameReader(helper.stdout!), closed };
+    };
+    const readDone = async (read: ReturnType<typeof frameReader>) => {
+      while (true) {
+        const frameHeader = await read(5);
+        const bytes = await read(frameHeader.readUInt32LE(1));
+        if (frameHeader[0] === 7) return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Record<string, unknown>;
+      }
+    };
+    const prompt = <T>(promise: Promise<T>, label: string) =>
+      Promise.race([
+        promise,
+        delay(1200).then(() => {
+          throw new Error(`${label}: header validation waited for payload`);
+        }),
+      ]);
+
+    {
+      const { helper, read, closed } = startOwner();
+      try {
+        const readyHeader = await read(5);
+        assert.deepEqual([...readyHeader], [4, 1, 0, 0, 0]);
+        assert.equal((await read(1))[0], 1);
+        helper.stdin!.write(header(3, 1));
+        const done = await prompt(readDone(read), 'before START');
+        assert.equal(done.requestId, null);
+        assert.equal(done.errorCode, 'BAD_CONTROL_FRAME');
+        assert.equal((await prompt(closed, 'before START')).code, 2);
+      } finally {
+        helper.stdin?.destroy();
+        if (helper.exitCode === null) helper.kill();
+      }
+    }
+
+    for (const phase of ['before INPUT', 'after INPUT'] as const) {
+      const { helper, read, closed } = startOwner();
+      try {
+        const readyHeader = await read(5);
+        assert.deepEqual([...readyHeader], [4, 1, 0, 0, 0]);
+        assert.equal((await read(1))[0], 1);
+        const requestId = randomUUID();
+        helper.stdin!.write(
+          makeFrame(
+            1,
+            Buffer.from(
+              JSON.stringify({
+                protocol: 1,
+                requestId,
+                executable: nodePath(),
+                cwd,
+                argv: ['-e', "process.stdout.write('native-barrier');setInterval(()=>{},1000);"],
+                env: { SystemRoot: process.env.SystemRoot },
+                timeoutMs: 30_000,
+                maxBytes: 1024,
+              }),
+              'utf8',
+            ),
+          ),
+        );
+        const targetOutputHeader = await read(5);
+        assert.equal(targetOutputHeader[0], 5);
+        assert.equal((await read(targetOutputHeader.readUInt32LE(1))).toString('utf8'), 'native-barrier');
+        if (phase === 'after INPUT') helper.stdin!.write(makeFrame(2, Buffer.alloc(0)));
+        helper.stdin!.write(header(3, 1));
+        const done = await prompt(readDone(read), phase);
+        assert.equal(done.requestId, requestId);
+        assert.equal(done.localStop, 'verified');
+        assert.equal(done.stopReason, 'CONTROL_ERROR');
+        assert.equal(done.code, null);
+        assert.equal(done.exitCode, -536_870_911);
+        const terminal = await prompt(closed, phase);
+        assert.equal(terminal.code, 0);
+        assert.equal(terminal.signal, null);
+      } finally {
+        helper.stdin?.destroy();
+        if (helper.exitCode === null) helper.kill();
+      }
+    }
+  },
+);
+
+test(
+  'native preserves TIMEOUT when output drain exceeds its deadline',
+  { skip: process.platform !== 'win32', timeout: 12_000 },
+  async () => {
+    const cwd = await fixtureDir();
+    const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+    const helperPath = join(repositoryRoot, 'app', 'native-bin', 'win32-x64', 'ProcessOwner.exe');
+    const helper = spawn(helperPath, [], {
+      cwd,
+      env: { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP },
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    fixtures.add(helper);
+    helper.stderr?.resume();
+    const read = frameReader(helper.stdout!);
+    const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose) => {
+      helper.once('close', (code, signal) => resolveClose({ code, signal }));
+    });
+    try {
+      const readyHeader = await read(5);
+      assert.deepEqual([...readyHeader], [4, 1, 0, 0, 0]);
+      assert.equal((await read(1))[0], 1);
+      const requestId = randomUUID();
+      helper.stdin!.write(
+        makeFrame(
+          1,
+          Buffer.from(
+            JSON.stringify({
+              protocol: 1,
+              requestId,
+              executable: nodePath(),
+              cwd,
+              argv: ['-e', "process.stdout.write('x'.repeat(1000000));setInterval(()=>{},1000);"],
+              env: { SystemRoot: process.env.SystemRoot },
+              timeoutMs: 500,
+              maxBytes: 1024 * 1024,
+            }),
+            'utf8',
+          ),
+        ),
+      );
+      helper.stdin!.write(makeFrame(2, Buffer.alloc(0)));
+      await delay(6100);
+
+      let done: Record<string, unknown> | undefined;
+      while (!done) {
+        const frameHeader = await read(5);
+        const payload = await read(frameHeader.readUInt32LE(1));
+        if (frameHeader[0] === 7) done = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload)) as Record<string, unknown>;
+      }
+      assert.equal(done.requestId, requestId);
+      assert.equal(done.localStop, 'unverified');
+      assert.equal(done.code, null);
+      assert.equal(done.stopReason, 'TIMEOUT');
+      assert.equal(done.errorCode, 'OUTPUT_DRAIN_TIMEOUT');
+      const terminal = await closed;
+      assert.equal(terminal.code, 2);
+      assert.equal(terminal.signal, null);
+    } finally {
+      helper.stdin?.destroy();
+      if (helper.exitCode === null) helper.kill();
     }
   },
 );

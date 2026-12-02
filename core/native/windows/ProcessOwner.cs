@@ -48,7 +48,7 @@ namespace PurpleFlow.ProcessOwner
 
         internal void Validate()
         {
-            Value();
+            Value(1);
             White();
             if (index != text.Length) Fail();
         }
@@ -57,13 +57,17 @@ namespace PurpleFlow.ProcessOwner
         void Fail() { throw new InvalidDataException("BAD_START"); }
         bool Take(char c) { if (index < text.Length && text[index] == c) { index++; return true; } return false; }
 
-        void Value()
+        void Value(int depth)
         {
             White();
             if (index >= text.Length) Fail();
             char c = text[index];
-            if (c == '{') Object();
-            else if (c == '[') Array();
+            if (c == '{' || c == '[')
+            {
+                if (depth > 2) Fail();
+                if (c == '{') Object(depth);
+                else Array(depth);
+            }
             else if (c == '"') StringToken();
             else if (c == 't') Literal("true");
             else if (c == 'f') Literal("false");
@@ -72,7 +76,7 @@ namespace PurpleFlow.ProcessOwner
             else Fail();
         }
 
-        void Object()
+        void Object(int depth)
         {
             index++;
             White();
@@ -86,21 +90,21 @@ namespace PurpleFlow.ProcessOwner
                 if (!keys.Add(key)) Fail();
                 White();
                 if (!Take(':')) Fail();
-                Value();
+                Value(depth + 1);
                 White();
                 if (Take('}')) return;
                 if (!Take(',')) Fail();
             }
         }
 
-        void Array()
+        void Array(int depth)
         {
             index++;
             White();
             if (Take(']')) return;
             while (true)
             {
-                Value();
+                Value(depth + 1);
                 White();
                 if (Take(']')) return;
                 if (!Take(',')) Fail();
@@ -124,9 +128,12 @@ namespace PurpleFlow.ProcessOwner
                     {
                         for (int n = 0; n < 4; n++)
                         {
-                            if (index >= text.Length || !Uri.IsHexDigit(text[index++])) Fail();
+                            if (index >= text.Length) Fail();
+                            char hex = text[index++];
+                            if (!((hex >= '0' && hex <= '9') || (hex >= 'A' && hex <= 'F') || (hex >= 'a' && hex <= 'f'))) Fail();
                         }
                     }
+                    else if (escaped != '"' && escaped != '\\' && escaped != '/' && escaped != 'b' && escaped != 'f' && escaped != 'n' && escaped != 'r' && escaped != 't') Fail();
                 }
             }
             Fail();
@@ -266,7 +273,7 @@ namespace PurpleFlow.ProcessOwner
             try { Execute(); return 0; }
             catch (Exception ex)
             {
-                SendDone(new DoneMessage { requestId = activeRequestId, localStop = "unverified", errorCode = SafeError(ex) });
+                SendDone(new DoneMessage { requestId = activeRequestId, localStop = "unverified", stopReason = stopReason, errorCode = SafeError(ex) });
                 return 2;
             }
         }
@@ -278,13 +285,15 @@ namespace PurpleFlow.ProcessOwner
             var code = colon < 0 ? message : message.Substring(0, colon);
             return SafeErrors.Contains(code) ? code : "OWNER_INTERNAL";
         }
-        static byte[] ReadFrame(Stream stream, int maximum)
+        static byte[] ReadFrame(Stream stream, int maximum, params byte[] allowedKinds)
         {
             int kind = stream.ReadByte(); if (kind < 0) return null;
             byte[] len = ReadExact(stream, 4); uint size = BitConverter.ToUInt32(len, 0);
+            if (allowedKinds == null || !allowedKinds.Contains((byte)kind)) throw new InvalidDataException("BAD_CONTROL_FRAME");
             if (size > maximum) throw new InvalidDataException("FRAME_TOO_LARGE");
-            byte[] payload = ReadExact(stream, (int)size);
             if (kind == STOP && size != 0) throw new InvalidDataException("BAD_STOP_FRAME");
+            if (kind == START && size == 0) throw new InvalidDataException("BAD_START");
+            byte[] payload = ReadExact(stream, (int)size);
             return new byte[] { (byte)kind }.Concat(payload).ToArray();
         }
         static byte[] ReadExact(Stream stream, int size)
@@ -323,7 +332,7 @@ namespace PurpleFlow.ProcessOwner
                 try { Marshal.StructureToPtr(limits, limitsPtr, false); if (!Native.SetInformationJobObject(job, Native.JobObjectExtendedLimitInformation, limitsPtr, (uint)Marshal.SizeOf(limits))) throw Native.Win32("SET_JOB_LIMITS_FAILED"); }
                 finally { Marshal.FreeHGlobal(limitsPtr); }
                 Send(READY, new byte[] { 1 });
-                var startFrame = ReadFrame(ControlIn, MAX_FRAME);
+                var startFrame = ReadFrame(ControlIn, MAX_FRAME, START);
                 if (startFrame == null || startFrame[0] != START) throw new InvalidDataException("START_REQUIRED");
                 var request = ParseStart(new UTF8Encoding(false, true).GetString(Payload(startFrame)));
                 Validate(request);
@@ -378,7 +387,7 @@ namespace PurpleFlow.ProcessOwner
         static void Validate(StartRequest r)
         {
             Guid requestId;
-            if (r == null || r.protocol != 1 || !Guid.TryParseExact(r.requestId, "D", out requestId) || requestId.ToString("D") != r.requestId) throw new InvalidDataException("BAD_START");
+            if (r == null || r.protocol != 1 || !Guid.TryParseExact(r.requestId, "D", out requestId) || requestId == Guid.Empty || requestId.ToString("D") != r.requestId) throw new InvalidDataException("BAD_START");
             if (!IsFullyQualifiedLocalPath(r.executable) || !File.Exists(r.executable)) throw new InvalidDataException("BAD_EXECUTABLE");
             if (!IsFullyQualifiedLocalPath(r.cwd) || !Directory.Exists(r.cwd)) throw new InvalidDataException("BAD_CWD");
             if (r.argv == null || r.argv.Length > 256 || r.argv.Any(x => x == null || x.IndexOf('\0') >= 0)) throw new InvalidDataException("BAD_ARGV");
@@ -491,7 +500,7 @@ namespace PurpleFlow.ProcessOwner
         {
             try
             {
-                var frame = ReadFrame(ControlIn, MAX_FRAME);
+                var frame = ReadFrame(ControlIn, MAX_FRAME, INPUT, STOP);
                 if (frame == null) { stopReason = "EOF"; stopRequested = true; return; }
                 if (frame[0] == STOP) { stopReason = "STOP"; stopRequested = true; return; }
                 if (frame[0] != INPUT) throw new InvalidDataException("INPUT_REQUIRED");
@@ -504,7 +513,7 @@ namespace PurpleFlow.ProcessOwner
                 });
                 while (true)
                 {
-                    frame = ReadFrame(ControlIn, MAX_FRAME);
+                    frame = ReadFrame(ControlIn, MAX_FRAME, STOP);
                     if (frame == null) { stopReason = "EOF"; stopRequested = true; return; }
                     if (frame[0] != STOP) throw new InvalidDataException("BAD_CONTROL_FRAME");
                     stopReason = "STOP"; stopRequested = true; return;

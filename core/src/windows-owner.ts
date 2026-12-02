@@ -450,15 +450,24 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
     if (!child.killed) child.kill();
   }, overallBudget);
   try {
-    const readyFrame = await readWithin(reader, 6, READY_TIMEOUT_MS, () => {
+    const readyDeadline = Date.now() + READY_TIMEOUT_MS;
+    const readyHeader = await readWithin(reader, 5, READY_TIMEOUT_MS, () => {
       if (!child.killed) child.kill();
     });
-    if (!readyFrame) {
+    if (!readyHeader) {
       if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
       if (helperSpawnError) throw ownerFailure('OWNER_UNAVAILABLE');
       throw ownerFailure('OWNER_READY_TIMEOUT');
     }
-    if (readyFrame[0] !== READY || readyFrame.readUInt32LE(1) !== 1 || readyFrame[5] !== 1) throw ownerFailure('OWNER_NOT_READY');
+    if (readyHeader[0] !== READY || readyHeader.readUInt32LE(1) !== 1) throw ownerFailure('OWNER_NOT_READY');
+    const readyVersion = await readWithin(reader, 1, Math.max(0, readyDeadline - Date.now()), () => {
+      if (!child.killed) child.kill();
+    });
+    if (!readyVersion) {
+      if (helperSpawnError) throw ownerFailure('OWNER_UNAVAILABLE');
+      throw ownerFailure('OWNER_NOT_READY');
+    }
+    if (readyVersion[0] !== 1) throw ownerFailure('OWNER_NOT_READY');
     if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
     await writeFrame(child, startFrame);
     startSent = true;
