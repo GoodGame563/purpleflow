@@ -272,6 +272,7 @@ test('install rejects an adapter.json mutation between preview verification and 
     nativeFs.openSync = originalOpen;
   }
   assert.equal(fs.existsSync(path.join(data, 'adapters', 'packages', preview.digest)), false);
+  assert.deepEqual(fs.readdirSync(path.join(data, 'adapters', 'packages')), []);
 });
 
 test('repeat install rejects junctions and hardlinks in the installed tree', async (t) => {
@@ -355,10 +356,80 @@ test('inspection rejects a hardlink swapped in after path validation but before 
   try {
     await assert.rejects(
       inspect(source, null, path.join(root, 'profile')),
-      (e: unknown) => (e as { code?: string }).code === 'PACKAGE_FILE',
+      (e: unknown) => (e as { code?: string }).code === 'PACKAGE_CHANGED',
     );
   } finally {
     nativeFs.openSync = originalOpen;
   }
   assert.equal(swapped, true);
+});
+
+test('inspection rejects a file opened through a temporary parent junction before reading bytes', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-open-junction-race-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, 'package');
+  const nested = path.join(source, 'sub');
+  const moved = path.join(source, 'sub-held');
+  const external = path.join(root, 'external');
+  fs.mkdirSync(nested, { recursive: true });
+  fs.mkdirSync(external);
+  fs.writeFileSync(path.join(nested, 'probe.cjs'), 'ORIGINAL');
+  fs.writeFileSync(path.join(external, 'probe.cjs'), 'EXTERNAL');
+  const packageManifest = manifest('sub/probe.cjs') as Record<string, unknown>;
+  packageManifest.runtime = 'node';
+  fs.writeFileSync(path.join(source, 'adapter.json'), JSON.stringify(packageManifest));
+
+  const junctionProbe = path.join(root, 'junction-probe');
+  try {
+    fs.symlinkSync(external, junctionProbe, 'junction');
+    fs.rmdirSync(junctionProbe);
+  } catch {
+    t.skip('Windows junction creation is unavailable');
+    return;
+  }
+
+  const nativeFs = fs as unknown as {
+    openSync: (...args: unknown[]) => number;
+    readSync: (...args: unknown[]) => number;
+  };
+  const originalOpen = nativeFs.openSync.bind(fs);
+  const originalRead = nativeFs.readSync.bind(fs);
+  let swapped = false;
+  let externalFd = -1;
+  let externalReads = 0;
+  nativeFs.openSync = (...args) => {
+    const candidate = path.resolve(String(args[0]));
+    if (!swapped && candidate === path.join(nested, 'probe.cjs')) {
+      swapped = true;
+      fs.renameSync(nested, moved);
+      fs.symlinkSync(external, nested, 'junction');
+      try {
+        externalFd = originalOpen(...args);
+      } finally {
+        fs.rmdirSync(nested);
+        fs.renameSync(moved, nested);
+      }
+      return externalFd;
+    }
+    return originalOpen(...args);
+  };
+  nativeFs.readSync = (...args) => {
+    if (args[0] === externalFd) externalReads++;
+    return originalRead(...args);
+  };
+  try {
+    await assert.rejects(
+      inspect(source, process.execPath, path.join(root, 'profile')),
+      (e: unknown) => (e as { code?: string }).code === 'PACKAGE_CHANGED',
+    );
+  } finally {
+    nativeFs.openSync = originalOpen;
+    nativeFs.readSync = originalRead;
+  }
+  assert.equal(swapped, true);
+  assert.equal(externalReads, 0);
+  assert.equal(fs.readFileSync(path.join(nested, 'probe.cjs'), 'utf8'), 'ORIGINAL');
+  const preview = await inspect(source, process.execPath, path.join(root, 'profile'));
+  await install(preview);
+  assert.equal(fs.readFileSync(path.join(preview.installedPath!, 'sub', 'probe.cjs'), 'utf8'), 'ORIGINAL');
 });
