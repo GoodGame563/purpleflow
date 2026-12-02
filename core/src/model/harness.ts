@@ -72,6 +72,7 @@ export interface HarnessRun {
   cycle: number;
   status: 'running' | 'waiting' | 'passed' | 'failed' | 'blocked' | 'interrupted';
   stop?: 'failed' | 'blocked' | 'interrupted';
+  storageFault?: string;
   attempts: { cycle: number; stages: HarnessStageResult[] }[];
   createdAt: string;
   updatedAt: string;

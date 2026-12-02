@@ -541,35 +541,239 @@ test('Harness rejects a graph receipt after detecting a lost peer owner', async 
   assert.equal(fs.existsSync(path.join(project, '.harness', 'effect')), false);
 });
 
-test('Harness inspection persists an interrupted unknown after graph storage recovers', async (t) => {
-  const { service, project } = fixture(t);
-  const workflow = graph(['check']);
-  workflow.stages[0] = programStage('check', "setTimeout(()=>{console.log('started');process.exit(0)},120)");
+test('Harness storage faults stay running through child close and recover each sibling without replay', async (t) => {
+  const { service, project, data, git } = fixture(t);
+  const workflow = graph(
+    ['receipt', 'fast', 'slow', 'join'],
+    [
+      { from: 'receipt', to: 'join', on: 'pass' },
+      { from: 'fast', to: 'join', on: 'pass' },
+      { from: 'slow', to: 'join', on: 'pass' },
+    ],
+  );
+  workflow.stages[0] = externalStage('receipt');
+  const gated = (id: string, report: boolean) =>
+    `const f=require('fs');f.writeFileSync('.harness/${id}-pid',String(process.pid));${report ? "console.log('ready');" : ''}const timer=setInterval(()=>{f.appendFileSync('.harness/${id}-heartbeat','x');if(f.existsSync('.harness/release-${id}')){clearInterval(timer);f.writeFileSync('.harness/${id}-closed','x')}},20)`;
+  workflow.stages[1] = programStage('fast', gated('fast', true));
+  workflow.stages[2] = programStage('slow', gated('slow', false));
+  workflow.stages[3] = programStage('join', "require('fs').writeFileSync('.harness/join','x')");
   await service.saveWorkflow(project, workflow);
-  const saveDescriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(service), 'save');
-  assert.equal(typeof saveDescriptor?.value, 'function');
-  const realSave = saveDescriptor!.value.bind(service) as (run: HarnessRun) => void;
+
+  const prototype = Object.getPrototypeOf(service);
+  const writeDescriptor = Object.getOwnPropertyDescriptor(prototype, 'writeRun');
+  const executeDescriptor = Object.getOwnPropertyDescriptor(prototype, 'executeGraphProgram');
+  assert.equal(typeof writeDescriptor?.value, 'function');
+  assert.equal(typeof executeDescriptor?.value, 'function');
+  const realWrite = writeDescriptor!.value.bind(service) as (run: HarnessRun) => void;
+  const realExecute = executeDescriptor!.value.bind(service) as (
+    id: string,
+    task: {
+      stageId: string;
+      executionId: string;
+      stage: Extract<HarnessWorkflow['stages'][number], { kind: 'program' }>;
+    },
+  ) => Promise<void>;
   let failWrites = false;
   let failures = 0;
-  Object.defineProperty(service, 'save', {
+  const executions: Promise<void>[] = [];
+  Object.defineProperty(service, 'writeRun', {
     value: (run: HarnessRun) => {
       if (failWrites) {
         failures++;
-        throw new Error('injected disk unavailable after launch');
+        throw new Error('injected temporary storage fault');
       }
-      realSave(run);
+      realWrite(run);
     },
   });
-  const initial = await service.begin(project, 'Persist uncertainty after storage recovery', workflow);
+  Object.defineProperty(service, 'executeGraphProgram', {
+    value: (
+      id: string,
+      task: {
+        stageId: string;
+        executionId: string;
+        stage: Extract<HarnessWorkflow['stages'][number], { kind: 'program' }>;
+      },
+    ) => {
+      const execution = realExecute(id, task);
+      executions.push(execution);
+      return execution;
+    },
+  });
+  Object.defineProperty(service, 'requestGraphStop', { value: () => {} });
+
+  const run = await service.begin(project, 'Keep active programs running until close after storage faults', workflow);
+  t.after(async () => {
+    if (fs.existsSync(path.join(project, '.harness')))
+      for (const id of ['fast', 'slow']) fs.writeFileSync(path.join(project, '.harness', `release-${id}`), 'x');
+    await killGroup(`harness-${run.id}`);
+  });
+  const release = (id: string) => fs.writeFileSync(path.join(project, '.harness', `release-${id}`), 'x');
+  const waitFor = async (condition: () => boolean) => {
+    for (let attempt = 0; attempt < 200 && !condition(); attempt++) await delay(10);
+    assert.ok(condition(), 'condition did not become true before the timeout');
+  };
+
   failWrites = true;
-  await delay(700);
-  assert.ok(failures >= 1);
+  await waitFor(() => failures > 0);
   failWrites = false;
-  const recovered = await service.get(initial.id);
-  assert.equal(recovered?.status, 'interrupted');
+  const recovered = await service.get(run.id);
+  assert.equal(recovered?.status, 'running');
   assert.equal(recovered?.stop, 'interrupted');
-  assert.equal(recovered?.attempts[0].stages[0].status, 'blocked');
-  assert.equal(recovered?.attempts[0].stages[0].unknown, true);
+  assert.match(recovered?.storageFault ?? '', /temporary storage fault/);
+  const fastRow = recovered!.attempts[0].stages.find((result) => result.stageId === 'fast')!;
+  const slowRow = recovered!.attempts[0].stages.find((result) => result.stageId === 'slow')!;
+  assert.equal(fastRow.status, 'running');
+  assert.equal(fastRow.finishedAt, undefined);
+  assert.equal(slowRow.status, 'running');
+  assert.equal(recovered?.attempts[0].stages.find((result) => result.stageId === 'receipt')?.status, 'skipped');
+  assert.equal(recovered?.attempts[0].stages.find((result) => result.stageId === 'join')?.status, 'skipped');
+  const fastHeartbeat = path.join(project, '.harness', 'fast-heartbeat');
+  const before = fs.readFileSync(fastHeartbeat, 'utf8').length;
+  await delay(60);
+  assert.ok(fs.readFileSync(fastHeartbeat, 'utf8').length > before, 'a stop request must not be treated as child settlement');
+
+  const reopened = new HarnessService(data);
+  const gateReceipt = receipt(run, 'session', git('rev-parse', 'HEAD'));
+  gateReceipt.executionId = run.attempts[0].stages[0].executionId;
+  const [snapshot, rejectedReceipt] = await Promise.allSettled([reopened.get(run.id), reopened.evidence(run.id, 'receipt', gateReceipt)]);
+  assert.equal(snapshot.status, 'fulfilled');
+  if (snapshot.status === 'fulfilled') assert.equal(snapshot.value?.status, 'running');
+  assert.equal(rejectedReceipt.status, 'rejected');
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'join')), false);
+
+  const failuresBeforeFastSettlement = failures;
+  failWrites = true;
+  release('fast');
+  await waitFor(() => fs.existsSync(path.join(project, '.harness', 'fast-closed')));
+  await waitFor(() => failures >= failuresBeforeFastSettlement + 2);
+  failWrites = false;
+  const oneSettled = await service.get(run.id);
+  assert.equal(oneSettled?.status, 'running');
+  const fastSettled = oneSettled!.attempts[0].stages.find((result) => result.stageId === 'fast')!;
+  const slowStillRunning = oneSettled!.attempts[0].stages.find((result) => result.stageId === 'slow')!;
+  assert.equal(fastSettled.status, 'blocked');
+  assert.equal(fastSettled.unknown, true);
+  assert.equal(fastSettled.exitCode, 0);
+  assert.match(fastSettled.stdout ?? '', /ready/);
+  assert.equal(slowStillRunning.status, 'running');
+  assert.equal(slowStillRunning.finishedAt, undefined);
+  assert.equal(oneSettled?.attempts[0].stages.find((result) => result.stageId === 'join')?.status, 'skipped');
+  const secondServiceView = await reopened.get(run.id);
+  assert.equal(secondServiceView?.status, 'running');
+  assert.equal(secondServiceView?.storageFault, oneSettled?.storageFault);
+
+  release('slow');
+  await Promise.all(executions);
+  const final = await reopened.get(run.id);
+  assert.equal(final?.status, 'interrupted');
+  assert.equal(final?.stop, 'interrupted');
+  assert.equal(final?.storageFault, oneSettled?.storageFault);
+  assert.equal(final?.attempts[0].stages.find((result) => result.stageId === 'slow')?.status, 'blocked');
+  assert.equal(final?.attempts[0].stages.find((result) => result.stageId === 'slow')?.unknown, true);
+  await assert.rejects(reopened.retry(run.id), /interrupted|unknown|cannot retry/i);
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'join')), false);
+});
+
+test('Harness rejects running graph rows without an owner PID without rewriting the file', async (t) => {
+  const { service, project, data, git } = fixture(t);
+  const workflow = graph(['check']);
+  const id = 'missing-graph-owner-pid';
+  const run: HarnessRun = {
+    id,
+    projectPath: project,
+    request: 'Reject malformed owner state',
+    workflow,
+    cycle: 1,
+    status: 'running',
+    attempts: [{ cycle: 1, stages: [{ stageId: 'check', executionId: 'missing-owner', status: 'running', tools: [], artifacts: [] }] }],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    baseSha: git('rev-parse', 'HEAD'),
+  };
+  const file = path.join(data, 'harness', 'runs', `${id}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(run, null, 2) + '\n');
+  const before = fs.readFileSync(file, 'utf8');
+  await assert.rejects(service.get(id), /Running graph stage has no owner PID/i);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+});
+
+test('Harness storage faults preserve only durably saved return segments and never launch reserved work', async (t) => {
+  for (const persistBeforeThrow of [false, true]) {
+    const { service, project } = fixture(t);
+    const workflow = graph(['check'], [{ from: 'check', to: 'check', on: 'fail', maxReturns: 1 }]);
+    workflow.stages[0] = programStage(
+      'check',
+      "const f=require('fs');f.appendFileSync('.harness/launch-count','x');f.writeFileSync('.harness/started','x');const timer=setInterval(()=>{if(f.existsSync('.harness/release')){clearInterval(timer);f.writeFileSync('.harness/closed','x');process.exit(1)}},10)",
+    );
+    await service.saveWorkflow(project, workflow);
+    const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(service), 'writeRun');
+    const executeDescriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(service), 'executeGraphProgram');
+    assert.equal(typeof descriptor?.value, 'function');
+    assert.equal(typeof executeDescriptor?.value, 'function');
+    const realWrite = descriptor!.value.bind(service) as (run: HarnessRun) => void;
+    let failWrites = false;
+    let failures = 0;
+    Object.defineProperty(service, 'writeRun', {
+      value: (run: HarnessRun) => {
+        if (failWrites) {
+          failures++;
+          if (persistBeforeThrow) realWrite(run);
+          throw new Error('injected return transition write fault');
+        }
+        realWrite(run);
+      },
+    });
+    Object.defineProperty(service, 'requestGraphStop', { value: () => {} });
+    const launches: string[] = [];
+    const realExecute = executeDescriptor!.value.bind(service) as (
+      id: string,
+      task: { stageId: string; executionId: string; stage: Extract<HarnessWorkflow['stages'][number], { kind: 'program' }> },
+    ) => Promise<void>;
+    Object.defineProperty(service, 'executeGraphProgram', {
+      value: (
+        id: string,
+        task: { stageId: string; executionId: string; stage: Extract<HarnessWorkflow['stages'][number], { kind: 'program' }> },
+      ) => {
+        launches.push(task.executionId);
+        return realExecute(id, task);
+      },
+    });
+
+    const run = await service.begin(project, 'Do not launch a failed return transition', workflow);
+    t.after(async () => {
+      if (fs.existsSync(path.join(project, '.harness'))) fs.writeFileSync(path.join(project, '.harness', 'release'), 'x');
+      await killGroup(`harness-${run.id}`);
+    });
+    const waitFor = async (condition: () => boolean) => {
+      for (let attempt = 0; attempt < 200 && !condition(); attempt++) await delay(10);
+      assert.ok(condition(), 'condition did not become true before the timeout');
+    };
+    await waitFor(() => fs.existsSync(path.join(project, '.harness', 'started')));
+    failWrites = true;
+    fs.writeFileSync(path.join(project, '.harness', 'release'), 'x');
+    await waitFor(() => failures >= 2);
+    failWrites = false;
+    const recovered = await service.get(run.id);
+    assert.equal(recovered?.status, 'interrupted');
+    assert.equal(recovered?.stop, 'interrupted');
+    assert.ok(recovered?.storageFault);
+    assert.equal(launches.length, 1);
+    assert.equal(fs.readFileSync(path.join(project, '.harness', 'launch-count'), 'utf8'), 'x');
+    const rows = recovered!.attempts[0].stages;
+    if (persistBeforeThrow) {
+      assert.equal(rows.length, 2);
+      assert.equal(rows[0].status, 'failed');
+      assert.equal(rows[0].returned, true);
+      assert.equal(rows[1].status, 'skipped');
+    } else {
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].status, 'blocked');
+      assert.equal(rows[0].returned, undefined);
+      assert.equal(rows[0].unknown, true);
+    }
+    await assert.rejects(service.retry(run.id), /interrupted|unknown|cannot retry/i);
+  }
 });
 
 test('Harness graph receipts require the current execution ID after return and service restart', async (t) => {
