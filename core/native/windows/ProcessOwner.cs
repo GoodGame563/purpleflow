@@ -254,10 +254,31 @@ namespace PurpleFlow.ProcessOwner
         static int stdoutBytes;
         static int stderrBytes;
         static readonly object LimitLock = new object();
+        static readonly object StopLock = new object();
         static string limitStream;
         static volatile bool limitReached;
         static volatile bool stopRequested;
         static string stopReason;
+        static bool terminal;
+
+        static void RequestStop(string reason)
+        {
+            lock (StopLock)
+            {
+                if (!terminal && stopReason == null) stopReason = reason;
+                if (!terminal) stopRequested = true;
+            }
+        }
+
+        static string TerminalReason(bool stopApplied)
+        {
+            lock (StopLock)
+            {
+                if (!stopApplied && stopReason == "STOP") stopReason = null;
+                terminal = true;
+                return stopReason;
+            }
+        }
         static string activeRequestId;
         static string receiptRoot, profileId, ownerId;
         static bool receiptPublished;
@@ -515,11 +536,11 @@ namespace PurpleFlow.ProcessOwner
                     if (active == 0) break;
                     Thread.Sleep(10);
                 }
-                if (elapsed.ElapsedMilliseconds >= request.timeoutMs && stopReason == null) { stopReason = "TIMEOUT"; stopRequested = true; }
-                if (limitReached && stopReason == null) stopReason = "LIMIT";
+                if (elapsed.ElapsedMilliseconds >= request.timeoutMs) RequestStop("TIMEOUT");
+                if (limitReached) RequestStop("LIMIT");
                 if (stopRequested && Active(job) > 0)
                 {
-                    stopApplied = stopReason == "STOP";
+                    lock (StopLock) stopApplied = stopReason == "STOP";
                     if (!Native.TerminateJobObject(job, 0xE0000001)) throw Native.Win32("TERMINATE_JOB_FAILED");
                 }
                 var cleanup = Stopwatch.StartNew();
@@ -537,10 +558,10 @@ namespace PurpleFlow.ProcessOwner
                 if (parentStdin != null) parentStdin.Dispose(); parentStdin = null;
                 int drainRemaining = Math.Max(0, 5000 - (int)cleanup.ElapsedMilliseconds);
                 if (!Task.WaitAll(new[] { stdoutTask, stderrTask }, drainRemaining)) throw new InvalidOperationException("OUTPUT_DRAIN_TIMEOUT");
-                if (stopReason == null && limitReached) stopReason = "LIMIT";
-                if (stopReason == null && elapsed.ElapsedMilliseconds >= request.timeoutMs) stopReason = "TIMEOUT";
-                if (stopReason == "STOP" && !stopApplied) stopReason = null;
-                SendDone(new DoneMessage { requestId = request.requestId, exitCode = exitCode, code = stopReason == null ? exitCode : null, localStop = verified ? "verified" : "unverified", stopReason = stopReason });
+                if (limitReached) RequestStop("LIMIT");
+                if (elapsed.ElapsedMilliseconds >= request.timeoutMs) RequestStop("TIMEOUT");
+                var finalReason = TerminalReason(stopApplied);
+                SendDone(new DoneMessage { requestId = request.requestId, exitCode = exitCode, code = finalReason == null ? exitCode : null, localStop = verified ? "verified" : "unverified", stopReason = finalReason });
             }
             catch
             {
@@ -571,25 +592,25 @@ namespace PurpleFlow.ProcessOwner
             try
             {
                 var frame = ReadFrame(ControlIn, MAX_FRAME, INPUT, STOP);
-                if (frame == null) { stopReason = "EOF"; stopRequested = true; return; }
-                if (frame[0] == STOP) { stopReason = "STOP"; stopRequested = true; return; }
+                if (frame == null) { RequestStop("EOF"); return; }
+                if (frame[0] == STOP) { RequestStop("STOP"); return; }
                 if (frame[0] != INPUT) throw new InvalidDataException("INPUT_REQUIRED");
                 var bytes = Payload(frame);
                 Task.Run(() =>
                 {
                     try { childInput.Write(bytes, 0, bytes.Length); childInput.Flush(); }
-                    catch { if (stopReason == null) stopReason = "CONTROL_ERROR"; stopRequested = true; }
+                    catch { RequestStop("CONTROL_ERROR"); }
                     finally { try { childInput.Dispose(); } catch { } }
                 });
                 while (true)
                 {
                     frame = ReadFrame(ControlIn, MAX_FRAME, STOP);
-                    if (frame == null) { stopReason = "EOF"; stopRequested = true; return; }
+                    if (frame == null) { RequestStop("EOF"); return; }
                     if (frame[0] != STOP) throw new InvalidDataException("BAD_CONTROL_FRAME");
-                    stopReason = "STOP"; stopRequested = true; return;
+                    RequestStop("STOP"); return;
                 }
             }
-            catch { stopReason = "CONTROL_ERROR"; stopRequested = true; }
+            catch { RequestStop("CONTROL_ERROR"); }
             finally { try { childInput.Dispose(); } catch { } }
         }
         static async Task Pump(Stream input, byte kind, int maxBytes)
@@ -606,8 +627,7 @@ namespace PurpleFlow.ProcessOwner
                     {
                         if (!limitReached) limitStream = kind == STDOUT ? "stdout" : "stderr";
                         limitReached = true;
-                        stopRequested = true;
-                        if (stopReason == null) stopReason = "LIMIT";
+                        RequestStop("LIMIT");
                     }
                     continue;
                 }

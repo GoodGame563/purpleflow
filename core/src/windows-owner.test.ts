@@ -1347,3 +1347,81 @@ test(
     }
   },
 );
+
+test(
+  'native keeps the first TIMEOUT when a late STOP arrives while output is backpressured',
+  { skip: process.platform !== 'win32', timeout: 15_000 },
+  async () => {
+    const cwd = await fixtureDir();
+    const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+    const helperPath = join(repositoryRoot, 'app', 'native-bin', 'win32-x64', 'ProcessOwner.exe');
+    const dataDir = await fixtureDir();
+    const owner = createLocalOwnerPort(dataDir, randomUUID(), {
+      exe: helperPath,
+      sha256: createHash('sha256').update(readFileSync(helperPath)).digest('hex'),
+    });
+    for (const receiptMode of [false, true]) {
+      const prepared = owner.prepare();
+      const helper = spawn(
+        helperPath,
+        receiptMode ? ['--receipt-v1', prepared.target.root, prepared.target.ref.profileId, prepared.target.ref.ownerId] : [],
+        {
+          cwd,
+          env: { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP },
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        },
+      );
+      fixtures.add(helper);
+      helper.stderr?.resume();
+      const read = frameReader(helper.stdout!);
+      const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose) => {
+        helper.once('close', (code, signal) => resolveClose({ code, signal }));
+      });
+      try {
+        assert.deepEqual([...(await read(5))], [4, 1, 0, 0, 0]);
+        assert.equal((await read(1))[0], 1);
+        const requestId = prepared.target.ref.attemptId;
+        helper.stdin!.write(
+          makeFrame(
+            1,
+            Buffer.from(
+              JSON.stringify({
+                protocol: 1,
+                requestId,
+                executable: nodePath(),
+                cwd,
+                argv: ['-e', "process.stdout.write('x'.repeat(1000000));setInterval(()=>{},1000);"],
+                env: { SystemRoot: process.env.SystemRoot },
+                timeoutMs: 1000,
+                maxBytes: 1024 * 1024,
+              }),
+              'utf8',
+            ),
+          ),
+        );
+        helper.stdin!.write(makeFrame(2, Buffer.alloc(0)));
+        await delay(1800);
+        helper.stdin!.write(makeFrame(3, Buffer.alloc(0)));
+        let done: Record<string, unknown> | undefined;
+        while (!done) {
+          const header = await read(5);
+          const payload = await read(header.readUInt32LE(1));
+          if (header[0] === 7) done = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(payload)) as Record<string, unknown>;
+        }
+        assert.equal(done.requestId, requestId);
+        assert.equal(done.stopReason, 'TIMEOUT');
+        assert.equal(done.code, null);
+        assert.equal(done.exitCode, -536_870_911);
+        assert.equal(done.localStop, 'verified');
+        const terminal = await closed;
+        assert.equal(terminal.code, 0);
+        assert.equal(terminal.signal, null);
+        if (receiptMode) assert.equal(owner.lookup(prepared.target.ref), 'verified');
+      } finally {
+        helper.stdin?.destroy();
+        if (helper.exitCode === null) helper.kill();
+      }
+    }
+  },
+);
