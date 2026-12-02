@@ -670,13 +670,21 @@ test('Harness storage faults stay running through child close and recover each s
   failWrites = true;
   release('fast');
   await waitFor(() => fs.existsSync(path.join(project, '.harness', 'fast-closed')));
+  await executions[0];
   await waitFor(() => failures >= failuresBeforeFastSettlement + 2);
   failWrites = false;
   const oneSettled = await service.get(run.id);
   assert.equal(oneSettled?.status, 'running');
   const fastSettled = oneSettled!.attempts[0].stages.find((result) => result.stageId === 'fast')!;
   const slowStillRunning = oneSettled!.attempts[0].stages.find((result) => result.stageId === 'slow')!;
-  assert.equal(fastSettled.status, 'blocked');
+  assert.equal(
+    fastSettled.status,
+    'blocked',
+    JSON.stringify({
+      run: oneSettled,
+      retainedLock: fs.existsSync(`${path.join(data, 'harness', 'runs', `${run.id}.json`)}.lock`),
+    }),
+  );
   assert.equal(fastSettled.unknown, true);
   assert.equal(fastSettled.exitCode, 0);
   assert.match(fastSettled.stdout ?? '', /ready/);
@@ -884,7 +892,17 @@ test('Harness issued child settles when a later receipt stops the graph', async 
     await delay(10);
     final = await reopened.get(run.id);
   }
-  assert.equal(final?.status, 'failed');
+  assert.equal(
+    final?.status,
+    'failed',
+    JSON.stringify({
+      status: final?.status,
+      stop: final?.stop,
+      storageFault: final?.storageFault,
+      worker: final?.attempts[0].stages.find((row) => row.stageId === 'worker'),
+      after: final?.attempts[0].stages.find((row) => row.stageId === 'after'),
+    }),
+  );
   assert.equal(final?.attempts[0].stages.find((row) => row.stageId === 'worker')?.status, 'passed');
   assert.equal(final?.attempts[0].stages.find((row) => row.stageId === 'after')?.status, 'skipped');
   assert.equal(fs.existsSync(path.join(project, '.harness', 'closed')), true);
@@ -1000,9 +1018,12 @@ test('Harness unresolved storage writes fence other services until the owner rec
   await assert.rejects(reopened.evidence(run.id, 'receipt', { ...receiptEvidence, verdict: 'pass' }), /unresolved|busy|ambiguous/i);
   await assert.rejects(reopened.retry(run.id), /unresolved|busy|ambiguous/i);
 
-  const lockFile = path.join(data, 'harness', 'runs', `${run.id}.json.lock`);
-  fs.writeFileSync(lockFile, '2147483647\nGRAPH_WRITE_PENDING');
-  await assert.rejects(reopened.get(run.id), /stale owner|manual verification/i);
+  const runFile = path.join(data, 'harness', 'runs', `${run.id}.json`);
+  const beforeQuarantine = fs.readFileSync(runFile, 'utf8');
+  const quarantined = await reopened.get(run.id);
+  assert.match(quarantined?.quarantineReason ?? '', /read-only snapshot|verify command effects/i);
+  assert.match(quarantined?.quarantineReason ?? '', /effect\//i);
+  assert.equal(fs.readFileSync(runFile, 'utf8'), beforeQuarantine);
   failStorage = false;
   const recovered = await service.get(run.id);
   assert.equal(recovered?.status, 'interrupted');
@@ -1011,6 +1032,106 @@ test('Harness unresolved storage writes fence other services until the owner rec
   releaseGate();
   await execution;
   assert.equal(fs.existsSync(path.join(project, '.harness', 'effect')), false);
+});
+
+test('Harness graph lock contention waits through another service receipt save', async (t) => {
+  const { service, project, data, git } = fixture(t);
+  const workflow = graph(
+    ['left', 'right', 'join'],
+    [
+      { from: 'left', to: 'join', on: 'pass' },
+      { from: 'right', to: 'join', on: 'pass' },
+    ],
+  );
+  workflow.stages[0] = externalStage('left');
+  workflow.stages[1] = externalStage('right');
+  workflow.stages[2] = programStage('join', "require('fs').writeFileSync('.harness/join','x')");
+  const waiting = await trustedStart(service, project, 'Keep a short graph transition lock', workflow);
+  const rows = waiting.attempts[0].stages;
+  const left = receipt(waiting, 'left', git('rev-parse', 'HEAD'));
+  left.executionId = rows.find((row) => row.stageId === 'left')!.executionId;
+  const right = { ...left, actor: 'right', executionId: rows.find((row) => row.stageId === 'right')!.executionId };
+
+  const realRevision = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(service), 'revision')!.value.bind(service) as (
+    projectPath: string,
+  ) => Promise<{ sha: string; clean: boolean }>;
+  let release!: () => void;
+  let entered!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const reached = new Promise<void>((resolve) => (entered = resolve));
+  let hold = true;
+  Object.defineProperty(service, 'revision', {
+    value: async (projectPath: string) => {
+      if (hold) {
+        hold = false;
+        entered();
+        await gate;
+      }
+      return realRevision(projectPath);
+    },
+  });
+
+  const first = service.evidence(waiting.id, 'left', left);
+  t.after(() => release());
+  await reached;
+  const lockFile = path.join(data, 'harness', 'runs', `${waiting.id}.json.lock`);
+  assert.equal(fs.readFileSync(lockFile, 'utf8'), `${process.pid}\nHARNESS_GRAPH_V2`);
+  const secondService = new HarnessService(data);
+  let secondSettled = false;
+  const second = secondService.evidence(waiting.id, 'right', right).finally(() => (secondSettled = true));
+  await delay(80);
+  assert.equal(secondSettled, false, 'the second service should wait while the first receipt owns the lock');
+  release();
+  await Promise.all([first, second]);
+  let final = await service.get(waiting.id);
+  for (let attempt = 0; attempt < 100 && final?.status === 'running'; attempt++) {
+    await delay(10);
+    final = await service.get(waiting.id);
+  }
+  assert.equal(final?.status, 'passed');
+  assert.equal(final?.attempts[0].stages.find((row) => row.stageId === 'left')?.evidence?.actor, 'left');
+  assert.equal(final?.attempts[0].stages.find((row) => row.stageId === 'right')?.evidence?.actor, 'right');
+  assert.equal(fs.readFileSync(path.join(project, '.harness', 'join'), 'utf8'), 'x');
+});
+
+test('Harness dead v2 graph locks quarantine snapshots without mutation or replay', async (t) => {
+  const { service, project, data, git } = fixture(t);
+  const workflow = graph(['receipt', 'effect'], [{ from: 'receipt', to: 'effect', on: 'pass' }]);
+  workflow.stages[0] = externalStage('receipt');
+  workflow.stages[1] = programStage('effect', "require('fs').writeFileSync('.harness/effect','x')");
+  const run = await trustedStart(service, project, 'Keep ambiguous v2 lock quarantined', workflow);
+  const evidence = receipt(run, 'session', git('rev-parse', 'HEAD'));
+  evidence.executionId = run.attempts[0].stages[0].executionId;
+  const runFile = path.join(data, 'harness', 'runs', `${run.id}.json`);
+  const lockFile = `${runFile}.lock`;
+  const runBefore = fs.readFileSync(runFile, 'utf8');
+  const ambiguousHeaders = ['2147483647\nHARNESS_GRAPH_V2', '2147483647', '', '2147483647\nPARTIAL'];
+  for (const header of ambiguousHeaders) {
+    fs.writeFileSync(lockFile, header);
+    const snapshot = await new HarnessService(data).get(run.id);
+    assert.ok(snapshot?.quarantineReason);
+    assert.match(snapshot.quarantineReason, /read-only snapshot|manual verification|ambiguous/i);
+    assert.equal(fs.readFileSync(lockFile, 'utf8'), header);
+    assert.equal(fs.readFileSync(runFile, 'utf8'), runBefore);
+    if (header === ambiguousHeaders[0]) {
+      await assert.rejects(new HarnessService(data).evidence(run.id, 'receipt', evidence), /quarantined|manual verification|ambiguous/i);
+      await assert.rejects(new HarnessService(data).retry(run.id), /quarantined|manual verification|ambiguous/i);
+    }
+    assert.equal(fs.existsSync(path.join(project, '.harness', 'effect')), false);
+  }
+});
+
+test('Harness only recovers a dead PID-only lock for a validated v1 run', async (t) => {
+  const { service, project, data } = fixture(t);
+  const run = await service.start(project, 'Keep confirmed v1 stale-lock recovery', defaultHarnessWorkflow());
+  assert.equal(run.workflow.version, 1);
+  assert.equal(run.status, 'waiting');
+  const lockFile = path.join(data, 'harness', 'runs', `${run.id}.json.lock`);
+  fs.writeFileSync(lockFile, '2147483647');
+  const recovered = await new HarnessService(data).get(run.id);
+  assert.equal(recovered?.status, 'waiting');
+  assert.equal(recovered?.quarantineReason, undefined);
+  assert.equal(fs.existsSync(lockFile), false);
 });
 
 test('Harness duplicate graph launch gates issue one process exactly once', async (t) => {
@@ -1210,12 +1331,20 @@ test('Harness CLI applies different and duplicate graph receipts safely across p
   const left = receipt(waiting, 'left-session', git('rev-parse', 'HEAD'));
   left.executionId = rootRows.find((row) => row.stageId === 'left')!.executionId;
   const right = { ...left, actor: 'right-session', executionId: rootRows.find((row) => row.stageId === 'right')!.executionId };
+  const stale = { ...left, executionId: 'stale-execution-id' };
+  const staleResult = await runHarnessCli({ action: 'evidence', dataDir: data, id: waiting.id, stageId: 'left', evidence: stale });
+  assert.equal(staleResult.response.ok, false);
   const results = await Promise.all([
+    runHarnessCli({ action: 'evidence', dataDir: data, id: waiting.id, stageId: 'left', evidence: left }),
     runHarnessCli({ action: 'evidence', dataDir: data, id: waiting.id, stageId: 'left', evidence: left }),
     runHarnessCli({ action: 'evidence', dataDir: data, id: waiting.id, stageId: 'right', evidence: right }),
   ]);
-  assert.ok(results.every((result) => result.response.ok));
+  assert.equal(results.filter((result) => result.response.ok).length, 2, JSON.stringify(results.map((result) => result.response)));
+  assert.equal(results.filter((result) => !result.response.ok).length, 1, JSON.stringify(results.map((result) => result.response)));
   assert.equal((await service.get(waiting.id))?.status, 'passed');
+  const savedReceipts = (await service.get(waiting.id))!.attempts[0].stages;
+  assert.equal(savedReceipts.find((row) => row.stageId === 'left')?.evidence?.executionId, left.executionId);
+  assert.equal(savedReceipts.find((row) => row.stageId === 'right')?.evidence?.executionId, right.executionId);
   assert.equal(fs.readFileSync(path.join(project, '.harness', 'join'), 'utf8'), 'x');
 
   const duplicate = graph(['gate', 'effect'], [{ from: 'gate', to: 'effect', on: 'pass' }]);
