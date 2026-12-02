@@ -59,6 +59,10 @@ test('schema validator preserves strict types, optional values and canonical key
   );
   assert.equal(validate({ type: 'string' }, 'root-string')?.code, 'SCHEMA');
   assert.equal(validate({ type: 'array', items: { type: 'string' } }, [])?.code, 'SCHEMA');
+  for (const type of [['string'], ['boolean'], ['integer']]) {
+    const invalid = { type: 'object', properties: { x: { type } }, required: [], additionalProperties: false };
+    assert.equal(validate(invalid, { x: 42 })?.code, 'SCHEMA');
+  }
   assert.equal(
     validate({ type: 'object', properties: { x: { type: 'integer', enum: ['one'] } }, required: [], additionalProperties: false }, {})
       ?.code,
@@ -77,6 +81,10 @@ test('manifest parser rejects duplicate JSON keys, malformed UTF-8, unknown fiel
   assert.throws(
     () => parseManifest(Buffer.from('{"protocol":1,"protocol":1}')),
     (e: unknown) => (e as { code?: string }).code === 'DUPLICATE_KEY',
+  );
+  assert.throws(
+    () => parseManifest(Buffer.from('{\u00a0"protocol":1}')),
+    (e: unknown) => (e as { code?: string }).code === 'JSON',
   );
   assert.throws(
     () => parseManifest(Buffer.from([0xc3, 0x28])),
@@ -116,6 +124,19 @@ test('manifest parser rejects duplicate JSON keys, malformed UTF-8, unknown fiel
     () => parseManifest(bytes(gitFile)),
     (e: unknown) => (e as { path?: string }).path === '/files',
   );
+  const reservedFile = manifest() as { files: string[] };
+  reservedFile.files = ['sum.exe', 'adapter.json'];
+  assert.throws(
+    () => parseManifest(bytes(reservedFile)),
+    (e: unknown) => (e as { path?: string }).path === '/files',
+  );
+  for (const entry of ['a?b.exe', 'CON .exe', 'COM¹.exe']) {
+    const invalidName = manifest(entry);
+    assert.throws(
+      () => parseManifest(bytes(invalidName)),
+      (e: unknown) => (e as { path?: string }).path === '/entry',
+    );
+  }
   const htmlTitle = manifest() as { config: Record<string, unknown> };
   htmlTitle.config = {
     type: 'object',
@@ -166,6 +187,14 @@ test('manifest bounds arguments, ID duplicates and cancellation target shape', (
   traversal.entry = '../evil.py';
   traversal.files = ['../evil.py'];
   assert.throws(() => parseManifest(bytes(traversal)));
+  const staticArgs = manifest() as { args: string[] };
+  staticArgs.args = ['https://example.invalid/path', '../data', '--output=C:\\data', '-e'];
+  assert.deepEqual(parseManifest(bytes(staticArgs)).args, staticArgs.args);
+  staticArgs.args = ['bad\0arg'];
+  assert.throws(
+    () => parseManifest(bytes(staticArgs)),
+    (e: unknown) => (e as { path?: string }).path === '/args',
+  );
 });
 
 test('cancel operation owns the required targetKey input and points to a different write operation', () => {
@@ -173,26 +202,30 @@ test('cancel operation owns the required targetKey input and points to a differe
   const target = value.operations[0];
   target.access = 'write';
   target.capability = 'generic.submit';
+  target.cancelOperation = 'cancel';
   const cancellation: Record<string, unknown> = {
     ...target,
     id: 'cancel',
     title: 'Cancel',
     capability: 'generic.cancel',
     input: { type: 'object', properties: { targetKey: { type: 'string' } }, required: ['targetKey'], additionalProperties: false },
-    cancelOperation: 'add',
+    cancelOperation: null,
   };
   value.operations.push(cancellation);
-  assert.equal(parseManifest(bytes(value)).operations[1].cancelOperation, 'add');
+  assert.equal(parseManifest(bytes(value)).operations[0].cancelOperation, 'cancel');
+  target.capability = 'trade.submit';
   cancellation.capability = 'trade.cancel';
+  assert.equal(parseManifest(bytes(value)).operations[0].cancelOperation, 'cancel');
+  cancellation.capability = 'generic.cancel';
   assert.throws(
     () => parseManifest(bytes(value)),
-    (e: unknown) => (e as { path?: string }).path === '/operations/1/cancelOperation',
+    (e: unknown) => (e as { path?: string }).path === '/operations/0/cancelOperation',
   );
-  cancellation.capability = 'generic.cancel';
+  cancellation.capability = 'trade.cancel';
   cancellation.input = target.input;
   assert.throws(
     () => parseManifest(bytes(value)),
-    (e: unknown) => (e as { path?: string }).path === '/operations/1/cancelOperation',
+    (e: unknown) => (e as { path?: string }).path === '/operations/0/cancelOperation',
   );
 });
 
@@ -221,22 +254,22 @@ test('install rejects an adapter.json mutation between preview verification and 
   const manifestPath = path.join(source, 'adapter.json');
   fs.writeFileSync(manifestPath, JSON.stringify(manifest()));
   const preview = await inspect(source, null, data);
-  const nativeFs = fs as unknown as { readFileSync: (...args: unknown[]) => unknown };
-  const originalRead = nativeFs.readFileSync.bind(fs);
+  const nativeFs = fs as unknown as { openSync: (...args: unknown[]) => number };
+  const originalOpen = nativeFs.openSync.bind(fs);
   let manifestReads = 0;
-  nativeFs.readFileSync = (...args) => {
+  nativeFs.openSync = (...args) => {
     if (path.resolve(String(args[0])) === manifestPath && ++manifestReads === 2) {
       const changed = manifest() as { operations: Array<Record<string, unknown>> };
       changed.operations[0].access = 'write';
       changed.operations[0].capability = 'trade.submit';
       fs.writeFileSync(manifestPath, JSON.stringify(changed));
     }
-    return originalRead(...args);
+    return originalOpen(...args);
   };
   try {
     await assert.rejects(install(preview), (e: unknown) => (e as { code?: string }).code === 'PACKAGE_CHANGED');
   } finally {
-    nativeFs.readFileSync = originalRead;
+    nativeFs.openSync = originalOpen;
   }
   assert.equal(fs.existsSync(path.join(data, 'adapters', 'packages', preview.digest)), false);
 });
@@ -296,4 +329,36 @@ test('install rejects a packages junction that points into a Git directory', asy
   }
   await assert.rejects(install(preview), (e: unknown) => (e as { code?: string }).code === 'PACKAGE_PATH');
   assert.deepEqual(fs.readdirSync(git), ['.git']);
+});
+
+test('inspection rejects a hardlink swapped in after path validation but before opening', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-open-hardlink-race-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, 'package');
+  const external = path.join(root, 'external.exe');
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, 'sum.exe'), Buffer.from([0x4d, 0x5a, ...Buffer.from('binary\n')]));
+  fs.writeFileSync(path.join(source, 'adapter.json'), JSON.stringify(manifest()));
+  fs.writeFileSync(external, Buffer.from([0x4d, 0x5a, ...Buffer.from('binary\n')]));
+  const nativeFs = fs as unknown as { openSync: (...args: unknown[]) => number };
+  const originalOpen = nativeFs.openSync.bind(fs);
+  let swapped = false;
+  nativeFs.openSync = (...args) => {
+    const candidate = path.resolve(String(args[0]));
+    if (!swapped && candidate === path.join(source, 'sum.exe')) {
+      swapped = true;
+      fs.unlinkSync(candidate);
+      fs.linkSync(external, candidate);
+    }
+    return originalOpen(...args);
+  };
+  try {
+    await assert.rejects(
+      inspect(source, null, path.join(root, 'profile')),
+      (e: unknown) => (e as { code?: string }).code === 'PACKAGE_FILE',
+    );
+  } finally {
+    nativeFs.openSync = originalOpen;
+  }
+  assert.equal(swapped, true);
 });

@@ -16,6 +16,7 @@ function schemaIssue(schema: unknown, path = '', depth = 0): AdapterIssue | null
   const s = schema as Record<string, unknown>;
   if (Object.keys(s).some((k) => forbiddenKeys.has(k))) return { code: 'SCHEMA', path };
   const type = s.type;
+  if (typeof type !== 'string') return { code: 'SCHEMA', path: pointer(path, 'type') };
   const common = ['type', 'title', 'description'];
   if (s.title !== undefined && (typeof s.title !== 'string' || /<\/?[a-z][^>]*>/i.test(s.title)))
     return { code: 'SCHEMA', path: pointer(path, 'title') };

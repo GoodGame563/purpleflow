@@ -32,13 +32,16 @@ const messages: Record<string, string> = {
   EVENT_CONFLICT: 'Событие адаптера конфликтует с журналом.',
 };
 export class AdapterTransportError extends Error {
-  constructor(readonly code: string) {
+  constructor(
+    readonly code: string,
+    readonly localStop?: 'unverified',
+  ) {
     super(messages[code] ?? 'Вызов адаптера не выполнен.');
     this.name = 'AdapterTransportError';
   }
 }
-const fail = (code: string): never => {
-  throw new AdapterTransportError(code);
+const fail = (code: string, localStop?: 'unverified'): never => {
+  throw new AdapterTransportError(code, localStop);
 };
 const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
 const own = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
@@ -46,7 +49,12 @@ const idOk = (s: unknown) => typeof s === 'string' && /^[a-z][a-z0-9-]{0,63}$/.t
 const connectionOk = (s: unknown) =>
   typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
 const sameEnvelope = (v: Record<string, unknown>, r: AdapterRequest) =>
-  v.protocol === r.protocol && v.method === r.method && v.key === r.key && v.operation === r.operation;
+  typeof v.protocol === 'number' &&
+  v.protocol === 1 &&
+  v.protocol === r.protocol &&
+  v.method === r.method &&
+  v.key === r.key &&
+  v.operation === r.operation;
 const keysOnly = (v: Record<string, unknown>, allowed: string[]) => Object.keys(v).every((k) => allowed.includes(k));
 
 function safeUrl(value: unknown): value is string {
@@ -146,6 +154,8 @@ function validateReply(value: unknown, request: AdapterRequest, manifest: Adapte
   )
     fail('JSON');
   const replyValue = value as Record<string, unknown>;
+  if (typeof replyValue.protocol !== 'number') fail('JSON');
+  if (typeof replyValue.state !== 'string') fail('SCHEMA');
   if (
     replyValue.externalId !== undefined &&
     (typeof replyValue.externalId !== 'string' || replyValue.externalId.length === 0 || replyValue.externalId.length > 1024)
@@ -164,7 +174,8 @@ function validateReply(value: unknown, request: AdapterRequest, manifest: Adapte
   if (request.method === 'preflight') {
     if (
       replyValue.state === 'unavailable' &&
-      ['dependency', 'access', 'unsupported'].includes(String(replyValue.reason)) &&
+      typeof replyValue.reason === 'string' &&
+      ['dependency', 'access', 'unsupported'].includes(replyValue.reason) &&
       keysOnly(replyValue, ['protocol', 'method', 'key', 'operation', 'state', 'reason'])
     )
       return replyValue as unknown as AdapterReply;
@@ -183,7 +194,7 @@ function validateReply(value: unknown, request: AdapterRequest, manifest: Adapte
       request.method === 'status'
         ? ['succeeded', 'pending', 'rejected', 'absent', 'unknown']
         : ['succeeded', 'pending', 'rejected', 'unknown'];
-    if (!allowed.includes(String(replyValue.state))) fail('SCHEMA');
+    if (typeof replyValue.state !== 'string' || !allowed.includes(replyValue.state)) fail('SCHEMA');
     if (replyValue.state === 'succeeded') {
       if (!own(replyValue, 'output') || !own(replyValue, 'artifacts') || !isRecord(replyValue.artifacts)) fail('ARTIFACT');
       if (validate(operation.output, replyValue.output)) fail('SCHEMA');
@@ -222,7 +233,8 @@ function parseNotice(
     !keysOnly(value, ['id', 'key', 'kind', 'externalId', 'url']) ||
     !idOk(value.id) ||
     value.key !== request.key ||
-    !['sent', 'accepted', 'started'].includes(String(value.kind))
+    typeof value.kind !== 'string' ||
+    !['sent', 'accepted', 'started'].includes(value.kind)
   )
     fail('JSON');
   const notice = value as unknown as AdapterNotice;
@@ -254,6 +266,8 @@ export async function invoke(
 ): Promise<AdapterReply> {
   if (
     !preview.installedPath ||
+    typeof request.protocol !== 'number' ||
+    request.protocol !== 1 ||
     !connectionOk(request.connectionId) ||
     typeof request.destination !== 'string' ||
     !request.destination ||
@@ -305,15 +319,35 @@ export async function invoke(
   let stderrPending = '';
   const seen = new Map<string, { canonical: string; notice: AdapterNotice }>();
   const secrets = Object.values(request.secrets).filter(Boolean);
+  let eventFailureCode: string | null = null;
+  const publishNotice = (notice: AdapterNotice) => {
+    try {
+      const callbackResult = onEvent(notice) as unknown;
+      if (callbackResult && typeof (callbackResult as { then?: unknown }).then === 'function') {
+        // Avoid an unhandled rejection while enforcing the synchronous event contract.
+        void Promise.resolve(callbackResult).catch(() => {});
+        fail('EVENT_CONFLICT');
+      }
+    } catch {
+      eventFailureCode = 'EVENT_CONFLICT';
+      fail('EVENT_CONFLICT');
+    }
+  };
   const processStderr = (chunk: string) => {
     stderrPending += chunk;
     let newline: number;
     while ((newline = stderrPending.indexOf('\n')) >= 0) {
       const line = stderrPending.slice(0, newline).replace(/\r$/, '');
       stderrPending = stderrPending.slice(newline + 1);
-      const notice = parseNotice(line, request, preview.manifest, seen, secrets);
+      let notice: AdapterNotice | null;
+      try {
+        notice = parseNotice(line, request, preview.manifest, seen, secrets);
+      } catch (error) {
+        eventFailureCode = (error as { code?: string }).code ?? 'JSON';
+        throw error;
+      }
       if (notice) {
-        onEvent(notice);
+        publishNotice(notice);
       }
     }
   };
@@ -325,20 +359,35 @@ export async function invoke(
   } else {
     if (!preview.runtimePath || !path.isAbsolute(preview.runtimePath) || !fs.existsSync(preview.runtimePath)) fail('RUNTIME');
     executable = preview.runtimePath!;
-    args = [path.join(preview.installedPath!, ...preview.manifest.entry.split(/[\\/]/)), ...preview.manifest.args];
+    args = [
+      ...(preview.manifest.runtime === 'python' ? ['-B', '-E', '-s', '-X', 'utf8'] : []),
+      path.join(preview.installedPath!, ...preview.manifest.entry.split(/[\\/]/)),
+      ...preview.manifest.args,
+    ];
   }
   const env: NodeJS.ProcessEnv = {
     ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    // Windows may add its ambient PATH to an explicit child environment when no key is present.
+    // An empty value keeps command lookup parent-controlled and removes case-insensitive PATH variants.
+    PATH: '',
     TEMP: workDirectory,
     TMP: workDirectory,
     PYTHONUTF8: '1',
     PYTHONDONTWRITEBYTECODE: '1',
+    PYTHONPATH: '',
+    PYTHONHOME: '',
   };
   try {
     const gate = beforeSpawn() as unknown;
     if (gate && typeof (gate as { then?: unknown }).then === 'function') fail('ACCESS');
   } catch {
     fail('ACCESS');
+  }
+  try {
+    verifyInstalledPackage(preview);
+  } catch (error) {
+    if ((error as { code?: string }).code === 'RUNTIME') fail('RUNTIME');
+    fail('PACKAGE_CHANGED');
   }
   const result = await run(executable, args, {
     cwd: workDirectory,
@@ -349,15 +398,21 @@ export async function invoke(
     group,
     onStderr: processStderr,
   });
-  if (result.limitExceeded) fail('LIMIT');
+  if (result.limitExceeded) fail('LIMIT', 'unverified');
   if (result.encodingError) fail('JSON');
   if (result.spawnError) fail(preview.manifest.runtime === 'native' ? 'SPAWN' : 'RUNTIME');
-  if (result.timedOut) fail('TIMEOUT');
+  if (result.timedOut) fail('TIMEOUT', 'unverified');
+  if (eventFailureCode) fail(eventFailureCode);
   if (result.callbackError) fail('EVENT_CONFLICT');
   if (stderrPending) {
-    const notice = parseNotice(stderrPending.replace(/\r$/, ''), request, preview.manifest, seen, secrets);
-    if (notice) {
-      onEvent(notice);
+    let notice: AdapterNotice | null;
+    try {
+      notice = parseNotice(stderrPending.replace(/\r$/, ''), request, preview.manifest, seen, secrets);
+    } catch (error) {
+      fail((error as { code?: string }).code ?? 'JSON');
+    }
+    if (notice!) {
+      publishNotice(notice!);
     }
   }
   if (containsSecret(result.stdout, secrets) || containsSecret(result.stderr, secrets)) fail('SECRET_ECHO');

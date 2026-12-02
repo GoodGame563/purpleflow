@@ -35,6 +35,9 @@ for (const [mode, code] of [
   ['secret-echo', 'SECRET_ECHO'],
   ['missing-artifact', 'ARTIFACT'],
   ['event-conflict', 'EVENT_CONFLICT'],
+  ['event-bad-json', 'JSON'],
+  ['state-array', 'SCHEMA'],
+  ['protocol-two', 'JSON'],
 ] as Array<[FixtureMode, string]>) {
   test(`transport maps ${mode} to ${code}`, async (t) => {
     const f = await fixture(t, 'node', mode);
@@ -42,6 +45,93 @@ for (const [mode, code] of [
     await assert.rejects(f.invoke('execute', { x: 1, y: 2 }, opts), (error: unknown) => (error as { code?: string }).code === code);
   });
 }
+
+test('transport normalizes event callback errors for terminated and unterminated event lines', async (t) => {
+  for (const mode of ['event-fragment', 'event-tail'] as const) {
+    const f = await fixture(t, 'node', mode);
+    await assert.rejects(
+      f.invoke('execute', { x: 1, y: 2 }, {}, () => {
+        throw new Error('synthetic-event-callback-secret');
+      }),
+      (error: unknown) =>
+        (error as { code?: string }).code === 'EVENT_CONFLICT' &&
+        !(error instanceof Error && error.message.includes('synthetic-event-callback-secret')),
+    );
+  }
+});
+
+test('transport preserves event parser diagnostics on LF and rejects async journal callbacks', async (t) => {
+  const malformed = await fixture(t, 'node', 'event-bad-json');
+  await assert.rejects(malformed.invoke('execute', { x: 1, y: 2 }), (error: unknown) => (error as { code?: string }).code === 'JSON');
+  const secret = await fixture(t, 'node', 'event-secret');
+  await assert.rejects(
+    secret.invoke('execute', { x: 1, y: 2 }, { secrets: { token: 'synthetic-event-secret' } }),
+    (error: unknown) => (error as { code?: string }).code === 'SECRET_ECHO',
+  );
+  const asyncEvent = await fixture(t, 'node', 'event-fragment');
+  await assert.rejects(
+    asyncEvent.invoke('execute', { x: 1, y: 2 }, {}, async () => {}),
+    (error: unknown) => (error as { code?: string }).code === 'EVENT_CONFLICT',
+  );
+  const reasonArray = await fixture(t, 'node', 'reason-array');
+  await assert.rejects(reasonArray.invoke('preflight', { x: 1, y: 2 }), (error: unknown) => (error as { code?: string }).code === 'SCHEMA');
+});
+
+for (const runtime of ['node', 'python'] as const) {
+  test(`transport clears inherited PATH and Python search variables for ${runtime}`, async (t) => {
+    const f = await fixture(t, runtime, 'env-report');
+    const originalPath = process.env.PATH;
+    const originalPythonPath = process.env.PYTHONPATH;
+    const originalNodeOptions = process.env.NODE_OPTIONS;
+    const marker = 'SYNTHETIC_ADAPTER_PATH_MARKER';
+    try {
+      process.env.PYTHONPATH = marker;
+      process.env.NODE_OPTIONS = marker;
+      for (const parentKey of ['Path', 'PATH']) {
+        process.env[parentKey] = `${marker};${originalPath ?? ''}`;
+        await f.invoke('execute', { x: 1, y: 2 });
+        const env = JSON.parse(fs.readFileSync(path.join(f.preview.workDirectory!, 'env-report.json'), 'utf8')) as Record<string, string>;
+        assert.equal(env.PATH, '');
+        assert.equal(
+          Object.values(env).some((value) => value.includes(marker)),
+          false,
+        );
+        assert.equal(env.PYTHONPATH, '');
+        assert.equal(env.PYTHONHOME, '');
+        assert.equal(env.NODE_OPTIONS, undefined);
+      }
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      if (originalPythonPath === undefined) delete process.env.PYTHONPATH;
+      else process.env.PYTHONPATH = originalPythonPath;
+      if (originalNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = originalNodeOptions;
+    }
+  });
+}
+
+test('Python imports an immutable neighboring module across repeated runs without bytecode writes', async (t) => {
+  const f = await fixture(t, 'python', 'import-helper');
+  assert.equal((await f.invoke('execute', { x: 1, y: 2 })).state, 'succeeded');
+  assert.equal((await f.invoke('execute', { x: 3, y: 4 })).state, 'succeeded');
+  const installed = f.preview.installedPath!;
+  assert.equal(fs.existsSync(path.join(installed, '__pycache__')), false);
+});
+
+test('bounded timeout and output limit report local process stop as unverified', async (t) => {
+  for (const [mode, code] of [
+    ['timeout', 'TIMEOUT'],
+    ['stdout-overflow', 'LIMIT'],
+  ] as const) {
+    const f = await fixture(t, 'node', mode);
+    await assert.rejects(
+      f.invoke('execute', { x: 1, y: 2 }),
+      (error: unknown) =>
+        (error as { code?: string; localStop?: string }).code === code && (error as { localStop?: string }).localStop === 'unverified',
+    );
+  }
+});
 
 test('transport enforces the request byte limit and the synchronous pre-spawn gate', async (t) => {
   const f = await fixture(t, 'node');
@@ -76,6 +166,17 @@ test('transport enforces the request byte limit and the synchronous pre-spawn ga
     (error: unknown) => (error as { code?: string }).code === 'ACCESS',
   );
   assert.equal(spawned, true);
+  const invalidProtocol = { ...request, protocol: 2 as unknown as 1 };
+  await assert.rejects(
+    invoke(
+      f.preview,
+      invalidProtocol,
+      'adapter-fixture',
+      () => {},
+      () => {},
+    ),
+    (error: unknown) => (error as { code?: string }).code === 'ACCESS',
+  );
 });
 
 test('transport checks pinned bytes and runtime availability before the pre-spawn gate', async (t) => {
@@ -126,4 +227,34 @@ test('transport checks pinned bytes and runtime availability before the pre-spaw
     (error: unknown) => (error as { code?: string }).code === 'RUNTIME',
   );
   assert.equal(gateCalled, false);
+});
+
+test('transport checks the installed snapshot again after the synchronous pre-spawn gate', async (t) => {
+  const f = await fixture(t, 'node');
+  const entry = path.join(f.preview.installedPath!, f.preview.manifest.entry);
+  const request = {
+    protocol: 1 as const,
+    method: 'execute' as AdapterMethod,
+    key: 'post-gate-change',
+    operation: 'add',
+    connectionId: '4f44fbc2-f6c4-48b5-a605-bda2a89a4403',
+    destination: 'local-fixture',
+    config: {},
+    input: { x: 1, y: 2 },
+    secrets: {},
+  };
+  const { invoke } = await import('./adapters/transport.js');
+  await assert.rejects(
+    invoke(
+      f.preview,
+      request,
+      'adapter-fixture',
+      () => {},
+      () => {
+        fs.chmodSync(entry, 0o666);
+        fs.appendFileSync(entry, '\n// changed during the gate');
+      },
+    ),
+    (error: unknown) => (error as { code?: string }).code === 'PACKAGE_CHANGED',
+  );
 });

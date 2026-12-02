@@ -49,6 +49,34 @@ function checkedPath(root: string, relative: string): string {
   if (!st.isFile() || st.nlink > 1) fail('PACKAGE_FILE', `/${relative}`);
   return current;
 }
+function readCheckedFile(file: string, maxBytes = MAX_FILE): Buffer {
+  let fd = -1;
+  try {
+    fd = fs.openSync(file, 'r');
+  } catch {
+    fail('PACKAGE_FILE');
+  }
+  try {
+    const before = fs.fstatSync(fd);
+    if (!before.isFile() || before.nlink > 1) fail('PACKAGE_FILE');
+    if (before.size > maxBytes) fail('LIMIT');
+    const bytes = fs.readFileSync(fd);
+    const after = fs.fstatSync(fd);
+    if (
+      !after.isFile() ||
+      after.nlink > 1 ||
+      before.dev !== after.dev ||
+      before.ino !== after.ino ||
+      before.size !== bytes.byteLength ||
+      after.size !== bytes.byteLength ||
+      before.mtimeMs !== after.mtimeMs
+    )
+      fail('PACKAGE_CHANGED');
+    return bytes;
+  } finally {
+    if (fd >= 0) fs.closeSync(fd);
+  }
+}
 function runtimeInfo(
   runtime: AdapterManifest['runtime'],
   runtimePath: string | null,
@@ -72,7 +100,7 @@ function runtimeInfo(
     fail('RUNTIME', '/runtimePath');
   const expected = runtime === 'node' ? 'node.exe' : 'python.exe';
   if (path.basename(chosenPath).toLowerCase() !== expected) fail('RUNTIME', '/runtimePath');
-  return { path: chosenPath, bytes: fs.readFileSync(chosenPath) };
+  return { path: chosenPath, bytes: readCheckedFile(chosenPath, Number.MAX_SAFE_INTEGER) };
 }
 
 function inspectAt(directory: string, runtimePath: string | null, dataDir: string): AdapterPreview {
@@ -86,12 +114,10 @@ function inspectAt(directory: string, runtimePath: string | null, dataDir: strin
   if (norm(rootReal!) !== norm(root)) fail('PACKAGE_PATH');
   const gitRoot = ancestorGitRoot(rootReal!);
   if (gitRoot) fail('PACKAGE_IN_GIT');
-  let manifestBytes = Buffer.alloc(0);
+  let manifestBytes: Uint8Array = new Uint8Array(0);
   try {
     const p = checkedPath(root, 'adapter.json');
-    const st = fs.statSync(p);
-    if (st.size > 256 * 1024) fail('LIMIT', '/adapter.json');
-    manifestBytes = fs.readFileSync(p);
+    manifestBytes = readCheckedFile(p, 256 * 1024);
   } catch (e) {
     if ((e as { code?: string }).code) throw e;
     fail('MANIFEST', '/adapter.json');
@@ -104,16 +130,14 @@ function inspectAt(directory: string, runtimePath: string | null, dataDir: strin
     const stBefore = fs.statSync(p);
     total += stBefore.size;
     if (total > MAX_FILE) fail('LIMIT', `/files/${relative}`);
-    const bytes = fs.readFileSync(p);
-    const stAfter = fs.statSync(p);
-    if (stBefore.size !== bytes.byteLength || stAfter.size !== bytes.byteLength || stBefore.mtimeMs !== stAfter.mtimeMs)
-      fail('PACKAGE_CHANGED', `/files/${relative}`);
+    const bytes = readCheckedFile(p);
+    if (stBefore.size !== bytes.byteLength || fs.statSync(p).mtimeMs !== stBefore.mtimeMs) fail('PACKAGE_CHANGED', `/${relative}`);
     files.push({ path: relative.replace(/\\/g, '/'), sha256: hash(bytes) });
   }
   const entry = files.find((f) => f.path === manifest.entry.replace(/\\/g, '/'));
   if (!entry) fail('PACKAGE_FILE', '/entry');
   if (manifest.runtime === 'native') {
-    const executable = fs.readFileSync(checkedPath(root, manifest.entry));
+    const executable = readCheckedFile(checkedPath(root, manifest.entry));
     if (executable.length < 2 || executable[0] !== 0x4d || executable[1] !== 0x5a) fail('RUNTIME', '/entry');
   }
   const rt = runtimeInfo(manifest.runtime, runtimePath, manifest.entry);
@@ -148,13 +172,15 @@ export async function install(preview: AdapterPreview): Promise<string> {
   const tempDir = path.join(targetRoot, `.install-${crypto.randomUUID()}`);
   fs.mkdirSync(tempDir);
   try {
-    fs.writeFileSync(path.join(tempDir, 'adapter.json'), fs.readFileSync(path.join(preview.directory, 'adapter.json')), { flag: 'wx' });
+    fs.writeFileSync(path.join(tempDir, 'adapter.json'), readCheckedFile(checkedPath(preview.directory, 'adapter.json'), 256 * 1024), {
+      flag: 'wx',
+    });
     for (const entry of preview.fileHashes) {
       const source = checkedPath(preview.directory, entry.path);
       const dest = path.join(tempDir, ...entry.path.split('/'));
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL);
-      if (hash(fs.readFileSync(dest)) !== entry.sha256) fail('PACKAGE_CHANGED', `/${entry.path}`);
+      if (hash(readCheckedFile(checkedPath(tempDir, entry.path))) !== entry.sha256) fail('PACKAGE_CHANGED', `/${entry.path}`);
     }
     verifyInstalled(tempDir, preview);
     for (const file of listFiles(tempDir)) fs.chmodSync(file, 0o444);
@@ -203,11 +229,11 @@ function listFiles(root: string): string[] {
 function verifyInstalled(directory: string, preview: AdapterPreview) {
   const rootStat = fs.lstatSync(directory);
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || norm(fs.realpathSync(directory)) !== norm(directory)) fail('PACKAGE_PATH');
-  const manifest = parseManifest(fs.readFileSync(checkedPath(directory, 'adapter.json')));
+  const manifest = parseManifest(readCheckedFile(checkedPath(directory, 'adapter.json'), 256 * 1024));
   if (canonical(manifest as unknown as Json) !== canonical(preview.manifest as unknown as Json)) fail('PACKAGE_CHANGED', '/manifest');
   for (const entry of preview.fileHashes) {
     const p = checkedPath(directory, entry.path);
-    if (hash(fs.readFileSync(p)) !== entry.sha256) fail('PACKAGE_CHANGED', `/${entry.path}`);
+    if (hash(readCheckedFile(p)) !== entry.sha256) fail('PACKAGE_CHANGED', `/${entry.path}`);
   }
   const expected = new Set(['adapter.json', ...preview.fileHashes.map((x) => x.path.replace(/\\/g, '/'))]);
   const actual = listFiles(directory).map((p) => path.relative(directory, p).replace(/\\/g, '/'));
