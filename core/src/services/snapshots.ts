@@ -18,8 +18,8 @@ export interface ExecutionBinding {
   grants: Grants;
 }
 type StoredLease = SnapshotLease & { projectId: string; mode: 'read' | 'write'; identity?: SnapshotLeaseIdentity };
-type JournalEntry = { binding: ExecutionBinding; leases: StoredLease[] };
-type LeaseFile = { version: 3; entries: JournalEntry[] };
+type JournalEntry = { binding: ExecutionBinding; leases: StoredLease[]; state: 'preparing' | 'active' | 'sealed'; candidate?: Pins };
+type LeaseFile = { version: 4; entries: JournalEntry[] };
 
 export function pinKey(pins: Pins): string {
   if (!pins || typeof pins !== 'object' || Array.isArray(pins)) throw new Error('Некорректный набор ревизий');
@@ -83,16 +83,20 @@ export class SnapshotsService {
     this.lockDir = `${this.file}.lock`;
   }
   private read(): LeaseFile {
-    if (!fs.existsSync(this.file)) return { version: 3, entries: [] };
+    if (!fs.existsSync(this.file)) return { version: 4, entries: [] };
     try {
       const x = JSON.parse(fs.readFileSync(this.file, 'utf8')) as LeaseFile;
-      if (x.version !== 3 || !Array.isArray(x.entries)) throw new Error();
+      if (x.version !== 4 || !Array.isArray(x.entries)) throw new Error();
       for (const e of x.entries) {
         const b = normalizedBinding(e.binding);
-        if (!exact(b, e.binding) || !Array.isArray(e.leases)) throw new Error();
+        if (!exact(b, e.binding) || !Array.isArray(e.leases) || !['preparing', 'active', 'sealed'].includes(e.state)) throw new Error();
+        if (e.state === 'sealed') {
+          if (!e.candidate || !exact(Object.keys(e.candidate).sort(), Object.keys(b.pins).sort())) throw new Error();
+          pinKey(e.candidate);
+        } else if (e.candidate !== undefined) throw new Error();
         const expected = Object.keys(b.grants).sort();
         const got = e.leases.map((l) => l.repoId).sort();
-        if (e.leases.length && !exact(expected, got)) throw new Error();
+        if ((e.state !== 'preparing' || e.leases.length) && !exact(expected, got)) throw new Error();
         for (const l of e.leases) {
           const mode = b.grants[l.repoId];
           const leasePath = path.join(this.dataDir, 'project-worktrees', b.projectId, b.executionId, l.repoId);
@@ -151,19 +155,6 @@ export class SnapshotsService {
     if (!lease.identity) throw new Error(`Физическая идентичность аренды не подтверждена: ${lease.path}`);
     if (!exact(this.leaseIdentity(lease.path), lease.identity)) throw new Error(`Физическая идентичность аренды изменилась: ${lease.path}`);
   }
-  private async persistLeaseIdentity(binding: ExecutionBinding, repoId: string, identity: SnapshotLeaseIdentity): Promise<void> {
-    await this.locked(() => {
-      const journal = this.read();
-      const entry = journal.entries.find((x) => x.binding.projectId === binding.projectId && x.binding.executionId === binding.executionId);
-      if (!entry || !exact(entry.binding, binding)) throw new Error('Привязка исполнения изменилась при фиксации аренды');
-      const lease = entry.leases.find((x) => x.repoId === repoId);
-      if (!lease) throw new Error('Резерв аренды не найден');
-      if (lease.identity && !exact(lease.identity, identity)) throw new Error('Физическая идентичность аренды уже закреплена иначе');
-      lease.identity = identity;
-      this.save(journal);
-    });
-  }
-
   /** Trusted coordinator/test fixture only; caller supplied grants are checked against saved owner ACL. */
   async bind(input: ExecutionBinding): Promise<void> {
     const binding = normalizedBinding(input);
@@ -208,7 +199,7 @@ export class SnapshotsService {
           if (!exact(prior.binding, binding)) throw new Error('executionId уже связан с другой стадией, базой или политикой');
           return;
         }
-        journal.entries.push({ binding, leases: [] });
+        journal.entries.push({ binding, leases: [], state: 'preparing' });
         this.save(journal);
       });
     });
@@ -216,7 +207,6 @@ export class SnapshotsService {
   async allocate(executionId: string): Promise<SnapshotLease[]> {
     const entry = this.read().entries.find((x) => x.binding.executionId === executionId);
     if (!entry) throw new Error('Доверенная привязка исполнения не найдена');
-    // Keep the registry lock for authorization and every Git read/mutation so ACL revocation cannot race allocation.
     return this.members.withProjectAuthority(entry.binding.projectId, async ({ project, accessVersion, stages }) => {
       if (project.version !== entry.binding.memberVersion || accessVersion !== entry.binding.accessVersion)
         throw new Error('Состав или права изменились; исполнение отозвано');
@@ -227,69 +217,74 @@ export class SnapshotsService {
         if (!ceiling[id] || (mode === 'write' && ceiling[id] !== 'write'))
           throw new Error('Выданные права превышают сохранённые права владельца');
       const byId = new Map(project.members.map((m) => [m.repoId, m]));
-      const leases = await this.locked(async () => {
+      return this.locked(async () => {
         const journal = this.read(),
           current = journal.entries.find((x) => x.binding.executionId === executionId)!;
         if (!exact(current.binding, entry.binding)) throw new Error('Привязка исполнения изменилась');
-        if (current.leases.length) return current.leases;
-        const root = path.join(this.dataDir, 'project-worktrees', entry.binding.projectId, executionId);
-        current.leases = Object.entries(entry.binding.grants).map(([repoId, mode]) => ({
-          projectId: entry.binding.projectId,
-          executionId,
-          repoId,
-          path: path.join(root, repoId),
-          branch: mode === 'write' ? `harness/${executionId}/${repoId}` : null,
-          base: entry.binding.pins[repoId],
-          mode,
-        }));
-        this.save(journal);
-        return current.leases;
+        if (current.state === 'sealed') throw new Error('Исполнение уже закрыто seal и не может быть выдано повторно');
+        if (!current.leases.length) {
+          const root = path.join(this.dataDir, 'project-worktrees', entry.binding.projectId, executionId);
+          current.leases = Object.entries(entry.binding.grants).map(([repoId, mode]) => ({
+            projectId: entry.binding.projectId,
+            executionId,
+            repoId,
+            path: path.join(root, repoId),
+            branch: mode === 'write' ? `harness/${executionId}/${repoId}` : null,
+            base: entry.binding.pins[repoId],
+            mode,
+          }));
+          this.save(journal);
+        }
+        const leases = current.leases;
+        for (const l of leases) {
+          if (fs.existsSync(l.path)) this.verifyLeaseIdentity(l);
+          else if (l.identity) throw new Error(`Подтверждённая аренда исчезла; автоматическое пересоздание запрещено: ${l.path}`);
+        }
+        for (const l of leases) {
+          const member = byId.get(l.repoId)!;
+          this.members.verifyMember(member);
+          const actualBase = await this.git.revParse(member.root, l.base);
+          if (actualBase.toLowerCase() !== l.base.toLowerCase())
+            throw new Error(`Закреплённая база участника ${l.repoId} больше не подтверждается`);
+        }
+        if (current.state === 'preparing') {
+          for (const l of leases) {
+            const member = byId.get(l.repoId)!;
+            if (!fs.existsSync(l.path)) {
+              if (l.branch) await this.git.addWorktree(member.root, l.path, l.branch, l.base);
+              else await this.git.addDetachedWorktree(member.root, l.path, l.base);
+              l.identity = this.leaseIdentity(l.path);
+              this.save(journal);
+            }
+          }
+        }
+        for (const l of leases) this.verifyLeaseIdentity(l);
+        for (const l of leases) {
+          const member = byId.get(l.repoId)!;
+          this.members.verifyMember(member);
+          if (!(await this.git.worktreeExists(member.root, l.path)) || !samePath(await this.git.commonDir(l.path), member.commonDir))
+            throw new Error(`Арендованный путь не соответствует привязке: ${l.path}`);
+          const ref = await this.git.symbolicRef(l.path),
+            head = (await this.git.head(l.path)).toLowerCase();
+          if (ref !== (l.branch ? `refs/heads/${l.branch}` : null))
+            throw new Error(`Ветка или detached HEAD не совпадает с арендой ${l.repoId}`);
+          if (current.state === 'preparing') {
+            if (head !== l.base.toLowerCase() || !(await this.git.cleanWorktree(l.path)))
+              throw new Error(`Подготовленная аренда должна оставаться чистой на базе ${l.repoId}`);
+          } else if (l.mode === 'read') {
+            if (head !== l.base.toLowerCase() || !(await this.git.cleanWorktree(l.path)))
+              throw new Error(`Аренда чтения изменилась: ${l.repoId}`);
+          } else if (!(await this.git.isAncestor(member.root, l.base, head)) || !(await this.git.cleanWorktree(l.path))) {
+            throw new Error(`Активная write-аренда не является чистым потомком базы: ${l.repoId}`);
+          }
+          this.verifyLeaseIdentity(l);
+        }
+        if (current.state === 'preparing') {
+          current.state = 'active';
+          this.save(journal);
+        }
+        return leases.map(({ projectId: _p, mode: _m, identity: _identity, ...l }) => l);
       });
-      for (const l of leases) {
-        if (fs.existsSync(l.path)) this.verifyLeaseIdentity(l);
-        else if (l.identity) throw new Error(`Подтверждённая аренда исчезла; автоматическое пересоздание запрещено: ${l.path}`);
-      }
-      // Validate every granted source and base before creating any worktree.
-      for (const l of leases) {
-        const member = byId.get(l.repoId)!;
-        this.members.verifyMember(member);
-        let actualBase: string;
-        try {
-          actualBase = await this.git.revParse(member.root, l.base);
-        } catch (e) {
-          throw new Error(`Закреплённая база участника ${l.repoId} больше не подтверждается`, { cause: e });
-        }
-        if (actualBase.toLowerCase() !== l.base.toLowerCase())
-          throw new Error(`Закреплённая база участника ${l.repoId} больше не подтверждается`);
-      }
-      for (const l of leases) {
-        const member = byId.get(l.repoId)!;
-        if (!fs.existsSync(l.path)) {
-          if (l.branch) await this.git.addWorktree(member.root, l.path, l.branch, l.base);
-          else await this.git.addDetachedWorktree(member.root, l.path, l.base);
-          const identity = this.leaseIdentity(l.path);
-          await this.persistLeaseIdentity(entry.binding, l.repoId, identity);
-          l.identity = identity;
-        }
-      }
-      // Check every directory before the first Git read from a leased tree.
-      for (const l of leases) this.verifyLeaseIdentity(l);
-      for (const l of leases) {
-        const member = byId.get(l.repoId)!;
-        this.members.verifyMember(member);
-        const actualBase = await this.git.revParse(member.root, l.base);
-        if (actualBase.toLowerCase() !== l.base.toLowerCase())
-          throw new Error(`Закреплённая база участника ${l.repoId} больше не подтверждается`);
-        if (
-          !(await this.git.worktreeExists(member.root, l.path)) ||
-          !samePath(await this.git.commonDir(l.path), member.commonDir) ||
-          (await this.git.head(l.path)).toLowerCase() !== l.base.toLowerCase() ||
-          (await this.git.symbolicRef(l.path)) !== (l.branch ? `refs/heads/${l.branch}` : null)
-        )
-          throw new Error(`Арендованный путь не соответствует привязке: ${l.path}`);
-        this.verifyLeaseIdentity(l);
-      }
-      return leases.map(({ projectId: _p, mode: _m, identity: _identity, ...l }) => l);
     });
   }
   async seal(executionId: string): Promise<Pins> {
@@ -305,35 +300,56 @@ export class SnapshotsService {
           throw new Error('Выданные права превышают сохранённые права владельца');
       if (!exact(Object.keys(entry.binding.pins).sort(), project.members.map((m) => m.repoId).sort()))
         throw new Error('Состав участников изменился');
-      const byId = new Map(project.members.map((m) => [m.repoId, m]));
-      const candidate: Record<string, string> = { ...entry.binding.pins };
-      for (const l of entry.leases) this.verifyLeaseIdentity(l);
-      for (const l of entry.leases) {
-        const m = byId.get(l.repoId)!;
-        this.members.verifyMember(m);
-        if (!fs.existsSync(l.path) || !(await this.git.worktreeExists(m.root, l.path)))
-          throw new Error(`Рабочая копия отсутствует: ${l.path}`);
-        if (
-          path.resolve(fs.realpathSync.native(l.path)) !== path.resolve(l.path) ||
-          !samePath(await this.git.commonDir(l.path), m.commonDir)
-        )
-          throw new Error(`Физическая идентичность рабочей копии изменилась: ${l.repoId}`);
-        const ref = await this.git.symbolicRef(l.path);
-        if (ref !== (l.branch ? `refs/heads/${l.branch}` : null))
-          throw new Error(`Ветка или detached HEAD не совпадает с арендой ${l.repoId}`);
-        const head = await this.git.head(l.path);
-        if (l.mode === 'read') {
-          if (head.toLowerCase() !== l.base.toLowerCase() || !(await this.git.cleanWorktree(l.path)))
-            throw new Error(`Участник только для чтения был изменён: ${l.repoId}`);
-        } else {
-          if (!(await this.git.isAncestor(m.root, l.base, head))) throw new Error(`Коммит ${l.repoId} не происходит от закреплённой базы`);
-          if (!(await this.git.cleanWorktree(l.path))) throw new Error(`Незакоммиченные изменения в аренде ${l.repoId}`);
-          candidate[l.repoId] = head.toLowerCase();
+      return this.locked(async () => {
+        const journal = this.read(),
+          current = journal.entries.find((x) => x.binding.executionId === executionId)!;
+        if (!exact(current.binding, entry.binding)) throw new Error('Привязка исполнения изменилась');
+        if (!current.leases.length || current.state === 'preparing') throw new Error('Полный набор аренды ещё не активирован');
+        const byId = new Map(project.members.map((m) => [m.repoId, m]));
+        const candidate: Record<string, string> = { ...(current.candidate ?? current.binding.pins) };
+        if (current.state === 'sealed') {
+          for (const [repoId, base] of Object.entries(current.binding.pins))
+            if (!Object.hasOwn(current.binding.grants, repoId) && candidate[repoId].toLowerCase() !== base.toLowerCase())
+              throw new Error(`Закрытый неизменённый участник изменился: ${repoId}`);
         }
-        this.verifyLeaseIdentity(l);
-      }
-      pinKey(candidate);
-      return candidate;
+        for (const l of current.leases) this.verifyLeaseIdentity(l);
+        for (const l of current.leases) {
+          const m = byId.get(l.repoId)!;
+          this.members.verifyMember(m);
+          if (!fs.existsSync(l.path) || !(await this.git.worktreeExists(m.root, l.path)))
+            throw new Error(`Рабочая копия отсутствует: ${l.path}`);
+          if (
+            path.resolve(fs.realpathSync.native(l.path)) !== path.resolve(l.path) ||
+            !samePath(await this.git.commonDir(l.path), m.commonDir)
+          )
+            throw new Error(`Физическая идентичность рабочей копии изменилась: ${l.repoId}`);
+          const ref = await this.git.symbolicRef(l.path);
+          if (ref !== (l.branch ? `refs/heads/${l.branch}` : null))
+            throw new Error(`Ветка или detached HEAD не совпадает с арендой ${l.repoId}`);
+          const head = await this.git.head(l.path);
+          if (l.mode === 'read') {
+            if (head.toLowerCase() !== l.base.toLowerCase() || !(await this.git.cleanWorktree(l.path)))
+              throw new Error(`Участник только для чтения был изменён: ${l.repoId}`);
+            if (current.state === 'sealed' && candidate[l.repoId].toLowerCase() !== l.base.toLowerCase())
+              throw new Error(`Закрытый кандидат изменился: ${l.repoId}`);
+          } else {
+            if (!(await this.git.isAncestor(m.root, l.base, head)))
+              throw new Error(`Коммит ${l.repoId} не происходит от закреплённой базы`);
+            if (!(await this.git.cleanWorktree(l.path))) throw new Error(`Незакоммиченные изменения в аренде ${l.repoId}`);
+            if (current.state === 'sealed' && head.toLowerCase() !== candidate[l.repoId].toLowerCase())
+              throw new Error(`Закрытый кандидат изменился: ${l.repoId}`);
+            candidate[l.repoId] = current.state === 'sealed' ? candidate[l.repoId] : head.toLowerCase();
+          }
+          this.verifyLeaseIdentity(l);
+        }
+        pinKey(candidate);
+        if (current.state !== 'sealed') {
+          current.state = 'sealed';
+          current.candidate = candidate;
+          this.save(journal);
+        }
+        return candidate;
+      });
     });
   }
 }

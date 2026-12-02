@@ -78,6 +78,8 @@ test('pin, write/read leases, and seal retain exact bases without touching user 
   const candidate = await service.seal('execution_1');
   assert.notEqual(candidate[write.repoId], pins[write.repoId]);
   assert.equal(candidate[read.repoId], pins[read.repoId]);
+  await assert.rejects(service.allocate('execution_1'), /уже закрыто seal/i);
+  assert.deepEqual(await service.seal('execution_1'), candidate);
   await assert.rejects(
     service.bind({
       projectId: attached.projectId,
@@ -459,6 +461,14 @@ test('lease directory identity survives restart and rejects a copied .git pointe
   const restarted = new SnapshotsService(data, git, members);
   assert.deepEqual(await restarted.allocate('identity-run'), [lease]);
   assert.deepEqual(await restarted.seal('identity-run'), binding.pins);
+  await assert.rejects(restarted.allocate('identity-run'), /уже закрыто seal/i);
+  assert.deepEqual(await restarted.seal('identity-run'), binding.pins);
+  const sealedJournal = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as { entries: { candidate: Record<string, string> }[] };
+  sealedJournal.entries[0].candidate[id] = '0'.repeat(base.length);
+  fs.writeFileSync(journalPath, JSON.stringify(sealedJournal));
+  await assert.rejects(restarted.seal('identity-run'), /Закрытый кандидат изменился/i);
+  sealedJournal.entries[0].candidate[id] = base;
+  fs.writeFileSync(journalPath, JSON.stringify(sealedJournal));
 
   let gitCalls = 0;
   const guardedGit = new Proxy(git, {
@@ -487,4 +497,87 @@ test('lease directory identity survives restart and rejects a copied .git pointe
   assert.equal(gitCalls, 0);
   await assert.rejects(afterRestart.seal('identity-run'), /Физическая идентичность аренды изменилась/i);
   assert.equal(gitCalls, 0);
+});
+
+test('preparing leases resume safely, active leases redeliver descendants, and seal is terminal', async (t) => {
+  const f = fixture(t),
+    data = path.join(f.root, 'data'),
+    one = f.repo('one'),
+    two = f.repo('two');
+  const members = new ProjectMembersService(data, 'git', f.env),
+    project = await members.attachProject(one),
+    expanded = await members.changeMembers(project.projectId, project.version, [one, two]),
+    git = new Git('git', f.env),
+    pins = Object.fromEntries(await Promise.all(expanded.members.map(async (m) => [m.repoId, await git.head(m.root)]))),
+    access = await members.saveProjectAccess(project.projectId, expanded.version, 2, {
+      executor: Object.fromEntries(expanded.members.map((m) => [m.repoId, 'write'])),
+    }),
+    binding = {
+      projectId: project.projectId,
+      runId: 'lifecycle',
+      stageId: 'executor',
+      executionId: 'lifecycle-run',
+      memberVersion: expanded.version,
+      accessVersion: access.accessVersion,
+      pins,
+      grants: Object.fromEntries(expanded.members.map((m) => [m.repoId, 'write' as const])),
+    };
+  await new SnapshotsService(data, git, members).bind(binding);
+
+  let additions = 0;
+  const failSecondCreate = new Proxy(git, {
+    get(target, key, receiver) {
+      const method = Reflect.get(target, key, receiver);
+      if (key !== 'addWorktree' || typeof method !== 'function') return method;
+      return (...args: unknown[]) => {
+        additions++;
+        if (additions === 2) throw new Error('synthetic second worktree failure');
+        return method.apply(target, args);
+      };
+    },
+  });
+  await assert.rejects(new SnapshotsService(data, failSecondCreate, members).allocate('lifecycle-run'), /synthetic second/);
+  const journalPath = path.join(data, 'project-leases.json');
+  const preparing = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as {
+    entries: { state: string; leases: { identity?: unknown }[] }[];
+  };
+  assert.equal(preparing.entries[0].state, 'preparing');
+  assert.equal(preparing.entries[0].leases.filter((lease) => lease.identity).length, 1);
+
+  const restarted = new SnapshotsService(data, git, members),
+    leases = await restarted.allocate('lifecycle-run');
+  assert.equal(leases.length, 2);
+  const active = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as { entries: { state: string }[] };
+  assert.equal(active.entries[0].state, 'active');
+  const changed = leases[0];
+  fs.writeFileSync(path.join(changed.path, 'advance.txt'), 'descendant\n');
+  await git.commitAll(changed.path, 'clean descendant');
+  const descendant = await git.head(changed.path);
+  assert.notEqual(descendant, pins[changed.repoId]);
+  assert.deepEqual(await new SnapshotsService(data, git, members).allocate('lifecycle-run'), leases);
+  await assert.rejects(restarted.bind({ ...binding, pins: { ...pins, [changed.repoId]: descendant } }), /executionId уже связан/i);
+  assert.deepEqual(JSON.parse(fs.readFileSync(journalPath, 'utf8')).entries[0].binding.pins, pins);
+
+  fs.writeFileSync(path.join(changed.path, 'dirty.txt'), 'uncommitted\n');
+  await assert.rejects(restarted.allocate('lifecycle-run'), /чистым потомком/i);
+  fs.rmSync(path.join(changed.path, 'dirty.txt'));
+  f.g(changed.path, 'update-ref', 'refs/heads/foreign', descendant);
+  f.g(changed.path, 'symbolic-ref', 'HEAD', 'refs/heads/foreign');
+  await assert.rejects(restarted.allocate('lifecycle-run'), /Ветка или detached HEAD/i);
+  f.g(changed.path, 'symbolic-ref', 'HEAD', `refs/heads/${changed.branch}`);
+
+  const moved = `${changed.path}.moved`;
+  fs.renameSync(changed.path, moved);
+  fs.cpSync(moved, changed.path, { recursive: true });
+  await assert.rejects(restarted.allocate('lifecycle-run'), /Физическая идентичность аренды изменилась/i);
+  fs.rmSync(changed.path, { recursive: true, force: true });
+  fs.renameSync(moved, changed.path);
+
+  const candidate = await restarted.seal('lifecycle-run');
+  assert.equal(candidate[changed.repoId], descendant);
+  const sealed = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as { entries: { state: string; candidate: Record<string, string> }[] };
+  assert.equal(sealed.entries[0].state, 'sealed');
+  assert.deepEqual(sealed.entries[0].candidate, candidate);
+  await assert.rejects(new SnapshotsService(data, git, members).allocate('lifecycle-run'), /уже закрыто seal/i);
+  assert.deepEqual(await new SnapshotsService(data, git, members).seal('lifecycle-run'), candidate);
 });
