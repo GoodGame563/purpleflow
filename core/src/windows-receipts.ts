@@ -39,7 +39,7 @@ function assertOutsideGitAncestors(value: string): void {
 
 function parseReceipt(text: string): unknown {
   let i = 0;
-  const ws = () => { while (i < text.length && /\s/.test(text[i]!)) i++; };
+  const ws = () => { while (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n') i++; };
   const fail = (): never => { throw new Error('invalid receipt'); };
   const string = (): string => {
     const start = i;

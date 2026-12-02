@@ -58,8 +58,15 @@ test('receipt lookup rejects duplicate decoded keys and invalid UTF-8', (t) => {
   const { target } = port.prepare();
   const file = path.join(target.root, `${target.ref.attemptId}.json`);
   const valid = `{"version":1,"profileId":"${profileId}","attemptId":"${target.ref.attemptId}","ownerId":"${target.ref.ownerId}","localStop":"verified"}`;
-  fs.writeFileSync(file, valid.replace('"localStop"', '"localStop":"unverified","localStop"'));
-  assert.equal(port.lookup(target.ref), 'unverified');
+  for (const duplicate of [
+    valid.replace('"localStop":"verified"', '"localStop":"unverified","localStop":"verified"'),
+    valid.replace('"localStop":"verified"', '"localStop":"verified","localStop":"unverified"'),
+    valid.replace('"localStop":"verified"', '"localStop":"verified","localStop":"verified"'),
+    valid.replace('"localStop":"verified"', '"localStop":"verified","local\\u0053top":"verified"'),
+  ]) {
+    fs.writeFileSync(file, duplicate);
+    assert.equal(port.lookup(target.ref), 'unverified');
+  }
   fs.writeFileSync(file, Buffer.from([0xff]));
   assert.equal(port.lookup(target.ref), 'unverified');
 });
