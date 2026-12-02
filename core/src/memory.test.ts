@@ -440,6 +440,74 @@ test('appendOwn rejects transcript lineage revoked by a callback after disclosur
   registry.close();
 });
 
+test('repeat disclosure rejects changed exact-ref provenance without partial exposure', (t) => {
+  const dir = tempDir(t);
+  const cRef = ref('C', 'lesson:c1:1', 'source C marker');
+  const cRef2 = ref('C', 'lesson:c1:2', 'second source C marker');
+  const transcript = [
+    { id: 'm1', text: 'B marker', origin: [cRef, cRef2], requires: [cRef, cRef2] },
+    { id: 'm2', text: 'Y marker', origin: [] as Ref[], requires: [] as Ref[] },
+  ];
+  const registry = trackedRegistry({
+    dataDir: dir,
+    pageSize: 2,
+    readTranscript: () => transcript,
+  });
+  const c = registry.openLease('C', 'c1');
+  registry.appendOwn(c, 1, 'source C marker');
+  registry.appendOwn(c, 2, 'second source C marker');
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'transcript' });
+  registry.setGrant(registry.revision, 'A', 'C', { mode: 'saved' });
+  const a = registry.openLease('A', 'a1');
+
+  const first = registry.select(a, 'B marker').items[0]!;
+  const atomicLease = registry.openLease('A', 'a-atomic');
+  assert.equal(registry.select(atomicLease, 'B marker').items.length, 1);
+  first.origin.length = 0;
+  if (first.requires[0]) first.requires[0].source = 'mutated-return-copy';
+  assert.equal(transcript[0]?.origin[0]?.source, 'C');
+  assert.equal(transcript[0]?.requires[0]?.source, 'C');
+  registry.select(a, 'Y marker');
+
+  transcript[0]!.origin.length = 0;
+  assert.throws(() => registry.select(a, 'B marker'), /stale_provenance/i);
+  transcript[0]!.origin.push(cRef, cRef2);
+  transcript[0]!.requires.length = 0;
+  assert.throws(() => registry.select(a, 'B marker'), /stale_provenance/i);
+  transcript[0]!.requires.push(cRef, cRef2);
+  transcript[0]!.origin.length = 0;
+  transcript[0]!.requires.length = 0;
+  assert.throws(() => registry.select(atomicLease, ''), /stale_provenance/i);
+  const secondRef: Ref = {
+    source: 'B',
+    kind: 'message',
+    id: 'm2',
+    version: 1,
+    hash: createHash('sha256').update('Y marker').digest('hex'),
+  };
+  assert.throws(() => registry.appendOwn(atomicLease, 1, 'must not expose second page item', { requires: [secondRef] }), /not disclosed/i);
+
+  transcript[0]!.origin.push(cRef2, cRef, cRef2);
+  transcript[0]!.requires.push(cRef2, cRef, cRef2);
+  const repeat = registry.select(a, 'B marker').items[0]!;
+  assert.deepEqual(repeat.origin, [cRef2, cRef, cRef2]);
+  registry.appendOwn(a, 2, 'derived after consistent repeat');
+  const saved = registry.select(a, 'derived after consistent repeat').items[0]!;
+  assert.ok(saved.origin.some((source) => source.source === 'C'));
+  assert.ok(saved.requires.some((source) => source.source === 'C'));
+  assert.ok(saved.origin.some((source) => source.id === cRef2.id));
+  assert.ok(saved.requires.some((source) => source.id === cRef2.id));
+
+  registry.setGrant(registry.revision, 'A2', 'B', { mode: 'transcript' });
+  registry.setGrant(registry.revision, 'A2', 'A', { mode: 'saved' });
+  const withoutC = registry.openLease('A2', 'a2-no-c');
+  assert.deepEqual(registry.select(withoutC, 'derived after consistent repeat').items, []);
+  registry.setGrant(registry.revision, 'A2', 'C', { mode: 'saved' });
+  const withC = registry.openLease('A2', 'a2-with-c');
+  assert.equal(registry.select(withC, 'derived after consistent repeat').items.length, 1);
+  registry.close();
+});
+
 test('transcript callback без provenance блокируется', (t) => {
   const dir = tempDir(t);
   const registry = trackedRegistry({

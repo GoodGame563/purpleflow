@@ -42,7 +42,10 @@ interface State {
 interface LeaseState {
   reader: string;
   attempt: string;
+  /** Items directly returned to the caller; nested dependencies are not exposed refs. */
   exposed: Map<string, MemoryItem>;
+  /** Immutable-by-convention snapshots for direct items and their required closure. */
+  provenance: Map<string, MemoryItem>;
 }
 
 export interface MemoryRegistryOptions {
@@ -64,6 +67,16 @@ const digest = (text: string) => createHash('sha256').update(text, 'utf8').diges
 const refKey = (ref: MemoryRef) => JSON.stringify([ref.source, ref.kind, ref.id, ref.version, ref.hash]);
 const grantKey = (reader: string, source: string) => JSON.stringify([reader, source]);
 const same = (left: MemoryRef, right: MemoryRef) => refKey(left) === refKey(right);
+const sameRefSet = (left: MemoryRef[], right: MemoryRef[]) => {
+  const leftKeys = new Set(left.map(refKey));
+  const rightKeys = new Set(right.map(refKey));
+  return leftKeys.size === rightKeys.size && [...leftKeys].every((key) => rightKeys.has(key));
+};
+const sameItemSnapshot = (left: MemoryItem, right: MemoryItem) =>
+  same(left.ref, right.ref) &&
+  left.text === right.text &&
+  sameRefSet(left.origin, right.origin) &&
+  sameRefSet(left.requires, right.requires);
 
 function validId(value: unknown): value is string {
   return typeof value === 'string' && ID.test(value);
@@ -361,7 +374,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       if (visited.has(key)) return;
       visited.add(key);
       origin.set(key, ref);
-      const item = lease.exposed.get(key) ?? (ref.kind === 'entry' ? entryFor(ref) : undefined);
+      const item = lease.provenance.get(key) ?? (ref.kind === 'entry' ? entryFor(ref) : undefined);
       if (item) {
         for (const inherited of item.origin) origin.set(refKey(inherited), inherited);
         for (const required of item.requires) {
@@ -387,7 +400,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       if (closed) throw new Error('Memory registry is closed');
       if (!validId(reader) || !validId(attempt)) throw new Error('Invalid lease identity');
       const token = randomBytes(32).toString('base64url');
-      leases.set(token, { reader, attempt, exposed: new Map() });
+      leases.set(token, { reader, attempt, exposed: new Map(), provenance: new Map() });
       return Object.freeze({ token });
     },
     setGrant(rev, reader, source, grant) {
@@ -462,6 +475,25 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         });
       const pageSize = Math.max(1, Math.min(options.pageSize ?? PAGE_SIZE, PAGE_SIZE));
       const selected = filtered.slice(offset, offset + pageSize);
+      const pendingSnapshots = new Map<string, MemoryItem>();
+      const recordClosure = (item: MemoryItem, pathSeen = new Set<string>()): void => {
+        const key = refKey(item.ref);
+        if (pathSeen.has(key)) throw new Error('STALE_PROVENANCE: cyclic disclosure closure');
+        pathSeen.add(key);
+        const prior = session.provenance.get(key) ?? pendingSnapshots.get(key);
+        if (prior && !sameItemSnapshot(prior, item)) {
+          throw new Error('STALE_PROVENANCE: metadata changed for an exact ref');
+        }
+        const snapshot = prior ?? clone(item);
+        pendingSnapshots.set(key, snapshot);
+        for (const required of snapshot.requires) {
+          const dependency = resolveReadable(session.reader, required, new Set(), transcriptCache);
+          if (!dependency) throw new Error('STALE_PROVENANCE: required disclosure is no longer readable');
+          recordClosure(dependency, pathSeen);
+        }
+        pathSeen.delete(key);
+      };
+      for (const item of selected) recordClosure(item);
       const nextOffset = offset + selected.length;
       const next =
         nextOffset < filtered.length
@@ -479,7 +511,11 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       if (state.rev !== selectionRevision || leaseFor(lease) !== session) {
         throw new Error('Memory selection became stale before return');
       }
-      for (const item of selected) session.exposed.set(refKey(item.ref), clone(item));
+      for (const [key, item] of pendingSnapshots) session.provenance.set(key, clone(item));
+      for (const item of selected) {
+        const key = refKey(item.ref);
+        if (!session.exposed.has(key)) session.exposed.set(key, clone(session.provenance.get(key)!));
+      }
       return { items: clone(selected), ...(next ? { next } : {}) };
     },
     appendOwn(lease, ordinal, text, provenance) {
