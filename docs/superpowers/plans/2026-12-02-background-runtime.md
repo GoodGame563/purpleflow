@@ -87,6 +87,29 @@ for (const outcome of ['passed', 'paused'] as const) {
 - [ ] В `core/src/background/store.ts` читать старые сроки и состояние внутри транзакции правки. При замене сетки вычислить `maxSlot` запросом `SELECT MAX(slot) FROM claims WHERE schedule_id=?`. При наличии истории использовать `dueSlot(firstDue, periodMs, maxSlot)?.nextDue ?? firstDue`. Добавить `resumeSchedule(id: string, revision: number): void` с предикатами BG1.1 и проверкой изменения одной строки.
 - [ ] Проверить pending после изменения зоны и отката часов, смену периода с совпадающим выданным слотом, отключение и включение обоими API, паузу после правки периода, устаревший и успешный resume. Сохранить тест импорта старым активным claim. Повторить `npx tsx --test core/src/background.test.ts`, проверки и независимые оценки того же SHA. Коммит `fix: preserve schedule progress and require explicit resume`.
 
+#### Task 1. Уточнение для цикла 5/6
+
+На `e5ddf958` после положительных оценок цикла 4 интеграционная проверка обнаружила незакрытое соединение при ошибке `PRAGMA journal_mode=DELETE` до `BEGIN EXCLUSIVE`. Предыдущий тест завершал процесс конкурента до проверки удаления файлов. Счётчик части продолжается.
+
+- [ ] В `core/src/background.test.ts` создать отдельный `dir` через `fs.mkdtempSync`. В одном процессе воспроизвести отказ, проверить работоспособность владельца и удаление именно этого каталога в Windows.
+
+```ts
+const owner = new SqliteBackgroundJournal(dir, 0);
+owner.addSchedule(schedule());
+const active = owner.claim('id', 60000, 'timer')!;
+assert.throws(() => new SqliteBackgroundJournal(dir, 0));
+owner.finish(active.runId, 'passed');
+owner.close();
+const reopened = new SqliteBackgroundJournal(dir, 0);
+assert.equal(reopened.claim('id', 60000, 'timer'), null);
+reopened.close();
+fs.rmSync(dir, { recursive: true, maxRetries: 2, retryDelay: 50 });
+```
+
+- [ ] В `core/src/background/store.ts` защищать обе операции открытия и всю настройку одним блоком обработки ошибок. Локальные ссылки присваивать сразу после успешного открытия. Вложенный `finally` обеспечивает закрытие владельца даже при ошибке очистки второй базы. Сохранить идемпотентность штатного `close`.
+- [ ] Изолированным перехватом в тесте поочерёдно вызвать отказ первого открытия, PRAGMA владельца, блокировки, второго открытия, настроек журнала, проверки версии, BEGIN, миграции, смены поколения и COMMIT. Проверить закрытие каждого полученного соединения по идентичности и отсутствие чужих закрытий. После снятия отказа проверить исходные данные, повторное открытие и ограниченную очистку. Отдельно проверить ошибку отката и закрытия второй базы. Вернуть перехваты в `finally`. Сохранить межпроцессный тест.
+- [ ] Повторить `npx tsx --test core/src/background.test.ts` и интеграционное воспроизведение. Коммит `fix: release journal connections on partial initialization`. Получить свежие проверки, ревью и аудит кандидата.
+
 ### Task 2. Общий путь запуска и решения
 
 Создать `core/src/background/runtime.ts`, `core/src/background/participation.ts`, `core/src/background-runtime.test.ts`. Изменить `core/src/model/background.ts`, `core/src/harness.ts`, `core/src/model/harness.ts`, `core/src/orchestrator.ts`, `core/src/proc.ts`, `core/src/store.ts`, `scripts/harness-run.ts`. Сохранить принятые контракты графа.
