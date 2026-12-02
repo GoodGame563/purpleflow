@@ -8,6 +8,7 @@ release/
 e2e-results/
 e2e-report/
 app/whisper-bin/
+app/native-bin/
 e2e-linux-results/
 
 # Локальные секреты и файлы Windows
