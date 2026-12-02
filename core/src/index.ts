@@ -14,4 +14,19 @@ export { stagesOf } from './modes.js';
 export * from './route.js';
 export { detectForge, parseRemote } from './forge.js';
 export { setDesignBridge } from './designbridge.js';
+export type {
+  Grant,
+  Item,
+  Lease,
+  MemoryEntry,
+  MemoryGrant,
+  MemoryItem,
+  MemoryLease,
+  MemoryPage,
+  MemoryRef,
+  MemoryRegistry,
+  Ref,
+} from './model/memory.js';
+export type { MemoryRuntime } from './services/memory.js';
+export { createMemoryRegistry, matches } from './services/memory.js';
 export { explicitProxyUrl, personalProxy, personalEnv, retiredEndpoint } from './retired-provider.js';

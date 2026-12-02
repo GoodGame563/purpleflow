@@ -1,0 +1,600 @@
+import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  MemoryEntry,
+  MemoryGrant,
+  MemoryItem,
+  MemoryLease,
+  MemoryPage,
+  MemoryRef,
+  MemoryRegistry,
+  MemoryTranscriptMessage,
+} from '../model/memory.js';
+
+export type { MemoryEntry, MemoryGrant, MemoryItem, MemoryLease, MemoryPage, MemoryRef, MemoryRegistry } from '../model/memory.js';
+export type { MemoryRef as Ref } from '../model/memory.js';
+
+export interface MemoryRuntime extends MemoryRegistry {
+  /** Issuer-only API; the trusted caller binds the reader and attempt before handing out a lease. */
+  openLease(reader: string, attempt: string): MemoryLease;
+}
+
+interface Proposal {
+  id: string;
+  author: string;
+  target: MemoryRef;
+  text: string;
+  origin: MemoryRef[];
+  requires: MemoryRef[];
+  status: 'pending' | 'accepted' | 'rejected' | 'stale';
+}
+
+interface State {
+  schema: 1;
+  rev: number;
+  grants: Array<{ reader: string; source: string; grant: MemoryGrant }>;
+  entries: MemoryEntry[];
+  proposals: Proposal[];
+}
+
+interface LeaseState {
+  reader: string;
+  attempt: string;
+  exposed: Map<string, MemoryRef>;
+}
+
+export interface MemoryRegistryOptions {
+  dataDir: string;
+  /** Called only after a transcript grant for this exact reader/source pair is validated. */
+  readTranscript?: (source: string) => MemoryTranscriptMessage[];
+  pageSize?: number;
+}
+
+const FORMAT = 1;
+const PAGE_SIZE = 50;
+const MAX_TEXT = 100_000;
+const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const HASH = /^[a-f0-9]{64}$/;
+const writers = new Set<string>();
+
+const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+const digest = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+const refKey = (ref: MemoryRef) => JSON.stringify([ref.source, ref.kind, ref.id, ref.version, ref.hash]);
+const grantKey = (reader: string, source: string) => JSON.stringify([reader, source]);
+const same = (left: MemoryRef, right: MemoryRef) => refKey(left) === refKey(right);
+
+function validId(value: unknown): value is string {
+  return typeof value === 'string' && ID.test(value);
+}
+
+function validateRef(value: unknown): asserts value is MemoryRef {
+  if (!value || typeof value !== 'object') throw new Error('Invalid memory ref');
+  const ref = value as Record<string, unknown>;
+  if (!validId(ref.source) || !validId(ref.id) || !['entry', 'message'].includes(String(ref.kind))) throw new Error('Invalid memory ref');
+  if (!Number.isSafeInteger(ref.version) || Number(ref.version) < 1 || typeof ref.hash !== 'string' || !HASH.test(ref.hash)) {
+    throw new Error('Invalid memory ref');
+  }
+  const allowed = new Set(['source', 'kind', 'id', 'version', 'hash']);
+  if (Object.keys(ref).some((key) => !allowed.has(key))) throw new Error('Invalid memory ref fields');
+}
+
+function validateGrant(value: unknown, source: string): asserts value is MemoryGrant {
+  if (!value || typeof value !== 'object') throw new Error('Invalid memory grant');
+  const grant = value as Record<string, unknown>;
+  if (grant.mode === 'deny' || grant.mode === 'saved' || grant.mode === 'transcript') {
+    if (Object.keys(grant).length !== 1) throw new Error('Invalid memory grant fields');
+    return;
+  }
+  if (grant.mode !== 'selected' || !Array.isArray(grant.refs) || Object.keys(grant).length !== 2) throw new Error('Invalid memory grant');
+  const keys = new Set<string>();
+  for (const ref of grant.refs) {
+    validateRef(ref);
+    if (ref.source !== source || ref.kind !== 'entry') throw new Error('Selected grant must contain entries from its source');
+    const key = refKey(ref);
+    if (keys.has(key)) throw new Error('Duplicate selected memory ref');
+    keys.add(key);
+  }
+  if (grant.refs.length > 10_000) throw new Error('Too many selected refs');
+}
+
+/** This is an object-kind filter only. Call it after validating the reader/source pair. */
+export function matches(grant: MemoryGrant | undefined, ref: MemoryRef): boolean {
+  if (grant?.mode === 'transcript') return ref.kind === 'message';
+  if (ref.kind !== 'entry') return false;
+  return grant?.mode === 'saved' || (grant?.mode === 'selected' && grant.refs.some((candidate) => same(candidate, ref)));
+}
+
+function validateState(value: unknown): asserts value is State {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid memory registry schema');
+  const state = value as Record<string, unknown>;
+  if (state.schema !== FORMAT || !Number.isSafeInteger(state.rev) || Number(state.rev) < 0)
+    throw new Error('Invalid memory registry schema');
+  if (!Array.isArray(state.grants) || !Array.isArray(state.entries) || !Array.isArray(state.proposals))
+    throw new Error('Invalid memory registry schema');
+  if (Object.keys(state).some((key) => !['schema', 'rev', 'grants', 'entries', 'proposals'].includes(key)))
+    throw new Error('Unknown memory registry fields');
+  const grantPairs = new Set<string>();
+  for (const raw of state.grants) {
+    if (!raw || typeof raw !== 'object') throw new Error('Invalid persisted grant');
+    const row = raw as Record<string, unknown>;
+    if (Object.keys(row).some((key) => !['reader', 'source', 'grant'].includes(key))) throw new Error('Unknown persisted grant fields');
+    if (!validId(row.reader) || !validId(row.source) || row.reader === row.source) throw new Error('Invalid persisted grant pair');
+    validateGrant(row.grant, row.source);
+    const key = grantKey(row.reader, row.source);
+    if (grantPairs.has(key)) throw new Error('Duplicate persisted grant');
+    grantPairs.add(key);
+  }
+  const refs = new Set<string>();
+  const ordinals = new Set<string>();
+  const versions = new Set<string>();
+  for (const raw of state.entries) {
+    if (!raw || typeof raw !== 'object') throw new Error('Invalid persisted entry');
+    const entry = raw as MemoryEntry;
+    if (Object.keys(entry).some((key) => !['ref', 'text', 'origin', 'requires', 'attempt', 'ordinal'].includes(key)))
+      throw new Error('Unknown persisted entry fields');
+    validateRef(entry.ref);
+    if (
+      entry.ref.kind !== 'entry' ||
+      typeof entry.text !== 'string' ||
+      entry.text.length > MAX_TEXT ||
+      digest(entry.text) !== entry.ref.hash
+    ) {
+      throw new Error('Invalid or changed persisted entry');
+    }
+    if (!validId(entry.attempt) || !Number.isSafeInteger(entry.ordinal) || entry.ordinal < 0)
+      throw new Error('Invalid persisted entry identity');
+    if (!Array.isArray(entry.origin) || !Array.isArray(entry.requires)) throw new Error('Invalid persisted provenance');
+    for (const ref of [...entry.origin, ...entry.requires]) validateRef(ref);
+    const key = refKey(entry.ref);
+    if (refs.has(key)) throw new Error('Duplicate persisted memory ref');
+    refs.add(key);
+    const versionKey = JSON.stringify([entry.ref.source, entry.ref.id, entry.ref.version]);
+    if (versions.has(versionKey)) throw new Error('Duplicate memory entry version');
+    versions.add(versionKey);
+    const ordinalKey = `${entry.ref.source}\0${entry.attempt}\0${entry.ordinal}`;
+    if (ordinals.has(ordinalKey)) throw new Error('Duplicate lesson ordinal');
+    ordinals.add(ordinalKey);
+  }
+  const versionChains = new Map<string, number[]>();
+  for (const raw of state.entries as MemoryEntry[]) {
+    const key = JSON.stringify([raw.ref.source, raw.ref.id]);
+    const chain = versionChains.get(key) ?? [];
+    chain.push(raw.ref.version);
+    versionChains.set(key, chain);
+  }
+  for (const chain of versionChains.values()) {
+    chain.sort((a, b) => a - b);
+    if (chain.some((version, index) => version !== index + 1)) throw new Error('Invalid memory entry version sequence');
+  }
+  const proposalIds = new Set<string>();
+  for (const raw of state.proposals) {
+    if (!raw || typeof raw !== 'object') throw new Error('Invalid persisted proposal');
+    const proposal = raw as Proposal;
+    if (Object.keys(proposal).some((key) => !['id', 'author', 'target', 'text', 'origin', 'requires', 'status'].includes(key)))
+      throw new Error('Unknown persisted proposal fields');
+    if (!validId(proposal.id) || !validId(proposal.author) || typeof proposal.text !== 'string' || proposal.text.length > MAX_TEXT) {
+      throw new Error('Invalid persisted proposal');
+    }
+    validateRef(proposal.target);
+    if (proposal.target.kind !== 'entry' || !['pending', 'accepted', 'rejected', 'stale'].includes(proposal.status))
+      throw new Error('Invalid persisted proposal');
+    if (!Array.isArray(proposal.origin) || !Array.isArray(proposal.requires)) throw new Error('Invalid persisted proposal provenance');
+    for (const ref of [...proposal.origin, ...proposal.requires]) validateRef(ref);
+    if (proposalIds.has(proposal.id)) throw new Error('Duplicate persisted proposal');
+    proposalIds.add(proposal.id);
+  }
+}
+
+function writeDurable(file: string, data: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try {
+    fs.writeFileSync(fd, data, 'utf8');
+    fs.fsyncSync(fd);
+  } catch (error) {
+    fs.closeSync(fd);
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+  fs.closeSync(fd);
+  try {
+    fs.renameSync(temp, file);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+function acquireWriter(lockFile: string): number {
+  for (let tries = 0; tries < 2; tries++) {
+    try {
+      const fd = fs.openSync(lockFile, 'wx', 0o600);
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid }));
+      fs.fsyncSync(fd);
+      return fd;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      let parsed: { pid?: number };
+      try {
+        parsed = JSON.parse(fs.readFileSync(lockFile, 'utf8')) as { pid?: number };
+      } catch (parseError) {
+        throw new Error('Memory writer lock is unreadable; refusing concurrent access', { cause: parseError });
+      }
+      if (!Number.isSafeInteger(parsed.pid) || Number(parsed.pid) < 1) throw new Error('Invalid memory writer lock', { cause: error });
+      const pid = Number(parsed.pid);
+      let alive = false;
+      try {
+        process.kill(pid, 0);
+        alive = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw new Error('Cannot verify memory writer lock owner', { cause: error });
+      }
+      if (alive) throw new Error('Memory registry already has an active writer', { cause: error });
+      fs.rmSync(lockFile, { force: true });
+    }
+  }
+  throw new Error('Could not acquire memory writer lock');
+}
+
+export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRuntime {
+  if (!options.dataDir || !path.isAbsolute(options.dataDir)) throw new Error('Memory dataDir must be an absolute path');
+  const dir = path.join(options.dataDir, 'memory');
+  fs.mkdirSync(dir, { recursive: true });
+  const lockFile = path.join(dir, '.writer.lock');
+  const writerKey = path.resolve(lockFile).toLowerCase();
+  if (writers.has(writerKey)) throw new Error('Memory registry already has an active writer');
+  const lockFd = acquireWriter(lockFile);
+  writers.add(writerKey);
+  const dataFile = path.join(dir, 'v1.json');
+  const initializedFile = path.join(dir, '.initialized');
+  let state: State;
+  try {
+    const hasData = fs.existsSync(dataFile);
+    const initialized = fs.existsSync(initializedFile);
+    if (!hasData && initialized) throw new Error('Initialized memory registry snapshot is missing');
+    if (hasData && !initialized) throw new Error('Memory registry initialization marker is missing');
+    if (hasData) {
+      try {
+        const marker: unknown = JSON.parse(fs.readFileSync(initializedFile, 'utf8'));
+        if (!marker || typeof marker !== 'object' || Array.isArray(marker)) throw new Error();
+        const record = marker as Record<string, unknown>;
+        if (record.schema !== FORMAT || record.initialized !== true || Object.keys(record).length !== 2) throw new Error();
+      } catch (error) {
+        throw new Error('Memory registry initialization marker is corrupt', { cause: error });
+      }
+      try {
+        const parsed: unknown = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+        validateState(parsed);
+        state = parsed;
+      } catch (error) {
+        throw new Error(`Memory registry is corrupt; execution is blocked: ${(error as Error).message}`, { cause: error });
+      }
+    } else {
+      state = { schema: FORMAT, rev: 0, grants: [], entries: [], proposals: [] };
+      validateState(state);
+      writeDurable(initializedFile, JSON.stringify({ schema: FORMAT, initialized: true }));
+      writeDurable(dataFile, JSON.stringify(state, null, 2) + '\n');
+    }
+  } catch (error) {
+    fs.closeSync(lockFd);
+    fs.rmSync(lockFile, { force: true });
+    writers.delete(writerKey);
+    throw error;
+  }
+
+  let closed = false;
+  const leases = new Map<string, LeaseState>();
+  const latest = (source: string, id: string) =>
+    [...state.entries]
+      .filter((entry) => entry.ref.source === source && entry.ref.id === id)
+      .sort((a, b) => b.ref.version - a.ref.version)[0];
+  const entryFor = (ref: MemoryRef) => state.entries.find((entry) => same(entry.ref, ref));
+  const grantFor = (reader: string, source: string): MemoryGrant | undefined => {
+    if (reader === source) return { mode: 'saved' };
+    return state.grants.find((row) => row.reader === reader && row.source === source)?.grant;
+  };
+  const currentEntriesFor = (reader: string, source: string): MemoryEntry[] => {
+    const grant = grantFor(reader, source);
+    if (!grant || grant.mode === 'deny' || grant.mode === 'transcript') return [];
+    const available = state.entries.filter((entry) => entry.ref.source === source && matches(grant, entry.ref));
+    if (grant.mode === 'selected') return available;
+    const current = new Map<string, MemoryEntry>();
+    for (const entry of available) {
+      const previous = current.get(entry.ref.id);
+      if (!previous || previous.ref.version < entry.ref.version) current.set(entry.ref.id, entry);
+    }
+    return [...current.values()];
+  };
+  const transcriptFor = (reader: string, source: string, cache?: Map<string, MemoryItem[]>): MemoryItem[] => {
+    const grant = grantFor(reader, source);
+    if (reader === source || grant?.mode !== 'transcript' || !options.readTranscript) return [];
+    const cached = cache?.get(source);
+    if (cached) return cached;
+    const items = options.readTranscript(source).map((message) => {
+      if (!validId(message.id) || typeof message.text !== 'string') throw new Error('Invalid transcript message');
+      return {
+        ref: { source, kind: 'message' as const, id: message.id, version: 1, hash: digest(message.text) },
+        text: message.text,
+        origin: [],
+        requires: [],
+      };
+    });
+    cache?.set(source, items);
+    return items;
+  };
+  const resolveReadable = (
+    reader: string,
+    ref: MemoryRef,
+    pathSeen = new Set<string>(),
+    transcriptCache?: Map<string, MemoryItem[]>,
+  ): MemoryItem | undefined => {
+    const key = refKey(ref);
+    if (pathSeen.has(key)) return undefined;
+    pathSeen.add(key);
+    const grant = grantFor(reader, ref.source);
+    if (!grant || grant.mode === 'deny' || !matches(grant, ref)) return undefined;
+    let item: MemoryItem | undefined;
+    if (ref.kind === 'entry') {
+      const found = entryFor(ref);
+      if (!found) return undefined;
+      if (grant.mode === 'saved' && latest(ref.source, ref.id)?.ref.version !== ref.version && reader !== ref.source) return undefined;
+      item = found;
+    } else {
+      item = transcriptFor(reader, ref.source, transcriptCache).find((candidate) => same(candidate.ref, ref));
+    }
+    if (!item) return undefined;
+    for (const required of item.requires) if (!resolveReadable(reader, required, new Set(pathSeen), transcriptCache)) return undefined;
+    return item;
+  };
+  const leaseFor = (lease: MemoryLease): LeaseState => {
+    if (closed) throw new Error('Memory registry is closed');
+    const found = lease && typeof lease.token === 'string' ? leases.get(lease.token) : undefined;
+    if (!found) throw new Error('Invalid or stale memory lease');
+    return found;
+  };
+  const transact = (expectedRev: number, mutate: (next: State) => void): number => {
+    if (closed) throw new Error('Memory registry is closed');
+    if (expectedRev !== state.rev) throw new Error(`Memory revision conflict: expected ${state.rev}, received ${expectedRev}`);
+    const next = clone(state);
+    mutate(next);
+    next.rev = state.rev + 1;
+    validateState(next);
+    writeDurable(dataFile, JSON.stringify(next, null, 2) + '\n');
+    state = next;
+    return next.rev;
+  };
+  const collectProvenance = (lease: LeaseState, explicit: MemoryRef[] = []) => {
+    for (const ref of explicit) {
+      validateRef(ref);
+      if (!lease.exposed.has(refKey(ref))) throw new Error('Provenance ref was not disclosed to this lease');
+    }
+    const refs = [...lease.exposed.values()];
+    const origin = new Map<string, MemoryRef>();
+    const requires = new Map<string, MemoryRef>();
+    const addLineage = (ref: MemoryRef, visited = new Set<string>()) => {
+      const key = refKey(ref);
+      if (visited.has(key)) return;
+      visited.add(key);
+      origin.set(key, ref);
+      if (ref.kind === 'entry') {
+        const entry = entryFor(ref);
+        if (entry) {
+          for (const inherited of entry.origin) origin.set(refKey(inherited), inherited);
+          for (const required of entry.requires) {
+            requires.set(refKey(required), required);
+            addLineage(required, visited);
+          }
+        }
+      }
+    };
+    for (const ref of refs) {
+      requires.set(refKey(ref), ref);
+      addLineage(ref);
+    }
+    for (const ref of explicit) requires.set(refKey(ref), ref);
+    return { origin: [...origin.values()], requires: [...requires.values()] };
+  };
+
+  return {
+    get revision() {
+      return state.rev;
+    },
+    openLease(reader, attempt) {
+      if (closed) throw new Error('Memory registry is closed');
+      if (!validId(reader) || !validId(attempt)) throw new Error('Invalid lease identity');
+      const token = randomBytes(32).toString('base64url');
+      leases.set(token, { reader, attempt, exposed: new Map() });
+      return Object.freeze({ token });
+    },
+    setGrant(rev, reader, source, grant) {
+      if (!validId(reader) || !validId(source) || reader === source) throw new Error('Invalid reader/source pair');
+      if (grant !== null) validateGrant(grant, source);
+      return transact(rev, (next) => {
+        next.grants = next.grants.filter((row) => row.reader !== reader || row.source !== source);
+        if (grant !== null) next.grants.push({ reader, source, grant: clone(grant) });
+        for (const [token, lease] of leases) {
+          if (lease.reader === reader) leases.delete(token);
+        }
+      });
+    },
+    select(lease, query, cursor): MemoryPage {
+      const session = leaseFor(lease);
+      if (typeof query !== 'string' || query.length > 2_000) throw new Error('Invalid memory query');
+      let offset = 0;
+      if (cursor) {
+        try {
+          const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as {
+            rev: number;
+            query: string;
+            lease: string;
+            offset: number;
+          };
+          if (
+            parsed.rev !== state.rev ||
+            parsed.query !== digest(query) ||
+            parsed.lease !== digest(lease.token) ||
+            !Number.isSafeInteger(parsed.offset) ||
+            parsed.offset < 0
+          ) {
+            throw new Error();
+          }
+          offset = parsed.offset;
+        } catch {
+          throw new Error('Invalid or stale memory cursor');
+        }
+      }
+      const sources = new Set(state.entries.map((entry) => entry.ref.source));
+      const transcriptCache = new Map<string, MemoryItem[]>();
+      const transcriptOrder = new Map<string, number>();
+      for (const grant of state.grants) if (grant.reader === session.reader) sources.add(grant.source);
+      const candidates: MemoryItem[] = [];
+      for (const source of sources) {
+        const grant = grantFor(session.reader, source);
+        if (!grant || grant.mode === 'deny') continue;
+        // ACL filtering happens before search, counts, sorting, or pagination.
+        if (grant.mode === 'transcript') {
+          for (const [index, item] of transcriptFor(session.reader, source, transcriptCache).entries()) {
+            transcriptOrder.set(refKey(item.ref), index);
+            if (resolveReadable(session.reader, item.ref, new Set(), transcriptCache)) candidates.push(item);
+          }
+        } else {
+          for (const entry of currentEntriesFor(session.reader, source)) {
+            if (resolveReadable(session.reader, entry.ref, new Set(), transcriptCache)) candidates.push(entry);
+          }
+        }
+      }
+      const normalizedQuery = query.trim().toLocaleLowerCase();
+      const filtered = candidates
+        .filter((item) => !normalizedQuery || item.text.toLocaleLowerCase().includes(normalizedQuery))
+        .sort((a, b) => {
+          const sourceOrder = a.ref.source.localeCompare(b.ref.source);
+          if (sourceOrder) return sourceOrder;
+          const kindOrder = a.ref.kind.localeCompare(b.ref.kind);
+          if (kindOrder) return kindOrder;
+          if (a.ref.kind === 'message' && b.ref.kind === 'message') {
+            return (transcriptOrder.get(refKey(a.ref)) ?? 0) - (transcriptOrder.get(refKey(b.ref)) ?? 0);
+          }
+          return a.ref.id.localeCompare(b.ref.id);
+        });
+      const pageSize = Math.max(1, Math.min(options.pageSize ?? PAGE_SIZE, PAGE_SIZE));
+      const selected = filtered.slice(offset, offset + pageSize);
+      for (const item of selected) session.exposed.set(refKey(item.ref), clone(item.ref));
+      const nextOffset = offset + selected.length;
+      const next =
+        nextOffset < filtered.length
+          ? Buffer.from(JSON.stringify({ rev: state.rev, query: digest(query), lease: digest(lease.token), offset: nextOffset })).toString(
+              'base64url',
+            )
+          : undefined;
+      return { items: clone(selected), ...(next ? { next } : {}) };
+    },
+    appendOwn(lease, ordinal, text, provenance) {
+      const session = leaseFor(lease);
+      if (!Number.isSafeInteger(ordinal) || ordinal < 0 || typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT)
+        throw new Error('Invalid lesson');
+      const existing = state.entries.find(
+        (entry) => entry.ref.source === session.reader && entry.attempt === session.attempt && entry.ordinal === ordinal,
+      );
+      if (existing) {
+        if (existing.text !== text) throw new Error('Lesson ordinal already has different content');
+        return clone(existing.ref);
+      }
+      const lineage = collectProvenance(session, provenance?.requires);
+      const id = `lesson:${session.attempt}:${ordinal}`;
+      if (!validId(id)) throw new Error('Attempt id is too long for a lesson ref');
+      const ref: MemoryRef = { source: session.reader, kind: 'entry', id, version: 1, hash: digest(text) };
+      transact(state.rev, (next) => {
+        next.entries.push({
+          ref,
+          text,
+          origin: lineage.origin,
+          requires: lineage.requires.filter((required) => required.source !== session.reader),
+          attempt: session.attempt,
+          ordinal,
+        });
+      });
+      return clone(ref);
+    },
+    propose(lease, target, text) {
+      const session = leaseFor(lease);
+      validateRef(target);
+      if (target.kind !== 'entry' || target.source === session.reader) throw new Error('Proposal must target another source');
+      if (!session.exposed.has(refKey(target)) || !resolveReadable(session.reader, target))
+        throw new Error('Proposal target is not currently readable');
+      if (typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT) throw new Error('Invalid proposed text');
+      const lineage = collectProvenance(session, [target]);
+      const id = randomBytes(18).toString('base64url');
+      transact(state.rev, (next) => {
+        next.proposals.push({
+          id,
+          author: session.reader,
+          target: clone(target),
+          text,
+          origin: lineage.origin,
+          requires: lineage.requires,
+          status: 'pending',
+        });
+      });
+      return id;
+    },
+    decideProposal(lease, id, accept) {
+      const session = leaseFor(lease);
+      if (!validId(id) || typeof accept !== 'boolean') throw new Error('Invalid proposal decision');
+      const proposal = state.proposals.find((candidate) => candidate.id === id);
+      if (!proposal || proposal.status !== 'pending') throw new Error('Proposal is not pending');
+      if (session.reader !== proposal.target.source) throw new Error('Only the target source owner may decide a proposal');
+      const current = latest(proposal.target.source, proposal.target.id);
+      if (!current || !same(current.ref, proposal.target)) {
+        transact(state.rev, (next) => {
+          const candidate = next.proposals.find((row) => row.id === id)!;
+          candidate.status = 'stale';
+        });
+        throw new Error('Proposal target version is stale');
+      }
+      if (accept) {
+        for (const ref of proposal.requires)
+          if (!resolveReadable(proposal.author, ref)) throw new Error('Proposal author access is no longer valid');
+      }
+      transact(state.rev, (next) => {
+        const candidate = next.proposals.find((row) => row.id === id)!;
+        candidate.status = accept ? 'accepted' : 'rejected';
+        if (accept) {
+          const ref: MemoryRef = { ...current.ref, version: current.ref.version + 1, hash: digest(proposal.text) };
+          next.entries.push({
+            ref,
+            text: proposal.text,
+            origin: uniqueRefs([...current.origin, ...proposal.origin, current.ref]),
+            requires: uniqueRefs([
+              ...current.requires.filter((required) => required.source !== session.reader),
+              ...proposal.requires.filter((required) => required.source !== session.reader),
+            ]),
+            attempt: session.attempt,
+            ordinal:
+              next.entries
+                .filter((entry) => entry.ref.source === session.reader && entry.attempt === session.attempt)
+                .reduce((max, entry) => Math.max(max, entry.ordinal), -1) + 1,
+          });
+        }
+      });
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      leases.clear();
+      try {
+        fs.closeSync(lockFd);
+      } finally {
+        fs.rmSync(lockFile, { force: true });
+        writers.delete(writerKey);
+      }
+    },
+  };
+}
+
+function uniqueRefs(refs: MemoryRef[]): MemoryRef[] {
+  const result = new Map<string, MemoryRef>();
+  for (const ref of refs) result.set(refKey(ref), ref);
+  return [...result.values()];
+}
