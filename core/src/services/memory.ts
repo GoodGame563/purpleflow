@@ -1000,7 +1000,6 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         }
         const policyRevision = externalRevision(externalContext);
         const lineage = collectProvenance(session, explicitRequires);
-        const transcriptCache = new Map<string, MemoryItem[]>();
         for (const item of session.exposed.values()) {
           if (!resolveScoped(session, item.ref, true)) {
             throw new Error('Memory source access is no longer valid');

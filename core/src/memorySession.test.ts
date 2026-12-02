@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createInstructionService, type InstructionAction, type InstructionSnapshotRequest } from './services/instructions.js';
-import { createMemoryRegistry, type MemoryRef } from './services/memory.js';
+import { createMemoryRegistry } from './services/memory.js';
 import { createSessionBroker, type Job, type SessionRef, type StopResult, type StrictPort } from './services/memorySession.js';
 
 const contexts = new Set<{ close(): void }>();
@@ -40,10 +39,6 @@ function addSnapshot(instructions: ReturnType<typeof createInstructionService>, 
     plan: 'write then verify',
     stages: [{ id: 'write', enabled: [], disabled: [], extra: '', tools: ['file.write'], skills: [] }],
   } satisfies InstructionSnapshotRequest);
-}
-
-function ref(source: string, id: string, text: string): MemoryRef {
-  return { source, kind: 'entry', id, version: 1, hash: crypto.createHash('sha256').update(text).digest('hex') };
 }
 
 function testPort(
@@ -227,18 +222,18 @@ test('revocation inside live validation prevents search from returning data, ind
   const seed = memory.openLease('B', 'seed');
   memory.appendOwn(seed, 0, 'revocation canary');
   memory.setGrant(memory.revision, 'A', 'B', { mode: 'saved' });
-  let broker!: ReturnType<typeof createSessionBroker>;
+  const brokerHolder: { current?: ReturnType<typeof createSessionBroker> } = {};
   let revoke = false;
   let stopCompletion: Promise<StopResult[]> | undefined;
   const port = testPort({
     onAssert: (session) => {
       if (revoke && session.attempt === 'attempt-1') {
         revoke = false;
-        stopCompletion = broker.invalidate('attempt-1');
+        stopCompletion = brokerHolder.current!.invalidate('attempt-1');
       }
     },
   });
-  broker = createSessionBroker(
+  const broker = createSessionBroker(
     memory,
     instructions,
     (attempt) =>
@@ -247,6 +242,7 @@ test('revocation inside live validation prevents search from returning data, ind
       }),
     port,
   );
+  brokerHolder.current = broker;
   const first = await broker.open('attempt-1');
   const second = await broker.open('attempt-2');
   revoke = true;

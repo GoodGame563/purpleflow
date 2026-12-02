@@ -15,6 +15,10 @@ import { Prompts } from './prompts.js';
 import { type BasePrep, type CoreOptions, type Listener, StopSignal, type Tools } from './runtime.js';
 import { STAGE_TITLES, isGate } from './stage-info.js';
 import { RunStore } from './store.js';
+import { createMemoryRegistry, type MemoryRuntime } from './services/memory.js';
+import { createInstructionService, type InstructionService } from './services/instructions.js';
+import { createSessionBroker, type Job, type SessionBroker, type StrictPort } from './services/memorySession.js';
+import { readChatTranscript } from './services/chat.js';
 import { setTraceFile } from './trace.js';
 import type { CoreEvent, FinishReason, PreviewState, ReviewItem, RunFile, StageAttempt, StageId } from './types.js';
 import { AGENT_KINDS, enabledAgents, type AgentKind } from './types.js';
@@ -66,6 +70,11 @@ export class Kernel {
   engine!: EngineHooks;
 
   readonly opts: CoreOptions;
+  private memoryRuntime?: MemoryRuntime;
+  private instructionService?: InstructionService;
+  private memorySessionBroker?: SessionBroker;
+  /** Production P4 is not connected in Task 3a–3c. Test ports stay in service unit tests. */
+  private readonly strictPort: StrictPort | undefined = undefined;
 
   constructor(opts: CoreOptions) {
     this.opts = {
@@ -88,6 +97,53 @@ export class Kernel {
           store.readPids(g).filter((p) => p !== pid),
         ),
     });
+  }
+
+  /** Lazily opens the one memory/instruction pair owned by this Kernel. */
+  getMemoryServices(): { memory: MemoryRuntime; instructions: InstructionService } {
+    if (this.memoryRuntime && this.instructionService) {
+      return { memory: this.memoryRuntime, instructions: this.instructionService };
+    }
+    const memory = createMemoryRegistry({
+      dataDir: this.opts.dataDir,
+      readTranscript: (source) => readChatTranscript(this, source),
+    });
+    try {
+      const instructions = createInstructionService({ dataDir: this.opts.dataDir });
+      this.memoryRuntime = memory;
+      this.instructionService = instructions;
+      return { memory, instructions };
+    } catch (error) {
+      memory.close();
+      throw error;
+    }
+  }
+
+  /** A host may use this internal broker only after a trusted P4 port is supplied by a later integration. */
+  getMemorySessionBroker(loadJob: (attempt: string) => Job): SessionBroker {
+    if (this.memorySessionBroker) return this.memorySessionBroker;
+    const { memory, instructions } = this.getMemoryServices();
+    this.memorySessionBroker = createSessionBroker(memory, instructions, loadJob, this.strictPort);
+    return this.memorySessionBroker;
+  }
+
+  /** Guard before legacy chat persistence, attachment writes, queueing, or process launch. */
+  preflightStrictRoute(): never {
+    if (!this.strictPort) throw new Error('STRICT_UNAVAILABLE: no trusted P4 session port is configured');
+    throw new Error('STRICT_UNAVAILABLE: no saved P4 job binding is configured');
+  }
+
+  closeMemoryServices(): void {
+    const instructions = this.instructionService;
+    const memory = this.memoryRuntime;
+    this.instructionService = undefined;
+    this.memoryRuntime = undefined;
+    this.memorySessionBroker = undefined;
+    try {
+      instructions?.close();
+    } finally {
+      memory?.close();
+    }
   }
 
   on(fn: Listener): () => void {

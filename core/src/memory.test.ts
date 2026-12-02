@@ -1346,18 +1346,19 @@ test('scoped owner history is available only through exact trusted selection', (
 test('scoped transcript callback revocation aborts selection before registering a page', (t) => {
   const dir = tempDir(t);
   let revokeOnRead = false;
-  let r!: ReturnType<typeof createMemoryRegistry>;
-  r = trackedRegistry({
+  const registryHolder: { current?: ReturnType<typeof createMemoryRegistry> } = {};
+  const r = trackedRegistry({
     dataDir: dir,
     readTranscript: (source) => {
       assert.equal(source, 'B');
       if (revokeOnRead) {
         revokeOnRead = false;
-        r.setGrant(r.revision, 'A', 'B', { mode: 'deny' });
+        registryHolder.current!.setGrant(registryHolder.current!.revision, 'A', 'B', { mode: 'deny' });
       }
       return [{ id: 'm1', text: 'scoped callback marker', origin: [], requires: [] }];
     },
   });
+  registryHolder.current = r;
   r.setGrant(r.revision, 'A', 'B', { mode: 'transcript' });
   const scoped = r.openScoped('A', 'attempt', { ownSaved: false, connected: ['B'], exact: [] });
   revokeOnRead = true;

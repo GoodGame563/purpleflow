@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Orchestrator } from './orchestrator.js';
 import { setChatWebBridge } from './webbridge.js';
-import { cleanTitle, wantsImage } from './services/chat.js';
+import { cleanTitle, readChatTranscript, wantsImage } from './services/chat.js';
 import type { CoreSettings } from './types.js';
 import { claudeArgs } from './agents/claude.js';
 import { codexArgs } from './agents/codex.js';
@@ -862,6 +862,83 @@ test('чат: после первого ответа модель даёт на�
   await untilIdle(core, other.id);
   await new Promise((r) => setTimeout(r, 100));
   assert.equal((await core.getChat(other.id))!.chat.title, 'Моё название');
+});
+
+test('новый чат не получает автоматический ProjectKnowledge, а память остаётся доступна владельцу', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-chat-memory-project-'));
+  try {
+    const calls: AgentRunOptions[] = [];
+    const core = makeCore({
+      claude: async (o: AgentRunOptions) => {
+        calls.push(o);
+        o.onStep?.({ kind: 'text', text: 'synthetic response', delta: true });
+        return { ok: true, text: 'synthetic response', usage: emptyUsage() };
+      },
+    });
+    const knowledge = {
+      profile: 'PROFILE-CANARY-ONLY-FOR-OWNER',
+      profileAt: '2026-12-03',
+      lessons: [{ text: 'LESSON-CANARY-ONLY-FOR-OWNER', at: '2026-12-03T00:00:00.000Z' }],
+    };
+    await core.saveKnowledge(project, knowledge);
+    const chat = await core.createChat({ projectPath: project, agent: 'claude' });
+    await core.sendChat(chat.id, 'Обычный новый чат');
+    await untilIdle(core, chat.id);
+    assert.equal(calls.length, 1);
+    assert.doesNotMatch(calls[0]!.systemPrompt ?? '', /PROFILE-CANARY|LESSON-CANARY/);
+    assert.deepEqual(await core.getKnowledge(project), knowledge);
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test('strict route fails before attachment persistence or legacy execution and retains owner history', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-strict-route-project-'));
+  try {
+    let runs = 0;
+    const core = makeCore({
+      claude: async () => {
+        runs++;
+        return { ok: true, text: 'unexpected', usage: emptyUsage() };
+      },
+    });
+    const chat = await core.createChat({ projectPath: project, agent: 'claude' });
+    const chatPath = path.join(core.kernel.opts.dataDir, 'chats', `${chat.id}.json`);
+    const persisted = JSON.parse(fs.readFileSync(chatPath, 'utf8')) as ChatFile;
+    persisted.memoryRoute = { mode: 'strict', attempt: 'attempt-1', protected: true };
+    persisted.messages = [{ id: 'legacy-owner-message', role: 'user', at: new Date().toISOString(), text: 'OWNER-HISTORY-CANARY' }];
+    fs.writeFileSync(chatPath, JSON.stringify(persisted));
+
+    await assert.rejects(
+      core.sendChat(chat.id, 'STRICT-REQUEST-CANARY', [{ name: 'strict-canary.txt', data: Buffer.from('ATTACHMENT-CANARY') }]),
+      /STRICT_UNAVAILABLE/,
+    );
+    await assert.rejects(core.stopChat(chat.id), /STRICT_UNAVAILABLE/);
+    await assert.rejects(core.deleteChat(chat.id), /STRICT_UNAVAILABLE/);
+    assert.equal(runs, 0);
+    assert.equal(fs.existsSync(path.join(core.kernel.opts.dataDir, 'chats', chat.id, 'files')), false);
+    const ownerView = (await core.getChat(chat.id))!.chat;
+    assert.deepEqual(
+      ownerView.messages.map((message) => message.text),
+      ['OWNER-HISTORY-CANARY'],
+    );
+    assert.throws(() => readChatTranscript(core.kernel, chat.id), /no verified provenance/);
+    assert.equal(fs.existsSync(chatPath), true);
+    core.kernel.closeMemoryServices();
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test('Kernel lazily owns one memory and instruction service pair and closes both', () => {
+  const core = makeCore({});
+  const first = core.kernel.getMemoryServices();
+  const second = core.kernel.getMemoryServices();
+  assert.equal(first.memory, second.memory);
+  assert.equal(first.instructions, second.instructions);
+  core.kernel.closeMemoryServices();
+  assert.throws(() => first.memory.openLease('A', 'attempt-1'), /closed/);
+  assert.throws(() => first.instructions.getSnapshot('missing'), /closed|not found/);
 });
 
 test('cleanTitle: первая строка без кавычек, разметки и точки', () => {
