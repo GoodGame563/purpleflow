@@ -203,6 +203,63 @@ assert.equal(h.effects(),1)
 ```
 
 - [ ] Повторить с недоступным status, отзывом read, аварией до spawn, испорченным JSON, отказом rename, повторной загрузкой результата и рестартом во время backoff. Доверенный тестовый контракт разрешает один ручной повтор при absent, поддельный флаг manifest — ни одного.
+### Внутренний порт ремонта P8w
+
+RepairVerifier внедряется при создании host. verify завершается успешно только после сверки всех свидетельств и границ. probe читает завершённый результат контролируемого чтения. Отсутствующие, поддельные и чужие результаты дают ошибку. current возвращает действующий мандат с актуальным seq только внутреннему координатору. Возвращаемая историческая квитанция не выдаёт полномочий. Каждый запуск проверяет текущее доверие и права.
+
+Создать `core/src/adapters/repair-trust.ts` и `core/src/adapter-repair-trust.test.ts`. Подключить порт в AdapterService отдельно от Operations. В P3/P5 реализовать хранение, проверки, переходы и стенд. Пока в host нет доверенного проверяющего P8w, создание и применение мандата недоступны.
+
+```ts
+type Pin = { revision:string; digest:string; manifestHash:string;
+  runtimeHash:string; gitSha:string }
+type Bounds = { project:string; automationId:string; packageId:string;
+  connectionId:string; destination:string; accountId:string;
+  configHash:string; operationsHash:string; secretsHash:string;
+  epochHash:string; verifierPolicyHash:string }
+type Mandate = { id:string; seq:number; root:Pin; head:Pin; bounds:Bounds }
+type RepairRef = { mandateId:string; seq:number; incidentId:string; cycle:number;
+  base:Pin; candidate:Pin; evidenceId:string }
+type Receipt = { id:string; ref:RepairRef; state:'probing'|'active'|'rolled-back'|'blocked' }
+interface RepairVerifier {
+  verify(mandate:Mandate, ref:RepairRef):Promise<void>
+  probe(receipt:Receipt, probeId:string):Promise<'passed'|'failed'>
+}
+interface RepairTrust {
+  current(mandateId:string):Promise<Mandate|null>
+  grant(owner:Context, previewId:string):Promise<Mandate>
+  revoke(owner:Context, mandateId:string, seq:number):Promise<void>
+  activate(ref:RepairRef):Promise<Receipt>
+  lookup(incidentId:string, cycle:number):Promise<Receipt|null>
+  finish(receiptId:string, probeId:string):Promise<Receipt>
+}
+```
+
+- [ ] Создать `repairTrustFixture(t)` с выданным мандатом, проверенными свидетельствами и неразрешённой записью P5. Внешний журнал effects уже содержит один принятый write. `restart` возвращает тот же профиль, `probePassed` сохраняет успешный результат контрольного чтения. Получить красный `U repair-trust`.
+
+```ts
+const f = await repairTrustFixture(t)
+const r = await f.port.activate(f.ref)
+assert.equal(r.state,'probing')
+const g = await f.restart()
+assert.deepEqual(await g.port.lookup(f.ref.incidentId,f.ref.cycle),r)
+assert.deepEqual(await g.port.activate(f.ref),r)
+const id = await g.probePassed(r.id)
+assert.equal((await g.port.finish(r.id,id)).state,'active')
+assert.equal((await g.service.get(g.owner,g.unknownKey)).state,'unknown')
+assert.equal(g.ownerPromptsAfterGrant(),0)
+assert.equal(g.effects(),1)
+```
+
+- [ ] grant/revoke вызываются только проверенным owner-путём P8w. Одноразовый previewId указывает на рассчитанные host границы уже доверенного подключения. Пакет, CLI и owner JSON не задают Pin, Bounds, результаты проверок или полномочия на активацию. Установить в host внутренний проверяющий компонент, который по evidenceId читает неизменяемые записи графа и по probeId — результат посредника. За пределы host не экспортировать activate, lookup, finish.
+- [ ] Хешировать канонические структуры с версией схемы. runtimeHash охватывает runner, интерпретатор, изоляцию, аргументы и полный набор зависимостей. operationsHash включает ID, capability, read/write, режимы, allowedInputs с различением отсутствия и пустого списка, схемы, маршруты, эффекты и ограничения адресатов. secretsHash охватывает только ID ссылок vault, назначения, методы и поколения. epochHash — отсортированные области и поколения проекта, подключения, доверия, привязок и делегирования. Проверять также неизменность политики обязательных свидетельств.
+- [ ] Для автоматического пути требовать равенства Bounds и runtimeHash, одного packageId и фиксированного runner. Разрешить изменение версии, проверяемой логики разбора и тестов. Сверить manifestHash с каноническим манифестом и ограничить его diff версией и хешами разрешённых файлов. Остальные изменения требуют обычного доверия. Подтвердить destination и accountId через защищённый read до активации и при пробе.
+- [ ] Привязать свидетельства к root, base, candidate, Bounds, мандату, seq, инциденту и циклу 1–6. Сверить реальный Git tree и байты P3. Нужны успешные checks доверенного исполнителя, независимые review и audit разных запусков и исполнителей, отличных от автора. Обязательны доказательства неизменной области эффектов, совместимости позиции и все дополнительные включённые проверки. Отчёт самого кандидата не является свидетельством.
+- [ ] После асинхронных проверок под общей блокировкой изменения подключения и политик заново сверить поколения, действительность ссылок и мандата, head = base, seq и неизменяемую копию. При изменении вернуть `REPAIR_STALE`, при недоказанной границе или свидетельстве — `REPAIR_UNPROVEN`. Отзыв в main немедленно блокирует выдачу по ссылке независимо от состояния host.
+- [ ] В одном writeAtomic файла подключения сохранить новое доверие с происхождением, точные права и ссылки, активный указатель в состоянии probing и Receipt. Один незавершённый переход на подключение. Повтор идентичной заявки возвращает квитанцию без активации, конфликт в том же цикле — `REPAIR_CONFLICT`. Пропускать только указанный контрольный read и доступную сверку старых операций. Проверять права на каждом шаге, включая выдачу секрета.
+- [ ] finish требует сохранённого результата для receiptId и точного кандидата. Повторить сверку поколений. Успех атомарно фиксирует active и новый head. Ошибка возвращает указатель на base и фиксирует rolled-back. При отзыве или смене привязки записать blocked, не менять чужую новую ревизию и не восстанавливать прежние права. Увеличить seq, инвалидировать старые согласия Ask. Собственные переходы цепочки меняют seq, внешние правки полномочий меняют epoch и требуют нового мандата. Повтор finish с тем же probeId возвращает сохранённый результат.
+- [ ] Повторить `U repair-trust`. Проверить обычное обновление без доверия, подмену runtime/manifest, чужой проект, неподтверждённый аккаунт, новый write, расширение allowedInputs, доступ к другой ссылке, отсутствие проверяющего, устаревший audit и совпадение автора с reviewer. Во всех случаях активаций и новых эффектов ноль.
+- [ ] Прервать процесс до и после обеих атомарных записей. Проверить гонку отзыва с activate/finish, неуспешную пробу, два последовательных ремонта, блокировку второго write через другую версию и сохранение независимых Forbidden/Ask/Automatic. Новый допустимый вход Automatic не требует общего подтверждения обновления. Старый Ask не действует на новую revision.
+
 - [ ] `U service`, `U crash`, `U transport` зелёные. Проверить staged diff и пробелы. Коммит `feat: persist adapter decisions and reconcile uncertain operations`.
 
 ## Задача 4. Один сервис для desktop, графа, CLI и будущего расписания
