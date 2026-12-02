@@ -9,7 +9,7 @@ const only = (v: Record<string, unknown>, keys: string[]) => Object.keys(v).ever
 const arrStrings = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === 'string');
 
 /** Parse JSON while preserving duplicate-key detection (JSON.parse by itself silently accepts duplicates). */
-function parseUniqueJson(text: string): unknown {
+export function parseUniqueJson(text: string): unknown {
   let i = 0;
   const ws = () => {
     while (/\s/.test(text[i] ?? '') && i < text.length) i++;
@@ -83,7 +83,7 @@ function parseUniqueJson(text: string): unknown {
   const result = value();
   ws();
   if (i !== text.length) throw new Error('JSON');
-  return result;
+  return JSON.parse(JSON.stringify(result)) as unknown;
 }
 
 function validateOperation(raw: unknown, index: number): AdapterOperation | AdapterIssue {

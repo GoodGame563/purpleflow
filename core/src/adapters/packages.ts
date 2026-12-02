@@ -112,14 +112,14 @@ function inspectAt(directory: string, runtimePath: string | null, dataDir: strin
   }
   const entry = files.find((f) => f.path === manifest.entry.replace(/\\/g, '/'));
   if (!entry) fail('PACKAGE_FILE', '/entry');
+  if (manifest.runtime === 'native') {
+    const executable = fs.readFileSync(checkedPath(root, manifest.entry));
+    if (executable.length < 2 || executable[0] !== 0x4d || executable[1] !== 0x5a) fail('RUNTIME', '/entry');
+  }
   const rt = runtimeInfo(manifest.runtime, runtimePath, manifest.entry);
   const manifestHash = hash(manifestBytes);
   const runtimeHash = rt.bytes ? hash(rt.bytes) : null;
-  const digestInput: Json = {
-    manifest: manifestHash,
-    runtime: rt.path ? { path: rt.path, sha256: runtimeHash } : null,
-    files: files.map((f) => [f.path, f.sha256]),
-  };
+  const digestInput: Json = [['manifest', manifestHash], ['runtime', rt.path, runtimeHash], ...files.map((f) => [f.path, f.sha256])];
   const digest = hash(Buffer.from(canonical(digestInput), 'utf8'));
   return { manifest, directory: rootReal!, dataDir: path.resolve(dataDir), runtimePath: rt.path, fileHashes: files, runtimeHash, digest };
 }
@@ -182,5 +182,15 @@ function verifyInstalled(directory: string, preview: AdapterPreview) {
     const p = path.join(directory, ...entry.path.split('/'));
     if (!fs.existsSync(p) || hash(fs.readFileSync(p)) !== entry.sha256) fail('PACKAGE_CHANGED', `/${entry.path}`);
   }
+  const expected = new Set(['adapter.json', ...preview.fileHashes.map((x) => x.path.replace(/\\/g, '/'))]);
+  const actual = listFiles(directory).map((p) => path.relative(directory, p).replace(/\\/g, '/'));
+  if (actual.length !== expected.size || actual.some((p) => !expected.has(p))) fail('PACKAGE_CHANGED', '/files');
   if (manifest.id !== preview.manifest.id || manifest.version !== preview.manifest.version) fail('PACKAGE_CHANGED', '/manifest');
+}
+
+export function verifyInstalledPackage(preview: AdapterPreview): void {
+  if (!preview.installedPath) fail('PACKAGE_CHANGED');
+  verifyInstalled(preview.installedPath as string, preview);
+  const actual = inspectAt(preview.installedPath as string, preview.runtimePath, preview.dataDir);
+  if (actual.digest !== preview.digest) fail('PACKAGE_CHANGED');
 }

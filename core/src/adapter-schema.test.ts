@@ -97,18 +97,27 @@ test('package install pins listed files and refuses source changes after preview
   const source = path.join(root, 'source');
   const data = path.join(root, 'profile');
   fs.mkdirSync(source);
-  fs.writeFileSync(path.join(source, 'sum.exe'), 'binary fixture\n');
+  fs.writeFileSync(path.join(source, 'sum.exe'), Buffer.from([0x4d, 0x5a, ...Buffer.from('binary fixture\n')]));
   fs.writeFileSync(path.join(source, 'adapter.json'), JSON.stringify(manifest()));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const preview = await inspect(source, null, data);
   assert.match(preview.digest, /^[a-f0-9]{64}$/);
   assert.equal(await install(preview), preview.digest);
   const installed = path.join(data, 'adapters', 'packages', preview.digest, 'sum.exe');
-  assert.equal(fs.readFileSync(installed, 'utf8'), 'binary fixture\n');
+  assert.equal(fs.readFileSync(installed).subarray(2).toString('utf8'), 'binary fixture\n');
   assert.equal(fs.statSync(installed).mode & 0o222, 0);
   assert.equal(await install(preview), preview.digest);
-  fs.writeFileSync(path.join(source, 'sum.exe'), 'changed\n');
+  fs.writeFileSync(path.join(source, 'sum.exe'), Buffer.from([0x4d, 0x5a, ...Buffer.from('changed\n')]));
   await assert.rejects(install(preview), (e: unknown) => (e as { code?: string }).code === 'PACKAGE_CHANGED');
+  const linked = path.join(root, 'junction');
+  let junctionCreated = false;
+  try {
+    fs.symlinkSync(source, linked, 'junction');
+    junctionCreated = true;
+  } catch {
+    // Creating a junction may be disabled by the test machine policy.
+  }
+  if (junctionCreated) await assert.rejects(inspect(linked, null, data), (e: unknown) => (e as { code?: string }).code === 'PACKAGE_PATH');
 });
 
 test('manifest bounds arguments, ID duplicates and cancellation target shape', () => {
@@ -119,4 +128,19 @@ test('manifest bounds arguments, ID duplicates and cancellation target shape', (
   traversal.entry = '../evil.py';
   traversal.files = ['../evil.py'];
   assert.throws(() => parseManifest(bytes(traversal)));
+});
+
+test('package inspection rejects a missing selected interpreter', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-runtime-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, 'package');
+  fs.mkdirSync(source);
+  fs.writeFileSync(path.join(source, 'sum.cjs'), '');
+  const nodeManifest = manifest('sum.cjs') as Record<string, unknown>;
+  nodeManifest.runtime = 'node';
+  fs.writeFileSync(path.join(source, 'adapter.json'), JSON.stringify(nodeManifest));
+  await assert.rejects(
+    inspect(source, path.join(root, 'missing-node.exe'), path.join(root, 'profile')),
+    (e: unknown) => (e as { code?: string }).code === 'RUNTIME',
+  );
 });
