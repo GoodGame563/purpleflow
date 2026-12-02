@@ -115,3 +115,96 @@ if ($LASTEXITCODE) { throw 'checks' }
 npm run test:e2e -w @purpleflow/app -- program-adapters.spec.ts
 if ($LASTEXITCODE) { throw 'desktop tests' }
 ```
+
+## 4. Интеграция принятого владельца процессов
+
+Standalone `fea5534c469fd365848cb5ef26b791c1df5e0aff` получил PASS Sol и независимой Astra в цикле 4/6. Предыдущие три отказа остаются в истории. Далее реализуется ранее запланированная интеграция. Её проверки и независимые заключения ещё не получены.
+База для отдельной ветки Luna — `44ce3f6` с правками адаптеров до `50c7169` и принятым standalone. Сверить фактический SHA после объединения. Снимок сервиса `64fb4b7` до исправлений Task 3 использовать только как описание точек подключения. Не переносить его как принятый код.
+
+### 4.1. Служебный интерфейс и квитанция
+
+Файлы — `core/native/windows/ProcessOwner.cs`, `core/src/windows-owner.ts`, новый `core/src/windows-receipts.ts`, `core/src/windows-owner.test.ts` и новый `core/src/windows-receipts.test.ts`.
+
+- [ ] Начать с тестов совместимости. Сохранить запуск exe без аргументов, версии READY/START/DONE и все прежние проверки. Для интеграции использовать отдельный режим аргументов exe. Пути и UUID задаёт ядро, они не входят в аргументы адаптера.
+
+```text
+ProcessOwner.exe --receipt-v1 <absoluteReceiptRoot> <profileId> <ownerId>
+```
+
+- [ ] Принимать только пустой список либо ровно этот набор. Для неправильных аргументов отказ до READY без эха. Проверить пробелы, Unicode, лишний аргумент, относительный путь, нулевой UUID и отсутствующий каталог. В режиме квитанций START.requestId равен attemptId. Никаких дополнительных полей кадров v1.
+- [ ] Общие внутренние типы ниже. Для каждого метода preflight, execute и status создать новые attemptId и ownerId. Все ID — канонические ненулевые UUID. Профиль имеет стабильный UUID, сохраняемый один раз в его закрытых метаданных. ownerId одинаков для одного запуска помощника и его квитанции. PID нужен только для диагностики.
+
+```ts
+type OwnerBinary = Readonly<{exe:string; sha256:string}>
+type StopRef = Readonly<{profileId:string; attemptId:string; ownerId:string}>
+type ReceiptTarget = Readonly<{root:string; ref:StopRef}>
+type OwnedLaunch = Readonly<{binary:OwnerBinary; target:ReceiptTarget; beforeSpawn:()=>void}>
+type StopProof = 'verified' | 'unverified'
+interface LocalOwnerPort {
+  prepare(): Readonly<{binary:OwnerBinary; target:ReceiptTarget}>
+  lookup(ref:StopRef): StopProof
+}
+```
+
+- [ ] prepare выдаёт свежие ID и проверенный каталог `dataDir/adapters/local-stops`. Путь не задаётся пакетом. Проверить, что каталог вне Git и cwd адаптера, внутри профиля, без перенаправления. До START отклонить существующий конечный файл попытки.
+- [ ] После подтверждения пустого job и сигнала на дескрипторе родителя C# публикует квитанцию до DONE, независимо от доступности каналов ядра. Обработать также EOF или ошибку записи в канал при смерти core. Очистка и квитанция не зависят от успешной отправки DONE.
+  Один UTF-8 JSON до 4096 байт с точными полями `{version:1,profileId,attemptId,ownerId,localStop:"verified"}`. Без входа, секретов, путей, вывода и внешнего результата. Уникальный временный файл через CreateNew в том же каталоге, Flush(true), закрыть и File.Move в `<attemptId>.json` без замены. Удалять только свой временный файл.
+  Если подтверждения нет, положительную квитанцию не создавать. Сбой публикации — фиксированный `RECEIPT_FAILED` в списках обоих модулей, служебный отказ и отсутствие доверенного долговечного подтверждения.
+- [ ] lookup строит имя по attemptId в собственном профиле, строго проверяет формат и совпадение всех ID. Пропажа, обрыв, конфликт, чужой профиль, ссылка или оставшийся tmp дают unverified. Файл не служит командой и не создаёт запись операции. Доверие ограничено правами закрытого локального профиля.
+
+### 4.2. Запуск через proc.run
+
+Файлы — `core/src/proc.ts`, `core/src/proc.test.ts`, `core/src/adapters/transport.ts`, `core/src/adapter-transport.test.ts`, `core/src/adapters/testing/fixture.ts` и файлы 4.1.
+
+- [ ] Добавить `RunOptions.owned?:OwnedLaunch` и `RunResult.localStop?:StopProof`. При maxBytes на Windows использовать runWindowsOwned. Без проверенного OwnedLaunch завершать с OWNER_UNAVAILABLE до запуска. Сохранить поведение неограниченного run и других ОС. Обновить Windows fixtures для передачи реального тестового порта.
+  В OwnedProcessOptions добавить `owned?:OwnedLaunch`. В интеграционном режиме requestId брать из ref, игнорирование или подмена binary через helperPath запрещены. Standalone-путь без owned остаётся только для прямых проверок v1. Для cwd самого помощника использовать реальный каталог exe вне asar.
+  Для самого помощника использовать detached с windowsHide и собственными pipe, сохраняя учёт в proc. Это позволяет ему обработать EOF после смерти Node. В Electron проверить поведение при внешнем job отдельным аварийным тестом. При принудительном завершении помощника до публикации квитанции доказательства остановки нет.
+- [ ] В invoke добавить шестой внутренний параметр `owner?:ReturnType<LocalOwnerPort['prepare']>`. Собрать OwnedLaunch с обёрткой над пятым параметром beforeSpawn. Для Windows убрать прежний вызов допуска до запуска помощника. Ограниченный режим без owner не должен перейти в directSpawn.
+  Ввести единственную точку допуска по следующей последовательности. Синхронный отказ, thenable и abort до выдачи START дают ноль запусков. Отклонение Promise обработать немедленно. Если резервирование уже сохранено, а START точно не выдавался, отметить попытку как не запущенную под тем же ID.
+
+```text
+получить READY → проверить срок, отмену и установленную копию
+→ beforeSpawn() синхронно, включая сохранение записи
+→ проверить целостность после callback, отмену и срок
+→ отметить начало отправки и вызвать stdin.write(готовый START)
+→ только теперь разрешено ждать drain
+```
+
+- [ ] Зарегистрировать запуск в существующей группе до ожидания READY. Для принадлежащего группе помощника вместо первого killTree вызвать AbortController и дождаться завершения в пределах срока. Учитывать его в liveCount, killGroup, killAll и PID-учёте. Снять регистрацию в finally. Для этого добавить в OwnedProcessOptions внутренний синхронный `onHelper(child:ChildProcess):void` после подписки на ошибки spawn. Восстановление PID не должно убивать помощника, который ещё подтверждает остановку по EOF.
+  Использовать прежние декодеры и обработку событий транспорта, сохранить отдельные TIMEOUT/LIMIT/EXIT и причины ошибки обработчика. Не дублировать накопление, callbacks и финальный хвост UTF-8. Для bounded Windows не подменять verified значением killed и не терять исходную безопасную причину.
+- [ ] Проверить через proc.run штатный запуск, реальный detached-процесс, остановку в ожидании READY, отказ и отзыв в beforeSpawn, ошибку сохранения, остановку одной из двух групп, killAll и нулевой liveCount после выхода. Подмена копии в callback блокирует START.
+
+### 4.3. Подключение к единому журналу
+
+После приёмки исправленного Task 3 согласовать изменения `core/src/adapters/{service,journal}.ts`, `core/src/adapter-service.test.ts` и `core/src/adapter-crash.test.ts` с его автором. До этого шага тестировать порт временной реализацией без второго журнала.
+
+- [ ] Добавить в AdapterServicePorts `localOwner?:LocalOwnerPort`. Существующие invoke / invokeVerified используют один транспорт и один порт. Доступность проверенного запуска не даёт полномочий записи или идемпотентности.
+  В AdapterAttempt добавить `owner?:StopRef`, digest помощника и признак допуска к START. Резервировать ref в текущей попытке, связанной с key, method, номером попытки, revision, digest пакета и cwd. В beforeSpawn повторить проверки прав, сохранить допуск в этой записи, а для execute в том же save — dispatching и потребление согласия.
+- [ ] Восстановление читает только ref, закреплённый журналом. Внедрить lookup до recoverLocalAttempts, включая конструктор журнала. Для начатых попыток без ref сохранить прежнюю осторожную трактовку. Отсутствие квитанции после допуска оставляет unverified. Повторная проверка после запоздавшей публикации допустима.
+  verified закрывает только локальный запуск. При потере ответа после START внешний исход остаётся unknown до независимого status. Не считать отсутствие файла доказательством отсутствия внешней операции. Не возобновлять закрытую запись из-за позднего DONE или квитанции.
+- [ ] Проверить рестарт с закрытым журналом, запоздалую квитанцию, чужой ownerId и дубликат write через другой пакет. При unverified сохраняются блокировки cwd и эквивалентной отправки. Сверка использует отдельный cwd. При смерти core реальный помощник сохраняет квитанцию после EOF. При смерти помощника без квитанции остаётся unverified даже после наблюдаемого выхода потомка.
+
+### 4.4. Main, utilityProcess и сборка Windows
+
+Файлы — `core/src/{runtime,kernel}.ts`, `app/src/main/{index,core-host}.ts`, `app/src/shared/ipc.ts` только внутренний init, `scripts/build-windows-owner.mjs`, `package.json`, `app/package.json`, `app/electron.vite.config.ts`, `app/electron-builder.yml`, `.gitignore`, новый `app/e2e/windows-owner.spec.ts`. Не добавлять exe и служебные настройки в Git.
+
+- [ ] До Windows dev/build/test собрать exe. В Vite main define встроить SHA-256 именно полученного файла. Поставить тот же файл в `resources/native/ProcessOwner.exe` через win.extraResources. Пересборка exe после встраивания хеша требует пересборки main. В dev использовать фиксированное расположение `app/native-bin/win32-x64`. В сборке путь строит main от process.resourcesPath. Ни renderer, ни публичный CoreApi не принимают binary, digest, порт или корень квитанций.
+- [ ] Из внутреннего init передать OwnerBinary в CoreOptions. UtilityProcess проверяет digest и проводит self-test настоящего запуска и квитанции под своим job. Как безопасную цель использовать штатный `System32/whoami.exe` с `/?` без вывода сведений о пользователе. Получать вывод как байты через runWindowsOwned, независимо от языка Windows. Не сохранять вывод. Для self-test выделить временный профиль. Проверять digest перед каждым запуском.
+  При недоступности, несовпадении digest, отказе job или старом exe без receipt-v1 показать OWNER_UNAVAILABLE в preflight. Остальные функции приложения продолжают работать. Никакого поиска exe в PATH или компиляции при запуске.
+- [ ] Проверить отдельно dev utilityProcess и `win-unpacked/Harness.exe` с чистым профилем, без csc в PATH и без доступного исходника помощника. В упакованном приложении пройти штатное завершение, TIMEOUT detached, EOF core, сверку квитанции и подмену exe в отдельной тестовой копии. Основание PASS — фактический запуск собранного приложения, путь и хеш ресурса, проверенные дескрипторы и журнал.
+- [ ] После 4.1–4.2 повторить весь standalone набор, включая отказные кадры v1. После 4.3–4.4 выполнить проверки ниже. В E2E использовать тестовый драйвер Electron в отдельном профиле. Не добавлять публичный IPC для запуска тестовых процессов. E2E читает путь сборки из `OWNER_UNPACKED_EXE` только в тестовом драйвере. Новые интеграционные проверки на Windows без пропусков.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+npm run build:windows-owner
+if ($LASTEXITCODE) { throw 'owner build' }
+node --import tsx --test core/src/windows-owner.test.ts core/src/windows-receipts.test.ts core/src/proc.test.ts core/src/adapter-transport.test.ts core/src/adapter-service.test.ts core/src/adapter-crash.test.ts
+if ($LASTEXITCODE) { throw 'core integration' }
+npm run check
+if ($LASTEXITCODE) { throw 'checks' }
+npm run dist:dir -w @purpleflow/app
+if ($LASTEXITCODE) { throw 'packaging' }
+$env:OWNER_UNPACKED_EXE = (Resolve-Path 'app/release/win-unpacked/Harness.exe').Path
+npm run test:e2e -w @purpleflow/app -- windows-owner.spec.ts
+if ($LASTEXITCODE) { throw 'desktop integration' }
+```
