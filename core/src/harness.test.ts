@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Orchestrator } from './orchestrator.js';
@@ -16,6 +16,43 @@ import { compileGraph, frontier, returnPath } from './harness-graph.js';
 
 const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
 const tsxCli = createRequire(import.meta.url).resolve('tsx/cli');
+
+type HarnessCliResponse = { ok: true; result: unknown } | { ok: false; error: string };
+
+function runHarnessCli(input: Record<string, unknown>): Promise<{ code: number | null; response: HarnessCliResponse }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--import', 'tsx', path.join(repositoryRoot, 'scripts', 'harness-run.ts')], {
+      cwd: repositoryRoot,
+      env: process.env,
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => child.kill('SIGKILL'), 30000);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    child.once('error', (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      try {
+        resolve({ code, response: JSON.parse(stdout) as HarnessCliResponse });
+      } catch (error) {
+        reject(new Error(`Harness CLI emitted invalid JSON: ${stderr || stdout}`, { cause: error }));
+      }
+    });
+    child.stdin.end(JSON.stringify(input));
+  });
+}
 
 function fixture(t: TestContext) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-harness-'));
@@ -66,6 +103,12 @@ function programStage(id: string, script: string) {
   const stage = program(script).stages[0];
   if (stage.kind !== 'program') throw new Error('Program expected');
   return { ...stage, id, title: id, role: 'checks' as const };
+}
+
+function externalStage(id: string) {
+  const stage = defaultHarnessWorkflow().stages.find((item) => item.role === 'checks');
+  if (!stage || stage.kind !== 'external') throw new Error('External checks stage expected');
+  return { ...stage, id, title: id };
 }
 
 async function trustedStart(service: HarnessService, project: string, request: string, workflow: HarnessWorkflow) {
@@ -336,9 +379,10 @@ test('Harness graph frontier joins branches, propagates skips, and counts bounde
   assert.deepEqual(returnPath(self, [], 'only'), ['only']);
 });
 
-test('Harness rejects retry of persisted v2 failures before changing cycle or attempts', async (t) => {
-  const { service, project, data } = fixture(t);
+test('Harness retries known persisted graph failures in a fresh cycle', async (t) => {
+  const { service, project, data, git } = fixture(t);
   const workflow = graph(['check']);
+  await service.saveWorkflow(project, workflow);
   const runsDir = path.join(data, 'harness', 'runs');
   fs.mkdirSync(runsDir, { recursive: true });
   for (const status of ['failed', 'blocked'] as const) {
@@ -350,6 +394,7 @@ test('Harness rejects retry of persisted v2 failures before changing cycle or at
       workflow,
       cycle: 1,
       status,
+      stop: status,
       attempts: [
         {
           cycle: 1,
@@ -367,12 +412,202 @@ test('Harness rejects retry of persisted v2 failures before changing cycle or at
       ],
       createdAt: '2026-12-02T00:00:00.000Z',
       updatedAt: '2026-12-02T00:00:00.000Z',
+      baseSha: git('rev-parse', 'HEAD'),
     };
     const file = path.join(runsDir, `${id}.json`);
     fs.writeFileSync(file, JSON.stringify(run, null, 2) + '\n');
-    await assert.rejects(service.retry(id), /Harness graph retry is not available yet/);
-    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), run);
+    let result = await service.retry(id);
+    while (result.status === 'running') {
+      await delay(25);
+      result = (await service.get(id))!;
+    }
+    assert.equal(result.status, 'passed');
+    assert.equal(result.cycle, 2);
+    assert.equal(result.attempts.length, 2);
+    assert.equal(result.attempts[0].stages[0].status, status);
+    assert.notEqual(result.attempts[0].stages[0].executionId, result.attempts[1].stages[0].executionId);
   }
+});
+
+test('Harness marks every lost graph owner unknown and never retries interrupted work', async (t) => {
+  const { service, project, data, git } = fixture(t);
+  const workflow = graph(
+    ['left', 'right', 'join'],
+    [
+      { from: 'left', to: 'join', on: 'pass' },
+      { from: 'right', to: 'join', on: 'pass' },
+    ],
+  );
+  const runsDir = path.join(data, 'harness', 'runs');
+  fs.mkdirSync(runsDir, { recursive: true });
+  const id = 'graph-lost-owners';
+  const deadPid = 2147483647;
+  const run: HarnessRun = {
+    id,
+    projectPath: project,
+    request: 'Recover without replay',
+    workflow,
+    cycle: 1,
+    status: 'running',
+    ownerPid: deadPid,
+    attempts: [
+      {
+        cycle: 1,
+        stages: [
+          { stageId: 'left', executionId: 'lost-left', status: 'running', ownerPid: deadPid, tools: [], artifacts: [] },
+          { stageId: 'right', executionId: 'lost-right', status: 'running', ownerPid: deadPid, tools: [], artifacts: [] },
+          { stageId: 'join', executionId: 'pending-join', status: 'pending', tools: [], artifacts: [] },
+        ],
+      },
+    ],
+    createdAt: '2026-12-02T00:00:00.000Z',
+    updatedAt: '2026-12-02T00:00:00.000Z',
+    baseSha: git('rev-parse', 'HEAD'),
+  };
+  const file = path.join(runsDir, `${id}.json`);
+  fs.writeFileSync(file, JSON.stringify(run, null, 2) + '\n');
+  const inspected = await service.get(id);
+  assert.equal(inspected?.status, 'interrupted');
+  assert.equal(inspected?.attempts[0].stages[0].unknown, true);
+  assert.equal(inspected?.attempts[0].stages[1].unknown, true);
+  assert.equal(inspected?.attempts[0].stages[0].status, 'blocked');
+  assert.equal(inspected?.attempts[0].stages[1].status, 'blocked');
+  assert.equal(inspected?.attempts[0].stages[2].status, 'skipped');
+  const persisted = fs.readFileSync(file, 'utf8');
+  await assert.rejects(service.retry(id), /manually verify|cannot retry/i);
+  assert.equal(fs.readFileSync(file, 'utf8'), persisted);
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'join')), false);
+
+  const partiallyLost = structuredClone(run);
+  partiallyLost.id = 'graph-one-lost-owner';
+  partiallyLost.ownerPid = process.pid;
+  partiallyLost.attempts[0].stages[0].ownerPid = process.pid;
+  partiallyLost.attempts[0].stages[1].ownerPid = deadPid;
+  const partialFile = path.join(runsDir, `${partiallyLost.id}.json`);
+  fs.writeFileSync(partialFile, JSON.stringify(partiallyLost, null, 2) + '\n');
+  const partial = await service.get(partiallyLost.id);
+  assert.equal(partial?.status, 'running');
+  assert.equal(partial?.stop, 'interrupted');
+  assert.equal(partial?.attempts[0].stages[0].status, 'running');
+  assert.equal(partial?.attempts[0].stages[1].status, 'blocked');
+  assert.equal(partial?.attempts[0].stages[1].unknown, true);
+  assert.equal(partial?.attempts[0].stages[2].status, 'skipped');
+});
+
+test('Harness graph receipts require the current execution ID after return and service restart', async (t) => {
+  const { service, project, data, git } = fixture(t);
+  const g = graph(['checks'], [{ from: 'checks', to: 'checks', on: 'fail', maxReturns: 1 }]);
+  g.stages[0] = externalStage('checks');
+  await service.saveWorkflow(project, g);
+  const run = await service.start(project, 'Address each external pass', g);
+  assert.equal(run.status, 'waiting');
+  const old = receipt(run, 'session', git('rev-parse', 'HEAD'), 'fail');
+  old.executionId = run.attempts[0].stages[0].executionId;
+  const returned = await service.evidence(run.id, 'checks', old);
+  assert.equal(returned.status, 'waiting');
+  const next = returned.attempts[0].stages.at(-1)!;
+  assert.equal(next.status, 'waiting');
+  assert.notEqual(next.executionId, old.executionId);
+  const reopened = new HarnessService(data);
+  const beforeStale = fs.readFileSync(path.join(data, 'harness', 'runs', `${run.id}.json`), 'utf8');
+  await assert.rejects(reopened.evidence(run.id, 'checks', old), /stale|unexpected/i);
+  assert.equal(fs.readFileSync(path.join(data, 'harness', 'runs', `${run.id}.json`), 'utf8'), beforeStale);
+  const fresh = { ...old, executionId: next.executionId, verdict: 'pass' as const };
+  const completed = await reopened.evidence(run.id, 'checks', fresh);
+  assert.equal(completed.status, 'passed');
+  assert.equal(completed.attempts[0].stages.length, 2);
+  assert.equal(completed.attempts[0].stages[0].returned, true);
+});
+
+test('Harness blocks a waiting graph when its source SHA changes', async (t) => {
+  const { service, project, git } = fixture(t);
+  const workflow = graph(['checks']);
+  workflow.stages[0] = externalStage('checks');
+  const run = await service.start(project, 'Keep the waiting graph on its source SHA', workflow);
+  assert.equal(run.status, 'waiting');
+  fs.writeFileSync(path.join(project, 'source.txt'), 'dirty while waiting');
+  const inspected = await service.get(run.id);
+  assert.equal(inspected?.status, 'blocked');
+  assert.equal(inspected?.attempts[0].stages[0].status, 'skipped');
+  const old = receipt(run, 'session', git('rev-parse', 'HEAD'));
+  old.executionId = run.attempts[0].stages[0].executionId;
+  await assert.rejects(service.evidence(run.id, 'checks', old), /stale|unexpected/i);
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'join')), false);
+});
+
+test('Harness return limits remain spent after a failed cycle is retried', async (t) => {
+  const { service, project, git } = fixture(t);
+  const workflow = graph(['checks'], [{ from: 'checks', to: 'checks', on: 'fail', maxReturns: 1 }]);
+  workflow.stages[0] = externalStage('checks');
+  await service.saveWorkflow(project, workflow);
+  let run = await service.start(project, 'Keep graph return usage across retries', workflow);
+  const failWaiting = async (current: HarnessRun) => {
+    const evidence = receipt(
+      current,
+      `session-${current.cycle}-${current.attempts.at(-1)!.stages.length}`,
+      git('rev-parse', 'HEAD'),
+      'fail',
+    );
+    evidence.executionId = current.attempts.at(-1)!.stages.at(-1)!.executionId;
+    return service.evidence(current.id, 'checks', evidence);
+  };
+  run = await failWaiting(run);
+  assert.equal(run.status, 'waiting');
+  run = await failWaiting(run);
+  assert.equal(run.status, 'failed');
+  assert.equal(run.attempts[0].stages[0].returned, true);
+  assert.match(run.attempts[0].stages[1].message!, /предел возвратов 1 исчерпан/i);
+
+  run = await service.retry(run.id);
+  assert.equal(run.cycle, 2);
+  assert.equal(run.status, 'waiting');
+  run = await failWaiting(run);
+  assert.equal(run.status, 'failed');
+  assert.equal(run.stop, 'failed');
+  assert.equal(run.attempts[1].stages.length, 1);
+  assert.equal(run.attempts[1].stages[0].returned, undefined);
+  assert.match(run.attempts[1].stages[0].message!, /предел возвратов 1 исчерпан/i);
+});
+
+test('Harness CLI applies different and duplicate graph receipts safely across processes', async (t) => {
+  const { service, project, data, git } = fixture(t);
+  const concurrent = graph(
+    ['left', 'right', 'join'],
+    [
+      { from: 'left', to: 'join', on: 'pass' },
+      { from: 'right', to: 'join', on: 'pass' },
+    ],
+  );
+  concurrent.stages[0] = externalStage('left');
+  concurrent.stages[1] = externalStage('right');
+  concurrent.stages[2] = programStage('join', "require('fs').appendFileSync('.harness/join','x')");
+  const waiting = await trustedStart(service, project, 'Concurrent independent receipts', concurrent);
+  const rootRows = waiting.attempts[0].stages;
+  const left = receipt(waiting, 'left-session', git('rev-parse', 'HEAD'));
+  left.executionId = rootRows.find((row) => row.stageId === 'left')!.executionId;
+  const right = { ...left, actor: 'right-session', executionId: rootRows.find((row) => row.stageId === 'right')!.executionId };
+  const results = await Promise.all([
+    runHarnessCli({ action: 'evidence', dataDir: data, id: waiting.id, stageId: 'left', evidence: left }),
+    runHarnessCli({ action: 'evidence', dataDir: data, id: waiting.id, stageId: 'right', evidence: right }),
+  ]);
+  assert.ok(results.every((result) => result.response.ok));
+  assert.equal((await service.get(waiting.id))?.status, 'passed');
+  assert.equal(fs.readFileSync(path.join(project, '.harness', 'join'), 'utf8'), 'x');
+
+  const duplicate = graph(['gate', 'effect'], [{ from: 'gate', to: 'effect', on: 'pass' }]);
+  duplicate.stages[0] = externalStage('gate');
+  duplicate.stages[1] = programStage('effect', "require('fs').appendFileSync('.harness/effect','x')");
+  const duplicateRun = await trustedStart(service, project, 'Duplicate external receipt', duplicate);
+  const evidence = receipt(duplicateRun, 'same-session', git('rev-parse', 'HEAD'));
+  evidence.executionId = duplicateRun.attempts[0].stages[0].executionId;
+  const same = await Promise.all([
+    runHarnessCli({ action: 'evidence', dataDir: data, id: duplicateRun.id, stageId: 'gate', evidence }),
+    runHarnessCli({ action: 'evidence', dataDir: data, id: duplicateRun.id, stageId: 'gate', evidence }),
+  ]);
+  assert.equal(same.filter((result) => result.response.ok).length, 1);
+  assert.equal(same.filter((result) => !result.response.ok).length, 1);
+  assert.equal((await service.get(duplicateRun.id))?.status, 'passed');
+  assert.equal(fs.readFileSync(path.join(project, '.harness', 'effect'), 'utf8'), 'x');
 });
 
 test('Harness graph reserves independent peers before launching and joins them once', async (t) => {

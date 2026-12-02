@@ -436,6 +436,7 @@ export class HarnessService {
   }
 
   private async inspect(run: HarnessRun): Promise<HarnessRun> {
+    if (run.workflow.version === 2) return this.inspectGraph(run);
     const result = this.stages(run).find((s) => s.status === 'running' || s.status === 'waiting');
     if (run.status === 'running' && (!run.ownerPid || !alive(run.ownerPid))) {
       const interrupted = result ?? this.stages(run).find((s) => s.status === 'pending');
@@ -458,10 +459,60 @@ export class HarnessService {
     return run;
   }
 
+  private async inspectGraph(run: HarnessRun): Promise<HarnessRun> {
+    let changed = false;
+    const rows = this.stages(run);
+    for (const result of rows) {
+      if (result.status !== 'running') continue;
+      if (result.ownerPid && alive(result.ownerPid)) continue;
+      result.status = 'blocked';
+      result.unknown = true;
+      result.message = 'Владелец выполнения потерян; исход неизвестен. Автоматический повтор запрещён.';
+      result.finishedAt = now();
+      delete result.ownerPid;
+      this.stopGraph(run, 'interrupted', result.message);
+      changed = true;
+    }
+    const running = rows.filter((result) => result.status === 'running');
+    if (run.status === 'running' && !running.length && !run.stop) {
+      this.stopGraph(run, 'interrupted', 'Прогон был запущен, но живых владельцев выполнения нет');
+      changed = true;
+    }
+    if (run.status === 'waiting' || running.length) {
+      try {
+        const revision = await this.revision(run.projectPath);
+        if (!revision.clean || revision.sha !== run.baseSha) {
+          this.stopGraph(run, 'blocked', 'Project changed while the graph was waiting or running');
+          changed = true;
+        }
+      } catch (error) {
+        this.stopGraph(run, 'blocked', `Cannot verify graph SHA: ${(error as Error).message}`);
+        changed = true;
+      }
+    }
+    const live = rows.filter((result) => result.status === 'running');
+    if (live.length) {
+      run.status = 'running';
+      if (!run.ownerPid || !alive(run.ownerPid)) run.ownerPid = live[0].ownerPid;
+    } else {
+      delete run.ownerPid;
+      if (run.stop) run.status = run.stop;
+      else if (rows.some((result) => result.status === 'waiting')) run.status = 'waiting';
+      else if (run.status === 'running') {
+        this.stopGraph(run, 'interrupted', 'Graph owner exited before persisting a terminal state');
+        run.status = 'interrupted';
+        changed = true;
+      }
+    }
+    if (changed) this.save(run);
+    return run;
+  }
+
   async get(id: string): Promise<HarnessRun | null> {
     const run = this.load(id);
     // Read active process snapshots without racing its writer. Waiting/finished inspection uses the same lock as mutations.
-    if (!run || run.status === 'passed' || (run.status === 'running' && run.ownerPid && alive(run.ownerPid))) return run;
+    if (!run || run.status === 'passed' || (run.workflow.version === 1 && run.status === 'running' && run.ownerPid && alive(run.ownerPid)))
+      return run;
     // Polling may overlap a receipt writer before it persists the next running stage.
     try {
       const pid = Number(fs.readFileSync(`${this.file(id)}.lock`, 'utf8'));
@@ -955,14 +1006,38 @@ export class HarnessService {
     text(evidence.effort, 'effort', 50);
     text(evidence.summary, 'summary', 100000);
     strings(evidence.artifacts, 'artifacts');
+    if (evidence.executionId !== undefined) text(evidence.executionId, 'execution ID', 200);
     if (!Number.isSafeInteger(evidence.cycle) || !/^[a-f0-9]{40,64}$/.test(evidence.sha) || !['pass', 'fail'].includes(evidence.verdict))
       throw new Error('Invalid evidence cycle, SHA or verdict');
     if (evidence.verdict === 'pass' && (!evidence.artifacts.length || evidence.artifacts.some((artifact) => !artifact.trim())))
       throw new Error('Passing external evidence requires at least one nonempty artifact');
+    const snapshot = this.load(id);
+    if (!snapshot) throw new Error('Harness run not found');
+    if (snapshot.workflow.version === 2) {
+      return this.graphStep(id, async (run) => {
+        if (!evidence.executionId || run.stop || run.cycle !== evidence.cycle) throw new Error('Stale or unexpected graph receipt');
+        const result = this.stages(run).find(
+          (row) => row.stageId === stageId && row.executionId === evidence.executionId && row.status === 'waiting',
+        );
+        const stage = run.workflow.stages.find((item) => item.id === stageId);
+        if (!result || stage?.kind !== 'external') throw new Error('Stale or unexpected graph receipt');
+        if (evidence.model !== stage.profile.model || evidence.effort !== stage.profile.effort)
+          throw new Error('Evidence model/effort does not match the requested profile');
+        const revision = await this.revision(run.projectPath);
+        if (!revision.clean || revision.sha !== evidence.sha || evidence.sha !== run.baseSha)
+          throw new Error('Evidence SHA must match the clean graph cycle HEAD');
+        result.evidence = structuredClone(evidence);
+        result.sha = evidence.sha;
+        result.artifacts = [...evidence.artifacts];
+        result.tools = [];
+        result.finishedAt = now();
+        result.message = `Declared external evidence: ${evidence.summary}`;
+        result.status = evidence.verdict === 'pass' ? 'passed' : 'failed';
+      });
+    }
     return this.locked(id, async () => {
       const run = this.load(id);
       if (!run) throw new Error('Harness run not found');
-      if (run.workflow.version === 2) throw new Error('Harness graph evidence is not available yet');
       // Executor is allowed to commit its candidate while the workflow waits; other roles cannot change it.
       const result = this.stages(run).find((s) => s.status === 'waiting');
       const stage = run.workflow.stages.find((s) => s.id === stageId);
@@ -1012,10 +1087,33 @@ export class HarnessService {
   }
 
   async retry(id: string): Promise<HarnessRun> {
+    const snapshot = this.load(id);
+    if (!snapshot) throw new Error('Harness run not found');
+    if (snapshot.workflow.version === 2) {
+      return this.graphStep(id, async (run) => {
+        await this.inspect(run);
+        if (run.status === 'interrupted' || run.stop === 'interrupted')
+          throw new Error('Interrupted graph runs require manual effect verification and cannot retry');
+        if (run.attempts.some((attempt) => attempt.stages.some((result) => result.unknown)))
+          throw new Error('Graph has an unknown program outcome and cannot retry');
+        if (run.attempts.some((attempt) => attempt.stages.some((result) => result.status === 'running' || result.status === 'waiting')))
+          throw new Error('Graph has live programs or pending reports and cannot retry');
+        if (run.status !== 'failed' && run.status !== 'blocked') throw new Error('Only known failed or blocked graph runs can retry');
+        if (run.cycle >= 6) throw new Error('Six cycles exhausted; user decision required');
+        this.checkProgramTrust(run.projectPath, run.workflow);
+        const revision = await this.revision(run.projectPath);
+        if (!revision.clean) throw new Error('Project must have a clean committed revision before retry');
+        run.cycle++;
+        run.baseSha = revision.sha;
+        delete run.candidateSha;
+        delete run.stop;
+        run.status = 'running';
+        run.attempts.push(this.attempt(run.workflow, run.cycle));
+      });
+    }
     return this.locked(id, async () => {
       const run = this.load(id);
       if (!run) throw new Error('Harness run not found');
-      if (run.workflow.version === 2) throw new Error('Harness graph retry is not available yet');
       await this.inspect(run);
       if (!['failed', 'blocked', 'interrupted'].includes(run.status)) throw new Error('Only failed, blocked or interrupted runs can retry');
       if (run.cycle >= 6) throw new Error('Six cycles exhausted; user decision required');
