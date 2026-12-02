@@ -1,6 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
-import { createProbeProfile, nodeProfileServices, type ProfileServices, type ProfileSpawn, type ProfileWriter } from './profile-writer.js';
+import {
+  createProbeProfile,
+  isProfileCleanupOnlyAllowed,
+  nodeProfileServices,
+  type ProfileServices,
+  type ProfileSpawn,
+  type ProfileWriter,
+} from './profile-writer.js';
 import { createWindowsProfileInspector, type DirIdentity, type WindowsProfileInspector } from './windows-profile-authority.js';
 
 type CodexInstall = Readonly<{ executable: string; sha256: string }>;
@@ -28,6 +35,9 @@ type BaseRegistration = {
   writer: ProfileWriter;
   services: ProfileServices;
   state: 'ready' | 'disposed' | 'failed';
+  queue: Promise<void>;
+  cleanupPermitted: boolean;
+  cleanupAttempted: boolean;
 };
 
 const roots = new Map<string, BaseRegistration>();
@@ -73,8 +83,9 @@ function assertTargetIsNotProtected(
     throw new Error('PROFILE_PATH_DENIED');
 }
 
-async function assertBaseOwned(inspector: WindowsProfileInspector, owner: BaseRegistration): Promise<void> {
-  if (owner.state !== 'ready' || roots.get(owner.nonce) !== owner) throw new Error('PROFILE_NOT_OWNED');
+async function verifyBaseRegistration(inspector: WindowsProfileInspector, owner: BaseRegistration, cleanupOnly = false): Promise<void> {
+  const stateOkay = owner.state === 'ready' || (cleanupOnly && owner.state === 'failed');
+  if (!stateOkay || roots.get(owner.nonce) !== owner) throw new Error('PROFILE_NOT_OWNED');
   const actual = await inspector.check(owner.path, 'private');
   if (!sameIdentity(actual, owner.identity)) throw new Error('PROFILE_IDENTITY_CHANGED');
   const parent = await inspector.check(owner.parentPath, 'ancestor');
@@ -83,6 +94,51 @@ async function assertBaseOwned(inspector: WindowsProfileInspector, owner: BaseRe
     throw new Error('PROFILE_MARKER_MISSING');
   });
   if (marker !== owner.markerText) throw new Error('PROFILE_MARKER_MISMATCH');
+}
+
+async function assertBaseOwned(inspector: WindowsProfileInspector, owner: BaseRegistration): Promise<void> {
+  return verifyBaseRegistration(inspector, owner);
+}
+
+function enqueue<T>(owner: BaseRegistration, operation: () => Promise<T>): Promise<T> {
+  const result = owner.queue.then(operation, operation);
+  owner.queue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+function failed(): Error {
+  return new Error('PROFILE_FAILED');
+}
+
+function wrappedOperation<T>(inspector: WindowsProfileInspector, owner: BaseRegistration, operation: () => Promise<T>): Promise<T> {
+  return enqueue(owner, async () => {
+    if (owner.state !== 'ready') throw failed();
+    let baseChecked = false;
+    try {
+      await assertBaseOwned(inspector, owner);
+      baseChecked = true;
+      const result = await operation();
+      await assertBaseOwned(inspector, owner);
+      return result;
+    } catch (error) {
+      const cleanupOnly = baseChecked && isProfileCleanupOnlyAllowed(error);
+      owner.state = 'failed';
+      owner.cleanupPermitted = false;
+      owner.cleanupAttempted = false;
+      if (cleanupOnly) {
+        try {
+          await verifyBaseRegistration(inspector, owner, true);
+          owner.cleanupPermitted = true;
+        } catch {
+          owner.cleanupPermitted = false;
+        }
+      }
+      throw error;
+    }
+  });
 }
 
 async function writeMarker(services: ProfileServices, markerPath: string, text: string): Promise<void> {
@@ -97,41 +153,51 @@ async function writeMarker(services: ProfileServices, markerPath: string, text: 
 
 function wrapWriter(inspector: WindowsProfileInspector, owner: BaseRegistration): IssuedProfileWriter {
   const issued: ProfileWriter = {
-    async bundled() {
-      await assertBaseOwned(inspector, owner);
-      return owner.writer.bundled();
+    bundled() {
+      return wrappedOperation(inspector, owner, () => owner.writer.bundled());
     },
-    async writeNew(name, text) {
-      await assertBaseOwned(inspector, owner);
-      return owner.writer.writeNew(name, text);
+    writeNew(name, text) {
+      return wrappedOperation(inspector, owner, () => owner.writer.writeNew(name, text));
     },
-    async startProbe(effort) {
-      await assertBaseOwned(inspector, owner);
-      return owner.writer.startProbe(effort);
+    startProbe(effort) {
+      return wrappedOperation(inspector, owner, () => owner.writer.startProbe(effort));
     },
-    async dispose() {
-      if (owner.state === 'disposed') return;
-      await assertBaseOwned(inspector, owner);
-      const { fs: fileSystem, path: p } = owner.services;
-      const entries = await fileSystem.readdir(owner.path);
-      if (entries.length !== 2 || !entries.includes(OWNER_MARKER)) throw new Error('PROFILE_CLEANUP_UNKNOWN_FILES');
-      const profileName = entries.find((entry) => entry !== OWNER_MARKER)!;
-      if (!/^harness-probe-[A-Za-z0-9_-]+$/.test(profileName)) throw new Error('PROFILE_CLEANUP_UNKNOWN_FILES');
-      const profilePath = p.join(owner.path, profileName);
-      const profileStat = await fileSystem.lstat(profilePath);
-      if (profileStat.kind !== 'directory') throw new Error('PROFILE_CLEANUP_UNKNOWN_FILES');
-      await inspector.check(profilePath, 'private');
-      await owner.writer.dispose();
-      await assertBaseOwned(inspector, owner);
-      const after = await fileSystem.readdir(owner.path);
-      if (after.length !== 1 || after[0] !== OWNER_MARKER) throw new Error('PROFILE_CLEANUP_UNKNOWN_FILES');
-      await inspector.check(owner.path, 'private');
-      const marker = await fileSystem.readFile(p.join(owner.path, OWNER_MARKER));
-      if (marker !== owner.markerText) throw new Error('PROFILE_MARKER_MISMATCH');
-      await fileSystem.unlink(p.join(owner.path, OWNER_MARKER));
-      await fileSystem.rmdir(owner.path);
-      owner.state = 'disposed';
-      roots.delete(owner.nonce);
+    dispose() {
+      return enqueue(owner, async () => {
+        if (owner.state === 'disposed') return;
+        const cleanupOnly = owner.state === 'failed' && owner.cleanupPermitted && !owner.cleanupAttempted;
+        if (owner.state !== 'ready' && !cleanupOnly) throw failed();
+        owner.cleanupAttempted = true;
+        owner.cleanupPermitted = false;
+        try {
+          await verifyBaseRegistration(inspector, owner, cleanupOnly);
+          const { fs: fileSystem, path: p } = owner.services;
+          const entries = await fileSystem.readdir(owner.path);
+          if (entries.length !== 2 || !entries.includes(OWNER_MARKER)) throw new Error('PROFILE_CLEANUP_UNKNOWN_FILES');
+          const profileName = entries.find((entry) => entry !== OWNER_MARKER)!;
+          if (!/^harness-probe-[A-Za-z0-9_-]+$/.test(profileName)) throw new Error('PROFILE_CLEANUP_UNKNOWN_FILES');
+          const profilePath = p.join(owner.path, profileName);
+          const profileStat = await fileSystem.lstat(profilePath);
+          if (profileStat.kind !== 'directory') throw new Error('PROFILE_CLEANUP_UNKNOWN_FILES');
+          await inspector.check(profilePath, 'private');
+          await owner.writer.dispose();
+          await verifyBaseRegistration(inspector, owner, cleanupOnly);
+          const after = await fileSystem.readdir(owner.path);
+          if (after.length !== 1 || after[0] !== OWNER_MARKER) throw new Error('PROFILE_CLEANUP_UNKNOWN_FILES');
+          await inspector.check(owner.path, 'private');
+          const marker = await fileSystem.readFile(p.join(owner.path, OWNER_MARKER));
+          if (marker !== owner.markerText) throw new Error('PROFILE_MARKER_MISMATCH');
+          owner.state = 'failed';
+          await fileSystem.unlink(p.join(owner.path, OWNER_MARKER));
+          await fileSystem.rmdir(owner.path);
+          owner.state = 'disposed';
+          roots.delete(owner.nonce);
+        } catch (error) {
+          owner.state = 'failed';
+          owner.cleanupPermitted = false;
+          throw error;
+        }
+      });
     },
   };
   return Object.freeze(issued);
@@ -211,6 +277,9 @@ async function createIssuer(bootstrap: CoreProfileBootstrap, inspector: WindowsP
         writer: undefined as unknown as ProfileWriter,
         services,
         state: 'ready',
+        queue: Promise.resolve(),
+        cleanupPermitted: false,
+        cleanupAttempted: false,
       };
       roots.set(nonce, owner);
       owner.writer = await createProbeProfile(install.executable, services);

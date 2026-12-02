@@ -62,6 +62,8 @@ type Registration = {
   files: Map<ProbeFileName, string>;
   bundledModels?: Map<string, Record<string, unknown>>;
   state: 'ready' | 'failed' | 'disposed';
+  cleanupPermitted: boolean;
+  cleanupAttempted: boolean;
   child?: ChildProcessWithoutNullStreams;
   childClosed: boolean;
   bundledStarted: boolean;
@@ -74,11 +76,17 @@ const MAX_FILE = 20 * 1024 * 1024;
 const MAX_CAPTURE = 32 * 1024 * 1024;
 
 class ProfileError extends Error {
+  readonly code: string;
+  ownerId?: string;
+  cleanupOnlyAllowed = false;
+
   constructor(code: string, detail?: string) {
     super(code + (detail ? ': ' + detail : ''));
     this.name = 'ProfileError';
+    this.code = code;
   }
 }
+class InputRefusal extends ProfileError {}
 const denied = (detail?: string) => new ProfileError('PROFILE_PATH_DENIED', detail);
 
 function norm(p: ProfilePath, value: string): string {
@@ -236,8 +244,10 @@ async function validateLayout(services: ProfileServices): Promise<{ canonical: s
   return { canonical: basePath.canonical, authorityIdentity };
 }
 
-async function checkOwned(services: ProfileServices, owner: Registration): Promise<void> {
-  if (owner.state !== 'ready' || registrations.get(owner.id) !== owner) throw new ProfileError('PROFILE_NOT_OWNED');
+async function checkOwned(services: ProfileServices, owner: Registration, cleanupOnly = false): Promise<void> {
+  const stateOkay =
+    owner.state === 'ready' || (cleanupOnly && owner.state === 'failed' && owner.cleanupPermitted && owner.cleanupAttempted);
+  if (!stateOkay || registrations.get(owner.id) !== owner) throw new ProfileError('PROFILE_NOT_OWNED');
   const checked = await canonicalNoLinks(services, owner.path);
   if (!equal(services.path, checked.canonical, owner.canonicalPath) || identity(checked.info) !== owner.identity)
     throw new ProfileError('PROFILE_IDENTITY_CHANGED');
@@ -255,9 +265,22 @@ async function checkOwned(services: ProfileServices, owner: Registration): Promi
   if (marker !== owner.markerText) throw new ProfileError('PROFILE_MARKER_MISMATCH');
 }
 
-function fail(owner: Registration): never {
+function fail(owner: Registration, cleanupOnlyAllowed = false): never {
+  const mayGrantCleanup = owner.state === 'ready' && cleanupOnlyAllowed;
   owner.state = 'failed';
-  throw new ProfileError('PROFILE_FAIL_STOP');
+  owner.cleanupPermitted = mayGrantCleanup;
+  owner.cleanupAttempted = false;
+  const error = new ProfileError('PROFILE_FAIL_STOP');
+  error.ownerId = owner.id;
+  error.cleanupOnlyAllowed = mayGrantCleanup;
+  throw error;
+}
+
+/** Internal capability check used by the Core wrapper after a delegated request refusal. */
+export function isProfileCleanupOnlyAllowed(error: unknown): boolean {
+  if (!(error instanceof ProfileError) || !error.ownerId || !error.cleanupOnlyAllowed) return false;
+  const owner = registrations.get(error.ownerId);
+  return !!owner && owner.state === 'failed' && owner.cleanupPermitted && !owner.cleanupAttempted;
 }
 function restrictedConfig(config: string): boolean {
   const lines = config
@@ -434,6 +457,8 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
     markerText,
     files: new Map(),
     state: 'ready',
+    cleanupPermitted: false,
+    cleanupAttempted: false,
     childClosed: true,
     bundledStarted: false,
     probeStarted: false,
@@ -511,9 +536,9 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
           name === 'catalog.json' &&
           !['low', 'medium', 'high', 'xhigh', 'max'].some((effort) => restrictedCatalog(text, effort, owner.bundledModels))
         ) {
-          throw new ProfileError('PROFILE_CATALOG_DENIED');
+          throw new InputRefusal('PROFILE_CATALOG_DENIED');
         }
-        if (name === 'config.toml' && !restrictedConfig(text)) throw new ProfileError('PROFILE_CONFIG_DENIED');
+        if (name === 'config.toml' && !restrictedConfig(text)) throw new InputRefusal('PROFILE_CONFIG_DENIED');
         const target = p.join(profilePath, name);
         const handle = await fs.openNew(target, 0o600);
         try {
@@ -524,8 +549,8 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
         }
         owner.files.set(name, text);
         await checkOwned(services, owner);
-      } catch {
-        return fail(owner);
+      } catch (error) {
+        return fail(owner, error instanceof InputRefusal);
       }
     },
     async startProbe(effort) {
@@ -583,30 +608,35 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
     },
     async dispose() {
       if (owner.state === 'disposed') return;
-      await checkOwned(services, owner).catch(() => fail(owner));
-      if (!owner.childClosed) throw new ProfileError('PROFILE_PROCESS_RUNNING');
-      const names = await fs.readdir(profilePath).catch(() => fail(owner));
-      const allowedNames = new Set([MARKER, ...owner.files.keys()]);
-      if (names.some((entry) => !allowedNames.has(entry)) || names.length !== allowedNames.size) {
-        owner.state = 'failed';
-        throw new ProfileError('PROFILE_CLEANUP_UNKNOWN_FILES');
-      }
-      for (const entry of names) {
-        const file = p.join(profilePath, entry);
-        const st = await fs.lstat(file).catch(() => fail(owner));
-        if (st.kind !== 'file') {
-          owner.state = 'failed';
-          throw new ProfileError('PROFILE_CLEANUP_UNKNOWN_FILES');
-        }
-      }
-      await checkOwned(services, owner).catch(() => fail(owner));
+      const cleanupOnly = owner.state === 'failed' && owner.cleanupPermitted && !owner.cleanupAttempted;
+      if (owner.state !== 'ready' && !cleanupOnly) throw new ProfileError('PROFILE_FAILED');
+      owner.cleanupAttempted = true;
       try {
+        await checkOwned(services, owner, cleanupOnly);
+        if (!owner.childClosed) throw new ProfileError('PROFILE_PROCESS_RUNNING');
+        const names = await fs.readdir(profilePath);
+        const allowedNames = new Set([MARKER, ...owner.files.keys()]);
+        if (names.some((entry) => !allowedNames.has(entry)) || names.length !== allowedNames.size)
+          throw new ProfileError('PROFILE_CLEANUP_UNKNOWN_FILES');
+        for (const entry of names) {
+          const file = p.join(profilePath, entry);
+          const st = await fs.lstat(file);
+          const expected = entry === MARKER ? owner.markerText : owner.files.get(entry as ProbeFileName);
+          if (st.kind !== 'file' || expected === undefined || (await fs.readFile(file)) !== expected)
+            throw new ProfileError('PROFILE_CLEANUP_CONTENT_CHANGED');
+        }
+        await checkOwned(services, owner, cleanupOnly);
+        owner.state = 'failed';
+        owner.cleanupPermitted = false;
         for (const entry of names) await fs.unlink(p.join(profilePath, entry));
         await fs.rmdir(profilePath);
         owner.state = 'disposed';
         registrations.delete(owner.id);
-      } catch {
-        fail(owner);
+      } catch (error) {
+        owner.state = 'failed';
+        owner.cleanupPermitted = false;
+        if (error instanceof ProfileError) throw error;
+        throw new ProfileError('PROFILE_MANUAL_CLEANUP_REQUIRED');
       }
     },
   };

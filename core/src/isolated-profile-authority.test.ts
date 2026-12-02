@@ -178,7 +178,15 @@ test('native read-only inspector verifies KnownFolders and denies unsafe synthet
   const childScript = path.join(coreDir, 'scripts', 'check-profile-authority-fixture.ts');
   const tsxCli = path.join(coreDir, 'node_modules', 'tsx', 'dist', 'cli.mjs');
   const fakeCodexPath = path.join(positive, 'synthetic-codex.exe');
-  for (const mode of ['positive', 'unknown-cleanup']) {
+  for (const mode of [
+    'positive',
+    'unknown-cleanup',
+    'marker-restore',
+    'base-check-failure',
+    'post-base-check-failure',
+    'queued-alias',
+    'content-refusal-cleanup',
+  ]) {
     await execFileAsync(process.execPath, [tsxCli, childScript, testAuthorityExe, syntheticParent, fakeCodexPath, mode], {
       cwd: coreDir,
       windowsHide: true,

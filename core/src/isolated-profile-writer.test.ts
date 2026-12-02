@@ -390,9 +390,11 @@ test('probe requires the exact locked fixture files and uses an owned environmen
   assert.ok(!JSON.stringify(childEnvironment).includes('PARENT_HOME_SENTINEL'));
   assert.ok(!JSON.stringify(childEnvironment).includes('PARENT_TEMP_SENTINEL'));
   assert.equal(JSON.stringify(Object.entries(process.env).sort(([a], [b]) => a.localeCompare(b))), savedEnv);
-  await assert.rejects(w.dispose(), /PROFILE_PROCESS_RUNNING/);
   child.emit('close', 0, null);
   await w.dispose();
+  const afterDispose = [...f.fakeFs.mutations];
+  await w.dispose();
+  assert.deepEqual(f.fakeFs.mutations, afterDispose, 'successful dispose is idempotent without filesystem effects');
   assert.ok(f.fakeFs.mutations.some((x) => x.startsWith('rmdir:')));
   assert.equal(JSON.stringify(Object.entries(process.env).sort(([a], [b]) => a.localeCompare(b))), savedEnv);
 });
@@ -423,18 +425,48 @@ test('unknown cleanup content and marker loss fail before any deletion', async (
   f.fakeFs.addFile(root + '\\unknown.txt', 'leave');
   const before = [...f.fakeFs.mutations];
   await assert.rejects(w.dispose(), /PROFILE_CLEANUP_UNKNOWN_FILES/);
-  assert.deepEqual(
-    f.fakeFs.mutations,
-    before.filter((x) => !x.startsWith('unlink:') && !x.startsWith('rmdir:')),
-  );
+  assert.deepEqual(f.fakeFs.mutations, before);
   assert.ok(f.fakeFs.entries.has(f.fakeFs.key(root + '\\unknown.txt')));
+  await assert.rejects(w.dispose(), /PROFILE_FAILED/);
+  assert.deepEqual(f.fakeFs.mutations, before, 'failed cleanup must never retry deletion');
   const lost = fixture();
   const lostWriter = await writer(lost);
   const lostRoot = markerPath(lost).slice(0, -'\\.harness-profile-owner'.length);
   lost.fakeFs.entries.delete(lost.fakeFs.key(lostRoot + '\\.harness-profile-owner'));
   const lostBefore = [...lost.fakeFs.mutations];
-  await assert.rejects(lostWriter.dispose(), /PROFILE_FAIL_STOP/);
+  await assert.rejects(lostWriter.dispose(), /PROFILE_MARKER_MISSING/);
   assert.deepEqual(lost.fakeFs.mutations, lostBefore);
+});
+
+test('one verified cleanup is allowed after a request-content refusal; successful cleanup stays idempotent', async () => {
+  const f = fixture();
+  const w = await writer(f);
+  await w.bundled();
+  await assert.rejects(w.writeNew('catalog.json', '{"models":[]}'), /PROFILE_FAIL_STOP/);
+  const root = markerPath(f).slice(0, -'\\.harness-profile-owner'.length);
+  const beforeCleanup = [...f.fakeFs.mutations];
+  assert.ok(f.fakeFs.entries.has(f.fakeFs.key(root + '\\.harness-profile-owner')));
+  await w.dispose();
+  assert.ok(f.fakeFs.mutations.length > beforeCleanup.length);
+  assert.equal(f.fakeFs.entries.has(f.fakeFs.key(root)), false);
+  const afterCleanup = [...f.fakeFs.mutations];
+  await w.dispose();
+  assert.deepEqual(f.fakeFs.mutations, afterCleanup);
+});
+
+test('a failed disposal after a live child is closed permanently cannot retry cleanup', async () => {
+  const f = fixture();
+  const w = await writer(f);
+  await w.bundled();
+  await w.writeNew('catalog.json', modelText);
+  await w.writeNew('config.toml', configText);
+  const child = await w.startProbe('high');
+  const before = [...f.fakeFs.mutations];
+  await assert.rejects(w.dispose(), /PROFILE_PROCESS_RUNNING/);
+  assert.deepEqual(f.fakeFs.mutations, before);
+  child.emit('close', 0, null);
+  await assert.rejects(w.dispose(), /PROFILE_FAILED/);
+  assert.deepEqual(f.fakeFs.mutations, before);
 });
 
 test('mkdir, marker, second-file write and close failures stop before any CLI spawn', async () => {
