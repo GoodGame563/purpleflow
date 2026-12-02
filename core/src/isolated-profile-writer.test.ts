@@ -101,6 +101,7 @@ class MemoryFs implements ProfileFs {
   failMarker = false;
   failConfigOpen = false;
   failConfigClose = false;
+  denyPrivateInspection = false;
   nextId = 1;
   tempCounter = 0;
   constructor(readonly layout: TrustedProfileLayout) {
@@ -257,6 +258,17 @@ function fixture(tempBase?: string, configure?: (fs: MemoryFs) => void) {
       }
       return child as never;
     }) as ProfileServices['spawn'],
+    inspectDirectory: async (directory, mode) => {
+      if (mode !== 'private' || fakeFs.denyPrivateInspection) throw new Error('PROFILE_PATH_DENIED');
+      const info = await fakeFs.lstat(directory);
+      if (info.kind !== 'directory') throw new Error('PROFILE_PATH_DENIED');
+      return {
+        sid: 'S-1-5-21-1001',
+        canonicalPath: await fakeFs.realpath(directory),
+        volume: info.device,
+        fileId: info.fileId,
+      };
+    },
   };
   return { paths, fakeFs, children, calls, services, envBefore: { ...process.env } };
 }
@@ -287,6 +299,14 @@ test('denied Windows roots, protected profiles, project, junctions and foreign b
     assert.deepEqual(f.fakeFs.mutations, [], 'denied path changed filesystem: ' + base);
     assert.equal(f.calls.length, 0);
   }
+});
+
+test('native directory authority denial occurs before profile creation or spawn', async () => {
+  const f = fixture();
+  f.fakeFs.denyPrivateInspection = true;
+  await assert.rejects(createProbeProfile(exePath, f.services), /PROFILE_PATH_DENIED/);
+  assert.deepEqual(f.fakeFs.mutations, []);
+  assert.equal(f.calls.length, 0);
 });
 
 test('marker and independent registry bind a unique directory identity; copied marker is not ownership', async () => {

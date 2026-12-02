@@ -1,11 +1,12 @@
-import type { ProfileServices, ProfileWriter } from '../src/isolated/profile-writer.js';
-import { createProbeProfile } from '../src/isolated/profile-writer.js';
+import type { IssuedProfileWriter } from '../src/isolated/profile-authority.js';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 /** Core must provide the trusted layout service; no renderer or CLI argument can choose a profile path. */
-export function createCodexDiagnosticProfile(exe: string, coreProfileServices: ProfileServices): Promise<ProfileWriter> {
-  return createProbeProfile(exe, coreProfileServices);
+export function createCodexDiagnosticProfile(
+  coreProfileIssuer: Readonly<{ openProbeProfile(): Promise<IssuedProfileWriter> }>,
+): Promise<IssuedProfileWriter> {
+  return coreProfileIssuer.openProbeProfile();
 }
 
 /** Running this file directly intentionally performs no diagnostics until Core supplies trusted services. */

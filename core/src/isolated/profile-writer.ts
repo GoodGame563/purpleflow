@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
 import fsNative from 'node:fs/promises';
 import path from 'node:path';
+import type { DirectoryMode, DirIdentity } from './windows-profile-authority.js';
 
 export type ProbeFileName = 'catalog.json' | 'config.toml';
 export type ProbePurpose = 'offline-codex-check';
@@ -36,6 +37,7 @@ export type TrustedProfileLayout = Readonly<{
   appData: string;
   coreData: string;
   tempBase: string;
+  protectedProjects?: readonly string[];
 }>;
 export type ProfilePath = typeof path.win32;
 export type ProfileSpawn = (exe: string, args: string[], options: SpawnOptions) => ChildProcessWithoutNullStreams;
@@ -46,6 +48,7 @@ export type ProfileServices = Readonly<{
   spawn: ProfileSpawn;
   expectedExeSha256: string;
   envSource: NodeJS.ProcessEnv;
+  inspectDirectory: (directory: string, mode: DirectoryMode) => Promise<DirIdentity>;
 }>;
 type Registration = {
   id: string;
@@ -53,6 +56,7 @@ type Registration = {
   path: string;
   canonicalPath: string;
   identity: string;
+  authorityIdentity: DirIdentity;
   nonce: string;
   markerText: string;
   files: Map<ProbeFileName, string>;
@@ -124,7 +128,17 @@ export function nodeProfileServices(
   expectedExeSha256: string,
   envSource: NodeJS.ProcessEnv = process.env,
 ): ProfileServices {
-  return { layout, expectedExeSha256, envSource, fs: defaultFs(), path: path.win32, spawn: spawn as ProfileSpawn };
+  return {
+    layout,
+    expectedExeSha256,
+    envSource,
+    fs: defaultFs(),
+    path: path.win32,
+    spawn: spawn as ProfileSpawn,
+    inspectDirectory: async () => {
+      throw new ProfileError('PROFILE_INSPECTOR_UNAVAILABLE');
+    },
+  };
 }
 
 function childEnv(profilePath: string, source: NodeJS.ProcessEnv, windows = true): NodeJS.ProcessEnv {
@@ -177,7 +191,9 @@ function allowedBase(layout: TrustedProfileLayout, p: ProfilePath, base: string)
   if (!p.isAbsolute(base) || equal(p, base, p.parse(base).root)) return false;
   const trusted = [layout.appData, layout.coreData].some((root) => contains(p, root, base));
   if (!trusted) return false;
-  const protectedPaths = [layout.home, layout.primaryCodex, layout.customCodex, layout.project].filter((x): x is string => !!x);
+  const protectedPaths = [layout.home, layout.primaryCodex, layout.customCodex, layout.project, ...(layout.protectedProjects ?? [])].filter(
+    (x): x is string => !!x,
+  );
   for (const blocked of protectedPaths) {
     if (equal(p, base, blocked) || contains(p, base, blocked)) return false;
     if (
@@ -192,6 +208,7 @@ function allowedBase(layout: TrustedProfileLayout, p: ProfilePath, base: string)
   }
   if (
     intersects(p, base, layout.project) ||
+    (layout.protectedProjects ?? []).some((project) => intersects(p, base, project)) ||
     intersects(p, base, layout.primaryCodex) ||
     (layout.customCodex && intersects(p, base, layout.customCodex))
   )
@@ -199,12 +216,14 @@ function allowedBase(layout: TrustedProfileLayout, p: ProfilePath, base: string)
   return true;
 }
 
-async function validateLayout(services: ProfileServices): Promise<string> {
+async function validateLayout(services: ProfileServices): Promise<{ canonical: string; authorityIdentity: DirIdentity }> {
   const { layout, path: p } = services;
   const base = norm(p, layout.tempBase);
   if (!allowedBase(layout, p, base)) throw denied('temporary base is outside registered Core/AppData roots');
   const basePath = await canonicalNoLinks(services, base);
   if (basePath.info.kind !== 'directory') throw denied('temporary base is not a directory');
+  const authorityIdentity = await services.inspectDirectory(base, 'private');
+  if (!equal(p, authorityIdentity.canonicalPath, basePath.canonical)) throw denied('temporary base identity mismatch');
   const trustedRoots = [layout.appData, layout.coreData].filter((x) => contains(p, x, base));
   if (!trustedRoots.length) throw denied('unregistered temporary base');
   const root = norm(
@@ -214,7 +233,7 @@ async function validateLayout(services: ProfileServices): Promise<string> {
   const canonicalRoot = await canonicalNoLinks(services, root);
   if (canonicalRoot.info.kind !== 'directory' || !contains(p, canonicalRoot.canonical, basePath.canonical))
     throw denied('temporary base canonical path escaped trust root');
-  return basePath.canonical;
+  return { canonical: basePath.canonical, authorityIdentity };
 }
 
 async function checkOwned(services: ProfileServices, owner: Registration): Promise<void> {
@@ -222,6 +241,14 @@ async function checkOwned(services: ProfileServices, owner: Registration): Promi
   const checked = await canonicalNoLinks(services, owner.path);
   if (!equal(services.path, checked.canonical, owner.canonicalPath) || identity(checked.info) !== owner.identity)
     throw new ProfileError('PROFILE_IDENTITY_CHANGED');
+  const authority = await services.inspectDirectory(owner.path, 'private');
+  if (
+    authority.sid !== owner.authorityIdentity.sid ||
+    !equal(services.path, authority.canonicalPath, owner.authorityIdentity.canonicalPath) ||
+    authority.volume !== owner.authorityIdentity.volume ||
+    authority.fileId !== owner.authorityIdentity.fileId
+  )
+    throw new ProfileError('PROFILE_AUTHORITY_IDENTITY_CHANGED');
   const marker = await services.fs.readFile(services.path.join(owner.path, MARKER)).catch(() => {
     throw new ProfileError('PROFILE_MARKER_MISSING');
   });
@@ -368,7 +395,8 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
     .update(await fs.readBytes(exeFile.canonical))
     .digest('hex');
   if (exeDigest !== services.expectedExeSha256) throw new ProfileError('CODEX_EXE_DIGEST_MISMATCH');
-  const base = await validateLayout(services);
+  const baseResult = await validateLayout(services);
+  const base = baseResult.canonical;
   const prefix = p.join(base, 'harness-probe-');
   let profilePath: string;
   try {
@@ -382,6 +410,9 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
   const initial = await canonicalNoLinks(services, profilePath);
   if (initial.info.kind !== 'directory' || !contains(p, base, initial.canonical) || equal(p, base, initial.canonical))
     throw denied('invalid created profile');
+  const authorityIdentity = await services.inspectDirectory(profilePath, 'private');
+  if (authorityIdentity.sid !== baseResult.authorityIdentity.sid || !equal(p, authorityIdentity.canonicalPath, initial.canonical))
+    throw denied('created profile ACL or identity denied');
   const id = randomUUID();
   const nonce = randomBytes(32).toString('hex');
   const markerText = JSON.stringify({
@@ -398,6 +429,7 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
     path: profilePath,
     canonicalPath: initial.canonical,
     identity: identity(initial.info),
+    authorityIdentity,
     nonce,
     markerText,
     files: new Map(),
