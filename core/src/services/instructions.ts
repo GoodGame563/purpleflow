@@ -100,6 +100,13 @@ export type InstructionGate =
   | { state: 'waiting'; question: InstructionQuestion }
   | { state: 'unavailable'; reason: string };
 
+interface InstructionEvaluation {
+  gate: InstructionGate;
+  key: string;
+  revision: number;
+  actionFingerprint: string;
+}
+
 export interface InstructionQuestion {
   id: string;
   attempt: string;
@@ -347,7 +354,7 @@ function validateState(value: unknown): asserts value is InstructionState {
   if (new Set(state.consumed).size !== state.consumed.length) throw new Error('Duplicate consumed action key');
 }
 
-function actionKey(snapshot: InstructionSnapshot, action: InstructionAction): string {
+function actionKey(snapshot: InstructionSnapshot, action: InstructionAction, effectHash: string): string {
   return hash(
     canonical({
       attempt: action.attempt,
@@ -357,7 +364,7 @@ function actionKey(snapshot: InstructionSnapshot, action: InstructionAction): st
       stage: action.stage,
       actionId: action.actionId,
       scope: action.scope,
-      effectHash: hash(canonical(action.effect)),
+      effectHash,
     }),
   );
 }
@@ -491,39 +498,54 @@ export function createInstructionService(options: InstructionServiceOptions): In
     }
     return conflicts;
   };
-  const evaluate = (action: InstructionAction): InstructionGate => {
+  const evaluate = (inputAction: InstructionAction): InstructionEvaluation => {
     const revision = state.rev;
+    const callerFingerprint = canonical(inputAction);
+    const action = clone(inputAction);
+    const actionFingerprint = canonical(action);
+    if (callerFingerprint !== actionFingerprint) throw new Error('Instruction action could not be captured exactly');
     const snapshot = snapshotFor(action);
-    const key = actionKey(snapshot, action);
-    if (state.consumed.includes(key)) return { state: 'denied', reason: 'action-already-consumed' };
+    const effectHash = hash(canonical(action.effect));
+    const key = actionKey(snapshot, action, effectHash);
+    const result = (gate: InstructionGate): InstructionEvaluation => ({ gate, key, revision, actionFingerprint: callerFingerprint });
+    if (state.consumed.includes(key)) return result({ state: 'denied', reason: 'action-already-consumed' });
     const prior = state.questions.find((question) => question.id === key);
-    if (prior?.status === 'pending') return { state: 'waiting', question: clone(prior) };
-    if (prior?.status === 'follow-rule') return { state: 'denied', reason: 'owner-followed-rule' };
-    if (prior?.status === 'allowed-once') return { state: 'ready' };
-    if (!options.analyze) return { state: 'unavailable', reason: 'strict-instruction-analyzer-unavailable' };
+    if (prior?.status === 'pending') return result({ state: 'waiting', question: clone(prior) });
+    if (prior?.status === 'follow-rule') return result({ state: 'denied', reason: 'owner-followed-rule' });
+    if (prior?.status === 'allowed-once') return result({ state: 'ready' });
+    if (!options.analyze) return result({ state: 'unavailable', reason: 'strict-instruction-analyzer-unavailable' });
     const stage = snapshot.stages.find((candidate) => candidate.id === action.stage)!;
     const documents = clone(stage.activeDocs);
     let analysis: InstructionAnalysis;
     try {
-      analysis = options.analyze({
-        snapshot: clone(snapshot),
-        documents,
-        order: snapshot.order,
-        plan: snapshot.plan,
-        action: clone(action),
-        orderHash: snapshot.orderHash,
-        planHash: snapshot.planHash,
-        effectHash: hash(canonical(action.effect)),
-      });
+      analysis = clone(
+        options.analyze({
+          snapshot: clone(snapshot),
+          documents: clone(documents),
+          order: snapshot.order,
+          plan: snapshot.plan,
+          action: clone(action),
+          orderHash: snapshot.orderHash,
+          planHash: snapshot.planHash,
+          effectHash,
+        }),
+      );
     } catch (error) {
-      return { state: 'unavailable', reason: `strict-instruction-analysis-failed: ${(error as Error).message}` };
+      return result({ state: 'unavailable', reason: `strict-instruction-analysis-failed: ${(error as Error).message}` });
     }
-    if (state.rev !== revision) return { state: 'unavailable', reason: 'instruction-state-changed-during-analysis' };
-    if (analysis.status === 'unavailable') return { state: 'unavailable', reason: analysis.reason };
+    if (state.rev !== revision) return result({ state: 'unavailable', reason: 'instruction-state-changed-during-analysis' });
     try {
-      const conflicts = [...formalConflicts(stage, action), ...analysis.conflicts];
+      if (canonical(inputAction) !== callerFingerprint) {
+        return result({ state: 'unavailable', reason: 'instruction-action-changed-during-analysis' });
+      }
+    } catch {
+      return result({ state: 'unavailable', reason: 'instruction-action-changed-during-analysis' });
+    }
+    if (analysis.status === 'unavailable') return result({ state: 'unavailable', reason: analysis.reason });
+    try {
+      const conflicts = [...formalConflicts(stage, action), ...clone(analysis.conflicts)];
       validateConflicts(conflicts, documents, action);
-      if (!conflicts.length) return { state: 'ready' };
+      if (!conflicts.length) return result({ state: 'ready' });
       const byKey = new Map(conflicts.map((conflict) => [canonical(conflict), conflict]));
       const unique = [...byKey.values()];
       const question: InstructionQuestion = {
@@ -533,7 +555,7 @@ export function createInstructionService(options: InstructionServiceOptions): In
         stage: action.stage,
         actionId: action.actionId,
         scope: action.scope,
-        effectHash: hash(canonical(action.effect)),
+        effectHash,
         orderHash: snapshot.orderHash,
         planHash: snapshot.planHash,
         conflicts: unique,
@@ -541,10 +563,10 @@ export function createInstructionService(options: InstructionServiceOptions): In
         status: 'pending',
       };
       const nextRev = transact(revision, (next) => next.questions.push(question));
-      if (nextRev !== revision + 1) return { state: 'unavailable', reason: 'instruction-question-commit-failed' };
-      return { state: 'waiting', question: clone(question) };
+      if (nextRev !== revision + 1) return result({ state: 'unavailable', reason: 'instruction-question-commit-failed' });
+      return result({ state: 'waiting', question: clone(question) });
     } catch (error) {
-      return { state: 'unavailable', reason: `invalid-instruction-analysis: ${(error as Error).message}` };
+      return result({ state: 'unavailable', reason: `invalid-instruction-analysis: ${(error as Error).message}` });
     }
   };
 
@@ -656,7 +678,7 @@ export function createInstructionService(options: InstructionServiceOptions): In
     },
     gate(action) {
       try {
-        return evaluate(action);
+        return evaluate(action).gate;
       } catch (error) {
         return { state: 'unavailable', reason: `instruction-gate-failed: ${(error as Error).message}` };
       }
@@ -670,13 +692,16 @@ export function createInstructionService(options: InstructionServiceOptions): In
       });
     },
     consume(action) {
-      const gate = evaluate(action);
-      if (gate.state !== 'ready') throw new Error(`Instruction action is not ready: ${gate.state}`);
-      const snapshot = snapshotFor(action);
-      const key = actionKey(snapshot, action);
-      return transact(state.rev, (next) => {
-        if (next.consumed.includes(key)) throw new Error('Instruction action authorization was already consumed');
-        next.consumed.push(key);
+      const evaluation = evaluate(action);
+      if (evaluation.gate.state !== 'ready') throw new Error(`Instruction action is not ready: ${evaluation.gate.state}`);
+      try {
+        if (canonical(action) !== evaluation.actionFingerprint) throw new Error('Instruction action changed before consume');
+      } catch (error) {
+        throw new Error('Instruction action changed before consume', { cause: error });
+      }
+      return transact(evaluation.revision, (next) => {
+        if (next.consumed.includes(evaluation.key)) throw new Error('Instruction action authorization was already consumed');
+        next.consumed.push(evaluation.key);
       });
     },
     close() {

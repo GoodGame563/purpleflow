@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { createInstructionService, strongest, type InstructionSnapshotRequest } from './services/instructions.js';
+import { createInstructionService, strongest, type InstructionAction, type InstructionSnapshotRequest } from './services/instructions.js';
 
 const services = new Set<ReturnType<typeof createInstructionService>>();
 
@@ -352,4 +352,99 @@ test('snapshot selection rejects unknown, duplicate, or conflicting enable/disab
       ),
     /overlap/i,
   );
+});
+
+test('gate and consume keep analyzer input detached and reject caller action mutation before consume', (t) => {
+  const action: InstructionAction = {
+    attempt: 'attempt-1',
+    snapshot: '',
+    stage: 'write-report',
+    actionId: 'mutating-analysis',
+    scope: 'report',
+    effect: { destination: 'original' },
+  };
+  let mutateCaller = false;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-instructions-action-'));
+  let service = createInstructionService({
+    dataDir: dir,
+    analyze: (input) => {
+      input.action.effect = { destination: 'analyzer-copy-only' };
+      if (mutateCaller) {
+        action.effect = { destination: 'callback-mutated' };
+        mutateCaller = false;
+      }
+      return { status: 'checked', conflicts: [] };
+    },
+  });
+  services.add(service);
+  t.after(() => {
+    service.close();
+    services.delete(service);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const snapshot = service.createSnapshot(service.revision, request());
+  action.snapshot = snapshot.id;
+  mutateCaller = true;
+  assert.throws(() => service.consume(action), /not ready/i);
+  assert.deepEqual(action.effect, { destination: 'callback-mutated' });
+  const state = JSON.parse(fs.readFileSync(path.join(dir, 'instructions', 'v1.json'), 'utf8')) as {
+    questions: unknown[];
+    consumed: string[];
+  };
+  assert.equal(state.questions.length, 0);
+  assert.deepEqual(state.consumed, []);
+
+  const changedAction = { ...action, effect: { destination: 'callback-mutated' } };
+  assert.deepEqual(service.gate(changedAction), { state: 'ready' });
+  service.consume(changedAction);
+  const originalAction = { ...action, effect: { destination: 'original' } };
+  assert.deepEqual(service.gate(originalAction), { state: 'ready' });
+  service.consume(originalAction);
+  service.close();
+  services.delete(service);
+
+  service = createInstructionService({ dataDir: dir, analyze: () => ({ status: 'checked', conflicts: [] }) });
+  services.add(service);
+  assert.deepEqual(service.gate(changedAction), { state: 'denied', reason: 'action-already-consumed' });
+  assert.deepEqual(service.gate(originalAction), { state: 'denied', reason: 'action-already-consumed' });
+});
+
+test('instruction analyzer cannot authorize using a stale registry revision', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-instructions-revision-'));
+  const service = createInstructionService({
+    dataDir: dir,
+    analyze: () => {
+      service.saveDocument(service.revision, {
+        id: 'changed-during-analysis',
+        level: 'project',
+        owner: 'project-1',
+        text: 'Changed during analysis.',
+        rules: [],
+      });
+      return { status: 'checked', conflicts: [] };
+    },
+  });
+  services.add(service);
+  t.after(() => {
+    service.close();
+    services.delete(service);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const snapshot = service.createSnapshot(service.revision, request());
+  const action = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'revision-change',
+    scope: 'report',
+    effect: { destination: 'local' },
+  };
+  assert.deepEqual(service.gate(action), { state: 'unavailable', reason: 'instruction-state-changed-during-analysis' });
+  assert.throws(() => service.consume(action), /not ready/i);
+  const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'instructions', 'v1.json'), 'utf8')) as {
+    questions: unknown[];
+    consumed: string[];
+  };
+  assert.equal(persisted.questions.length, 0);
+  assert.deepEqual(persisted.consumed, []);
 });

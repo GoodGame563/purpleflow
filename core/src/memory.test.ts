@@ -811,6 +811,196 @@ test('полная переписка сохраняет исходный пор
   );
 });
 
+test('transcript accepts validated external dependencies in origin and requires and rechecks them on later reads', (t) => {
+  const dir = tempDir(t);
+  let canRead = true;
+  const text = 'B transcript mentioning synthetic X';
+  const x = {
+    kind: 'external' as const,
+    source: 'drive',
+    account: 'acct-b',
+    resource: 'X',
+    version: 'rev-9',
+    hash: createHash('sha256').update('synthetic X').digest('hex'),
+  };
+  const registry = trackedRegistry({
+    dataDir: dir,
+    externalPolicy: {
+      revision: () => (canRead ? 'drive-generation-1' : 'drive-generation-2'),
+      allowed: (context, candidate, purpose) =>
+        purpose === 'read' &&
+        context.reader === 'A' &&
+        candidate.source === 'drive' &&
+        candidate.account === 'acct-b' &&
+        candidate.resource === 'X' &&
+        canRead,
+    },
+    readTranscript: () => [{ id: 'm-x', text, origin: [x], requires: [x] }],
+  });
+  t.after(() => registry.close());
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'transcript' });
+  const lease = registry.openLease('A', 'a-transcript-x');
+  const page = registry.select(lease, 'synthetic X');
+  assert.equal(page.items.length, 1);
+  assert.equal(
+    page.items[0]?.origin.some((dependency) => dependency.kind === 'external' && dependency.resource === 'X'),
+    true,
+  );
+  assert.equal(
+    page.items[0]?.requires.some((dependency) => dependency.kind === 'external' && dependency.resource === 'X'),
+    true,
+  );
+  registry.appendOwn(lease, 1, 'derived from external transcript X');
+  const derived = registry.select(lease, 'derived from external transcript X').items[0]!;
+  assert.equal(
+    derived.origin.some((dependency) => dependency.kind === 'external' && dependency.resource === 'X'),
+    true,
+  );
+  assert.equal(
+    derived.requires.some((dependency) => dependency.kind === 'external' && dependency.resource === 'X'),
+    true,
+  );
+
+  canRead = false;
+  const revoked = registry.openLease('A', 'a-transcript-x-revoked');
+  assert.deepEqual(registry.select(revoked, 'synthetic X').items, []);
+  assert.deepEqual(registry.select(revoked, 'derived from external transcript X').items, []);
+});
+
+test('select rejects disclosure when the final policy revision callback revokes the memory grant', (t) => {
+  const dir = tempDir(t);
+  let armed = false;
+  let readerRevisions = 0;
+  const x = {
+    kind: 'external' as const,
+    source: 'drive',
+    account: 'acct-b',
+    resource: 'X',
+    version: 'rev-9',
+    hash: createHash('sha256').update('synthetic X').digest('hex'),
+  };
+  const registry = trackedRegistry({
+    dataDir: dir,
+    externalPolicy: {
+      revision: (context) => {
+        if (armed && context.reader === 'A' && ++readerRevisions === 2) {
+          registry.setGrant(registry.revision, 'A', 'B', { mode: 'deny' });
+        }
+        return 'drive-policy-v1';
+      },
+      allowed: (context, candidate, purpose) =>
+        (purpose === 'read' && context.reader === 'B' && candidate.resource === 'X') ||
+        (purpose === 'read' && context.reader === 'A' && candidate.resource === 'X'),
+    },
+  });
+  t.after(() => registry.close());
+  const b = registry.openLease('B', 'b-with-x');
+  registry.recordRead(b, x);
+  const target = registry.appendOwn(b, 1, 'B item requiring external X');
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'saved' });
+  const a = registry.openLease('A', 'a-will-be-revoked');
+  armed = true;
+  readerRevisions = 0;
+  assert.throws(() => registry.select(a, 'B item requiring external X'), /stale|invalid|lease|operation/i);
+  const newLease = registry.openLease('A', 'a-after-deny');
+  assert.throws(() => registry.propose(newLease, target, 'must not use a partial snapshot'), /not currently readable|not disclosed/i);
+});
+
+test('external policy callbacks receive fresh contexts and cannot rewrite the captured dependency list', (t) => {
+  const dir = tempDir(t);
+  const inputRequires: Array<typeof extX | typeof extY> = [];
+  const extX = {
+    kind: 'external' as const,
+    source: 'drive',
+    account: 'acct-a',
+    resource: 'X',
+    version: 'rev-1',
+    hash: createHash('sha256').update('synthetic X').digest('hex'),
+  };
+  const extY = { ...extX, resource: 'Y', hash: createHash('sha256').update('synthetic Y').digest('hex') };
+  const extZ = { ...extX, resource: 'Z', hash: createHash('sha256').update('synthetic Z').digest('hex') };
+  inputRequires.push(extY);
+  const seen: Array<{ reader: string; attempt: string; resource: string }> = [];
+  const registry = trackedRegistry({
+    dataDir: dir,
+    externalPolicy: {
+      revision: (context) => {
+        const observed = { reader: context.reader, attempt: context.attempt };
+        context.reader = 'tampered';
+        context.attempt = 'tampered';
+        assert.deepEqual(observed, { reader: 'A', attempt: 'a-private-context' });
+        return 'drive-policy-v1';
+      },
+      allowed: (context, candidate, purpose) => {
+        seen.push({ reader: context.reader, attempt: context.attempt, resource: candidate.resource });
+        if (candidate.resource === 'X') {
+          context.reader = 'B';
+          context.attempt = 'b-attempt';
+          candidate.resource = 'Y';
+          inputRequires[0] = extZ;
+          return purpose === 'read';
+        }
+        return purpose === 'read' && context.reader === 'A' && context.attempt === 'a-private-context' && candidate.resource === 'Y';
+      },
+    },
+  });
+  t.after(() => registry.close());
+  const lease = registry.openLease('A', 'a-private-context');
+  registry.recordRead(lease, extX, inputRequires);
+  registry.appendOwn(lease, 1, 'derived from X and Y');
+  const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as {
+    entries: Array<{ requires: Array<{ kind: string; resource?: string }> }>;
+  };
+  assert.ok(seen.some((call) => call.reader === 'A' && call.attempt === 'a-private-context' && call.resource === 'Y'));
+  assert.ok(persisted.entries[0]?.requires.some((dependency) => dependency.kind === 'external' && dependency.resource === 'Y'));
+  assert.equal(
+    persisted.entries[0]?.requires.some((dependency) => dependency.kind === 'external' && dependency.resource === 'Z'),
+    false,
+  );
+});
+
+test('recordRead rejects same-lease callback reentry and releases the operation guard', (t) => {
+  const dir = tempDir(t);
+  let nestedError = '';
+  const x = {
+    kind: 'external' as const,
+    source: 'drive',
+    account: 'acct-a',
+    resource: 'X',
+    version: 'rev-1',
+    hash: createHash('sha256').update('synthetic X').digest('hex'),
+  };
+  const y = { ...x, resource: 'Y', hash: createHash('sha256').update('synthetic Y').digest('hex') };
+  const registry = trackedRegistry({
+    dataDir: dir,
+    externalPolicy: {
+      revision: () => 'drive-policy-v1',
+      allowed: (_context, candidate) => {
+        if (candidate.resource === 'X') {
+          try {
+            registry.recordRead(lease, y);
+          } catch (error) {
+            nestedError = String(error);
+          }
+          return true;
+        }
+        return true;
+      },
+    },
+  });
+  t.after(() => registry.close());
+  const lease = registry.openLease('A', 'a-record-read-reentry');
+  registry.recordRead(lease, x);
+  assert.match(nestedError, /reentry/i);
+  registry.appendOwn(lease, 1, 'outer X only');
+  const saved = registry.select(lease, 'outer X only').items[0]!;
+  assert.ok(saved.requires.some((dependency) => dependency.kind === 'external' && dependency.resource === 'X'));
+  assert.equal(
+    saved.requires.some((dependency) => dependency.kind === 'external' && dependency.resource === 'Y'),
+    false,
+  );
+});
+
 test('recordRead фиксирует только фактически раскрытый внешний ресурс и сохраняет его как обязательную зависимость', (t) => {
   const dir = tempDir(t);
   let canReadX = true;
