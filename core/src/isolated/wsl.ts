@@ -4,7 +4,6 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import treeKill from 'tree-kill';
 import type { Policy } from './policy.js';
 
 export type BlobEntry = { repoId: string; path: string; sha256: string; bytes: Uint8Array };
@@ -21,7 +20,7 @@ export const DASH_SYNTAX_REF: Ref = Object.freeze({
 const MAX_FRAME = 24 * 1024 * 1024;
 const MAX_WORKER = 1024 * 1024;
 const BWRAP_SHA256 = 'e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71';
-const WORKER_SHA256 = 'adf46e39041be6d13cf881df0cd38878259316bc1184cdc85932c0b4260253aa';
+const WORKER_SHA256 = '0c83bad3b1055b7c6c0afa1d938a6e9580f9c44e2d212ee7c329780972abf382';
 const BOOTSTRAP_SCRIPT = String.raw`
 import hashlib, json, os, shutil, stat, subprocess, tempfile
 
@@ -110,12 +109,14 @@ print(json.dumps({'status':'installed','path':final}))
 `;
 
 const LAUNCHER_SCRIPT = String.raw`
-import ctypes, hashlib, os, select, shutil, signal, struct, subprocess, sys, tempfile, time
+import ctypes, hashlib, os, select, signal, stat, struct, subprocess, sys, tempfile, time
 
 MAX_FRAME = 24 * 1024 * 1024
 MAX_STDERR = 1024 * 1024
 worker_process = None
 workspace = None
+interrupted = False
+owned = []
 def read_frame(stream, maximum):
     def read_exact(size):
         value = bytearray()
@@ -129,38 +130,8 @@ def read_frame(stream, maximum):
     if size < 2 or size > maximum: raise ValueError('framed input exceeds limit')
     return read_exact(size)
 def stop(signum, frame):
-    global worker_process, workspace
-    if worker_process is not None:
-        try: stop_group(worker_process)
-        except BaseException as error:
-            try: sys.stderr.write('unable to confirm worker cleanup: ' + type(error).__name__ + '\\n')
-            except BaseException: pass
-            os._exit(125)
-    if workspace is not None: shutil.rmtree(workspace, ignore_errors=True)
-    raise SystemExit(128 + signum)
-def group_exists(process_group):
-    try: os.killpg(process_group, 0)
-    except ProcessLookupError: return False
-    except PermissionError: return True
-    return True
-def wait_group_gone(proc, deadline):
-    while True:
-        proc.poll()
-        if not group_exists(proc.pid): return proc.returncode is not None
-        remaining = deadline - time.monotonic()
-        if remaining <= 0: return False
-        time.sleep(min(0.02, remaining))
-def stop_group(proc):
-    if proc.pid <= 1: raise RuntimeError('invalid worker process group')
-    if group_exists(proc.pid):
-        try: os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError: pass
-    if wait_group_gone(proc, time.monotonic() + 0.35): return
-    if group_exists(proc.pid):
-        try: os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError: pass
-    if not wait_group_gone(proc, time.monotonic() + 1.0):
-        raise RuntimeError('unable to confirm worker process group stopped')
+    global interrupted
+    interrupted = True
 def pdeathsig():
     libc = ctypes.CDLL('libc.so.6', use_errno=True)
     if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0: raise OSError(ctypes.get_errno(), 'PR_SET_PDEATHSIG')
@@ -169,6 +140,103 @@ def pdeathsig():
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGHUP, stop)
 pdeathsig()
+def enable_subreaper():
+    libc = ctypes.CDLL('libc.so.6', use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0: raise OSError(ctypes.get_errno(), 'PR_SET_CHILD_SUBREAPER')
+    value = ctypes.c_int()
+    if libc.prctl(37, ctypes.byref(value), 0, 0, 0) != 0 or value.value != 1: raise RuntimeError('subreaper verification failed')
+def stat_record(pid):
+    value = open('/proc/%d/stat' % pid, encoding='ascii').read()
+    close = value.rfind(')')
+    fields = value[close + 1:].split()
+    return fields[0], int(fields[1]), int(fields[19])
+def register(pid):
+    state, parent, start = stat_record(pid)
+    if parent != os.getpid(): raise RuntimeError('unowned child relationship')
+    fd = os.pidfd_open(pid, 0)
+    try:
+        after = stat_record(pid)
+        info = open('/proc/self/fdinfo/%d' % fd, encoding='ascii').read()
+        if after[1] != os.getpid() or after[2] != start or 'Pid:\t%d' % pid not in info:
+            raise RuntimeError('child identity changed during pidfd registration')
+    except BaseException:
+        os.close(fd)
+        raise
+    item = {'pid':pid, 'start':start, 'fd':fd, 'reaped':False}
+    owned.append(item)
+    return item
+def harvest():
+    children = open('/proc/self/task/%d/children' % os.getpid(), encoding='ascii').read().split()
+    result = []
+    for raw in children:
+        pid = int(raw)
+        _state, parent, start = stat_record(pid)
+        if parent != os.getpid(): raise RuntimeError('child list ownership mismatch')
+        item = next((entry for entry in owned if entry['pid'] == pid and entry['start'] == start), None)
+        if item is None: item = register(pid)
+        result.append(item)
+    return result
+def pid_ready(item): return bool(select.select([item['fd']], [], [], 0)[0])
+def reap_ready():
+    harvest()
+    for item in owned:
+        if item['reaped'] or not pid_ready(item): continue
+        status = os.waitid(os.P_PIDFD, item['fd'], os.WEXITED | os.WNOHANG)
+        if status is not None and status.si_pid:
+            if status.si_pid != item['pid']: raise RuntimeError('pidfd returned wrong child')
+            item['reaped'] = True
+            if worker_process is not None and item['pid'] == worker_process.pid:
+                worker_process.returncode = status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
+def empty():
+    reap_ready()
+    try:
+        status = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return all(pid_ready(item) for item in owned)
+    if status is not None and status.si_pid and not any(item['pid'] == status.si_pid for item in owned):
+        harvest()
+        if not any(item['pid'] == status.si_pid for item in owned): raise RuntimeError('untracked child status')
+    return False
+def wait_empty(deadline):
+    while True:
+        if empty(): return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0: return False
+        pending = [item['fd'] for item in owned if not item['reaped'] and not pid_ready(item)]
+        select.select(pending, [], [], min(0.02, remaining)) if pending else time.sleep(min(0.02, remaining))
+def terminate_children():
+    for signum, duration in ((signal.SIGTERM, 0.35), (signal.SIGKILL, 1.0)):
+        deadline = time.monotonic() + duration
+        sent = set()
+        while True:
+            for item in harvest():
+                key = (item['pid'], item['start'])
+                if key not in sent and not pid_ready(item):
+                    signal.pidfd_send_signal(item['fd'], signum)
+                    sent.add(key)
+            reap_ready()
+            if empty(): return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0: break
+            pending = [item['fd'] for item in owned if not item['reaped'] and not pid_ready(item)]
+            select.select(pending, [], [], min(0.02, remaining)) if pending else time.sleep(min(0.02, remaining))
+    return False
+def fail_closed_hold():
+    while True: time.sleep(3600)
+def safe_cleanup():
+    if workspace is None: return
+    try:
+        root = os.lstat(workspace)
+        if (not stat.S_ISDIR(root.st_mode) or root.st_uid != os.getuid() or stat.S_IMODE(root.st_mode) != 0o700
+                or (root.st_dev, root.st_ino, root.st_uid) != (workspace_identity.st_dev, workspace_identity.st_ino, workspace_identity.st_uid)): return
+        path = os.path.join(workspace, 'worker.py')
+        info = os.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                or (info.st_dev, info.st_ino, info.st_uid) != (worker_identity.st_dev, worker_identity.st_ino, worker_identity.st_uid)): return
+        os.unlink(path)
+        os.rmdir(workspace)
+    except FileNotFoundError:
+        return
 expected = sys.argv[1] if len(sys.argv) == 2 else ''
 worker = read_frame(0, 1024 * 1024)
 if hashlib.sha256(worker).hexdigest() != expected: raise SystemExit('worker digest mismatch')
@@ -176,17 +244,25 @@ request = read_frame(0, MAX_FRAME)
 home = os.path.expanduser('~')
 workspace = tempfile.mkdtemp(prefix='harness-wsl-launch-')
 os.chmod(workspace, 0o700)
+workspace_identity = os.lstat(workspace)
 worker_path = os.path.join(workspace, 'worker.py')
 fd = os.open(worker_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o500)
 try:
-    with os.fdopen(fd, 'wb', closefd=False) as out: out.write(worker)
+    view = memoryview(worker)
+    while view:
+        count = os.write(fd, view)
+        if count <= 0: raise RuntimeError('worker write failed')
+        view = view[count:]
     os.fchmod(fd, 0o500)
+    worker_identity = os.fstat(fd)
 finally: os.close(fd)
 env = {'HOME': home, 'LANG': 'C', 'LC_ALL': 'C', 'PATH': ''}
+enable_subreaper()
 try:
-    worker_process = subprocess.Popen(['/usr/bin/python3', '-I', worker_path, expected], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd='/', close_fds=True, start_new_session=True)
+    worker_process = subprocess.Popen(['/usr/bin/python3', '-I', worker_path, expected], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd='/', close_fds=True)
+    register(worker_process.pid)
 except BaseException:
-    shutil.rmtree(workspace, ignore_errors=True)
+    safe_cleanup()
     raise
 try:
     worker_process.stdin.write(struct.pack('>I', len(request)) + request)
@@ -194,14 +270,15 @@ try:
     stdout_data, stderr_data = bytearray(), bytearray()
     streams = {worker_process.stdout.fileno(): stdout_data, worker_process.stderr.fileno(): stderr_data}
     deadline = time.monotonic() + 132
-    while streams or worker_process.poll() is None:
+    while streams or not pid_ready(next(item for item in owned if item['pid'] == worker_process.pid)):
+        if interrupted: raise InterruptedError('launcher interrupted')
         remaining = deadline - time.monotonic()
         if remaining <= 0: raise TimeoutError('worker response deadline exceeded')
-        ready = select.select([0, *streams], [], [], min(0.05, remaining))[0]
-        if 0 in ready:
+        readable = select.select([0, *streams], [], [], min(0.05, remaining))[0]
+        if 0 in readable:
             if os.read(0, 1): raise RuntimeError('trailing framed input')
             raise RuntimeError('client disconnected')
-        for descriptor in ready:
+        for descriptor in readable:
             if descriptor == 0: continue
             chunk = os.read(descriptor, 65536)
             if not chunk:
@@ -211,23 +288,23 @@ try:
             limit = MAX_FRAME + 4 if descriptor == worker_process.stdout.fileno() else MAX_STDERR
             if len(target) + len(chunk) > limit: raise RuntimeError('worker output limit exceeded')
             target.extend(chunk)
-    code = worker_process.poll()
+    reap_ready()
+    code = worker_process.returncode
     if code is None: raise RuntimeError('worker exit was not confirmed')
-    if group_exists(worker_process.pid):
-        stop_group(worker_process)
-        raise RuntimeError('worker descendants remained after leader exit')
+    if not wait_empty(time.monotonic() + 1.0): raise RuntimeError('worker children remain after leader exit')
     if select.select([0], [], [], 0)[0]:
         if os.read(0, 1): raise RuntimeError('trailing framed input')
         raise RuntimeError('client disconnected')
     out, err = bytes(stdout_data), bytes(stderr_data)
 except BaseException as error:
-    try: stop_group(worker_process)
+    try: stopped = terminate_children()
     except BaseException:
-        shutil.rmtree(workspace, ignore_errors=True)
-        raise RuntimeError('worker cleanup could not be confirmed') from error
-    shutil.rmtree(workspace, ignore_errors=True)
+        fail_closed_hold()
+    if not stopped: fail_closed_hold()
+    safe_cleanup()
     raise
-shutil.rmtree(workspace, ignore_errors=True)
+safe_cleanup()
+for item in owned: os.close(item['fd'])
 if err: sys.stderr.buffer.write(err)
 sys.stdout.buffer.write(out); sys.stdout.buffer.flush()
 raise SystemExit(code)
@@ -279,9 +356,8 @@ function runWsl(
       if (settled || terminationStarted || child.pid === undefined) return;
       terminationStarted = true;
       child.stdin.destroy();
-      treeKill(child.pid, 'SIGTERM', () => undefined);
       forceTimer = setTimeout(() => {
-        if (!settled && child.pid !== undefined) treeKill(child.pid, 'SIGKILL', () => undefined);
+        if (!settled && child.pid !== undefined) child.kill('SIGKILL');
       }, 1500);
       forceTimer.unref();
     };

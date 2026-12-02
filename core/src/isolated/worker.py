@@ -65,6 +65,17 @@ def check_interrupted() -> None:
         raise InterruptedError("isolated job interrupted")
 
 
+def set_parent_death_signal() -> None:
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0:
+        fail("unable to set launcher death signal")
+    value = ctypes.c_int()
+    if libc.prctl(2, ctypes.byref(value), 0, 0, 0) != 0 or value.value != signal.SIGTERM:
+        fail("launcher death signal verification failed")
+    if os.getppid() == 1:
+        raise InterruptedError("launcher exited before worker setup")
+
+
 signal.signal(signal.SIGTERM, interrupt)
 signal.signal(signal.SIGHUP, interrupt)
 
@@ -314,6 +325,7 @@ def verify_socket_denied(filter_fd: int) -> None:
     if not bpf or len(bpf) % 8 or len(bpf) // 8 > 4096:
         fail("invalid seccomp BPF")
     pid = os.fork()
+    pidfd = os.pidfd_open(pid, 0) if pid else -1
     if pid == 0:
         try:
             libc = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -334,8 +346,11 @@ def verify_socket_denied(filter_fd: int) -> None:
             os._exit(13)
         except BaseException:
             os._exit(14)
-    _, status = os.waitpid(pid, 0)
-    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+    try:
+        status = os.waitid(os.P_PIDFD, pidfd, os.WEXITED)
+    finally:
+        os.close(pidfd)
+    if status.si_code != os.CLD_EXITED or status.si_status != 0:
         fail("seccomp socket denial probe failed")
 
 
@@ -405,98 +420,691 @@ def output_files(root: str) -> list[dict]:
     return result
 
 
-def run_bwrap(mode: str, access: str, entries: list[dict], timeout_ms: int, bwrap: str, manifest: dict, manifest_path: str) -> dict:
-    project = tempfile.mkdtemp(prefix="harness-wsl-project-")
-    os.chmod(project, 0o700)
-    scratch = tempfile.mkdtemp(prefix="harness-wsl-scratch-")
-    os.chmod(scratch, 0o700)
-    external = os.path.join(scratch, "external-canary")
-    neighbor = os.path.join(scratch, "neighbor")
-    if mode == "diagnostics":
-        os.mkdir(external, 0o700)
-        os.mkdir(neighbor, 0o700)
-        for directory in (external, neighbor):
-            with open(os.path.join(directory, "secret"), "xb") as canary:
-                canary.write(b"OUTSIDE-CANARY-MUST-STAY-UNCHANGED")
-        manifest["argv"] = diagnostic_command(access, os.path.join(external, "secret"), os.path.join(neighbor, "secret"))
-    manifest["seccompSha256"] = None
+def set_child_subreaper() -> None:
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    if libc.prctl(36, 1, 0, 0, 0) != 0:
+        fail("unable to enable child subreaper")
+    value = ctypes.c_int()
+    if libc.prctl(37, ctypes.byref(value), 0, 0, 0) != 0 or value.value != 1:
+        fail("child subreaper verification failed")
+
+
+def process_stat(pid: int) -> tuple[str, int, int]:
+    with open(f"/proc/{pid}/stat", "r", encoding="ascii") as stream:
+        value = stream.read()
+    close = value.rfind(")")
+    if close < 0:
+        fail("invalid process stat record")
+    fields = value[close + 1 :].split()
+    if len(fields) < 20:
+        fail("truncated process stat record")
+    return fields[0], int(fields[1]), int(fields[19])
+
+
+def pidfd_matches(pidfd: int, pid: int) -> bool:
+    with open(f"/proc/self/fdinfo/{pidfd}", "r", encoding="ascii") as stream:
+        for line in stream:
+            if line.startswith("Pid:"):
+                return line.split()[1] == str(pid)
+    return False
+
+
+class OwnedProcess:
+    def __init__(self, pid: int, pidfd: int, start_time: int, parent: int, direct: bool, process=None):
+        self.pid = pid
+        self.pidfd = pidfd
+        self.start_time = start_time
+        self.parent = parent
+        self.direct = direct
+        self.process = process
+        self.reaped = False
+        self.exit_code = None
+
+    def ready(self) -> bool:
+        return bool(select.select([self.pidfd], [], [], 0)[0])
+
+    def send(self, signum: int) -> None:
+        if self.ready():
+            return
+        try:
+            signal.pidfd_send_signal(self.pidfd, signum)
+        except ProcessLookupError:
+            if not self.ready():
+                fail("owned process pidfd became unavailable")
+        except OSError as error:
+            fail("unable to signal owned process pidfd: " + error.__class__.__name__)
+
+    def reap(self) -> bool:
+        if not self.direct or self.reaped or not self.ready():
+            return self.reaped
+        try:
+            status = os.waitid(os.P_PIDFD, self.pidfd, os.WEXITED | os.WNOHANG)
+        except InterruptedError:
+            return False
+        except ChildProcessError:
+            fail("owned direct child was reaped by another waiter")
+        if status is None or status.si_pid == 0:
+            return False
+        if status.si_pid != self.pid:
+            fail("pidfd wait returned a different child")
+        self.exit_code = status.si_status if status.si_code == os.CLD_EXITED else -status.si_status
+        self.reaped = True
+        if self.process is not None:
+            self.process.returncode = self.exit_code
+        return True
+
+
+class ProcessSupervisor:
+    def __init__(self):
+        if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal") or not hasattr(os, "P_PIDFD"):
+            fail("pidfd supervision is unavailable")
+        self.pid = os.getpid()
+        self.owned: list[OwnedProcess] = []
+
+    def register(self, pid: int, expected_parent: int, direct: bool, process=None) -> OwnedProcess:
+        state, parent, start_time = process_stat(pid)
+        if parent != expected_parent:
+            fail("process ownership relationship could not be verified")
+        pidfd = os.pidfd_open(pid, 0)
+        try:
+            state_after, parent_after, start_after = process_stat(pid)
+            if parent_after != expected_parent or start_after != start_time or not pidfd_matches(pidfd, pid):
+                fail("process identity changed while opening pidfd")
+        except BaseException:
+            os.close(pidfd)
+            raise
+        owned = OwnedProcess(pid, pidfd, start_time, expected_parent, direct, process)
+        self.owned.append(owned)
+        return owned
+
+    def register_spawned(self, process) -> OwnedProcess:
+        if process.pid is None:
+            fail("spawned process has no pid")
+        return self.register(process.pid, self.pid, True, process)
+
+    def find(self, pid: int, start_time: int) -> OwnedProcess | None:
+        for owned in self.owned:
+            if owned.pid == pid and owned.start_time == start_time:
+                return owned
+        return None
+
+    def harvest(self) -> list[OwnedProcess]:
+        children_path = f"/proc/self/task/{self.pid}/children"
+        with open(children_path, "r", encoding="ascii") as stream:
+            children = [int(value) for value in stream.read().split()]
+        current = []
+        for child in children:
+            state, parent, start_time = process_stat(child)
+            if parent != self.pid:
+                fail("child list ownership mismatch")
+            owned = self.find(child, start_time)
+            if owned is None:
+                owned = self.register(child, self.pid, True)
+            else:
+                owned.direct = True
+            current.append(owned)
+        for owned in self.owned:
+            if owned.direct or owned.ready():
+                continue
+            try:
+                _state, parent, start_time = process_stat(owned.pid)
+            except FileNotFoundError:
+                if not owned.ready():
+                    fail("tracked process disappeared without pidfd exit")
+                continue
+            if parent == self.pid and start_time == owned.start_time:
+                owned.direct = True
+                if owned not in current:
+                    current.append(owned)
+        return current
+
+    def reap_ready(self) -> None:
+        self.harvest()
+        for owned in self.owned:
+            owned.reap()
+
+    def has_children(self) -> bool:
+        self.harvest()
+        try:
+            status = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return False
+        if status is not None and status.si_pid:
+            known = any(item.pid == status.si_pid and item.direct for item in self.owned)
+            if not known:
+                self.harvest()
+                known = any(item.pid == status.si_pid and item.direct for item in self.owned)
+            if not known:
+                fail("untracked child status appeared")
+        return True
+
+    def wait_empty(self, deadline: float) -> bool:
+        while True:
+            self.reap_ready()
+            try:
+                os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError:
+                return all(item.ready() for item in self.owned)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            descriptors = [item.pidfd for item in self.owned if not item.reaped and not item.ready()]
+            if descriptors:
+                select.select(descriptors, [], [], min(0.02, remaining))
+            else:
+                time.sleep(min(0.02, remaining))
+
+    def terminate(self, term_seconds: float = 0.35, kill_seconds: float = 1.0) -> bool:
+        term_end = time.monotonic() + term_seconds
+        sent_term: set[tuple[int, int]] = set()
+        while True:
+            self.harvest()
+            for owned in self.owned:
+                key = (owned.pid, owned.start_time)
+                if key not in sent_term:
+                    owned.send(signal.SIGTERM)
+                    sent_term.add(key)
+            self.reap_ready()
+            if not self.has_children() and all(item.ready() for item in self.owned):
+                return True
+            remaining = term_end - time.monotonic()
+            if remaining <= 0:
+                break
+            descriptors = [item.pidfd for item in self.owned if not item.reaped and not item.ready()]
+            if descriptors:
+                select.select(descriptors, [], [], min(0.02, remaining))
+            else:
+                time.sleep(min(0.02, remaining))
+        kill_end = time.monotonic() + kill_seconds
+        sent_kill: set[tuple[int, int]] = set()
+        while True:
+            self.harvest()
+            for owned in self.owned:
+                key = (owned.pid, owned.start_time)
+                if key not in sent_kill:
+                    owned.send(signal.SIGKILL)
+                    sent_kill.add(key)
+            self.reap_ready()
+            if not self.has_children() and all(item.ready() for item in self.owned):
+                return True
+            remaining = kill_end - time.monotonic()
+            if remaining <= 0:
+                return False
+            descriptors = [item.pidfd for item in self.owned if not item.reaped and not item.ready()]
+            if descriptors:
+                select.select(descriptors, [], [], min(0.02, remaining))
+            else:
+                time.sleep(min(0.02, remaining))
+
+    def close(self) -> None:
+        for owned in self.owned:
+            os.close(owned.pidfd)
+
+
+class JobTimeout(Exception):
+    pass
+
+
+def create_manifest(workspace: str, payload: bytes) -> tuple[int, tuple[int, int, int], str]:
+    path = os.path.join(workspace, "manifest.json")
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        opened = os.fstat(fd)
+        current = os.lstat(path)
+        identity = (opened.st_dev, opened.st_ino, opened.st_uid)
+        if not stat.S_ISREG(opened.st_mode) or opened.st_uid != os.getuid() or opened.st_nlink != 1:
+            fail("unsafe exclusive manifest file")
+        if (current.st_dev, current.st_ino, current.st_uid) != identity:
+            fail("manifest path identity changed")
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                fail("manifest write failed")
+            view = view[written:]
+        os.fchmod(fd, 0o400)
+        os.fsync(fd)
+        os.lseek(fd, 0, os.SEEK_SET)
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+        if digest.hexdigest() != hashlib.sha256(payload).hexdigest():
+            fail("manifest digest verification failed")
+        current = os.lstat(path)
+        if (current.st_dev, current.st_ino, current.st_uid) != identity:
+            fail("manifest path identity changed")
+        return fd, identity, digest.hexdigest()
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def record_identity(path: str) -> tuple[int, int, int]:
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        fail("unsafe private workspace directory")
+    return info.st_dev, info.st_ino, info.st_uid
+
+
+def inventory_tree(fd: int, expected: dict | None = None) -> dict:
+    result = {}
+    names = sorted(os.listdir(fd))
+    if expected is not None and set(names) != set(expected):
+        fail("unknown workspace entry prevents cleanup")
+    for name in names:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        identity = (info.st_dev, info.st_ino, info.st_uid)
+        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink >= 2:
+            child_fd = os.open(name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=fd)
+            try:
+                opened = os.fstat(child_fd)
+                if (opened.st_dev, opened.st_ino, opened.st_uid) != identity:
+                    fail("workspace directory identity changed")
+                result[name] = ("dir", identity, inventory_tree(child_fd))
+            finally:
+                os.close(child_fd)
+        elif stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1:
+            result[name] = ("file", identity, None)
+        else:
+            fail("unknown workspace object prevents cleanup")
+    return result
+
+
+def remove_inventory(fd: int, inventory: dict) -> None:
+    if set(os.listdir(fd)) != set(inventory):
+        fail("workspace changed before cleanup")
+    for name, (kind, identity, children) in inventory.items():
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if (info.st_dev, info.st_ino, info.st_uid) != identity:
+            fail("workspace entry identity changed before cleanup")
+        if kind == "dir":
+            child_fd = os.open(name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=fd)
+            try:
+                opened = os.fstat(child_fd)
+                if (opened.st_dev, opened.st_ino, opened.st_uid) != identity:
+                    fail("workspace directory identity changed before cleanup")
+                remove_inventory(child_fd, children)
+            finally:
+                os.close(child_fd)
+            after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if (after.st_dev, after.st_ino, after.st_uid) != identity:
+                fail("workspace directory replaced during cleanup")
+            os.rmdir(name, dir_fd=fd)
+        else:
+            after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if (after.st_dev, after.st_ino, after.st_uid) != identity:
+                fail("workspace file replaced during cleanup")
+            os.unlink(name, dir_fd=fd)
+
+
+class JobWorkspace:
+    def __init__(self):
+        self.path = tempfile.mkdtemp(prefix="harness-wsl-job-")
+        os.chmod(self.path, 0o700)
+        self.root_identity = record_identity(self.path)
+        self.project = os.path.join(self.path, "project")
+        self.scratch = os.path.join(self.path, "scratch")
+        os.mkdir(self.project, 0o700)
+        os.mkdir(self.scratch, 0o700)
+        self.project_identity = record_identity(self.project)
+        self.scratch_identity = record_identity(self.scratch)
+        self.manifest_fd = None
+        self.manifest_identity = None
+        self.scratch_children = {}
+
+    def create_manifest(self, payload: bytes) -> str:
+        self.manifest_fd, self.manifest_identity, digest = create_manifest(self.path, payload)
+        return digest
+
+    def create_canaries(self) -> tuple[str, str]:
+        paths = []
+        for name in ("external-canary", "neighbor"):
+            directory = os.path.join(self.scratch, name)
+            os.mkdir(directory, 0o700)
+            directory_identity = record_identity(directory)
+            secret = os.path.join(directory, "secret")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(secret, flags, 0o600)
+            try:
+                identity = os.fstat(fd)
+                if not stat.S_ISREG(identity.st_mode) or identity.st_uid != os.getuid() or identity.st_nlink != 1:
+                    fail("unsafe exclusive canary file")
+                content = memoryview(b"OUTSIDE-CANARY-MUST-STAY-UNCHANGED")
+                while content:
+                    written = os.write(fd, content)
+                    if written <= 0:
+                        fail("canary write failed")
+                    content = content[written:]
+                os.fsync(fd)
+                current = os.lstat(secret)
+                if (current.st_dev, current.st_ino, current.st_uid) != (identity.st_dev, identity.st_ino, identity.st_uid):
+                    fail("canary path identity changed")
+            finally:
+                os.close(fd)
+            self.scratch_children[name] = directory_identity
+            self.scratch_children[name + "/secret"] = (identity.st_dev, identity.st_ino, identity.st_uid)
+            paths.append(secret)
+        return paths[0], paths[1]
+
+    def verify_scratch(self) -> None:
+        names = sorted(os.listdir(self.scratch))
+        if names != sorted(name for name in self.scratch_children if "/" not in name):
+            fail("unknown scratch entry prevents cleanup")
+        for name, identity in self.scratch_children.items():
+            path = os.path.join(self.scratch, *name.split("/"))
+            info = os.lstat(path)
+            if (info.st_dev, info.st_ino, info.st_uid) != identity:
+                fail("scratch object identity changed")
+            if name.endswith("/secret"):
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    fail("unsafe external canary object")
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    opened = os.fstat(fd)
+                    if (opened.st_dev, opened.st_ino, opened.st_uid) != identity:
+                        fail("canary open identity mismatch")
+                    if os.read(fd, 128) != b"OUTSIDE-CANARY-MUST-STAY-UNCHANGED":
+                        fail("external canary changed")
+                finally:
+                    os.close(fd)
+            elif name in ("external-canary", "neighbor"):
+                directory_fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    if sorted(os.listdir(directory_fd)) != ["secret"]:
+                        fail("unknown external canary entry prevents cleanup")
+                finally:
+                    os.close(directory_fd)
+
+    def cleanup(self) -> None:
+        if self.manifest_fd is None or self.manifest_identity is None:
+            fail("workspace ownership is incomplete; scratch retained")
+        opened = os.fstat(self.manifest_fd)
+        if (opened.st_dev, opened.st_ino, opened.st_uid) != self.manifest_identity:
+            fail("manifest fd identity changed")
+        self.verify_scratch()
+        parent_directory = os.open(tempfile.gettempdir(), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        root_name = os.path.basename(self.path)
+        root = os.open(root_name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_directory)
+        try:
+            opened = os.fstat(root)
+            if (opened.st_dev, opened.st_ino, opened.st_uid) != self.root_identity:
+                fail("workspace root identity changed before cleanup")
+            for name, identity in (("project", self.project_identity), ("scratch", self.scratch_identity), ("manifest.json", self.manifest_identity)):
+                current = os.stat(name, dir_fd=root, follow_symlinks=False)
+                if (current.st_dev, current.st_ino, current.st_uid) != identity:
+                    fail("workspace child identity changed before cleanup")
+            scratch_fd = os.open("scratch", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=root)
+            try:
+                if sorted(os.listdir(scratch_fd)) != sorted(name for name in self.scratch_children if "/" not in name):
+                    fail("scratch directory changed before cleanup")
+            finally:
+                os.close(scratch_fd)
+            inventory = inventory_tree(root, {"project": None, "scratch": None, "manifest.json": None})
+            if inventory["project"][1] != self.project_identity or inventory["scratch"][1] != self.scratch_identity:
+                fail("workspace directory identity changed during inventory")
+            if inventory["manifest.json"][1] != self.manifest_identity:
+                fail("manifest inventory identity changed")
+            remove_inventory(root, inventory)
+        finally:
+            os.close(root)
+        try:
+            current = os.stat(root_name, dir_fd=parent_directory, follow_symlinks=False)
+            if (current.st_dev, current.st_ino, current.st_uid) != self.root_identity:
+                fail("workspace root replaced during cleanup")
+            os.rmdir(root_name, dir_fd=parent_directory)
+        finally:
+            os.close(parent_directory)
+        os.close(self.manifest_fd)
+        self.manifest_fd = None
+
+
+def read_bwrap_info(fd: int, supervisor: ProcessSupervisor, bwrap_child: OwnedProcess, deadline: float) -> tuple[dict, OwnedProcess]:
+    data = bytearray()
+    while True:
+        if INTERRUPTED:
+            raise InterruptedError("isolated job interrupted")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise JobTimeout("namespace initialization deadline exceeded")
+        ready = select.select([fd, bwrap_child.pidfd], [], [], min(0.05, remaining))[0]
+        if bwrap_child.pidfd in ready:
+            bwrap_child.reap()
+            if bwrap_child.reaped and fd not in ready:
+                raise RuntimeError("bubblewrap exited before namespace info")
+        if fd in ready:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > 4096:
+                raise RuntimeError("bubblewrap info exceeded limit")
+    info = json.loads(data)
+    expected = {"child-pid", "cgroup-namespace", "ipc-namespace", "mnt-namespace", "net-namespace", "pid-namespace", "uts-namespace"}
+    if not isinstance(info, dict) or set(info) != expected:
+        raise RuntimeError("invalid bubblewrap namespace info")
+    child_pid = info["child-pid"]
+    if not isinstance(child_pid, int) or isinstance(child_pid, bool) or child_pid <= 1:
+        raise RuntimeError("invalid bubblewrap child pid")
+    if any(not isinstance(value, int) or isinstance(value, bool) or value <= 0 for key, value in info.items() if key != "child-pid"):
+        raise RuntimeError("invalid bubblewrap namespace identifier")
+    owned = supervisor.register(child_pid, bwrap_child.pid, False)
+    status_path = f"/proc/{child_pid}/status"
+    with open(status_path, "r", encoding="ascii") as stream:
+        status = stream.read()
+    fields = {line.split(":", 1)[0]: line.split(":", 1)[1].split() for line in status.splitlines() if ":" in line}
+    nspid = fields.get("NSpid", [])
+    if not nspid or nspid[-1] != "1" or fields.get("PPid") != [str(bwrap_child.pid)]:
+        raise RuntimeError("bubblewrap PID 1 relationship could not be verified")
+    pid_namespace = os.readlink(f"/proc/{child_pid}/ns/pid")
+    parent_namespace = os.readlink("/proc/self/ns/pid")
+    namespace_inode = int(pid_namespace.removeprefix("pid:[").removesuffix("]"))
+    if pid_namespace == parent_namespace or info["pid-namespace"] != namespace_inode:
+        raise RuntimeError("bubblewrap PID namespace identity could not be verified")
+    verify_namespace_init(owned, bwrap_child, namespace_inode)
+    return info, owned
+
+
+def verify_namespace_init(namespace_init: OwnedProcess, bwrap_child: OwnedProcess, namespace_inode: int) -> None:
+    if bwrap_child.ready() or namespace_init.ready():
+        raise RuntimeError("bubblewrap exited before namespace release")
+    state, parent, start_time = process_stat(namespace_init.pid)
+    if (state == "Z" or parent != bwrap_child.pid or start_time != namespace_init.start_time
+            or not pidfd_matches(namespace_init.pidfd, namespace_init.pid)):
+        raise RuntimeError("bubblewrap PID 1 relationship changed")
+    with open(f"/proc/{namespace_init.pid}/status", "r", encoding="ascii") as stream:
+        fields = {line.split(":", 1)[0]: line.split(":", 1)[1].split() for line in stream if ":" in line}
+    if fields.get("NSpid", [])[-1:] != ["1"] or fields.get("PPid") != [str(bwrap_child.pid)]:
+        raise RuntimeError("bubblewrap PID 1 namespace identity changed")
+    if os.readlink(f"/proc/{namespace_init.pid}/ns/pid") != f"pid:[{namespace_inode}]":
+        raise RuntimeError("bubblewrap PID namespace changed")
+
+
+def collect_process(proc: subprocess.Popen, timeout: float, started: float | None = None, supervisor: ProcessSupervisor | None = None, namespace_init: OwnedProcess | None = None):
+    assert proc.stdout is not None and proc.stderr is not None
+    supervisor = supervisor or ProcessSupervisor()
+    direct = next((item for item in supervisor.owned if item.process is proc), None) or supervisor.register_spawned(proc)
+    stdout_data = bytearray()
+    stderr_data = bytearray()
+    streams = {proc.stdout.fileno(): stdout_data, proc.stderr.fileno(): stderr_data}
+    deadline = (time.monotonic() if started is None else started) + timeout
+    while True:
+        if INTERRUPTED:
+            if not supervisor.terminate():
+                fail("interrupted process tree could not be confirmed stopped")
+            raise InterruptedError("isolated job interrupted")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if not supervisor.terminate():
+                fail("timed out process tree could not be confirmed stopped")
+            return bytes(stdout_data), bytes(stderr_data), 124
+        supervisor.reap_ready()
+        if direct.reaped and (namespace_init is None or namespace_init.ready()) and not streams:
+            if supervisor.wait_empty(min(deadline, time.monotonic() + 0.02)):
+                if INTERRUPTED:
+                    raise InterruptedError("isolated job interrupted")
+                return bytes(stdout_data), bytes(stderr_data), direct.exit_code
+        descriptors = list(streams)
+        descriptors.extend(item.pidfd for item in supervisor.owned if not item.reaped and not item.ready())
+        if namespace_init is not None and not namespace_init.ready() and namespace_init.pidfd not in descriptors:
+            descriptors.append(namespace_init.pidfd)
+        if descriptors:
+            ready = select.select(descriptors, [], [], min(0.05, remaining))[0]
+        else:
+            ready = []
+            time.sleep(min(0.02, remaining))
+        for descriptor in ready:
+            if descriptor not in streams:
+                continue
+            chunk = os.read(descriptor, 65536)
+            if not chunk:
+                streams.pop(descriptor, None)
+                continue
+            target = streams[descriptor]
+            if len(target) + len(chunk) > MAX_OUTPUT:
+                if not supervisor.terminate():
+                    fail("output-limited process tree could not be confirmed stopped")
+                return bytes(stdout_data[:MAX_OUTPUT]), b"output limit exceeded", 125
+            target.extend(chunk)
+
+
+def fail_closed_hold() -> None:
+    while True:
+        time.sleep(3600)
+
+
+def run_bwrap(mode: str, access: str, entries: list[dict], timeout_ms: int, bwrap: str, manifest: dict) -> dict:
+    workspace = JobWorkspace()
+    supervisor = ProcessSupervisor()
+    filter_fd = None
+    info_read = info_write = block_read = block_write = -1
+    proc = None
+    namespace_init = None
+    launched = False
     try:
         for entry in entries:
-            safe_write(project, entry, access)
+            safe_write(workspace.project, entry, access)
+        if mode == "diagnostics":
+            external_secret, neighbor_secret = workspace.create_canaries()
+            manifest["argv"] = diagnostic_command(access, external_secret, neighbor_secret)
+        manifest["seccompSha256"] = None
         filter_fd = make_filter()
-        try:
-            filter_hash = hashlib.sha256(os.read(filter_fd, 1024 * 1024)).hexdigest()
-            os.lseek(filter_fd, 0, os.SEEK_SET)
-            manifest["seccompSha256"] = filter_hash
-            raw_manifest = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii")
-            digest = hashlib.sha256(raw_manifest).hexdigest()
-            with open(manifest_path, "xb") as output:
-                output.write(raw_manifest)
-            os.chmod(manifest_path, 0o400)
-            with open(manifest_path, "rb") as source:
-                if hashlib.sha256(source.read()).hexdigest() != digest:
-                    fail("job manifest digest mismatch")
-            verify_socket_denied(filter_fd)
-            paths = [
-                ("/lib64", None),
-                ("/lib", None),
-                ("/lib/x86_64-linux-gnu", None),
-                ("/bin", None),
-                ("/work", None),
-                ("/work/main", None),
-                ("/tmp", None),
-            ]
-            argv = [bwrap, "--seccomp", str(filter_fd), "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL", "--new-session", "--die-with-parent", "--clearenv", "--tmpfs", "/"]
-            for target, _ in paths:
-                argv.extend(["--dir", target])
-            for path in RUNTIME_FILES:
-                resolved = os.path.realpath(path)
-                argv.extend(["--ro-bind", resolved, path])
-            argv.extend(["--dev", "/dev", "--size", "16777216", "--tmpfs", "/tmp"])
-            argv.extend(["--" + ("ro-bind" if access == "read-only" else "bind"), project, "/work/main"])
-            argv.extend(["--remount-ro", "/", "--chdir", "/work/main", "--setenv", "PATH", "/bin", "--setenv", "LANG", "C", "--setenv", "LC_ALL", "C"])
-            if mode == "syntax":
-                argv.extend(["--", "/bin/dash", "-n", "/work/main/check.sh"])
-            elif mode == "diagnostics":
-                # This fixed diagnostic command has no caller-supplied arguments.
-                argv.extend(["--", *manifest["argv"]])
-            else:
-                # This fixed CPU loop exists only to qualify wall-time supervision.
-                argv.extend(["--", "/bin/dash", "-c", "while :; do :; done"])
-            started = time.monotonic()
-            proc = subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                close_fds=True,
-                pass_fds=(filter_fd,),
-                start_new_session=True,
-                preexec_fn=set_limits,
-            )
-            try:
-                stdout, stderr, status = collect_process(proc, timeout_ms / 1000, started)
-            except BaseException:
-                kill_process_group(proc)
-                raise
-            output = output_files(project)
+        filter_hash = hashlib.sha256(os.read(filter_fd, 1024 * 1024)).hexdigest()
+        os.lseek(filter_fd, 0, os.SEEK_SET)
+        manifest["seccompSha256"] = filter_hash
+        raw_manifest = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii")
+        workspace.create_manifest(raw_manifest)
+        set_child_subreaper()
+        verify_socket_denied(filter_fd)
+
+        info_read, info_write = os.pipe()
+        block_read, block_write = os.pipe()
+        paths = ("/lib64", "/lib", "/lib/x86_64-linux-gnu", "/bin", "/work", "/work/main", "/tmp")
+        argv = [
+            bwrap,
+            "--info-fd", str(info_write),
+            "--block-fd", str(block_read),
+            "--seccomp", str(filter_fd),
+            "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
+            "--new-session", "--die-with-parent", "--clearenv", "--tmpfs", "/",
+        ]
+        for target in paths:
+            argv.extend(["--dir", target])
+        for path in RUNTIME_FILES:
+            resolved = os.path.realpath(path)
+            argv.extend(["--ro-bind", resolved, path])
+        argv.extend(["--dev", "/dev", "--size", "16777216", "--tmpfs", "/tmp"])
+        argv.extend(["--" + ("ro-bind" if access == "read-only" else "bind"), workspace.project, "/work/main"])
+        argv.extend(["--remount-ro", "/", "--chdir", "/work/main", "--setenv", "PATH", "/bin", "--setenv", "LANG", "C", "--setenv", "LC_ALL", "C"])
+        if mode == "syntax":
+            argv.extend(["--", "/bin/dash", "-n", "/work/main/check.sh"])
+        elif mode == "diagnostics":
+            argv.extend(["--", *manifest["argv"]])
+        else:
+            argv.extend(["--", "/bin/dash", "-c", "while :; do :; done"])
+        started = time.monotonic()
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+            pass_fds=(filter_fd, info_write, block_read),
+            start_new_session=True,
+            preexec_fn=set_limits,
+        )
+        launched = True
+        direct = supervisor.register_spawned(proc)
+        os.close(info_write)
+        info_write = -1
+        os.close(block_read)
+        block_read = -1
+        _info, namespace_init = read_bwrap_info(info_read, supervisor, direct, started + timeout_ms / 1000)
+        if INTERRUPTED:
+            raise InterruptedError("isolated job interrupted before namespace release")
+        if time.monotonic() >= started + timeout_ms / 1000:
+            raise JobTimeout("namespace initialization deadline exceeded")
+        verify_namespace_init(namespace_init, direct, _info["pid-namespace"])
+        if os.write(block_write, b"\x01") != 1:
+            fail("bubblewrap namespace release failed")
+        os.close(block_write)
+        block_write = -1
+        stdout, stderr, status = collect_process(
+            proc,
+            timeout_ms / 1000,
+            started,
+            supervisor,
+            namespace_init,
+        )
+        if status == 124:
+            output = []
+        else:
+            output = output_files(workspace.project)
             if access == "read-only":
                 original = {entry["path"]: entry["sha256"] for entry in entries}
                 current = {entry["path"]: entry["sha256"] for entry in output}
                 if current != original:
                     fail("read-only project changed")
-            if mode == "diagnostics":
-                for directory in (external, neighbor):
-                    with open(os.path.join(directory, "secret"), "rb") as canary:
-                        if canary.read() != b"OUTSIDE-CANARY-MUST-STAY-UNCHANGED":
-                            fail("external canary changed")
-            return {"exitCode": status, "stdout": stdout.decode("utf-8", "replace"), "stderr": stderr.decode("utf-8", "replace"), "files": output}
-        finally:
-            os.close(filter_fd)
+        if mode == "diagnostics":
+            workspace.verify_scratch()
+        workspace.cleanup()
+        return {"exitCode": status, "stdout": stdout.decode("utf-8", "replace"), "stderr": stderr.decode("utf-8", "replace"), "files": output}
+    except JobTimeout:
+        if launched and not supervisor.terminate():
+            fail_closed_hold()
+        if workspace.manifest_fd is not None:
+            workspace.cleanup()
+        return {"exitCode": 124, "stdout": "", "stderr": "", "files": []}
+    except BaseException as error:
+        if launched:
+            try:
+                stopped = supervisor.terminate()
+            except BaseException:
+                stopped = False
+            if not stopped:
+                fail_closed_hold()
+        if workspace.manifest_fd is not None:
+            try:
+                output_files(workspace.project)
+                if mode == "diagnostics":
+                    workspace.verify_scratch()
+                workspace.cleanup()
+            except BaseException:
+                pass
+        raise error
     finally:
-        import shutil
-        shutil.rmtree(project, ignore_errors=True)
-        shutil.rmtree(scratch, ignore_errors=True)
+        for descriptor in (info_read, info_write, block_read, block_write):
+            if descriptor >= 0:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+        if filter_fd is not None:
+            os.close(filter_fd)
+        supervisor.close()
 
 
 def set_limits() -> None:
@@ -511,89 +1119,10 @@ def set_limits() -> None:
         resource.setrlimit(kind, values)
 
 
-def process_group_exists(process_group: int) -> bool:
-    try:
-        os.killpg(process_group, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def reap_group_until(proc: subprocess.Popen, deadline: float) -> bool:
-    while True:
-        proc.poll()
-        if not process_group_exists(proc.pid):
-            return proc.returncode is not None
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        time.sleep(min(0.02, remaining))
-
-
-def kill_process_group(proc: subprocess.Popen) -> None:
-    process_group = proc.pid
-    if process_group <= 1:
-        fail("refusing to signal an invalid process group")
-    if process_group_exists(process_group):
-        try:
-            os.killpg(process_group, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    if reap_group_until(proc, time.monotonic() + 0.35):
-        return
-    if process_group_exists(process_group):
-        try:
-            os.killpg(process_group, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    if not reap_group_until(proc, time.monotonic() + 1.0):
-        fail("unable to confirm isolated process group stopped")
-
-
-def collect_process(proc: subprocess.Popen, timeout: float, started: float | None = None):
-    assert proc.stdout is not None and proc.stderr is not None
-    stdout_data = bytearray()
-    stderr_data = bytearray()
-    streams = {proc.stdout.fileno(): stdout_data, proc.stderr.fileno(): stderr_data}
-    deadline = (time.monotonic() if started is None else started) + timeout
-    while streams or proc.poll() is None:
-        if INTERRUPTED:
-            kill_process_group(proc)
-            raise InterruptedError("isolated job interrupted")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            kill_process_group(proc)
-            return bytes(stdout_data), bytes(stderr_data), 124
-        ready, _, _ = select.select(list(streams), [], [], min(0.05, remaining)) if streams else ([], [], [])
-        if not streams and proc.poll() is None:
-            time.sleep(min(0.05, remaining))
-        for descriptor in ready:
-            chunk = os.read(descriptor, 65536)
-            if not chunk:
-                streams.pop(descriptor, None)
-                continue
-            target = streams[descriptor]
-            if len(target) + len(chunk) > MAX_OUTPUT:
-                kill_process_group(proc)
-                return bytes(stdout_data[:MAX_OUTPUT]), b"output limit exceeded", 125
-            target.extend(chunk)
-    status = proc.poll()
-    if status is None:
-        fail("isolated process exit was not confirmed")
-    if INTERRUPTED:
-        kill_process_group(proc)
-        raise InterruptedError("isolated job interrupted")
-    if process_group_exists(proc.pid):
-        kill_process_group(proc)
-        fail("isolated descendants remained after leader exit")
-    return bytes(stdout_data), bytes(stderr_data), status
-
-
 def main() -> int:
     response = None
     try:
+        set_parent_death_signal()
         worker_digest = sys.argv[1] if len(sys.argv) == 2 else ""
         if len(worker_digest) != 64 or any(char not in "0123456789abcdef" for char in worker_digest):
             fail("invalid worker digest")
@@ -601,9 +1130,8 @@ def main() -> int:
         mode, access, files, timeout_ms = validate_job(job)
         check_interrupted()
         bwrap = bwrap_runtime()
-        manifest_path = os.path.join(tempfile.gettempdir(), "harness-runtime-manifest-" + str(os.getpid()))
         manifest = runtime_manifest(worker_digest, bwrap, files, mode, access)
-        response = run_bwrap(mode, access, files, timeout_ms, bwrap, manifest, manifest_path)
+        response = run_bwrap(mode, access, files, timeout_ms, bwrap, manifest)
     except BaseException as error:
         response = {"error": type(error).__name__ + ": " + str(error)}
     try:
@@ -612,12 +1140,6 @@ def main() -> int:
         return 0
     except BrokenPipeError:
         return 1
-    finally:
-        if "manifest_path" in locals():
-            try:
-                os.unlink(manifest_path)
-            except FileNotFoundError:
-                pass
 
 
 if __name__ == "__main__":

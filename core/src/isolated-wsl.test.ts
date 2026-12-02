@@ -53,7 +53,7 @@ function wslPython(script: string, args: string[] = [], input?: Buffer): string 
 function listWorkerTemps(): string[] {
   return JSON.parse(
     wslPython(
-      "import json,os; print(json.dumps(sorted(name for name in os.listdir('/tmp') if name.startswith(('harness-wsl-launch-','harness-wsl-project-','harness-wsl-scratch-')))))",
+      "import json,os; print(json.dumps(sorted(name for name in os.listdir('/tmp') if name.startswith(('harness-wsl-launch-','harness-wsl-job-','harness-wsl-project-','harness-wsl-scratch-')))))",
     ),
   ) as string[];
 }
@@ -89,8 +89,129 @@ test('isolated WSL reports real dash syntax failures and denies external access'
   assert.equal(Buffer.from(writable.files[0]!.bytes).toString('utf8'), 'writable');
 });
 
-test('isolated WSL wall-time and abort stop the Linux process group', async () => {
+test('isolated WSL preserves legacy-name canaries and refuses manifest collisions', async () => {
   await bootstrapIsolatedWsl();
+  const fixture = String.raw`
+import hashlib, json, os, sys
+source = sys.stdin.buffer.read()
+worker = {'__name__': 'isolated_worker_fixture'}
+exec(compile(source, 'worker.py', 'exec'), worker)
+legacy = '/tmp/harness-runtime-manifest-' + str(os.getpid())
+fd = os.open(legacy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+try:
+    marker = b'legacy-canary-owned-by-test'
+    os.write(fd, marker)
+    identity = os.fstat(fd)
+finally:
+    os.close(fd)
+content = b'echo isolated\n'
+entry = {'repoId':'main','path':'check.sh','sha256':hashlib.sha256(content).hexdigest(),'bytes':content}
+bwrap = worker['bwrap_runtime']()
+manifest = worker['runtime_manifest']('a'*64, bwrap, [entry], 'syntax', 'read-only')
+accepted = worker['run_bwrap']('syntax','read-only',[entry],10000,bwrap,manifest)
+assert accepted['exitCode']==0, accepted
+assert accepted['files'][0]['bytes'] and open(legacy,'rb').read()==marker
+bad = dict(entry, bytes=b'if then\n', sha256=hashlib.sha256(b'if then\n').hexdigest())
+bad_manifest = worker['runtime_manifest']('a'*64, bwrap, [bad], 'syntax', 'read-only')
+rejected = worker['run_bwrap']('syntax','read-only',[bad],10000,bwrap,bad_manifest)
+assert rejected['exitCode']!=0 and open(legacy,'rb').read()==marker
+workspace = worker['JobWorkspace']()
+collision = os.path.join(workspace.path, 'manifest.json')
+fd = os.open(collision, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+try:
+    os.write(fd, b'collision-canary')
+    collision_identity = os.fstat(fd)
+finally:
+    os.close(fd)
+try:
+    workspace.create_manifest(b'{"format":1}')
+    raise AssertionError('exclusive manifest collision was accepted')
+except FileExistsError:
+    pass
+current = os.lstat(collision)
+assert (current.st_dev,current.st_ino,current.st_uid)==(collision_identity.st_dev,collision_identity.st_ino,collision_identity.st_uid)
+assert open(collision,'rb').read()==b'collision-canary'
+os.unlink(collision)
+workspace.create_manifest(b'{"format":1}')
+workspace.cleanup()
+assert open(legacy,'rb').read()==marker
+current = os.lstat(legacy)
+assert (current.st_dev,current.st_ino,current.st_uid)==(identity.st_dev,identity.st_ino,identity.st_uid)
+os.unlink(legacy)
+print('manifest ownership checks passed')
+`;
+  const workerBytes = readFileSync(workerPath);
+  assert.match(wslPython(fixture, [], workerBytes), /manifest ownership checks passed/);
+});
+
+test('supervisor signals only held pidfds and never a reused numeric PID', () => {
+  const fixture = String.raw`
+import os, signal, subprocess, sys, time
+source = sys.stdin.buffer.read()
+worker = {'__name__': 'isolated_worker_fixture'}
+exec(compile(source, 'worker.py', 'exec'), worker)
+worker['set_child_subreaper']()
+supervisor = worker['ProcessSupervisor']()
+old = subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(.05)'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+old_owned = supervisor.register_spawned(old)
+assert supervisor.wait_empty(time.monotonic()+2)
+new = subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(2)'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+new_owned = supervisor.register_spawned(new)
+original_pid = old_owned.pid
+old_owned.pid = new.pid
+real_send = signal.pidfd_send_signal
+calls = []
+def spy(fd, number, *args, **kwargs):
+    calls.append((fd, number))
+    return real_send(fd, number, *args, **kwargs)
+signal.pidfd_send_signal = spy
+old_owned.send(signal.SIGTERM)
+assert calls == [], calls
+old_owned.pid = original_pid
+new_owned.send(signal.SIGTERM)
+assert calls == [(new_owned.pidfd, signal.SIGTERM)], calls
+assert supervisor.wait_empty(time.monotonic()+2)
+supervisor.close()
+print('pidfd identity checks passed')
+`;
+  const workerBytes = readFileSync(workerPath);
+  assert.match(wslPython(fixture, [], workerBytes), /pidfd identity checks passed/);
+});
+
+test('supervisor withholds cleanup while an owned pidfd is still live', () => {
+  const fixture = String.raw`
+import os, signal, subprocess, sys, time
+source = sys.stdin.buffer.read()
+worker = {'__name__': 'isolated_worker_fixture'}
+exec(compile(source, 'worker.py', 'exec'), worker)
+worker['set_child_subreaper']()
+workspace = worker['JobWorkspace']()
+workspace.create_manifest(b'{"format":1}')
+supervisor = worker['ProcessSupervisor']()
+process = subprocess.Popen([sys.executable,'-I','-c','import time;time.sleep(3)'],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+owned = supervisor.register_spawned(process)
+real_send = signal.pidfd_send_signal
+signal.pidfd_send_signal = lambda *args, **kwargs: None
+assert not supervisor.terminate(term_seconds=.02,kill_seconds=.02)
+assert not owned.ready()
+assert os.path.isdir(workspace.path)
+assert os.path.exists(os.path.join(workspace.path,'manifest.json'))
+signal.pidfd_send_signal = real_send
+owned.send(signal.SIGKILL)
+assert supervisor.wait_empty(time.monotonic()+2)
+workspace.cleanup()
+supervisor.close()
+print('unconfirmed stop retained owned scratch')
+`;
+  const workerBytes = readFileSync(workerPath);
+  assert.match(wslPython(fixture, [], workerBytes), /unconfirmed stop retained owned scratch/);
+});
+
+test('isolated WSL wall-time and abort stop the Linux process tree', async () => {
+  await bootstrapIsolatedWsl();
+  const initializationTimeout = await runIsolatedWslTimeoutProbe(policy(), new AbortController().signal, 1);
+  assert.equal(initializationTimeout.exitCode, 124);
+  assert.deepEqual(initializationTimeout.files, []);
   const timed = await runIsolatedWslTimeoutProbe(policy(), new AbortController().signal, 100);
   assert.equal(timed.exitCode, 124);
   const controller = new AbortController();
@@ -104,42 +225,73 @@ test('isolated WSL wall-time and abort stop the Linux process group', async () =
 
 test('supervisor enforces its single deadline after stdout or stderr EOF', () => {
   const fixture = String.raw`
-import json, os, signal, subprocess, sys, time
+import os, signal, subprocess, sys, time
 source = sys.stdin.buffer.read()
 worker = {'__name__': 'isolated_worker_fixture'}
 exec(compile(source, 'worker.py', 'exec'), worker)
+worker['set_child_subreaper']()
 def run_case(close_fds, sleep_seconds, timeout, expected, threshold):
     close_code = ''.join('os.close(%d);' % fd for fd in close_fds)
     code = 'import os,time;' + close_code + 'time.sleep(%r)' % sleep_seconds
     process = subprocess.Popen([sys.executable, '-I', '-c', code], stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
+    supervisor = worker['ProcessSupervisor']()
+    supervisor.register_spawned(process)
     started = time.monotonic()
-    _, _, status = worker['collect_process'](process, timeout)
+    _, _, status = worker['collect_process'](process, timeout, supervisor=supervisor)
     elapsed = time.monotonic() - started
     assert status == expected, (status, elapsed)
     assert elapsed < threshold, elapsed
-    assert process.poll() is not None
-    assert not worker['process_group_exists'](process.pid)
+    assert process.returncode is not None
+    assert supervisor.wait_empty(time.monotonic() + 0.3)
+    supervisor.close()
 run_case((1,), 0.15, 2.0, 0, 0.8)
 run_case((2,), 0.15, 2.0, 0, 0.8)
 run_case((1,2), 0.15, 2.0, 0, 0.8)
 run_case((1,2), 0.70, 0.10, 124, 0.65)
 close_code = 'import os,time;os.close(1);os.close(2);time.sleep(2)'
 process = subprocess.Popen([sys.executable, '-I', '-c', close_code], stdin=subprocess.DEVNULL,
-    stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
+supervisor = worker['ProcessSupervisor']()
+supervisor.register_spawned(process)
 signal.signal(signal.SIGALRM, worker['interrupt'])
 signal.setitimer(signal.ITIMER_REAL, 0.15)
 started = time.monotonic()
 try:
-    worker['collect_process'](process, 5.0)
+    worker['collect_process'](process, 5.0, supervisor=supervisor)
     raise AssertionError('cancel signal was ignored after output EOF')
 except InterruptedError:
-    worker['kill_process_group'](process)
+    assert supervisor.wait_empty(time.monotonic() + 0.3)
 finally:
     signal.setitimer(signal.ITIMER_REAL, 0)
+    worker['INTERRUPTED'] = False
 assert time.monotonic() - started < 0.65
-assert process.poll() is not None
-assert not worker['process_group_exists'](process.pid)
+assert process.returncode is not None
+supervisor.close()
+ignore_code = 'import os,signal,time;os.close(1);os.close(2);signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(3)'
+process = subprocess.Popen([sys.executable, '-I', '-c', ignore_code], stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True)
+supervisor = worker['ProcessSupervisor']()
+supervisor.register_spawned(process)
+started = time.monotonic()
+_, _, status = worker['collect_process'](process, 0.10, supervisor=supervisor)
+assert status == 124
+assert time.monotonic() - started < 1.0
+assert process.returncode is not None
+assert supervisor.wait_empty(time.monotonic() + 0.3)
+supervisor.close()
+leader = 'import os,subprocess,sys;subprocess.Popen([sys.executable,"-I","-c","import os,time;os.setsid();os.close(1);os.close(2);time.sleep(2)"]);os._exit(0)'
+process = subprocess.Popen([sys.executable, '-I', '-c', leader], stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=False)
+supervisor = worker['ProcessSupervisor']()
+supervisor.register_spawned(process)
+started = time.monotonic()
+_, _, status = worker['collect_process'](process, 0.10, supervisor=supervisor)
+assert status == 124
+assert time.monotonic() - started < 0.7
+assert process.returncode is not None
+assert supervisor.wait_empty(time.monotonic() + 0.3)
+supervisor.close()
 print('supervisor EOF fixtures passed')
 `;
   const workerBytes = readFileSync(workerPath);
