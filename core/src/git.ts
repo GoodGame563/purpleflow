@@ -264,6 +264,7 @@ export class Git {
   /** Текущая ветка рабочей копии (null — detached HEAD). */
   async currentBranch(dir: string): Promise<string | null> {
     const r = await run(this.bin, ['symbolic-ref', '--short', '-q', 'HEAD'], { cwd: dir, env: this.env });
+    if (r.code !== 0 && (r.code !== 1 || r.stderr.trim())) throw new Error(`Не удалось проверить symbolic-ref HEAD: ${r.stderr.trim()}`);
     return r.stdout.trim() || null;
   }
 
