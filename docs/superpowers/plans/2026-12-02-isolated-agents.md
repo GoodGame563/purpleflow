@@ -88,6 +88,38 @@ assert.throws(() => authorize(freezePolicy(p), ref.id, '1'), /denied/);
 
 ### Task 2. Реальный Desktop CLI с динамическими функциями
 
+#### Обязательная защита подготовки до диагностики CLI
+
+**Files** — `core/src/isolated/profile-writer.ts`, `core/src/isolated-profile-writer.test.ts`, `core/scripts/check-isolated-codex.ts`.
+
+```ts
+interface ProfileWriter {
+  bundled(): Promise<string>;
+  writeNew(name: 'catalog.json' | 'config.toml', text: string): Promise<void>;
+  startProbe(effort: string): Promise<import('node:child_process').ChildProcessWithoutNullStreams>;
+  dispose(): Promise<void>;
+}
+```
+
+- [ ] В unit-тесте Core подставить вымышленный Windows layout, fs-адаптер и spy spawn. `openProbe` в тестовом стенде использует тот же валидатор и порядок действий, что реальная фабрика. Ни один тест не открывает пользовательские файлы.
+
+```ts
+for (const base of [home, home.toUpperCase(), primaryCodex, customCodex, junction, foreign]) {
+  const fixture = fakeProfileFixture({ base, home, primaryCodex, customCodex });
+  await assert.rejects(fixture.openProbe(), /PROFILE_PATH_DENIED/);
+  assert.deepEqual(fixture.mutations, []);
+  assert.equal(fixture.spawnCount, 0);
+}
+```
+
+- [ ] `npx tsx --test core/src/isolated-profile-writer.test.ts` должен сначала упасть. Реализовать `createProbeProfile(exe: string): Promise<ProfileWriter>` по разделу о владении профилем. exe прошёл проверку digest. База из доверенного сервиса Core, случайный корень через `mkdtemp`. На диске маркер `.harness-profile-owner`, в Core независимая запись nonce, purpose, realpath и file ID. Публичных присваиваемых полей пути нет. Отдельный тип постоянного login-профиля не предоставляет `dispose` или запись пробного config.
+- [ ] `bundled` запускает только `debug models --bundled` в новом пустом профиле. `startProbe` требует обоих успешно закрытых файлов, сверяет хеши, ограничивает провайдер локальной фикстурой и формирует argv из спеки. Для всех режимов spawn с явными `cwd`, `env`, `shell:false`. После ошибки подготовки экземпляр запрещает новые записи и запуск. Сервер фикстуры закрыть при любой ошибке.
+- [ ] Смоделировать отказ mkdir, создания маркера, записи второго файла и закрытия fd. Проверить отсутствие последующих запусков и удаления чужих файлов. Подмена каталога ссылкой, скопированный маркер, неизвестный файл или исчезнувший маркер вызывают отказ `dispose` до первого удаления. Для успешной пары параллельных проб проверить разные корни, неизменный process.env и сохранность второго корня после очистки первого.
+- [ ] CLI-регрессия через отдельный процесс Node в тестовой базе с фиктивными HOME/USERPROFILE/CODEX_HOME и контрольными config.toml в двух чужих папках. Передать запрещённый `--profile-dir`, затем отдельно подменить TMP/TEMP на фиктивный HOME. Ожидать ошибку аргумента или пути, ненулевой exit, ноль запусков CLI и побайтно прежние маркеры. Повторить с отсутствующим config и проверить отсутствие новых файлов. В положительном сценарии разрешённый приватный temp внутри фиктивной AppData работает.
+- [ ] Повторить unit/CLI-регрессии, typecheck Core и проверить diff. Самостоятельный коммит `fix: require ownership before Codex profile effects`. Только после этого запускать локальную пробу.
+
+#### Протокол и инструменты
+
 **Files** — codex.ts, codex-session.ts, `core/src/isolated-codex.test.ts`, `core/scripts/check-isolated-codex.ts`.
 
 **Interfaces** — использовать `detectCodexRuntime` из `core/src/codex-runtime.ts`, типы результатов PurpleFlow и общий redactor. Экспортировать из адаптера `runIsolatedCodex`, старый `runCodex` оставить для прежних сценариев.
@@ -224,14 +256,12 @@ await expect(page.getByRole('button', { name: 'Запустить агента' 
 
 ## Приложение к задаче 2. Воспроизводимая локальная проба
 
-Сохранить блок в отдельный временный `replay.mjs`. Из корня запустить `node <replay.mjs> <абсолютный путь codex.exe> gpt-6-luna`. На базе подготовки все четыре slug из спецификации вернули `OFFLINE OK` при high. Временный профиль создаётся заново, без входа. CLI предупредил, что в TEMP не создаёт PATH aliases. Это короткая проба протокола конкретной сборки. Для рабочего квалификатора нужны разбор структуры каталога инструментов, отрицательные тесты, все настройки и проверки из задачи 2. Не переносить проверку имён регулярным выражением в production.
+На базе подготовки все четыре slug из спецификации вернули `OFFLINE OK` при high. CLI предупредил, что в TEMP не создаёт PATH aliases. Ниже протокольная часть адаптирована для `core/scripts/check-isolated-codex.ts`. Новый ProfileWriter ещё предстоит реализовать и проверить. Блок требует фабрики из задачи 2 и не служит самостоятельной командой диагностики. Контроль имён регулярным выражением заменить в рабочем квалификаторе разбором структуры каталога. Код запуска обязан обработать ошибки событий и закрыть сервер, дождаться остановки CLI, затем вызвать `profile.dispose()`. При отказе очистки не повторять удаление через shell.
 
 <!-- prettier-ignore -->
 ```js
-import {mkdtempSync,readFileSync,writeFileSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {join} from 'node:path';
-import {execFileSync,spawn} from 'node:child_process';
+import {readFileSync} from 'node:fs';
+import {createProbeProfile} from '../src/isolated/profile-writer.js';
 import {createInterface} from 'node:readline';
 import {createServer} from 'node:http';
 import {createHash} from 'node:crypto';
@@ -240,15 +270,12 @@ import assert from 'node:assert/strict';
 const [exe, model] = process.argv.slice(2);
 assert.equal(createHash('sha256').update(readFileSync(exe)).digest('hex'),
   '2a1ec3f1dd463fd30224be4c0c67d3fe83d3d863a3d7539ccad366952436d2aa');
-const cwd = mkdtempSync(join(tmpdir(),'harness-offline-'));
-const env = {SystemRoot:process.env.SystemRoot, CODEX_HOME:cwd, HOME:cwd,
-  USERPROFILE:cwd, APPDATA:cwd, LOCALAPPDATA:cwd, TEMP:cwd, TMP:cwd};
-const bundled = execFileSync(exe,['debug','models','--bundled'],{cwd,env,maxBuffer:20e6});
+const profile = await createProbeProfile(exe);
+const bundled = await profile.bundled();
 const entry = JSON.parse(bundled).models.find(x=>x.slug===model);
 Object.assign(entry,{shell_type:'disabled',apply_patch_tool_type:null,tool_mode:null,
   experimental_supported_tools:[],multi_agent_version:null,node_repl_disabled:true});
-const catalog = join(cwd,'catalog.json');
-writeFileSync(catalog,JSON.stringify({models:[entry]}));
+await profile.writeNew('catalog.json',JSON.stringify({models:[entry]}));
 const spec = readFileSync('docs/specs/isolated-agents.md','utf8');
 const fence = String.fromCharCode(96).repeat(3);
 const config = spec.split(fence+'toml')[1].split(fence)[0];
@@ -277,13 +304,12 @@ const server = createServer(async(q,r)=>{
   r.end();
 });
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-writeFileSync(join(cwd,'config.toml'),[
+await profile.writeNew('config.toml',[
   'model_provider="localp4"',config,'[model_providers.localp4]','name="p4"',
   'base_url="http://127.0.0.1:'+server.address().port+'/v1"',
   'wire_api="responses"','supports_websockets=false'
 ].join('\n'));
-const child=spawn(exe,['app-server','--strict-config','-c','model_catalog_json='+JSON.stringify(catalog),
-  '-c','model_reasoning_effort="high"'],{cwd,env});
+const child=await profile.startProbe('high');
 child.stderr.resume();
 const send=m=>child.stdin.write(JSON.stringify(m)+'\n');
 process.exitCode=1;
