@@ -207,6 +207,8 @@ assert.equal(link([]).card,null)
 
 ## Задача 5. Подключить почтовые ящики и действия
 
+[Этап 5A](2026-12-03-mail-read.md) разрешает отдельно разработать закрытую библиотеку чтения и локальный TLS-стенд. До приёмки host, vault и хранилища результатов библиотеку не подключать. Для 5A использовать частную установку зависимостей по отдельному плану. Привязка страницы к Batch, GUI и почтовые изменения остаются в следующем этапе.
+
 Создать `core/src/sites/{mail,mail-sync}.ts`, `core/src/site-mail.test.ts`, `app/src/main/{mail-client,mail-auth,mail-client.test}.ts`, `app/src/renderer/src/screens/harness/MailAccounts.tsx`, `app/e2e/site-mail.spec.ts`.
 Изменить `app/package.json`, `package-lock.json`, `app/src/main/{core-host,index,adapter-vault}.ts`, `app/src/shared/ipc.ts`, `app/src/preload/index.ts`, `core/src/model/{api,sites}.ts`, `core/src/adapters/{policy,transport}.ts`, `core/src/sites/{queue,store}.ts`, `app/src/renderer/src/screens/harness/{HarnessScreen,JobsPanel}.tsx`.
 
