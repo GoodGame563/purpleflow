@@ -1,6 +1,6 @@
 # Проверка скрипта сайта Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> Выполняйте план по [процессу проекта](../../specs/development-process.md) и [AGENTS.md](../../../AGENTS.md). Если навыки `superpowers:subagent-driven-development` и `superpowers:executing-plans` недоступны, продолжайте по этому процессу без установки навыков и повторного согласования. Отдельные рабочие копии, назначенные роли, проверки, ревью и независимый аудит обязательны. В отчёте указывайте только фактически использованные навыки.
 
 **Goal:** До запуска проверить структуру, пути исполнения и заявленные эффекты скрипта сайта.
 
