@@ -968,6 +968,7 @@ test('readChatTranscript filters exact IDs before requiring provenance from mess
     );
     assert.throws(() => readChatTranscript(core.kernel, chat.id), /no verified provenance/);
     assert.throws(() => readChatTranscript(core.kernel, chat.id, ['selected-message', 'selected-message']), /Invalid exact transcript/);
+    assert.throws(() => readChatTranscript(core.kernel, chat.id, ['missing-message']), /Ambiguous transcript message ID/);
 
     const memory = core.kernel.getMemoryServices().memory;
     memory.setGrant(memory.revision, 'reader', chat.id, { mode: 'transcript' });
@@ -1012,6 +1013,132 @@ test('readChatTranscript filters exact IDs before requiring provenance from mess
     });
     assert.throws(() => memory.readExact(pendingLease, [pendingRef]), /unavailable/);
     memory.retire(pendingLease);
+    core.kernel.closeMemoryServices();
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test('Kernel rejects ambiguous raw transcript IDs before status filtering and commits no partial exposure', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-chat-ambiguous-transcript-'));
+  const core = makeCore({});
+  try {
+    const chat = await core.createChat({ projectPath: project, agent: 'claude' });
+    const chatPath = path.join(core.kernel.opts.dataDir, 'chats', `${chat.id}.json`);
+    const persisted = JSON.parse(fs.readFileSync(chatPath, 'utf8')) as ChatFile;
+    const memory = core.kernel.getMemoryServices().memory;
+    const seed = memory.openLease('reader', 'seed-transcript-dependency');
+    const dependency = memory.appendOwn(seed, 0, 'transcript dependency C marker');
+    memory.retire(seed);
+    memory.setGrant(memory.revision, 'reader', chat.id, { mode: 'transcript' });
+    const timestamp = new Date().toISOString();
+    const row = (value: Record<string, unknown>) => value as unknown as ChatFile['messages'][number];
+    const selectedY = row({
+      id: 'selected-Y',
+      role: 'assistant',
+      at: timestamp,
+      text: 'selected Y marker',
+      memoryLabels: { origin: [], requires: [] },
+    });
+    const doneX = row({
+      id: 'ambiguous-X',
+      role: 'assistant',
+      at: timestamp,
+      text: 'completed X marker',
+      memoryLabels: { origin: [dependency], requires: [dependency] },
+    });
+    const pendingSame = row({
+      id: 'ambiguous-X',
+      role: 'assistant',
+      at: timestamp,
+      text: 'completed X marker',
+      pending: true,
+      memoryLabels: { origin: [dependency], requires: [dependency] },
+    });
+    const pendingDifferent = row({
+      id: 'ambiguous-X',
+      role: 'assistant',
+      at: timestamp,
+      text: 'different pending X text',
+      pending: true,
+      memoryLabels: { origin: [], requires: [] },
+    });
+    const queuedDifferent = row({
+      id: 'ambiguous-X',
+      role: 'assistant',
+      at: timestamp,
+      text: 'different queued X text',
+      queued: true,
+      memoryLabels: { origin: [], requires: [] },
+    });
+    const unselectedRows = [
+      row({ id: 'unselected-legacy', role: 'assistant', at: timestamp, text: 'legacy' }),
+      null as unknown as ChatFile['messages'][number],
+      row({ id: 'unselected-pending', role: 'assistant', at: timestamp, text: 'pending', pending: true }),
+      row({ id: 'unselected-pending', role: 'assistant', at: timestamp, text: 'duplicate pending', pending: true }),
+    ];
+    const xRef = {
+      kind: 'message' as const,
+      source: chat.id,
+      id: 'ambiguous-X',
+      version: 1,
+      hash: createHash('sha256').update('completed X marker', 'utf8').digest('hex'),
+    };
+    const yRef = {
+      ...xRef,
+      id: 'selected-Y',
+      hash: createHash('sha256').update('selected Y marker', 'utf8').digest('hex'),
+    };
+    const cases: Array<{ name: string; duplicateRows: ChatFile['messages'] }> = [
+      { name: 'two identical completed rows', duplicateRows: [doneX, { ...doneX }] },
+      { name: 'completed then pending with same metadata', duplicateRows: [doneX, pendingSame] },
+      { name: 'pending first with changed text and metadata', duplicateRows: [pendingDifferent, doneX] },
+      { name: 'completed then queued with changed text and metadata', duplicateRows: [doneX, queuedDifferent] },
+      { name: 'queued first with changed text and metadata', duplicateRows: [queuedDifferent, doneX] },
+    ];
+
+    for (const [index, scenario] of cases.entries()) {
+      persisted.messages = [selectedY, ...scenario.duplicateRows, ...unselectedRows];
+      fs.writeFileSync(chatPath, JSON.stringify(persisted));
+      const beforeFile = fs.readFileSync(chatPath);
+      assert.deepEqual(
+        readChatTranscript(core.kernel, chat.id, ['selected-Y']).map((message) => message.id),
+        ['selected-Y'],
+        `${scenario.name}: unselected duplicate and legacy rows do not block Y`,
+      );
+      assert.throws(() => readChatTranscript(core.kernel, chat.id, ['ambiguous-X']), /Ambiguous transcript message ID/);
+      assert.throws(() => readChatTranscript(core.kernel, chat.id), /Ambiguous transcript message ID/);
+
+      const oneRefLease = memory.openScoped('reader', `ambiguous-single-${index}`, {
+        ownSaved: true,
+        connected: [chat.id],
+        exact: [xRef],
+      });
+      assert.throws(() => memory.readExact(oneRefLease, [xRef]), /Ambiguous transcript message ID/);
+      assert.deepEqual(memory.currentLabels(oneRefLease), { origin: [], requires: [] });
+      memory.retire(oneRefLease);
+
+      const mixedLease = memory.openScoped('reader', `ambiguous-mixed-${index}`, {
+        ownSaved: true,
+        connected: [chat.id],
+        exact: [yRef, xRef],
+      });
+      assert.throws(() => memory.readExact(mixedLease, [yRef, xRef]), /Ambiguous transcript message ID/);
+      assert.deepEqual(memory.currentLabels(mixedLease), { origin: [], requires: [] });
+      memory.retire(mixedLease);
+      assert.deepEqual(fs.readFileSync(chatPath), beforeFile, 'ambiguous reads preserve owner history verbatim');
+    }
+
+    persisted.messages = [doneX, pendingSame];
+    fs.writeFileSync(chatPath, JSON.stringify(persisted));
+    const fullLease = memory.openScoped('reader', 'ambiguous-full-transcript', {
+      ownSaved: false,
+      connected: [chat.id],
+      exact: [],
+    });
+    assert.throws(() => memory.select(fullLease, 'completed X marker'), /Ambiguous transcript message ID/);
+    assert.deepEqual(memory.currentLabels(fullLease), { origin: [], requires: [] });
+    memory.retire(fullLease);
     core.kernel.closeMemoryServices();
   } finally {
     fs.rmSync(project, { recursive: true, force: true });

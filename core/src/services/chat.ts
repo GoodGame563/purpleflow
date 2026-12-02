@@ -132,6 +132,17 @@ export function readChatTranscript(k: Kernel, source: string, ids?: readonly str
   const candidates = selectedIds
     ? chat.messages.filter((message) => message && typeof message === 'object' && selectedIds.has(message.id))
     : chat.messages;
+  const rawCounts = new Map<string, number>();
+  for (const message of candidates) {
+    if (!message || typeof message !== 'object' || typeof message.id !== 'string') continue;
+    rawCounts.set(message.id, (rawCounts.get(message.id) ?? 0) + 1);
+  }
+  if (
+    (selectedIds && [...selectedIds].some((id) => rawCounts.get(id) !== 1)) ||
+    (!selectedIds && [...rawCounts.values()].some((count) => count !== 1))
+  ) {
+    throw new Error('Ambiguous transcript message ID');
+  }
   const messages = candidates.filter((message) => {
     if (!message || typeof message !== 'object') throw new Error('Legacy chat history has no verified provenance');
     return !message.pending && !message.queued;
