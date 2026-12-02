@@ -206,6 +206,26 @@ git diff --check
 
 - [ ] Коммит `fix: validate participation answers and preserve unresolved rechecks`. Зафиксировать результаты на точном SHA, передать Sol и независимому аудитору.
 
+#### Task 2A. Исправление цикла 3/6
+
+Sol подтвердил устранение F1–F3 на `565a6d0`. Все 99 штатных целевых проверок прошли. Из 51 независимой проверки четыре выявили один дефект F4 при чтении сохранённого JSON null. Task 1 принята на 5/6. API и схема 3 неизменны.
+
+- [ ] В `core/src/background-participation.test.ts` подготовить синтетические запросы в состояниях `open, applying, uncertain, resolved, expired, superseded` через обычные методы. Для каждого состояния подставить в собственную временную SQLite поочерёдно JSON null, массив, строку, число, boolean, неполный объект, массив вместо хеша и синтаксически неверный JSON. Перед вызовом закрыть соединение, использованное для подмены. Проверить точный код ошибки и неизменность файла данных после отказа. Для примера `file` — путь к `background.sqlite` текущего теста, `p` — его ParticipationStore.
+
+```ts
+const before = fs.readFileSync(file);
+assert.throws(() => p.list(source.project, 13), {
+  code: 'PARTICIPATION_BLOCKER_CORRUPT',
+});
+assert.deepEqual(fs.readFileSync(file), before);
+```
+
+- [ ] В `core/src/background/participation.ts` отделить обработку `observe(..., null, ...)` от `parseBlocker(json): ParticipationBlocker`. Парсить в unknown. Проверить ненулевой объект, затем применить общий строгий валидатор BG3.2. Явная ошибка с code `PARTICIPATION_BLOCKER_CORRUPT` и безопасным сообщением о повреждённом blocker относится только к разбору сохранённого значения. Не маскировать ошибки SQLite. Приведение типа и случайный TypeError при доступе к expiresAt не удовлетворяют контракту.
+- [ ] Применить проверку до возврата записи из `findRequest` и при чтении списка, включая завершённые вопросы. В `core/src/background/store.ts` перед первой записью при повторном открытии схемы 3 проверить тем же парсером строки, затрагиваемые восстановлением applying/uncertain. При отказе сохранить поколение и закрыть соединения по BG1.2. Миграции 1/2 не требуют чтения ещё не созданных таблиц.
+- [ ] На повреждённом текущем вопросе проверить повтор observe, снятие и замену на большей seq, reserve для open, settle для applying, confirm для uncertain. Проверить rollback списка с другим истекающим вопросом. Сопоставить байты файла и строки четырёх таблиц до и после отказа. При повреждении applying проверить отказ рестарта до смены поколения. Восстановить исходные байты поля только в тесте и подтвердить штатное восстановление.
+- [ ] Положительная пара — объект с допустимыми nullable-полями, затем снятие на большей seq, повтор снятия, перезапуск и чтение исторического объекта с теми же тремя каналами. Проверить новый вопрос после снятия и отсутствие изменений прежней истории. Для снятия во время ответа сохранить неизвестность его применения.
+- [ ] Выполнить `node --import tsx --test core/src/background.test.ts core/src/background-participation.test.ts core/src/memory.test.ts`. Сохранить 99 прежних проверок, добавить регрессии и повторить 51 независимую проверку в новых профилях. Согласовать с оркестратором очередь полной проверки. Коммит `fix: reject corrupt stored participation blockers before use`, затем свежие ревью и аудит точного SHA. Исполнение и подключение 2B/2C остаются за рамками исправления.
+
 #### Task 2B и 2C. Подключение после приёмки зависимостей
 
 Создать `core/src/background/runtime.ts`, `core/src/background/participation.ts`, `core/src/background-runtime.test.ts`. Изменить `core/src/model/background.ts`, `core/src/harness.ts`, `core/src/model/harness.ts`, `core/src/orchestrator.ts`, `core/src/proc.ts`, `core/src/store.ts`, `scripts/harness-run.ts`. Сохранить принятые контракты графа.
