@@ -21,7 +21,7 @@ const roles: HarnessRole[] = ['planner', 'executor', 'checks', 'reviewer', 'visu
 const now = () => new Date().toISOString();
 const idPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/;
 type GraphProgram = Extract<HarnessStage, { kind: 'program' }>;
-type GraphProgramTask = { stageId: string; executionId: string; stage: GraphProgram };
+type GraphProgramTask = { stageId: string; executionId: string; cycle: number; grant: string; stage: GraphProgram };
 type GraphSettlement = {
   durationMs: number;
   exitCode: number | null;
@@ -167,8 +167,11 @@ export class HarnessService {
   private readonly graphQueue = new Map<string, Promise<void>>();
   private readonly graphFaults = new Map<string, string>();
   private readonly graphSettlements = new Map<string, Map<string, GraphSettlement>>();
+  private readonly graphNoSpawn = new Map<string, Set<string>>();
   private readonly pendingGraphLaunches = new Map<string, Set<string>>();
   private readonly graphStopRequests = new Set<string>();
+  private readonly activeLocks = new Map<string, number>();
+  private readonly retainedLocks = new Map<string, number>();
   constructor(
     dataDir: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
@@ -180,6 +183,42 @@ export class HarnessService {
   private file(id: string): string {
     if (!idPattern.test(id)) throw new Error('Invalid run ID');
     return path.join(this.dir, `${id}.json`);
+  }
+
+  private graphFenceFile(id: string): string {
+    return `${this.file(id)}.dirty`;
+  }
+
+  private graphFenceFault(id: string): string | undefined {
+    const file = this.graphFenceFile(id);
+    if (!fs.existsSync(file)) return undefined;
+    try {
+      const fault = fs.readFileSync(file, 'utf8').trim();
+      return redactDiagnostics(fault || 'Harness graph has an unresolved storage write', this.env).slice(0, 2000);
+    } catch (error) {
+      return redactDiagnostics(`Harness graph has an unreadable storage fence: ${(error as Error).message}`, this.env).slice(0, 2000);
+    }
+  }
+
+  private writeGraphFence(run: HarnessRun): void {
+    if (run.workflow.version !== 2) return;
+    fs.writeFileSync(this.graphFenceFile(run.id), `${run.storageFault ?? 'Harness graph write in progress'}\n`, { flag: 'w' });
+  }
+
+  private clearGraphFence(id: string): void {
+    try {
+      fs.unlinkSync(this.graphFenceFile(id));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+
+  private writeLockHeader(id: string, marker: 'clean' | 'pending'): void {
+    const fd = this.activeLocks.get(id);
+    if (fd === undefined) throw new Error('Graph write requires its run lock');
+    const header = Buffer.from(marker === 'clean' ? String(process.pid) : `${process.pid}\nGRAPH_WRITE_PENDING`, 'utf8');
+    fs.ftruncateSync(fd, 0);
+    fs.writeSync(fd, header, 0, header.length, 0);
   }
 
   private async project(projectPath: string): Promise<string> {
@@ -251,16 +290,23 @@ export class HarnessService {
   private save(run: HarnessRun): void {
     run.updatedAt = now();
     try {
+      if (run.workflow.version === 2) this.writeLockHeader(run.id, 'pending');
+      this.writeGraphFence(run);
       this.writeRun(run);
+      if (run.workflow.version === 2) {
+        this.clearGraphFence(run.id);
+        this.writeLockHeader(run.id, 'clean');
+      }
     } catch (error) {
       if (run.workflow.version === 2) {
         const fault = this.rememberGraphFault(run.id, error);
         try {
           const current = this.load(run.id) ?? structuredClone(run);
-          const unstarted = this.pendingGraphLaunches.get(run.id) ?? new Set<string>();
-          this.applyGraphStorageFault(current, fault, unstarted);
+          this.applyGraphStorageFault(current, fault, this.pendingGraphLaunches.get(run.id) ?? new Set<string>());
           current.updatedAt = now();
           this.writeRun(current);
+          this.clearGraphFence(current.id);
+          this.writeLockHeader(current.id, 'clean');
           this.afterSuccessfulSave(current);
         } catch (recoveryError) {
           trace('harness graph storage recovery', redactDiagnostics((recoveryError as Error).message, this.env));
@@ -319,6 +365,15 @@ export class HarnessService {
     return changed;
   }
 
+  private rememberGraphNoSpawn(id: string, executionId: string): void {
+    let rows = this.graphNoSpawn.get(id);
+    if (!rows) {
+      rows = new Set();
+      this.graphNoSpawn.set(id, rows);
+    }
+    rows.add(executionId);
+  }
+
   private rememberGraphSettlement(id: string, executionId: string, settlement: GraphSettlement): void {
     let settlements = this.graphSettlements.get(id);
     if (!settlements) {
@@ -340,10 +395,15 @@ export class HarnessService {
     changed = this.stopGraph(run, 'interrupted', run.storageFault) || changed;
     if (run.stop !== previousStop) changed = true;
     for (const result of this.stages(run)) {
-      if (result.status !== 'running' || !unstarted.has(result.executionId!)) continue;
+      if (result.status !== 'running') continue;
+      const noSpawn = this.graphNoSpawn.get(run.id)?.has(result.executionId!) === true;
+      if (result.launchState !== 'reserved' && !noSpawn && !unstarted.has(result.executionId!)) continue;
       result.status = 'skipped';
-      result.message = 'Не запущено: ошибка хранения остановила выдачу';
+      result.message = noSpawn
+        ? 'Не запущено: выдача не сохранилась и spawn не вызывался'
+        : 'Не запущено: ошибка хранения остановила выдачу';
       result.finishedAt = now();
+      result.launchState = 'reserved';
       delete result.ownerPid;
       changed = true;
     }
@@ -375,6 +435,12 @@ export class HarnessService {
         const result = run.attempts.flatMap((attempt) => attempt.stages).find((row) => row.executionId === executionId);
         if (result?.finishedAt === settlement.finishedAt && result.status !== 'running') settlements!.delete(executionId);
       }
+      const noSpawn = this.graphNoSpawn.get(run.id);
+      for (const executionId of noSpawn ?? []) {
+        const result = run.attempts.flatMap((attempt) => attempt.stages).find((row) => row.executionId === executionId);
+        if (result?.status !== 'running') noSpawn!.delete(executionId);
+      }
+      if (noSpawn?.size === 0) this.graphNoSpawn.delete(run.id);
       if (settlements?.size === 0) this.graphSettlements.delete(run.id);
       this.pendingGraphLaunches.delete(run.id);
       if (run.status !== 'running') this.graphStopRequests.delete(run.id);
@@ -410,6 +476,8 @@ export class HarnessService {
           throw new Error('Invalid persisted graph stage status');
         if (result.ownerPid !== undefined && (!Number.isSafeInteger(result.ownerPid) || result.ownerPid <= 0))
           throw new Error('Invalid persisted graph owner PID');
+        if (result.launchState !== undefined && result.launchState !== 'reserved' && result.launchState !== 'issued')
+          throw new Error('Invalid persisted graph launch state');
         if (result.returned !== undefined && typeof result.returned !== 'boolean') throw new Error('Invalid persisted graph return marker');
         if (result.unknown !== undefined && typeof result.unknown !== 'boolean') throw new Error('Invalid persisted graph outcome marker');
         if (result.returned) {
@@ -470,8 +538,11 @@ export class HarnessService {
   private async locked<T>(id: string, fn: () => Promise<T>): Promise<T> {
     const lock = `${this.file(id)}.lock`;
     const recovery = `${lock}.recovery`;
-    let fd: number | undefined;
-    while (!fd) {
+    let fd = this.retainedLocks.get(id);
+    const retained = fd !== undefined;
+    if (retained) this.retainedLocks.delete(id);
+    let waited = 0;
+    while (fd === undefined) {
       if (fs.existsSync(recovery)) throw new Error('Harness lock recovery is unresolved; manual verification required');
       try {
         fd = fs.openSync(lock, 'wx');
@@ -484,10 +555,18 @@ export class HarnessService {
           if ((readError as NodeJS.ErrnoException).code === 'ENOENT') continue;
           throw readError;
         }
-        const owner = Number(ownerText);
+        const [ownerLine, marker] = ownerText.split(/\r?\n/, 2);
+        const owner = Number(ownerLine);
         if (!Number.isSafeInteger(owner) || owner <= 0)
           throw new Error('Harness lock owner is ambiguous; manual verification required', { cause: error });
+        if (marker === 'GRAPH_WRITE_PENDING') {
+          if (alive(owner))
+            throw new Error('Harness graph mutation is unresolved; owner must reconcile before another write', { cause: error });
+          throw new Error('Harness graph mutation has an unresolved stale owner; manual verification required', { cause: error });
+        }
         if (alive(owner)) {
+          waited += 25;
+          if (waited >= 5000) throw new Error('Harness run lock is busy; retry after the current transition', { cause: error });
           await new Promise((resolve) => setTimeout(resolve, 25));
           continue;
         }
@@ -502,7 +581,8 @@ export class HarnessService {
         try {
           fs.writeFileSync(recoveryFd, String(process.pid));
           const current = fs.readFileSync(lock, 'utf8');
-          if (current !== ownerText || alive(Number(current)))
+          const [currentOwner, currentMarker] = current.split(/\r?\n/, 2);
+          if (current !== ownerText || currentMarker === 'GRAPH_WRITE_PENDING' || alive(Number(currentOwner)))
             throw new Error('Harness lock owner changed during recovery; manual verification required', { cause: error });
           fs.unlinkSync(lock);
         } finally {
@@ -511,16 +591,38 @@ export class HarnessService {
         }
       }
     }
+    this.activeLocks.set(id, fd);
     let result!: T;
     let operationError: unknown;
     let operationFailed = false;
     try {
-      fs.writeFileSync(fd, String(process.pid));
+      if (!retained) this.writeLockHeader(id, 'clean');
       result = await fn();
     } catch (error) {
       operationError = error;
       operationFailed = true;
     }
+
+    const durableStorageFault = (() => {
+      try {
+        return Boolean(this.load(id)?.storageFault);
+      } catch {
+        return true;
+      }
+    })();
+    const unresolvedLocalFault = this.graphFaults.has(id) && !this.graphFenceFault(id) && !durableStorageFault;
+    if (unresolvedLocalFault) {
+      try {
+        this.writeLockHeader(id, 'pending');
+      } catch (error) {
+        trace('harness graph lock fence', redactDiagnostics((error as Error).message, this.env));
+      }
+      this.activeLocks.delete(id);
+      this.retainedLocks.set(id, fd);
+      if (operationFailed) throw operationError;
+      return result;
+    }
+
     let cleanupError: unknown;
     try {
       fs.closeSync(fd);
@@ -529,13 +631,38 @@ export class HarnessService {
     }
     try {
       try {
-        if (fs.readFileSync(lock, 'utf8') === String(process.pid)) fs.unlinkSync(lock);
+        if (fs.readFileSync(lock, 'utf8').split(/\r?\n/, 1)[0] === String(process.pid)) fs.unlinkSync(lock);
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') cleanupError ??= error;
       }
     } catch (error) {
       cleanupError ??= error;
     }
+    if (cleanupError) {
+      const isGraphRun = (() => {
+        try {
+          return this.load(id)?.workflow.version === 2;
+        } catch {
+          return true;
+        }
+      })();
+      if (isGraphRun && fs.existsSync(lock)) {
+        try {
+          const retainedFd = fs.openSync(lock, 'r+');
+          this.activeLocks.set(id, retainedFd);
+          try {
+            this.writeLockHeader(id, 'pending');
+          } catch (error) {
+            trace('harness graph lock fence', redactDiagnostics((error as Error).message, this.env));
+          }
+          this.activeLocks.delete(id);
+          this.retainedLocks.set(id, retainedFd);
+        } catch (retainError) {
+          trace('harness graph lock retention', redactDiagnostics((retainError as Error).message, this.env));
+        }
+      }
+    }
+    this.activeLocks.delete(id);
     if (operationFailed) {
       if (cleanupError) trace('harness lock cleanup', redactDiagnostics((cleanupError as Error).message, this.env));
       throw operationError;
@@ -611,7 +738,7 @@ export class HarnessService {
   private async inspectGraph(run: HarnessRun): Promise<HarnessRun> {
     let changed = false;
     const rows = this.stages(run);
-    const fault = this.graphFaults.get(run.id) ?? run.storageFault;
+    const fault = this.graphFaults.get(run.id) ?? run.storageFault ?? this.graphFenceFault(run.id);
     if (fault) changed = this.applyGraphStorageFault(run, fault, this.pendingGraphLaunches.get(run.id)) || changed;
     if (this.stopForLostGraphOwners(run)) changed = true;
     const running = rows.filter((result) => result.status === 'running');
@@ -645,7 +772,7 @@ export class HarnessService {
         changed = true;
       }
     }
-    if (changed || (fault && this.graphFaults.has(run.id))) {
+    if (changed || (fault && (this.graphFaults.has(run.id) || this.graphFenceFault(run.id)))) {
       this.save(run);
     }
     return run;
@@ -656,7 +783,11 @@ export class HarnessService {
     // Read active process snapshots without racing its writer. Waiting/finished inspection uses the same lock as mutations.
     if (!run) return run;
     const graphNeedsInspection =
-      run.workflow.version === 2 && (Boolean(run.storageFault) || this.graphFaults.has(id) || Boolean(this.graphSettlements.get(id)?.size));
+      run.workflow.version === 2 &&
+      (Boolean(run.storageFault) ||
+        this.graphFaults.has(id) ||
+        Boolean(this.graphSettlements.get(id)?.size) ||
+        Boolean(this.graphFenceFault(id)));
     if (
       (!graphNeedsInspection && run.status === 'passed') ||
       (run.workflow.version === 1 && run.status === 'running' && run.ownerPid && alive(run.ownerPid))
@@ -825,13 +956,31 @@ export class HarnessService {
       changed = true;
     }
     for (const result of this.stages(run)) {
-      if (result.status !== 'pending' && result.status !== 'waiting') continue;
-      result.status = 'skipped';
-      result.message = redactDiagnostics(`Пропуск из-за остановки прогона: ${message}`, this.env);
-      result.finishedAt = now();
-      changed = true;
+      if (result.status === 'running' && result.launchState === 'reserved') {
+        result.status = 'skipped';
+        result.message = redactDiagnostics(`Не запущено: остановка прогона до выдачи: ${message}`, this.env);
+        result.finishedAt = now();
+        delete result.ownerPid;
+        changed = true;
+      } else if (result.status === 'pending' || result.status === 'waiting') {
+        result.status = 'skipped';
+        result.message = redactDiagnostics(`Пропуск из-за остановки прогона: ${message}`, this.env);
+        result.finishedAt = now();
+        changed = true;
+      }
     }
     return changed;
+  }
+
+  private updateGraphAggregate(run: HarnessRun): void {
+    const live = this.stages(run).filter((result) => result.status === 'running');
+    if (live.length) {
+      run.status = 'running';
+      run.ownerPid = live[0].ownerPid;
+    } else {
+      delete run.ownerPid;
+      run.status = run.stop ?? 'interrupted';
+    }
   }
 
   private stopForLostGraphOwners(run: HarnessRun): boolean {
@@ -839,9 +988,14 @@ export class HarnessService {
     let lost = false;
     for (const result of this.stages(run)) {
       if (result.status !== 'running' || (result.ownerPid && alive(result.ownerPid))) continue;
-      result.status = 'blocked';
-      result.unknown = true;
-      result.message = 'Владелец выполнения потерян; исход неизвестен. Автоматический повтор запрещён.';
+      if (result.launchState === 'reserved') {
+        result.status = 'skipped';
+        result.message = 'Владелец потерян до выдачи команды; программа не запускалась.';
+      } else {
+        result.status = 'blocked';
+        result.unknown = true;
+        result.message = 'Владелец выполнения потерян; исход неизвестен. Автоматический повтор запрещён.';
+      }
       result.finishedAt = now();
       delete result.ownerPid;
       lost = true;
@@ -932,9 +1086,10 @@ export class HarnessService {
         } else if (stage.kind === 'program' && stage.isolation === 'trusted-host') {
           result.status = 'running';
           result.ownerPid = process.pid;
+          result.launchState = 'reserved';
           result.tools = [stage.command];
           result.events = [];
-          launches.push({ stageId, executionId: result.executionId!, stage });
+          launches.push({ stageId, executionId: result.executionId!, cycle: run.cycle, grant: graphGrant(graph), stage });
         } else {
           this.stopGraph(run, 'blocked', `Unsupported graph stage ${stageId}`);
           break;
@@ -971,7 +1126,7 @@ export class HarnessService {
   }
 
   /** Apply a graph event atomically, reserving all newly available work before any launch. */
-  private async graphStep(id: string, change: (run: HarnessRun) => Promise<void>, initial?: HarnessRun): Promise<HarnessRun> {
+  private async graphStep(id: string, change: (run: HarnessRun) => Promise<boolean | void>, initial?: HarnessRun): Promise<HarnessRun> {
     const { run, launches } = await this.queuedGraph(id, () =>
       this.locked(id, async () => {
         let run = this.load(id);
@@ -984,7 +1139,8 @@ export class HarnessService {
         if (run.workflow.version !== 2) throw new Error('Graph transition requires workflow version 2');
         this.validateGraphRun(run);
         if (!fresh) await this.inspectGraph(run);
-        await change(run);
+        const applied = await change(run);
+        if (applied === false) return { run: structuredClone(run), launches: [] };
         const launches = await this.advanceGraph(run);
         this.pendingGraphLaunches.set(id, new Set(launches.map((task) => task.executionId)));
         this.save(run);
@@ -1000,7 +1156,12 @@ export class HarnessService {
       this.locked(id, async () => {
         const run = this.load(id);
         if (!run || run.workflow.version !== 2) throw new Error('Graph run not found');
-        if (run.storageFault || this.graphFaults.has(id)) return;
+        const fenceFault = this.graphFenceFault(id);
+        if (run.storageFault || this.graphFaults.has(id) || fenceFault) {
+          this.applyGraphStorageFault(run, run.storageFault ?? this.graphFaults.get(id) ?? fenceFault!);
+          this.save(run);
+          return;
+        }
         const result = run.attempts.flatMap((attempt) => attempt.stages).find((row) => row.executionId === executionId);
         if (!result || result.status !== 'running') return;
         result.events ??= [];
@@ -1025,34 +1186,179 @@ export class HarnessService {
   private async executeGraphProgram(id: string, task: GraphProgramTask): Promise<void> {
     let eventWrites = Promise.resolve();
     let eventError: Error | undefined;
+    let outputPromise: Promise<Awaited<ReturnType<typeof runProc>>> | undefined;
+    const emit = (event: NonNullable<HarnessStageResult['events']>[number]) => {
+      eventWrites = eventWrites
+        .then(() => this.graphEvent(id, task.executionId, event))
+        .catch((error) => {
+          eventError ??= error as Error;
+          this.rememberGraphFault(id, `Cannot persist graph output: ${eventError.message}`);
+        });
+    };
     try {
-      const output = await this.executeProgram(task.stage, this.load(id)!.projectPath, id, (event) => {
-        eventWrites = eventWrites
-          .then(() => this.graphEvent(id, task.executionId, event))
-          .catch((error) => {
-            eventError ??= error as Error;
-            this.rememberGraphFault(id, `Cannot persist graph output: ${eventError.message}`);
-          });
-      });
-      const settlement: GraphSettlement = {
-        durationMs: output.durationMs,
-        exitCode: output.code,
-        stdout: output.stdout,
-        stderr: output.stderr,
-        finishedAt: now(),
-      };
-      this.rememberGraphSettlement(id, task.executionId, settlement);
-      await eventWrites;
-      let after: { sha: string; clean: boolean } | undefined;
-      try {
-        const run = this.load(id);
-        if (run) after = await this.revision(run.projectPath);
-      } catch (error) {
-        eventError ??= error as Error;
+      await this.queuedGraph(id, () =>
+        this.locked(id, async () => {
+          const run = this.load(id);
+          if (!run || run.workflow.version !== 2) throw new Error('Graph run not found');
+          this.validateGraphRun(run);
+          await this.inspectGraph(run);
+          const result = run.attempts.at(-1)?.stages.find((row) => row.executionId === task.executionId);
+          if (
+            run.cycle !== task.cycle ||
+            !result ||
+            result.stageId !== task.stageId ||
+            result.status !== 'running' ||
+            result.launchState !== 'reserved' ||
+            result.ownerPid !== process.pid
+          ) {
+            trace('harness graph gate stale', JSON.stringify({ task, cycle: run.cycle, result, ownerPid: process.pid }));
+            return;
+          }
+
+          if (graphGrant(run.workflow) !== task.grant) {
+            trace('harness graph gate grant changed', JSON.stringify({ current: graphGrant(run.workflow), expected: task.grant }));
+            this.stopGraph(run, 'blocked', 'Graph route changed after command reservation');
+            this.updateGraphAggregate(run);
+            this.save(run);
+            return;
+          }
+
+          const stopBeforeIssue = run.storageFault ?? this.graphFaults.get(id) ?? this.graphFenceFault(id);
+          if (stopBeforeIssue || run.stop) {
+            if (stopBeforeIssue) this.applyGraphStorageFault(run, stopBeforeIssue);
+            else this.stopGraph(run, run.stop!, run.stop!);
+            this.updateGraphAggregate(run);
+            this.save(run);
+            return;
+          }
+
+          let reason: string | undefined;
+          let checkedRevision: { sha: string; clean: boolean } | undefined;
+          const latestStage = run.workflow.stages.find((stage) => stage.id === task.stageId);
+          if (
+            latestStage?.kind !== 'program' ||
+            latestStage.isolation !== 'trusted-host' ||
+            JSON.stringify(latestStage) !== JSON.stringify(task.stage)
+          )
+            reason = `Reserved graph command ${task.stageId} no longer matches the saved route`;
+          if (!reason) {
+            checkedRevision = await this.revision(run.projectPath);
+            if (!checkedRevision.clean || checkedRevision.sha !== run.baseSha)
+              reason = 'Project changed after graph reservation and before program issue';
+          }
+          const current = this.load(id);
+          const currentResult = current?.attempts.at(-1)?.stages.find((row) => row.executionId === task.executionId);
+          if (
+            !current ||
+            current.workflow.version !== 2 ||
+            current.cycle !== task.cycle ||
+            graphGrant(current.workflow) !== task.grant ||
+            !currentResult ||
+            currentResult.stageId !== task.stageId ||
+            currentResult.status !== 'running' ||
+            currentResult.launchState !== 'reserved' ||
+            currentResult.ownerPid !== process.pid
+          )
+            return;
+          const currentFence = this.graphFenceFault(id);
+          const currentFault = current.storageFault ?? this.graphFaults.get(id) ?? currentFence;
+          if (currentFault) {
+            this.applyGraphStorageFault(current, currentFault);
+            this.updateGraphAggregate(current);
+            this.save(current);
+            return;
+          }
+          if (current.stop) {
+            this.stopGraph(current, current.stop, current.stop);
+            this.updateGraphAggregate(current);
+            this.save(current);
+            return;
+          }
+          if (checkedRevision && (!checkedRevision.clean || checkedRevision.sha !== current.baseSha)) {
+            this.stopGraph(current, 'blocked', 'Project revision changed while the graph command was being issued');
+            this.updateGraphAggregate(current);
+            this.save(current);
+            return;
+          }
+          if (!reason) {
+            try {
+              this.checkProgramTrust(current.projectPath, current.workflow);
+            } catch (error) {
+              reason = (error as Error).message;
+            }
+          }
+          if (reason) {
+            this.stopGraph(current, 'blocked', reason);
+            this.updateGraphAggregate(current);
+            this.save(current);
+            return;
+          }
+
+          currentResult.launchState = 'issued';
+          this.rememberGraphNoSpawn(id, task.executionId);
+          this.save(current);
+          const noSpawn = this.graphNoSpawn.get(id);
+          noSpawn?.delete(task.executionId);
+          if (noSpawn?.size === 0) this.graphNoSpawn.delete(id);
+          // runProc invokes spawn synchronously before executeProgram reaches its first await.
+          // Keep this promise outside locked() so lock cleanup errors cannot lose child settlement.
+          outputPromise = this.executeProgram(task.stage, current.projectPath, id, emit);
+        }),
+      );
+    } catch (error) {
+      eventError ??= error as Error;
+      if (!outputPromise) {
+        this.rememberGraphFault(id, error);
+        try {
+          await this.persistGraphFault(id);
+        } catch (persistError) {
+          trace('harness graph persistence', redactDiagnostics((persistError as Error).message, this.env));
+        }
+        return;
       }
+      // The process has been spawned; keep observing it even if lock release reported an error.
+      this.rememberGraphFault(id, error);
+    }
+
+    if (!outputPromise) return;
+    let output: Awaited<ReturnType<typeof runProc>>;
+    try {
+      output = await outputPromise;
+    } catch (error) {
+      this.rememberGraphFault(id, error);
+      eventError ??= error as Error;
+      output = {
+        code: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        killed: false,
+        durationMs: 0,
+        spawnError: (error as Error).message,
+      };
+    }
+    const settlement: GraphSettlement = {
+      durationMs: output.durationMs,
+      exitCode: output.code,
+      stdout: output.stdout,
+      stderr: output.stderr,
+      finishedAt: now(),
+    };
+    this.rememberGraphSettlement(id, task.executionId, settlement);
+    await eventWrites;
+    let after: { sha: string; clean: boolean } | undefined;
+    try {
+      const run = this.load(id);
+      if (run) after = await this.revision(run.projectPath);
+    } catch (error) {
+      eventError ??= error as Error;
+    }
+    try {
       await this.graphStep(id, async (run) => {
+        if (run.cycle !== task.cycle) return false;
         const result = run.attempts.flatMap((attempt) => attempt.stages).find((row) => row.executionId === task.executionId);
-        if (!result || result.status !== 'running') return;
+        if (!result || result.status !== 'running' || result.launchState !== 'issued') return false;
         result.durationMs = settlement.durationMs;
         result.exitCode = settlement.exitCode;
         result.stdout = settlement.stdout;
@@ -1084,6 +1390,7 @@ export class HarnessService {
         } else {
           result.status = 'passed';
         }
+        return true;
       });
     } catch (error) {
       this.rememberGraphFault(id, error);
@@ -1276,6 +1583,8 @@ export class HarnessService {
     if (!snapshot) throw new Error('Harness run not found');
     if (snapshot.workflow.version === 2) {
       return this.graphStep(id, async (run) => {
+        if (run.storageFault || this.graphFenceFault(id) || this.graphFaults.has(id))
+          throw new Error('Graph storage fault must be reconciled before retry');
         await this.inspect(run);
         if (run.status === 'interrupted' || run.stop === 'interrupted')
           throw new Error('Interrupted graph runs require manual effect verification and cannot retry');

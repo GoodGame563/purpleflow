@@ -48,6 +48,7 @@ export interface HarnessStageResult {
   status: 'pending' | 'running' | 'waiting' | 'passed' | 'failed' | 'blocked' | 'skipped';
   executionId?: string;
   ownerPid?: number;
+  launchState?: 'reserved' | 'issued';
   returned?: boolean;
   unknown?: boolean;
   startedAt?: string;
