@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Orchestrator } from './orchestrator.js';
 import { killGroup } from './proc.js';
 import type { CoreSettings } from './types.js';
-import { HarnessService, defaultHarnessWorkflow, validateHarnessWorkflow } from './harness.js';
+import { HarnessService, defaultHarnessWorkflow, graphGrant, validateHarnessWorkflow } from './harness.js';
 import type { HarnessEdge, HarnessEvidence, HarnessGraph, HarnessRun, HarnessStageResult, HarnessWorkflow } from './model/harness.js';
 import { compileGraph, frontier, returnPath } from './harness-graph.js';
 
@@ -224,6 +224,32 @@ test('Harness validates a finite graph return and rejects invalid topology or st
   };
   assert.throws(() => validateHarnessWorkflow(forbidden), /Graph stages/);
   await assert.rejects(service.start(project, 'Graph is not yet runnable', g), /not available yet/);
+});
+
+test('Harness graph grants bind commands, arguments, permissions, timeouts and routes', () => {
+  const g = graph(['a', 'b'], [{ from: 'a', to: 'b', on: 'pass' }]);
+  assert.equal(graphGrant(g), graphGrant({ ...g, name: 'Another display name' }));
+  assert.notEqual(graphGrant(g), graphGrant({ ...g, edges: [] }));
+  assert.notEqual(graphGrant(g), graphGrant({ ...g, edges: [...g.edges, { from: 'b', to: 'a', on: 'fail', maxReturns: 1 }] }));
+  const modified = structuredClone(g);
+  const stage = modified.stages[0];
+  if (stage.kind !== 'program') throw new Error('Program expected');
+  stage.command += '-other';
+  assert.notEqual(graphGrant(g), graphGrant(modified));
+  const changedArgs = structuredClone(g);
+  if (changedArgs.stages[0].kind !== 'program') throw new Error('Program expected');
+  changedArgs.stages[0].args.push('--changed');
+  assert.notEqual(graphGrant(g), graphGrant(changedArgs));
+  const changedIsolation = structuredClone(g);
+  if (changedIsolation.stages[0].kind !== 'program') throw new Error('Program expected');
+  changedIsolation.stages[0].isolation = 'project-only';
+  assert.notEqual(graphGrant(g), graphGrant(changedIsolation));
+  const changedTimeout = structuredClone(g);
+  changedTimeout.stages[0].timeoutMs += 1;
+  assert.notEqual(graphGrant(g), graphGrant(changedTimeout));
+  const changedRole = structuredClone(g);
+  changedRole.stages[0].role = 'auditor';
+  assert.notEqual(graphGrant(g), graphGrant(changedRole));
 });
 
 test('Harness graph frontier joins branches, propagates skips, and counts bounded returns across cycles', () => {

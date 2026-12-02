@@ -5,7 +5,15 @@ import { run as runProc } from './proc.js';
 import { writeAtomic } from './store.js';
 import { redactDiagnostics } from './redact.js';
 import { trace } from './trace.js';
-import type { HarnessEvidence, HarnessProfile, HarnessRole, HarnessRun, HarnessStageResult, HarnessWorkflow } from './model/harness.js';
+import type {
+  HarnessEvidence,
+  HarnessGraph,
+  HarnessProfile,
+  HarnessRole,
+  HarnessRun,
+  HarnessStageResult,
+  HarnessWorkflow,
+} from './model/harness.js';
 import { compileGraph } from './harness-graph.js';
 
 const roles: HarnessRole[] = ['planner', 'executor', 'checks', 'reviewer', 'visual', 'auditor'];
@@ -123,6 +131,15 @@ export function defaultHarnessWorkflow(): HarnessWorkflow {
   };
 }
 
+/** Stable fingerprint for the executable authority granted to a saved check graph. */
+export function graphGrant(g: HarnessGraph): string {
+  return JSON.stringify([
+    g.version,
+    g.stages.map((s) => [s.id, s.role, s.kind, s.kind === 'program' ? [s.command, s.args, s.isolation, s.timeoutMs] : null]),
+    g.edges.map((e) => [e.from, e.to, e.on, e.maxReturns ?? null]),
+  ]);
+}
+
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -195,9 +212,14 @@ export class HarnessService {
     if (!hostPrograms.length) return;
     const file = this.trustFile(projectPath);
     const trusted = fs.existsSync(file) ? validateHarnessWorkflow(JSON.parse(fs.readFileSync(file, 'utf8'))) : null;
+    if (workflow.version === 2) {
+      if (!trusted || trusted.version !== 2 || graphGrant(trusted) !== graphGrant(workflow))
+        throw new Error('Host graph is not trusted. Review and explicitly save its complete route and commands before running.');
+      return;
+    }
     const permissions =
-      trusted?.stages
-        .filter((s) => s.kind === 'program')
+      (trusted?.version === 1 ? trusted.stages : undefined)
+        ?.filter((s) => s.kind === 'program')
         .map((s) => (s.kind === 'program' ? JSON.stringify([s.command, s.args, s.isolation]) : '')) ?? [];
     for (const stage of hostPrograms) {
       if (stage.kind !== 'program') continue;
@@ -399,6 +421,59 @@ export class HarnessService {
     }
   }
 
+  private async executeProgram(
+    stage: Extract<HarnessWorkflow['stages'][number], { kind: 'program' }>,
+    projectPath: string,
+    runId: string,
+    emit: (event: NonNullable<HarnessStageResult['events']>[number]) => void,
+  ): Promise<Awaited<ReturnType<typeof runProc>>> {
+    let emitError: Error | undefined;
+    const pending = { stdout: '', stderr: '' };
+    const discarded = { stdout: false, stderr: false };
+    const event = (stream: 'stdout' | 'stderr', content: string) => {
+      try {
+        emit({ at: now(), stream, text: redactDiagnostics(content, this.env).slice(-16000) });
+      } catch (error) {
+        emitError ??= error as Error;
+      }
+    };
+    const chunk = (stream: 'stdout' | 'stderr', content: string) => {
+      if (discarded[stream]) {
+        const newline = content.indexOf('\n');
+        if (newline < 0) return;
+        event(stream, '[overlong output line omitted]\n');
+        discarded[stream] = false;
+        content = content.slice(newline + 1);
+      }
+      pending[stream] += content;
+      const end = pending[stream].lastIndexOf('\n');
+      if (end >= 0) {
+        event(stream, pending[stream].slice(0, end + 1));
+        pending[stream] = pending[stream].slice(end + 1);
+      }
+      // Do not persist incomplete credentials split across chunks. Bound a pathological line in memory.
+      if (pending[stream].length > 64000) {
+        pending[stream] = '';
+        discarded[stream] = true;
+      }
+    };
+    const output = await runProc(stage.command, stage.args, {
+      cwd: projectPath,
+      env: this.env,
+      timeoutMs: stage.timeoutMs,
+      group: `harness-${runId}`,
+      onStdout: (content) => chunk('stdout', content),
+      onStderr: (content) => chunk('stderr', content),
+    });
+    for (const stream of ['stdout', 'stderr'] as const) if (pending[stream]) event(stream, pending[stream]);
+    if (emitError) throw emitError;
+    return {
+      ...output,
+      stdout: redactDiagnostics(output.stdout, this.env).slice(-64000),
+      stderr: redactDiagnostics(output.stderr, this.env).slice(-64000),
+    };
+  }
+
   private async advance(run: HarnessRun): Promise<HarnessRun> {
     run.status = 'running';
     run.ownerPid = process.pid;
@@ -441,53 +516,17 @@ export class HarnessService {
       result.tools = [stage.command];
       result.events = [];
       this.save(run);
-      let eventError: Error | undefined;
-      const pending = { stdout: '', stderr: '' };
-      const discarded = { stdout: false, stderr: false };
-      const event = (stream: 'stdout' | 'stderr', content: string) => {
-        result.events!.push({ at: now(), stream, text: redactDiagnostics(content, this.env).slice(-16000) });
+      const emit = (entry: NonNullable<HarnessStageResult['events']>[number]) => {
+        result.events!.push(entry);
         if (result.events!.length > 500) result.events!.shift();
-        try {
-          this.save(run);
-        } catch (error) {
-          eventError = error as Error;
-        }
-      };
-      const chunk = (stream: 'stdout' | 'stderr', content: string) => {
-        if (discarded[stream]) {
-          const newline = content.indexOf('\n');
-          if (newline < 0) return;
-          event(stream, '[overlong output line omitted]\n');
-          discarded[stream] = false;
-          content = content.slice(newline + 1);
-        }
-        pending[stream] += content;
-        const end = pending[stream].lastIndexOf('\n');
-        if (end >= 0) {
-          event(stream, pending[stream].slice(0, end + 1));
-          pending[stream] = pending[stream].slice(end + 1);
-        }
-        // Do not persist incomplete credentials split across chunks. Bound a pathological line in memory.
-        if (pending[stream].length > 64000) {
-          pending[stream] = '';
-          discarded[stream] = true;
-        }
+        this.save(run);
       };
       try {
-        const output = await runProc(stage.command, stage.args, {
-          cwd: run.projectPath,
-          env: this.env,
-          timeoutMs: stage.timeoutMs,
-          group: `harness-${run.id}`,
-          onStdout: (content) => chunk('stdout', content),
-          onStderr: (content) => chunk('stderr', content),
-        });
-        for (const stream of ['stdout', 'stderr'] as const) if (pending[stream]) event(stream, pending[stream]);
+        const output = await this.executeProgram(stage, run.projectPath, run.id, emit);
         result.durationMs = output.durationMs;
         result.exitCode = output.code;
-        result.stdout = redactDiagnostics(output.stdout, this.env).slice(-64000);
-        result.stderr = redactDiagnostics(output.stderr, this.env).slice(-64000);
-        if (eventError) throw eventError;
+        result.stdout = output.stdout;
+        result.stderr = output.stderr;
         const after = await this.revision(run.projectPath);
         if (output.code !== 0 || output.timedOut || output.killed || output.spawnError) {
           this.fail(run, result, output.spawnError ?? (output.timedOut ? 'Program timed out' : `Program exited ${output.code}`), 'failed');
