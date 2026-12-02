@@ -167,26 +167,47 @@ test(
     assert.equal(legacy.stdout, 'legacy', 'maxBytes alone keeps the existing launch path');
     for (const channel of ['stdout', 'stderr'] as const) {
       const observed: string[] = [];
-      const split = await run(process.execPath, ['-e', `process.${channel}.write(Buffer.from([0xe2]));setTimeout(()=>process.${channel}.write(Buffer.from([0x82,0xac])),60)`], {
-        cwd, env, maxBytes: 32, mode: 'adapter', timeoutMs: 5000,
-        owned: { ...owner.prepare(), beforeSpawn() {} },
-        ...(channel === 'stdout' ? { onStdout: (text) => observed.push(text) } : { onStderr: (text) => observed.push(text) }),
-      });
+      const split = await run(
+        process.execPath,
+        ['-e', `process.${channel}.write(Buffer.from([0xe2]));setTimeout(()=>process.${channel}.write(Buffer.from([0x82,0xac])),60)`],
+        {
+          cwd,
+          env,
+          maxBytes: 32,
+          mode: 'adapter',
+          timeoutMs: 5000,
+          owned: { ...owner.prepare(), beforeSpawn() {} },
+          ...(channel === 'stdout' ? { onStdout: (text) => observed.push(text) } : { onStderr: (text) => observed.push(text) }),
+        },
+      );
       assert.equal(split[channel], '€');
       assert.equal(observed.join(''), '€');
     }
     const invalidUtf8Callbacks: string[] = [];
     const invalidUtf8 = await run(process.execPath, ['-e', 'process.stdout.write(Buffer.from([0xff]));setInterval(()=>{},1000)'], {
-      cwd, env, maxBytes: 32, mode: 'adapter', timeoutMs: 5000,
-      owned: { ...owner.prepare(), beforeSpawn() {} }, onStdout: (text) => invalidUtf8Callbacks.push(text),
+      cwd,
+      env,
+      maxBytes: 32,
+      mode: 'adapter',
+      timeoutMs: 5000,
+      owned: { ...owner.prepare(), beforeSpawn() {} },
+      onStdout: (text) => invalidUtf8Callbacks.push(text),
     });
     assert.equal(invalidUtf8.encodingError, true);
     assert.equal(invalidUtf8.localStop, 'verified');
     assert.equal(invalidUtf8Callbacks.join('').includes('�'), false);
-    const partialAtLimit = await run(process.execPath, ['-e', 'process.stdout.write(Buffer.from([65,66,67,0xe2,0x82]));setInterval(()=>{},1000)'], {
-      cwd, env, maxBytes: 4, mode: 'adapter', timeoutMs: 5000,
-      owned: { ...owner.prepare(), beforeSpawn() {} },
-    });
+    const partialAtLimit = await run(
+      process.execPath,
+      ['-e', 'process.stdout.write(Buffer.from([65,66,67,0xe2,0x82]));setInterval(()=>{},1000)'],
+      {
+        cwd,
+        env,
+        maxBytes: 4,
+        mode: 'adapter',
+        timeoutMs: 5000,
+        owned: { ...owner.prepare(), beforeSpawn() {} },
+      },
+    );
     assert.equal(partialAtLimit.stopReason, 'LIMIT');
     assert.equal(partialAtLimit.limitExceeded, 'stdout');
     assert.equal(partialAtLimit.encodingError, undefined, 'incomplete UTF-8 tail does not replace the primary LIMIT result');
@@ -219,16 +240,20 @@ test(
 
     const group = 'owned-proc-group';
     const startedMarker = path.join(os.tmpdir(), `owned-start-${process.pid}-${Date.now()}`);
-    const resultPromise = run(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(startedMarker)}, 'ready');setInterval(() => {}, 1000)`], {
-      cwd,
-      env,
-      input: '',
-      maxBytes: 128,
-      mode: 'adapter',
-      owned: { ...owner.prepare(), beforeSpawn() {} },
-      timeoutMs: 10_000,
-      group,
-    });
+    const resultPromise = run(
+      process.execPath,
+      ['-e', `require('node:fs').writeFileSync(${JSON.stringify(startedMarker)}, 'ready');setInterval(() => {}, 1000)`],
+      {
+        cwd,
+        env,
+        input: '',
+        maxBytes: 128,
+        mode: 'adapter',
+        owned: { ...owner.prepare(), beforeSpawn() {} },
+        timeoutMs: 10_000,
+        group,
+      },
+    );
     const until = Date.now() + 5000;
     while (liveCount(group) === 0 && Date.now() < until) await new Promise((resolveWait) => setTimeout(resolveWait, 10));
     assert.equal(liveCount(group), 1, 'helper is registered before READY wait');

@@ -182,8 +182,10 @@ function verifyOwnedTarget(target: OwnedLaunch['target'], cwd: string): void {
   if (isWithin(cwd, receiptRoot) || isWithin(root, receiptRoot)) throw ownerFailure('OWNER_BAD_OPTIONS');
   let ancestor = win32.resolve(receiptRoot);
   while (true) {
-    try { fs.lstatSync(win32.join(ancestor, '.git')); throw ownerFailure('OWNER_BAD_OPTIONS'); }
-    catch (error) {
+    try {
+      fs.lstatSync(win32.join(ancestor, '.git'));
+      throw ownerFailure('OWNER_BAD_OPTIONS');
+    } catch (error) {
       if (error instanceof OwnerFailure) throw error;
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw ownerFailure('OWNER_BAD_OPTIONS');
     }
@@ -362,9 +364,11 @@ function parseDone(bytes: Buffer, requestId: string, receiptMode: boolean): Done
   if (errorCode !== undefined && (typeof errorCode !== 'string' || !SAFE_HELPER_ERRORS.has(errorCode)))
     throw ownerFailure('OWNER_BAD_DONE_STATE');
   const limitStream = done.limitStream;
-  if ((!receiptMode && Object.hasOwn(done, 'limitStream')) ||
-      (receiptMode && stopReason === 'LIMIT' && limitStream !== 'stdout' && limitStream !== 'stderr') ||
-      (receiptMode && stopReason !== 'LIMIT' && Object.hasOwn(done, 'limitStream')))
+  if (
+    (!receiptMode && Object.hasOwn(done, 'limitStream')) ||
+    (receiptMode && stopReason === 'LIMIT' && limitStream !== 'stdout' && limitStream !== 'stderr') ||
+    (receiptMode && stopReason !== 'LIMIT' && Object.hasOwn(done, 'limitStream'))
+  )
     throw ownerFailure('OWNER_BAD_DONE_STATE');
 
   if (errorCode === undefined) {
@@ -402,12 +406,16 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
   const originalOwned = options.owned;
   let pinnedOwned: OwnedLaunch | undefined;
   try {
-    pinnedOwned = originalOwned ? Object.freeze({
-      binary: Object.freeze({ ...originalOwned.binary }),
-      target: Object.freeze({ root: originalOwned.target.root, ref: Object.freeze({ ...originalOwned.target.ref }) }),
-      beforeSpawn: originalOwned.beforeSpawn,
-    }) : undefined;
-  } catch { throw ownerFailure('OWNER_BAD_OPTIONS'); }
+    pinnedOwned = originalOwned
+      ? Object.freeze({
+          binary: Object.freeze({ ...originalOwned.binary }),
+          target: Object.freeze({ root: originalOwned.target.root, ref: Object.freeze({ ...originalOwned.target.ref }) }),
+          beforeSpawn: originalOwned.beforeSpawn,
+        })
+      : undefined;
+  } catch {
+    throw ownerFailure('OWNER_BAD_OPTIONS');
+  }
   let maxBytes: number;
   let input: Buffer;
   let startFrame: Buffer;
@@ -583,10 +591,16 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
       if (originalOwned) {
         let bindingMatches = false;
         try {
-          bindingMatches = originalOwned.binary.exe === pinnedOwned!.binary.exe && originalOwned.binary.sha256 === pinnedOwned!.binary.sha256 &&
-            originalOwned.target.root === pinnedOwned!.target.root && originalOwned.target.ref.profileId === pinnedOwned!.target.ref.profileId &&
-            originalOwned.target.ref.attemptId === pinnedOwned!.target.ref.attemptId && originalOwned.target.ref.ownerId === pinnedOwned!.target.ref.ownerId;
-        } catch { /* Treat mutated or hostile getters as a failed binding check. */ }
+          bindingMatches =
+            originalOwned.binary.exe === pinnedOwned!.binary.exe &&
+            originalOwned.binary.sha256 === pinnedOwned!.binary.sha256 &&
+            originalOwned.target.root === pinnedOwned!.target.root &&
+            originalOwned.target.ref.profileId === pinnedOwned!.target.ref.profileId &&
+            originalOwned.target.ref.attemptId === pinnedOwned!.target.ref.attemptId &&
+            originalOwned.target.ref.ownerId === pinnedOwned!.target.ref.ownerId;
+        } catch {
+          /* Treat mutated or hostile getters as a failed binding check. */
+        }
         if (!bindingMatches) throw ownerFailure('OWNER_UNAVAILABLE');
       }
       if (options.cwd !== pinnedCwd) throw ownerFailure('OWNER_BAD_OPTIONS');

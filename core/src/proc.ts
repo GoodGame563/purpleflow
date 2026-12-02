@@ -259,8 +259,13 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
     const decode = (channel: 'stdout' | 'stderr', bytes: Buffer) => {
       if (encodingError) return;
       let chunk: string;
-      try { chunk = decoders[channel].decode(bytes, { stream: true }); }
-      catch { encodingError = true; controller.abort(); return; }
+      try {
+        chunk = decoders[channel].decode(bytes, { stream: true });
+      } catch {
+        encodingError = true;
+        controller.abort();
+        return;
+      }
       if (!chunk) return;
       if (channel === 'stdout') {
         stdoutText = append(stdoutText, chunk);
@@ -302,14 +307,19 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
             let tail: string;
             try {
               tail = decoders[channel].decode();
-            } catch { encodingError = true; continue; }
+            } catch {
+              encodingError = true;
+              continue;
+            }
             if (!tail) continue;
             if (channel === 'stdout') stdoutText = append(stdoutText, tail);
             else stderrText = append(stderrText, tail);
             try {
               if (channel === 'stdout') opts.onStdout?.(tail);
               else opts.onStderr?.(tail);
-            } catch { tailCallbackError = true; }
+            } catch {
+              tailCallbackError = true;
+            }
           }
         }
         return {
@@ -318,7 +328,12 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
           stdout: stdoutText,
           stderr: stderrText,
           timedOut: r.stopReason === 'TIMEOUT',
-          killed: !!helper && ownedGroupStopRequested.has(helper) && r.stopReason === 'STOP' && r.localStop === 'verified' && r.exitCode === -536870911,
+          killed:
+            !!helper &&
+            ownedGroupStopRequested.has(helper) &&
+            r.stopReason === 'STOP' &&
+            r.localStop === 'verified' &&
+            r.exitCode === -536870911,
           durationMs: Date.now() - started,
           ...(r.errorCode ? { spawnError: r.errorCode } : {}),
           ...(r.stopReason === 'LIMIT' && r.limitStream ? { limitExceeded: r.limitStream } : {}),

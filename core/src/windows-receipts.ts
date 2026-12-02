@@ -29,8 +29,12 @@ function sameRef(a: StopRef, b: StopRef): boolean {
 function assertOutsideGitAncestors(value: string): void {
   let current = path.resolve(value);
   while (true) {
-    try { fs.lstatSync(path.join(current, '.git')); throw new Error('OWNER_UNAVAILABLE'); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    try {
+      fs.lstatSync(path.join(current, '.git'));
+      throw new Error('OWNER_UNAVAILABLE');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
     const parent = path.dirname(current);
     if (parent === current) return;
     current = parent;
@@ -39,8 +43,12 @@ function assertOutsideGitAncestors(value: string): void {
 
 function parseReceipt(text: string): unknown {
   let i = 0;
-  const ws = () => { while (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n') i++; };
-  const fail = (): never => { throw new Error('invalid receipt'); };
+  const ws = () => {
+    while (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n') i++;
+  };
+  const fail = (): never => {
+    throw new Error('invalid receipt');
+  };
   const string = (): string => {
     const start = i;
     if (text[i++] !== '"') return fail();
@@ -58,27 +66,66 @@ function parseReceipt(text: string): unknown {
   const value = (): void => {
     ws();
     if (text[i] === '{') {
-      i++; ws(); const keys = new Set<string>();
-      if (text[i] === '}') { i++; return; }
+      i++;
+      ws();
+      const keys = new Set<string>();
+      if (text[i] === '}') {
+        i++;
+        return;
+      }
       while (true) {
-        ws(); if (text[i] !== '"') fail();
-        const key = string(); if (keys.has(key)) fail(); keys.add(key);
-        ws(); if (text[i++] !== ':') fail(); value(); ws();
-        if (text[i] === '}') { i++; return; }
+        ws();
+        if (text[i] !== '"') fail();
+        const key = string();
+        if (keys.has(key)) fail();
+        keys.add(key);
+        ws();
+        if (text[i++] !== ':') fail();
+        value();
+        ws();
+        if (text[i] === '}') {
+          i++;
+          return;
+        }
         if (text[i++] !== ',') fail();
       }
     }
     if (text[i] === '[') {
-      i++; ws(); if (text[i] === ']') { i++; return; }
-      while (true) { value(); ws(); if (text[i] === ']') { i++; return; } if (text[i++] !== ',') fail(); }
+      i++;
+      ws();
+      if (text[i] === ']') {
+        i++;
+        return;
+      }
+      while (true) {
+        value();
+        ws();
+        if (text[i] === ']') {
+          i++;
+          return;
+        }
+        if (text[i++] !== ',') fail();
+      }
     }
-    if (text[i] === '"') { string(); return; }
-    for (const literal of ['true', 'false', 'null']) if (text.startsWith(literal, i)) { i += literal.length; return; }
+    if (text[i] === '"') {
+      string();
+      return;
+    }
+    for (const literal of ['true', 'false', 'null'])
+      if (text.startsWith(literal, i)) {
+        i += literal.length;
+        return;
+      }
     const number = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.slice(i));
-    if (number) { i += number[0].length; return; }
+    if (number) {
+      i += number[0].length;
+      return;
+    }
     fail();
   };
-  value(); ws(); if (i !== text.length) fail();
+  value();
+  ws();
+  if (i !== text.length) fail();
   return JSON.parse(text) as unknown;
 }
 

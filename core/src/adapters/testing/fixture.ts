@@ -150,7 +150,7 @@ export async function fixture(
           sha256: createHash('sha256').update(fs.readFileSync(helperPath)).digest('hex'),
         })
       : undefined;
-  const localOwner = typeof options.localOwner === 'function' ? options.localOwner(preview) : options.localOwner ?? generatedOwner;
+  const localOwner = typeof options.localOwner === 'function' ? options.localOwner(preview) : (options.localOwner ?? generatedOwner);
   return {
     preview,
     invoke: (
