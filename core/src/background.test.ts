@@ -21,8 +21,14 @@ function tempDir(): string {
   return dir;
 }
 
-function journal(dir = tempDir()): SqliteBackgroundJournal {
-  const value = new SqliteBackgroundJournal(dir);
+function removeTempDir(dir: string): void {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 2, retryDelay: 50 });
+  const index = dirs.indexOf(dir);
+  if (index >= 0) dirs.splice(index, 1);
+}
+
+function journal(dir = tempDir(), busyTimeoutMs = 1000): SqliteBackgroundJournal {
+  const value = new SqliteBackgroundJournal(dir, busyTimeoutMs);
   journals.push(value);
   return value;
 }
@@ -33,8 +39,131 @@ function schedule(id = 'id', firstDue = 60_000, periodMs = 60_000, timeZone = 'E
 
 afterEach(() => {
   for (const item of journals.splice(0)) item.close();
-  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  for (const dir of [...dirs]) removeTempDir(dir);
 });
+
+type SqliteFault =
+  | 'owner-busy-timeout'
+  | 'owner-journal-mode'
+  | 'owner-lock'
+  | 'background-foreign-keys'
+  | 'background-synchronous'
+  | 'background-busy-timeout'
+  | 'version-read'
+  | 'background-begin'
+  | 'schema-create'
+  | 'migration'
+  | 'migration-second'
+  | 'schema-commit'
+  | 'generation-write'
+  | 'generation-commit'
+  | 'rollback-background'
+  | 'rollback-owner'
+  | 'close-background'
+  | 'close-owner';
+
+function installSqliteFaultSpy(fault?: SqliteFault, cleanupFault?: SqliteFault) {
+  const prototype = DatabaseSync.prototype;
+  const execDescriptor = Object.getOwnPropertyDescriptor(prototype, 'exec')!;
+  const prepareDescriptor = Object.getOwnPropertyDescriptor(prototype, 'prepare')!;
+  const closeDescriptor = Object.getOwnPropertyDescriptor(prototype, 'close')!;
+  const originalExec = execDescriptor.value as (this: DatabaseSync, sql: string) => void;
+  const originalPrepare = prepareDescriptor.value as (this: DatabaseSync, sql: string) => ReturnType<DatabaseSync['prepare']>;
+  const originalClose = closeDescriptor.value as (this: DatabaseSync) => void;
+  const connections: DatabaseSync[] = [];
+  const closed: DatabaseSync[] = [];
+  const commits = new Map<DatabaseSync, number>();
+  const faults = (stage: SqliteFault): boolean => fault === stage || cleanupFault === stage;
+  const identify = (database: DatabaseSync): number => {
+    let index = connections.indexOf(database);
+    if (index < 0) {
+      index = connections.length;
+      connections.push(database);
+    }
+    return index;
+  };
+
+  Object.defineProperty(prototype, 'exec', {
+    ...execDescriptor,
+    value: function (this: DatabaseSync, sql: string) {
+      const index = identify(this);
+      const statement = sql.trim();
+      let failedStage: SqliteFault | undefined;
+      if (faults('owner-busy-timeout') && index === 0 && statement.startsWith('PRAGMA busy_timeout')) failedStage = 'owner-busy-timeout';
+      else if (faults('owner-journal-mode') && index === 0 && statement === 'PRAGMA journal_mode=DELETE')
+        failedStage = 'owner-journal-mode';
+      else if (faults('owner-lock') && index === 0 && statement === 'BEGIN EXCLUSIVE') failedStage = 'owner-lock';
+      else if (faults('background-foreign-keys') && index === 1 && statement === 'PRAGMA foreign_keys=ON')
+        failedStage = 'background-foreign-keys';
+      else if (faults('background-synchronous') && index === 1 && statement === 'PRAGMA synchronous=FULL')
+        failedStage = 'background-synchronous';
+      else if (faults('background-busy-timeout') && index === 1 && statement === 'PRAGMA busy_timeout=5000')
+        failedStage = 'background-busy-timeout';
+      else if (faults('background-begin') && index === 1 && statement === 'BEGIN IMMEDIATE') failedStage = 'background-begin';
+      else if (faults('schema-create') && index === 1 && statement.includes('CREATE TABLE IF NOT EXISTS metadata'))
+        failedStage = 'schema-create';
+      else if (faults('migration') && index === 1 && statement.startsWith('ALTER TABLE import_passes')) failedStage = 'migration';
+      else if (faults('migration-second') && index === 1 && statement === 'ALTER TABLE import_passes ADD COLUMN owner_generation TEXT')
+        failedStage = 'migration-second';
+      else if (faults('rollback-background') && index === 1 && statement === 'ROLLBACK') failedStage = 'rollback-background';
+      else if (faults('rollback-owner') && index === 0 && statement === 'ROLLBACK') failedStage = 'rollback-owner';
+      if (failedStage) throw new Error(`injected sqlite failure: ${failedStage}`);
+      if (statement === 'COMMIT') {
+        const count = commits.get(this) ?? 0;
+        if (faults('schema-commit') && index === 1 && count === 0) throw new Error('injected sqlite failure: schema-commit');
+        if (faults('generation-commit') && index === 1 && count === 1) throw new Error('injected sqlite failure: generation-commit');
+        originalExec.call(this, sql);
+        commits.set(this, count + 1);
+        return;
+      }
+      originalExec.call(this, sql);
+    },
+  });
+  Object.defineProperty(prototype, 'prepare', {
+    ...prepareDescriptor,
+    value: function (this: DatabaseSync, sql: string) {
+      const index = identify(this);
+      if (faults('version-read') && index === 1 && sql === 'PRAGMA user_version') throw new Error('injected sqlite failure: version-read');
+      if (faults('generation-write') && index === 1 && sql.startsWith('INSERT INTO metadata')) {
+        throw new Error('injected sqlite failure: generation-write');
+      }
+      return originalPrepare.call(this, sql);
+    },
+  });
+  Object.defineProperty(prototype, 'close', {
+    ...closeDescriptor,
+    value: function (this: DatabaseSync) {
+      const index = identify(this);
+      closed.push(this);
+      originalClose.call(this);
+      if (faults('close-background') && index === 1) throw new Error('injected sqlite close failure: close-background');
+      if (faults('close-owner') && index === 0) throw new Error('injected sqlite close failure: close-owner');
+    },
+  });
+
+  return {
+    connections,
+    closed,
+    restore() {
+      Object.defineProperty(prototype, 'exec', execDescriptor);
+      Object.defineProperty(prototype, 'prepare', prepareDescriptor);
+      Object.defineProperty(prototype, 'close', closeDescriptor);
+    },
+  };
+}
+
+function prepareVersionOneJournal(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true });
+  const legacyDb = new DatabaseSync(path.join(dir, 'background.sqlite'));
+  legacyDb.exec(`
+    CREATE TABLE streams (stream TEXT PRIMARY KEY, cursor TEXT, done INTEGER NOT NULL DEFAULT 0, generation TEXT NOT NULL);
+    CREATE TABLE import_passes (stream TEXT NOT NULL REFERENCES streams(stream), pass_id TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(stream,pass_id));
+    CREATE TABLE current_imports (stream TEXT PRIMARY KEY REFERENCES streams(stream), pass_id TEXT NOT NULL,
+      FOREIGN KEY(stream,pass_id) REFERENCES import_passes(stream,pass_id));
+    PRAGMA user_version=1;
+  `);
+  legacyDb.close();
+}
 
 test('claims latest elapsed UTC slot, de-duplicates active work and retains one pending run', () => {
   const j = journal();
@@ -444,4 +573,164 @@ test('owner lock excludes a second process and OS recovery releases it after pro
   assert.equal(await waitLine(recovered), 'owner-ready');
   recovered.stdin.end('close');
   await once(recovered, 'exit');
+});
+
+test('a same-process contender releases only its own handle and leaves the live owner usable', () => {
+  const dir = tempDir();
+  const spy = installSqliteFaultSpy();
+  let owner: SqliteBackgroundJournal | undefined;
+  let reopened: SqliteBackgroundJournal | undefined;
+  try {
+    owner = journal(dir, 0);
+    owner.addSchedule(schedule());
+    const active = owner.claim('id', 60_000, 'timer')!;
+    const ownerConnection = spy.connections[0];
+    const ownerJournalConnection = spy.connections[1];
+
+    assert.throws(() => new SqliteBackgroundJournal(dir, 0), /locked|busy/i);
+    assert.equal(spy.connections.length, 3);
+    assert.deepEqual(spy.closed, [spy.connections[2]]);
+    assert.equal(spy.closed.includes(ownerConnection), false);
+    assert.equal(spy.closed.includes(ownerJournalConnection), false);
+
+    owner.finish(active.runId, 'passed');
+    owner.close();
+    journals.splice(journals.indexOf(owner), 1);
+    reopened = journal(dir, 0);
+    assert.equal(reopened.claim('id', 60_000, 'timer'), null);
+    reopened.close();
+    journals.splice(journals.indexOf(reopened), 1);
+    assert.equal(spy.closed.length, spy.connections.length);
+    assert.equal(new Set(spy.closed).size, spy.connections.length);
+  } finally {
+    if (reopened) {
+      try {
+        reopened.close();
+      } catch {
+        // The assertion above reports the primary failure; cleanup remains best-effort.
+      }
+    }
+    if (owner) {
+      try {
+        owner.close();
+      } catch {
+        // The assertion above reports the primary failure; cleanup remains best-effort.
+      }
+    }
+    spy.restore();
+  }
+});
+
+const initializationFaults: SqliteFault[] = [
+  'owner-busy-timeout',
+  'owner-journal-mode',
+  'owner-lock',
+  'background-foreign-keys',
+  'background-synchronous',
+  'background-busy-timeout',
+  'version-read',
+  'background-begin',
+  'schema-create',
+  'migration',
+  'migration-second',
+  'schema-commit',
+  'generation-write',
+  'generation-commit',
+];
+
+for (const fault of initializationFaults) {
+  test(`constructor failure at ${fault} closes every connection it acquired`, () => {
+    const dir = tempDir();
+    if (fault === 'migration' || fault === 'migration-second') prepareVersionOneJournal(dir);
+    const spy = installSqliteFaultSpy(fault);
+    try {
+      assert.throws(() => new SqliteBackgroundJournal(dir, 0), new RegExp(fault));
+      assert.equal(spy.connections.length, fault.startsWith('owner-') ? 1 : 2);
+      assert.deepEqual(spy.closed, [...spy.connections].reverse());
+    } finally {
+      spy.restore();
+    }
+
+    if (fault === 'migration-second') {
+      const rolledBackDb = new DatabaseSync(path.join(dir, 'background.sqlite'), { readOnly: true });
+      const columns = rolledBackDb.prepare('PRAGMA table_info(import_passes)').all() as { name: string }[];
+      assert.equal(
+        columns.some((column) => column.name === 'owner_run_id'),
+        false,
+      );
+      assert.equal(Number(rolledBackDb.prepare('PRAGMA user_version').get()?.user_version), 1);
+      rolledBackDb.close();
+    }
+
+    const recovered = journal(dir, 0);
+    recovered.close();
+    journals.splice(journals.indexOf(recovered), 1);
+  });
+}
+
+test('constructor cleanup attempts both rollbacks and closes without hiding the primary error', () => {
+  for (const cleanupFault of ['rollback-background', 'rollback-owner'] as const) {
+    const dir = tempDir();
+    const spy = installSqliteFaultSpy('schema-create', cleanupFault);
+    try {
+      assert.throws(
+        () => new SqliteBackgroundJournal(dir, 0),
+        (error: unknown) => {
+          assert.ok(error instanceof AggregateError);
+          assert.match(String(error.cause), /schema-create/);
+          assert.ok(error.errors.some((cause) => String(cause).includes(cleanupFault)));
+          return true;
+        },
+      );
+      assert.deepEqual(spy.closed, [...spy.connections].reverse());
+    } finally {
+      spy.restore();
+    }
+    const recovered = journal(dir, 0);
+    recovered.close();
+    journals.splice(journals.indexOf(recovered), 1);
+  }
+});
+
+test('close failure on either initialization handle does not prevent closing the other', () => {
+  for (const closeFault of ['close-background', 'close-owner'] as const) {
+    const dir = tempDir();
+    const spy = installSqliteFaultSpy('background-foreign-keys', closeFault);
+    try {
+      assert.throws(
+        () => new SqliteBackgroundJournal(dir, 0),
+        (error: unknown) => {
+          assert.ok(error instanceof AggregateError);
+          assert.match(String(error.cause), /background-foreign-keys/);
+          assert.ok(error.errors.some((cause) => String(cause).includes(closeFault)));
+          return true;
+        },
+      );
+      assert.deepEqual(spy.closed, [...spy.connections].reverse());
+    } finally {
+      spy.restore();
+    }
+    const recovered = journal(dir, 0);
+    recovered.close();
+    journals.splice(journals.indexOf(recovered), 1);
+  }
+});
+
+test('a failed first or second sqlite open never leaks an acquired connection', () => {
+  for (const failedFile of ['owner.sqlite', 'background.sqlite']) {
+    const dir = tempDir();
+    fs.mkdirSync(path.join(dir, failedFile));
+    const spy = installSqliteFaultSpy();
+    try {
+      assert.throws(() => new SqliteBackgroundJournal(dir, 0));
+      assert.deepEqual(spy.closed, [...spy.connections].reverse());
+      assert.equal(spy.connections.length, failedFile === 'owner.sqlite' ? 0 : 1);
+    } finally {
+      spy.restore();
+    }
+    fs.rmSync(path.join(dir, failedFile), { recursive: true, force: true });
+    const recovered = journal(dir, 0);
+    recovered.close();
+    journals.splice(journals.indexOf(recovered), 1);
+  }
 });

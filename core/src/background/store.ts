@@ -64,28 +64,31 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     private readonly dataDir: string,
     busyTimeoutMs = 1000,
   ) {
-    fs.mkdirSync(dataDir, { recursive: true });
-    this.owner = new DatabaseSync(path.join(dataDir, 'owner.sqlite'));
-    this.owner.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(busyTimeoutMs))}; PRAGMA journal_mode=DELETE;`);
-    try {
-      this.owner.exec('BEGIN EXCLUSIVE');
-    } catch (error) {
-      this.owner.close();
-      throw new Error('Background profile already has an owner', { cause: error });
-    }
-
+    let openedOwner: DatabaseSync | undefined;
     let openedDb: DatabaseSync | undefined;
+    let ownerTransactionOpen = false;
+    let backgroundTransactionOpen = false;
     try {
+      fs.mkdirSync(dataDir, { recursive: true });
+      openedOwner = new DatabaseSync(path.join(dataDir, 'owner.sqlite'));
+      this.owner = openedOwner;
+      openedOwner.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(busyTimeoutMs))}`);
+      openedOwner.exec('PRAGMA journal_mode=DELETE');
+      openedOwner.exec('BEGIN EXCLUSIVE');
+      ownerTransactionOpen = true;
+
       openedDb = new DatabaseSync(path.join(dataDir, 'background.sqlite'));
       this.db = openedDb;
-      this.db.exec('PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
+      this.db.exec('PRAGMA foreign_keys=ON');
+      this.db.exec('PRAGMA synchronous=FULL');
+      this.db.exec('PRAGMA busy_timeout=5000');
       const currentVersion = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
       if (currentVersion !== 0 && currentVersion !== 1 && currentVersion !== SCHEMA_VERSION) {
         throw new Error(`Unsupported background journal schema ${currentVersion}`);
       }
       this.db.exec('BEGIN IMMEDIATE');
-      try {
-        this.db.exec(`
+      backgroundTransactionOpen = true;
+      this.db.exec(`
         CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS schedules (
           id TEXT PRIMARY KEY, revision INTEGER NOT NULL, enabled INTEGER NOT NULL,
@@ -130,21 +133,18 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           FOREIGN KEY(stream, pass_id) REFERENCES import_passes(stream, pass_id)
         );
         PRAGMA user_version=${SCHEMA_VERSION};
-        `);
-        if (currentVersion === 1) {
-          const columns = this.db.prepare('PRAGMA table_info(import_passes)').all() as { name: string }[];
-          if (!columns.some((column) => column.name === 'owner_run_id')) {
-            this.db.exec('ALTER TABLE import_passes ADD COLUMN owner_run_id TEXT');
-          }
-          if (!columns.some((column) => column.name === 'owner_generation')) {
-            this.db.exec('ALTER TABLE import_passes ADD COLUMN owner_generation TEXT');
-          }
+      `);
+      if (currentVersion === 1) {
+        const columns = this.db.prepare('PRAGMA table_info(import_passes)').all() as { name: string }[];
+        if (!columns.some((column) => column.name === 'owner_run_id')) {
+          this.db.exec('ALTER TABLE import_passes ADD COLUMN owner_run_id TEXT');
         }
-        this.db.exec('COMMIT');
-      } catch (error) {
-        this.db.exec('ROLLBACK');
-        throw error;
+        if (!columns.some((column) => column.name === 'owner_generation')) {
+          this.db.exec('ALTER TABLE import_passes ADD COLUMN owner_generation TEXT');
+        }
       }
+      this.db.exec('COMMIT');
+      backgroundTransactionOpen = false;
       this.currentGeneration = randomUUID();
       this.transaction(() => {
         this.db
@@ -153,13 +153,40 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         this.db.prepare('UPDATE streams SET generation=?').run(this.currentGeneration);
       });
     } catch (error) {
-      openedDb?.close();
-      try {
-        this.owner.exec('ROLLBACK');
-      } catch {
-        // Closing the owner connection releases any transaction left by a failed initialization.
+      const cleanupErrors: unknown[] = [];
+      if (openedDb) {
+        if (backgroundTransactionOpen) {
+          try {
+            openedDb.exec('ROLLBACK');
+          } catch (cleanupError) {
+            cleanupErrors.push(cleanupError);
+          }
+        }
+        try {
+          openedDb.close();
+        } catch (cleanupError) {
+          cleanupErrors.push(cleanupError);
+        }
       }
-      this.owner.close();
+      if (openedOwner) {
+        if (ownerTransactionOpen) {
+          try {
+            openedOwner.exec('ROLLBACK');
+          } catch (cleanupError) {
+            cleanupErrors.push(cleanupError);
+          }
+        }
+        try {
+          openedOwner.close();
+        } catch (cleanupError) {
+          cleanupErrors.push(cleanupError);
+        }
+      }
+      if (cleanupErrors.length) {
+        throw new AggregateError([error, ...cleanupErrors], 'Background profile initialization failed and cleanup reported errors', {
+          cause: error,
+        });
+      }
       throw error;
     }
   }
@@ -171,7 +198,15 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       this.db.exec('COMMIT');
       return result;
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      const cleanupErrors: unknown[] = [];
+      try {
+        this.db.exec('ROLLBACK');
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError);
+      }
+      if (cleanupErrors.length) {
+        throw new AggregateError(cleanupErrors, 'Background transaction failed and rollback failed', { cause: error });
+      }
       throw error;
     }
   }
@@ -505,15 +540,24 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    const errors: unknown[] = [];
     try {
       this.db.close();
-    } finally {
-      try {
-        this.owner.exec('ROLLBACK');
-      } catch {
-        // Closing the owner connection also releases a transaction already rolled back by SQLite.
-      }
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
+      this.owner.exec('ROLLBACK');
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
       this.owner.close();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (errors.length) {
+      throw new AggregateError(errors, 'Background journal close reported errors', { cause: errors[0] });
     }
   }
 }
