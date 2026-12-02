@@ -189,49 +189,102 @@ def _coverage(snapshot: dict, a: str, b: str, *, all_time: bool = False) -> tupl
     reasons: list[str] = []
     for account in snapshot["accounts"]:
         for stream in _REQUIRED_STREAMS:
-            rows = [r for r in snapshot["coverage"] if r["account"] == account and r["stream"] == stream]
-            if not rows:
-                reasons.append(f"missing {stream} coverage for {account}")
+            sources, source_issues = _coverage_sources(snapshot, account, stream)
+            reasons.extend(source_issues)
+            if not sources:
                 continue
-            intervals = sorted(((_dt(r["from"]), _dt(r["to"]), r) for r in rows), key=lambda x: (x[0], x[1], x[2]["ref"]["id"]))
-            cursor = _dt(a)
+            cursor_start = _dt(a)
             if all_time:
-                opened = [r.get("opened") for _, _, r in intervals if r.get("opened")]
+                opened = [r.get("opened") for r in snapshot["coverage"]
+                          if r["account"] == account and r["stream"] == stream and r["ref"]["source"] in sources and r.get("opened")]
                 if not opened:
                     reasons.append(f"unknown opening date for {account} {stream}")
                     continue
-                cursor = min(_dt(v) for v in opened)
-            for start, end, row in intervals:
-                if not row["complete"] or _dt(row["ref"]["received"]) < end or end < start:
-                    continue
-                if end < cursor:
-                    continue
-                if start > cursor:
-                    break
-                cursor = max(cursor, end)
-                if cursor >= _dt(b):
-                    break
-            if cursor < _dt(b):
-                reasons.append(f"incomplete {stream} coverage for {account}")
-            if all_time:
-                starts = [(_dt(r["from"]), r.get("opened")) for _, _, r in intervals if r["complete"]]
-                if not starts or min(x[0] for x in starts) > cursor:
-                    reasons.append(f"incomplete all-time {stream} coverage for {account}")
+                cursor_start = min(_dt(v) for v in opened)
+            for source in sorted(sources):
+                rows = [r for r in snapshot["coverage"] if r["account"] == account and r["stream"] == stream
+                        and r["ref"]["source"] == source]
+                intervals = sorted(rows, key=lambda row: (_dt(row["from"]), _dt(row["to"]), row["ref"]["id"]))
+                cursor = cursor_start
+                for row in intervals:
+                    start, end = _dt(row["from"]), _dt(row["to"])
+                    if not row["complete"] or _dt(row["ref"]["received"]) < end or end < start or end < cursor:
+                        continue
+                    if start > cursor:
+                        break
+                    cursor = max(cursor, end)
+                    if cursor >= _dt(b):
+                        break
+                if cursor < _dt(b):
+                    reasons.append(f"incomplete {stream} coverage for {account} source {source}")
     return not reasons, reasons
 
 
 def _interval_covered(rows: list[dict], start: datetime, end: datetime) -> bool:
+    if not rows:
+        return False
     cursor = start
+    covered = False
     for row in sorted(rows, key=lambda item: (_dt(item["from"]), _dt(item["to"]), item["ref"]["id"])):
         left, right = _dt(row["from"]), _dt(row["to"])
         if not row["complete"] or right < left or _dt(row["ref"]["received"]) < right or right < cursor:
             continue
         if left > cursor:
             return False
+        covered = True
         cursor = max(cursor, right)
         if cursor >= end:
             return True
-    return cursor >= end
+    return covered and cursor >= end
+
+
+def _account_sources(snapshot: dict, account: str) -> set[str]:
+    sources = {row["ref"]["source"] for row in snapshot["events"] if row["account"] == account}
+    sources.update(row["ref"]["source"] for boundary_name in ("a", "b")
+                   for group in ("cash", "positions", "bankNav")
+                   for row in snapshot[boundary_name][group] if row["account"] == account)
+    sources.update(row["ref"]["source"] for row in snapshot.get("initialLots", []) if row["account"] == account)
+    return sources
+
+
+def _stream_sources(snapshot: dict, account: str, stream: str) -> set[str]:
+    if stream == "events":
+        return {row["ref"]["source"] for row in snapshot["events"] if row["account"] == account}
+    if stream == "cash":
+        return {row["ref"]["source"] for name in ("a", "b") for group in ("cash", "bankNav")
+                for row in snapshot[name][group] if row["account"] == account}
+    if stream == "positions":
+        sources = {row["ref"]["source"] for name in ("a", "b") for row in snapshot[name]["positions"]
+                   if row["account"] == account}
+        sources.update(row["ref"]["source"] for row in snapshot["events"]
+                       if row["account"] == account and row["kind"] in ("fill", "securityTransfer"))
+        return sources
+    if stream == "marks":
+        uids = {row["uid"] for name in ("a", "b") for row in snapshot[name]["positions"] if row["account"] == account}
+        uids.update(row["uid"] for row in snapshot.get("initialLots", []) if row["account"] == account)
+        return {row["ref"]["source"] for name in ("a", "b") for row in snapshot[name]["marks"]
+                if row["uid"] in uids}
+    if stream == "initialLots":
+        return {row["ref"]["source"] for row in snapshot.get("initialLots", []) if row["account"] == account}
+    return set()
+
+
+def _coverage_sources(snapshot: dict, account: str, stream: str) -> tuple[set[str], list[str]]:
+    rows = [row for row in snapshot["coverage"] if row["account"] == account and row["stream"] == stream]
+    actual = _stream_sources(snapshot, account, stream)
+    if not actual:
+        actual = _account_sources(snapshot, account)
+    sources = {row["ref"]["source"] for row in rows}
+    issues: list[str] = []
+    if not rows:
+        return set(), [f"missing {stream} coverage for {account}"]
+    if not sources or not sources.issubset(actual) or not actual.intersection(sources):
+        issues.append(f"unbound {stream} coverage source for {account}: coverage {sorted(sources)}, facts {sorted(actual)}")
+        return set(), issues
+    missing = actual - sources
+    if missing:
+        issues.append(f"{stream} facts lack matching coverage source for {account}: {sorted(missing)}")
+    return actual & sources, issues
 
 
 def _boundary_evidence_valid(boundary: dict) -> bool:
@@ -241,10 +294,15 @@ def _boundary_evidence_valid(boundary: dict) -> bool:
             and all(dec(row["price"]) > 0 for row in boundary["marks"]))
 
 
-def _refund_issues(events: list[dict]) -> tuple[set[str], list[str]]:
+def _event_order(event: dict) -> tuple[datetime, int]:
+    return (_dt(event["ref"]["effective"]), int(event["sequence"]))
+
+
+def _refund_issues(snapshot: dict) -> tuple[set[str], list[str]]:
     """Return invalid refund IDs; refunds must be cumulative, linked, and provenance-backed."""
     invalid: set[str] = set()
     issues: list[str] = []
+    events = snapshot["events"]
     for kind in ("fee", "tax"):
         rows = [event for event in events if event["kind"] == kind]
         refunds: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
@@ -253,19 +311,26 @@ def _refund_issues(events: list[dict]) -> tuple[set[str], list[str]]:
                 refunds[(event["account"], event["currency"], event.get("link", ""))].append(event)
         for (account, currency, link), group in refunds.items():
             charges = [event for event in rows if event["account"] == account and event["currency"] == currency
+                       and event["ref"]["source"] == group[0]["ref"]["source"]
                        and event.get("link") == link and dec(event["cash"]) < 0]
             if not link or len(charges) != 1:
                 invalid.update(event["ref"]["id"] for event in group)
                 issues.append(f"{kind} refund {link or '<unlinked>'} lacks a unique preceding charge on {account} {currency}")
                 continue
             charge = charges[0]
-            charge_at = _dt(charge["ref"]["effective"])
+            source = charge["ref"]["source"]
+            charge_order = _event_order(charge)
+            stream_rows = [row for row in snapshot["coverage"] if row["account"] == account
+                           and row["stream"] == "events" and row["ref"]["source"] == source]
             total = ZERO
-            for refund in sorted(group, key=lambda event: (_dt(event["ref"]["effective"]), event["sequence"], event["ref"]["id"])):
+            for refund in sorted(group, key=lambda event: (*_event_order(event), event["ref"]["id"])):
+                refund_order = _event_order(refund)
                 total += dec(refund["cash"])
-                if _dt(refund["ref"]["effective"]) <= charge_at or total > -dec(charge["cash"]):
+                refund_at = refund_order[0]
+                if (refund["ref"]["source"] != source or refund_order <= charge_order or total > -dec(charge["cash"])
+                        or not _interval_covered(stream_rows, charge_order[0], refund_at)):
                     invalid.add(refund["ref"]["id"])
-                    issues.append(f"{kind} refunds exceed or precede the linked charge {link}")
+                    issues.append(f"{kind} refund lacks a preceding same-source charge, event order, or continuous history for {link}")
     return invalid, issues
 
 
@@ -299,6 +364,140 @@ def _opening_dates(snapshot: dict) -> tuple[dict[str, datetime], list[str]]:
     return result, issues
 
 
+def _zero_before_opening(snapshot: dict, account: str, opened: datetime) -> tuple[bool, list[str]]:
+    a = _dt(snapshot["a"]["at"])
+    if opened <= a:
+        return True, []
+    issues: list[str] = []
+    if opened > _dt(snapshot["b"]["at"]):
+        return False, [f"account {account} opens after report end"]
+    cash_rows = [row for row in snapshot["a"]["cash"] if row["account"] == account]
+    if any(dec(row["amount"]) != 0 for row in cash_rows):
+        issues.append(f"nonzero cash for {account} before its opening")
+    positions = [row for row in snapshot["a"]["positions"] if row["account"] == account]
+    if any(dec(row["quantity"]) != 0 for row in positions):
+        issues.append(f"nonzero position for {account} before its opening")
+    nav_rows = [row for row in snapshot["a"]["bankNav"] if row["account"] == account]
+    if not nav_rows or any(dec(row["amount"]) != 0 for row in nav_rows):
+        issues.append(f"opening NAV for {account} does not prove a zero state before opening")
+    if any(_dt(event["ref"]["effective"]) < opened for event in snapshot["events"] if event["account"] == account):
+        issues.append(f"economic activity for {account} precedes its declared opening")
+    for stream in _REQUIRED_STREAMS:
+        sources, source_issues = _coverage_sources(snapshot, account, stream)
+        issues.extend(source_issues)
+        if not sources or any(not _interval_covered(
+                [row for row in snapshot["coverage"] if row["account"] == account and row["stream"] == stream
+                 and row["ref"]["source"] == source], a, opened) for source in sources):
+            issues.append(f"no continuous {stream} proof of zero state for {account} before opening")
+    return not issues, sorted(set(issues))
+
+
+def _initial_lot_transfer_proven(snapshot: dict, lot: dict, opened: datetime, at_a: datetime) -> bool:
+    """Prove one transferred opening lot against a source-account FIFO replay."""
+    link = lot.get("transferLink")
+    acquired_ref = lot.get("acquiredRef")
+    if not isinstance(link, str) or not link or not isinstance(acquired_ref, str) or not acquired_ref:
+        return False
+    source = lot["ref"]["source"]
+    pair = [event for event in snapshot["events"] if event["kind"] == "securityTransfer"
+            and event["ref"]["source"] == source and event.get("link") == link]
+    if len(pair) != 2 or pair[0]["uid"] != lot["uid"] or pair[1]["uid"] != lot["uid"]:
+        return False
+    outgoing = next((event for event in pair if dec(event["quantity"]) < 0), None)
+    incoming = next((event for event in pair if dec(event["quantity"]) > 0), None)
+    if (outgoing is None or incoming is None or incoming["account"] != lot["account"]
+            or outgoing["account"] == incoming["account"]
+            or -dec(outgoing["quantity"]) != dec(incoming["quantity"])
+            or dec(incoming["quantity"]) <= 0 or dec(incoming["quantity"]) != dec(lot["quantity"])):
+        return False
+    moved_at = _dt(incoming["ref"]["effective"])
+    openings, opening_issues = _opening_dates(snapshot)
+    sender_opened = openings.get(outgoing["account"])
+    if (opening_issues or sender_opened is None or _dt(outgoing["ref"]["effective"]) != moved_at
+            or moved_at < max(opened, sender_opened) or moved_at > at_a
+            or _dt(lot["ref"]["effective"]) < moved_at
+            or _dt(lot["ref"]["effective"]) > at_a):
+        return False
+    if any(dec(event.get("cash", "0")) != 0 for event in pair):
+        return False
+    if any(row["account"] == outgoing["account"] and row["uid"] == lot["uid"]
+           for row in snapshot.get("initialLots", [])):
+        # This minimal proof starts from a newly opened, empty sending account.
+        return False
+    acquisitions = [event for event in snapshot["events"] if event["ref"]["source"] == source
+                    and event["ref"]["id"] == acquired_ref and event["account"] == outgoing["account"]]
+    if len(acquisitions) != 1:
+        return False
+    acquisition = acquisitions[0]
+    if (dec(acquisition["quantity"]) <= 0 or dec(acquisition["quantity"]) < dec(lot["quantity"])
+            or acquisition["kind"] != "fill" or acquisition["account"] != outgoing["account"]
+            or _dt(acquisition["ref"]["effective"]) != _dt(lot["acquired"])
+            or _dt(acquisition["ref"]["effective"]) < sender_opened
+            or _event_order(acquisition) >= _event_order(outgoing)
+            or acquisition["currency"] != lot["currency"]
+            or outgoing["currency"] != lot["currency"] or incoming["currency"] != lot["currency"]):
+        return False
+    if outgoing["ref"]["source"] != incoming["ref"]["source"] or outgoing["ref"]["source"] != acquisition["ref"]["source"]:
+        return False
+    for account, start, end in ((outgoing["account"], sender_opened, moved_at),
+                                (incoming["account"], moved_at, _dt(lot["ref"]["effective"]))):
+        source_rows = [row for row in snapshot["coverage"] if row["account"] == account
+                       and row["stream"] == "events" and row["ref"]["source"] == source]
+        if not _interval_covered(source_rows, start, end):
+            return False
+    recipient_events = [event for event in snapshot["events"] if event["account"] == incoming["account"]
+                        and event.get("uid") == lot["uid"] and _event_order(event) > _event_order(incoming)
+                        and _dt(event["ref"]["effective"]) <= _dt(lot["ref"]["effective"])]
+    if recipient_events:
+        return False
+    # Replay every source-account fill from its declared opening. A known FIFO queue
+    # must show that this specific purchase, rather than a competing older lot, left.
+    source_events = sorted((event for event in snapshot["events"]
+                            if event["account"] == outgoing["account"] and event.get("uid") == lot["uid"]
+                            and sender_opened <= _dt(event["ref"]["effective"])
+                            and _event_order(event) <= _event_order(outgoing)),
+                           key=lambda event: (*_event_order(event), event["ref"]["id"]))
+    queue: deque[list] = deque()
+    moved_from_acquisition = ZERO
+    for event in source_events:
+        if event["kind"] == "fill":
+            qty = dec(event["quantity"])
+            if qty > 0:
+                queue.append([event["ref"]["id"] == acquired_ref, qty])
+                continue
+            if qty == 0:
+                continue
+            remaining = -qty
+        elif event["kind"] == "securityTransfer":
+            if event.get("link") != link or event is not outgoing:
+                return False
+            remaining = -dec(event["quantity"])
+            if remaining <= 0:
+                return False
+        else:
+            continue
+        while remaining > 0 and queue:
+            tagged, available = queue[0]
+            take = min(remaining, available)
+            if tagged and event is outgoing:
+                moved_from_acquisition += take
+            available -= take
+            remaining -= take
+            if available == 0:
+                queue.popleft()
+            else:
+                queue[0][1] = available
+        if remaining != 0:
+            return False
+    if moved_from_acquisition != dec(lot["quantity"]):
+        return False
+    try:
+        price_rub = dec(acquisition["price"]) * _rate(acquisition["currency"], acquisition["ref"]["effective"], _rates(snapshot))
+    except (MissingRate, ValueError):
+        return False
+    return price_rub == dec(lot["unitRub"])
+
+
 def _initial_lot_accounts(snapshot: dict) -> tuple[set[str], bool, list[str]]:
     """Find accounts whose full inventory at a has an independent complete lot census."""
     at_a = _dt(snapshot["a"]["at"])
@@ -306,21 +505,45 @@ def _initial_lot_accounts(snapshot: dict) -> tuple[set[str], bool, list[str]]:
     lots = snapshot.get("initialLots", [])
     lot_totals: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
     invalid_lot_accounts: set[str] = set()
+    issues: list[str] = []
     for lot in lots:
         lot_totals[(lot["account"], lot["uid"])] += dec(lot["quantity"])
         effective = _dt(lot["ref"]["effective"])
         if (dec(lot["unitRub"]) <= 0 or _dt(lot["acquired"]) > effective or effective > at_a
-                or _dt(lot["ref"]["received"]) < effective):
+                or _dt(lot["ref"]["received"]) < effective or not lot.get("currency")):
             invalid_lot_accounts.add(lot["account"])
+        marks = [row for name in ("a", "b") for row in snapshot[name]["marks"] if row["uid"] == lot["uid"]]
+        if marks and any(row["currency"] != lot.get("currency") for row in marks):
+            invalid_lot_accounts.add(lot["account"])
+    openings, _ = _opening_dates(snapshot)
+    for lot in lots:
+        opened = openings.get(lot["account"])
+        has_pair_field = "acquiredRef" in lot or "transferLink" in lot
+        needs_transfer = _dt(lot["acquired"]) < opened if opened is not None else True
+        if opened is None or ((has_pair_field or needs_transfer)
+                              and not _initial_lot_transfer_proven(snapshot, lot, opened, at_a)):
+            invalid_lot_accounts.add(lot["account"])
+    pair_counts: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for lot in lots:
+        if "transferLink" in lot:
+            pair_counts[(lot["ref"]["source"], lot["transferLink"])].append(lot["account"])
+    for (source, link), accounts in pair_counts.items():
+        if len(accounts) > 1:
+            invalid_lot_accounts.update(accounts)
+            issues.append(f"security transfer {link} from {source} is reused by multiple initial lots")
+    census_sources: dict[str, set[str]] = {}
+    for account in snapshot["accounts"]:
+        matched, _ = _coverage_sources(snapshot, account, "initialLots")
+        census_sources[account] = matched
     census_accounts = {
         row["account"] for row in snapshot["coverage"]
         if row["stream"] == "initialLots" and row["complete"]
+        and row["ref"]["source"] in census_sources.get(row["account"], set())
         and _dt(row["from"]) <= at_a == _dt(row["to"])
         and _dt(row["ref"]["effective"]) == at_a
         and _dt(row["ref"]["received"]) >= at_a
     }
     seeded: set[str] = set()
-    issues: list[str] = []
     complete = True
     for account in snapshot["accounts"]:
         account_keys = {key for key, quantity in positions.items() if key[0] == account and quantity != 0}
@@ -342,13 +565,34 @@ def _initial_lot_accounts(snapshot: dict) -> tuple[set[str], bool, list[str]]:
             continue
         if not account_keys:
             continue
-        openings, _ = _opening_dates(snapshot)
         opened = openings.get(account)
-        event_rows = [row for row in snapshot["coverage"] if row["account"] == account and row["stream"] == "events"]
+        event_sources, _ = _coverage_sources(snapshot, account, "events")
+        event_rows = [row for row in snapshot["coverage"] if row["account"] == account and row["stream"] == "events"
+                      and row["ref"]["source"] in event_sources]
         if opened is None or opened > at_a or not _interval_covered(event_rows, opened, at_a):
             complete = False
             issues.append(f"missing continuous event history or initial lot census for opening inventory of {account}")
     return seeded, complete, issues
+
+
+def _initial_lot_refs(snapshot: dict, lot: dict) -> tuple[str, ...]:
+    refs = {_ref_key(lot["ref"], lot["account"])}
+    link, acquired_ref = lot.get("transferLink"), lot.get("acquiredRef")
+    if link and acquired_ref:
+        source = lot["ref"]["source"]
+        pair = [event for event in snapshot["events"] if event["kind"] == "securityTransfer"
+                and event["ref"]["source"] == source and event.get("link") == link]
+        refs.update(_ref_key(event["ref"], event["account"]) for event in pair)
+        outgoing = next((event for event in pair if dec(event.get("quantity", "0")) < 0), None)
+        sender = outgoing["account"] if outgoing else None
+        fills = [event for event in snapshot["events"] if event["kind"] == "fill"
+                 and event["ref"]["source"] == source and event["ref"]["id"] == acquired_ref
+                 and event["account"] == sender]
+        refs.update(_ref_key(event["ref"], event["account"]) for event in fills)
+        if fills:
+            fill = fills[0]
+            refs.update(_rate_refs(snapshot, fill["currency"], fill["ref"]["effective"]))
+    return tuple(sorted(refs))
 
 
 def replay(snapshot: dict) -> dict:
@@ -384,8 +628,8 @@ def replay(snapshot: dict) -> dict:
                 continue
             initial_key = (initial["account"], initial["uid"])
             _insert_lot(queues[initial_key], Lot(
-                qty, unit_rub, initial.get("currency", "RUB"), initial["acquired"],
-                (_ref_key(initial["ref"], initial["account"]),),
+                qty, unit_rub, initial.get("currency", ""), initial["acquired"],
+                _initial_lot_refs(normalized, initial),
                 None, initial["account"],
             ), issues, initial_key)
 
@@ -429,6 +673,9 @@ def replay(snapshot: dict) -> dict:
                 issues.append(f"security transfer exceeds source position {link}")
                 return
             destination = queues[target_key]
+            if _dt(incoming["ref"]["effective"]) <= at_a and incoming["account"] in seeded_accounts:
+                # The recipient's complete census already includes this transfer.
+                return
             merged = list(destination) + moved
             for idx, lot in enumerate(merged):
                 for other in merged[idx + 1:]:
@@ -455,6 +702,14 @@ def replay(snapshot: dict) -> dict:
                     transfer_accounts = {row["account"] for row in transfer_groups.get(link, [])}
                     if transfer_accounts and transfer_accounts.issubset(seeded_accounts):
                         handled_transfers.add(link)
+                        continue
+                    transfer_pair = transfer_groups.get(link, [])
+                    incoming = next((row for row in transfer_pair if dec(row.get("quantity", "0")) > 0), None)
+                    outgoing = next((row for row in transfer_pair if dec(row.get("quantity", "0")) < 0), None)
+                    if incoming and incoming["account"] in seeded_accounts and outgoing and outgoing["account"] not in seeded_accounts:
+                        if link not in handled_transfers:
+                            move_pair(link, transfer_pair)
+                            handled_transfers.add(link)
                         continue
                     if transfer_accounts & seeded_accounts:
                         issues.append(f"opening lot census does not cover both accounts in pre-period transfer {link}")
@@ -587,6 +842,21 @@ def _ambiguous_version_report(normalized: dict, digest: str) -> dict:
     }
 
 
+def _evidence_refusal_report(normalized: dict, digest: str, reasons: list[str]) -> dict:
+    refs = sorted({
+        _ref_key(row["ref"], row.get("account"))
+        for group in (normalized["events"], normalized["rates"], normalized["coverage"], normalized["initialLots"],
+                      *(normalized[name][key] for name in ("a", "b") for key in ("cash", "positions", "marks", "bankNav")))
+        for row in group if isinstance(row, dict) and isinstance(row.get("ref"), dict)
+    })
+    report_issues = sorted(set(normalized.get("issues", []) + reasons))
+    metrics = {name: {"value": None, "displayRub": None, "formula": formula,
+                      "refs": refs, "issues": report_issues}
+               for name, formula in _formulas().items()}
+    return {"method": "fifo-rub-1", "snapshotHash": digest, "allTime": False,
+            "totalRub": None, "displayTotalRub": None, "displayAdjustmentRub": None,
+            "metrics": metrics, "issues": report_issues, "holdings": [], "cashReconciliation": [],
+            "versionConflicts": normalized.get("versionConflicts", [])}
 def calculate(snapshot: dict) -> dict:
     """Calculate an exact, evidence-linked report from a normalized snapshot."""
     try:
@@ -654,6 +924,30 @@ def _calculate(snapshot: dict) -> dict:
     with localcontext() as ctx:
         ctx.prec = 160
         ctx.traps[Inexact] = True
+        gate_issues = list(normalized["issues"])
+        if not _boundary_evidence_valid(normalized["a"]):
+            gate_issues.append("invalid evidence for boundary a")
+        if not _boundary_evidence_valid(normalized["b"]):
+            gate_issues.append("invalid evidence for boundary b")
+        for account in normalized["accounts"]:
+            opening_map, opening_issues = _opening_dates(normalized)
+            gate_issues.extend(opening_issues)
+            opened = opening_map.get(account)
+            if opened is not None and _dt(normalized["a"]["at"]) < opened <= _dt(normalized["b"]["at"]):
+                zero, zero_issues = _zero_before_opening(normalized, account, opened)
+                if not zero:
+                    gate_issues.extend(zero_issues)
+            for stream in (*_REQUIRED_STREAMS, "initialLots"):
+                _sources, source_issues = _coverage_sources(normalized, account, stream)
+                gate_issues.extend(issue for issue in source_issues
+                                   if issue.startswith("unbound ") or "facts lack matching coverage source" in issue)
+        invalid_refunds, refund_problems = _refund_issues(normalized)
+        gate_issues.extend(refund_problems)
+        _seeded, inventory_complete, inventory_problems = _initial_lot_accounts(normalized)
+        if not inventory_complete:
+            gate_issues.extend(inventory_problems)
+        if gate_issues:
+            return _evidence_refusal_report(normalized, digest, gate_issues)
         report_issues = list(normalized["issues"])
         a_at, b_at = normalized["a"]["at"], normalized["b"]["at"]
         a_dt, b_dt = _dt(a_at), _dt(b_at)
@@ -664,7 +958,6 @@ def _calculate(snapshot: dict) -> dict:
             report_issues.append(str(exc))
 
         period_events = [e for e in normalized["events"] if a_dt < _dt(e["ref"]["effective"]) <= b_dt]
-        invalid_refunds, refund_problems = _refund_issues(normalized["events"])
         report_issues.extend(refund_problems)
         if _boundary_evidence_valid(normalized["a"]) and _boundary_evidence_valid(normalized["b"]):
             cash_reconciliation, cash_reconciliation_issues = _cash_reconciliation(normalized, period_events)
@@ -674,7 +967,6 @@ def _calculate(snapshot: dict) -> dict:
             report_issues.append("cash reconciliation unavailable because boundary evidence is invalid or future-dated")
         replay_result = replay(normalized)
         report_issues.extend(replay_result["issues"])
-        _seeded, inventory_complete, inventory_problems = _initial_lot_accounts(normalized)
         report_issues.extend(inventory_problems)
 
         event_values: dict[str, Decimal | None] = {"dividends": ZERO, "coupons": ZERO, "fees": ZERO, "taxes": ZERO,
@@ -874,8 +1166,18 @@ def _calculate(snapshot: dict) -> dict:
         opening_map, opening_problems = _opening_dates(normalized)
         report_issues.extend(opening_problems)
         opening_dates = list(opening_map.values())
-        all_time_proven = bool(coverage_all and len(opening_dates) == len(normalized["accounts"])
-                               and all(value == a_dt for value in opening_dates))
+        opening_window_proven = len(opening_map) == len(normalized["accounts"])
+        for account, opened in opening_map.items():
+            if not a_dt <= opened <= b_dt:
+                opening_window_proven = False
+            if opened > a_dt:
+                zero, _ = _zero_before_opening(normalized, account, opened)
+                opening_window_proven = opening_window_proven and zero
+            elif any(_dt(event["ref"]["effective"]) <= a_dt for event in normalized["events"]
+                     if event["account"] == account):
+                # The (a,b] convention would otherwise omit activity at the opening boundary.
+                opening_window_proven = False
+        all_time_proven = bool(coverage_all and opening_window_proven)
         if not all_time_proven:
             all_time_problems.append("selected period does not begin at a proven opening of every selected account")
 

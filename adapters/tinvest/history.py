@@ -486,8 +486,12 @@ def _normalize(snapshot: dict) -> dict:
             issues.append(f"invalid initial lot evidence time for {lot['ref']['id']}: received before effective")
         if acquired > effective or effective > _instant(result["a"]["at"], "a.at"):
             issues.append(f"invalid initial lot acquisition evidence for {lot['ref']['id']}")
-        if "currency" in lot and (not isinstance(lot["currency"], str) or not lot["currency"]):
-            raise ValueError("initial lot currency must be non-empty")
+        if not isinstance(lot.get("currency"), str) or not lot["currency"]:
+            issues.append(f"initial lot currency is missing or invalid for {lot['ref']['id']}")
+        if "transferLink" in lot and (not isinstance(lot["transferLink"], str) or not lot["transferLink"]):
+            raise ValueError("initial lot transferLink must be a non-empty string")
+        if "acquiredRef" in lot and (not isinstance(lot["acquiredRef"], str) or not lot["acquiredRef"]):
+            raise ValueError("initial lot acquiredRef must be a non-empty string")
         normalized_lots.append(lot)
     normalized_lots = _unique_versions(normalized_lots, "initial lot", issues, conflicts)
     normalized_lots.sort(key=lambda r: (r["account"], r["uid"], r["acquired"], r["ref"]["id"], canonical(r)))

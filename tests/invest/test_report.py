@@ -27,6 +27,59 @@ def add_lot_census(snapshot, account):
     })
 
 
+def preopening_transfer_snapshot():
+    snapshot = load("transfer")
+    a, b = "2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"
+    opened = {"acct-a":"2025-12-01T00:00:00Z", "acct-b":"2025-12-02T00:00:00Z"}
+    ref = lambda ident, at: {"id":ident,"source":"fixture","effective":at,"received":at,"digest":ident}
+    for name, at in (("a", a), ("b", b)):
+        snapshot[name]["at"] = at
+        for group in ("cash", "positions", "marks", "bankNav"):
+            for row in snapshot[name][group]:
+                row["ref"]["effective"] = at
+                row["ref"]["received"] = at
+    snapshot["a"]["cash"] = [
+        {"ref":ref("a-rub",a),"account":"acct-a","currency":"RUB","amount":"0"},
+        {"ref":ref("b-rub",a),"account":"acct-b","currency":"RUB","amount":"0"},
+    ]
+    snapshot["a"]["positions"] = [{"ref":ref("a-position",a),"account":"acct-b","uid":"X","quantity":"2"}]
+    snapshot["a"]["marks"] = [{"ref":ref("a-mark",a),"uid":"X","currency":"RUB","price":"120"}]
+    snapshot["a"]["bankNav"] = [
+        {"ref":ref("a-nav",a),"account":"acct-a","currency":"RUB","amount":"0"},
+        {"ref":ref("b-nav",a),"account":"acct-b","currency":"RUB","amount":"240"},
+    ]
+    snapshot["b"]["cash"] = [
+        {"ref":ref("a-rub-end",b),"account":"acct-a","currency":"RUB","amount":"0"},
+        {"ref":ref("b-rub-end",b),"account":"acct-b","currency":"RUB","amount":"0"},
+    ]
+    snapshot["b"]["positions"] = [{"ref":ref("b-position",b),"account":"acct-b","uid":"X","quantity":"2"}]
+    snapshot["b"]["marks"] = [{"ref":ref("b-mark",b),"uid":"X","currency":"RUB","price":"130"}]
+    snapshot["b"]["bankNav"] = [
+        {"ref":ref("a-nav-end",b),"account":"acct-a","currency":"RUB","amount":"0"},
+        {"ref":ref("b-nav-end",b),"account":"acct-b","currency":"RUB","amount":"260"},
+    ]
+    move = "2026-01-01T12:00:00Z"
+    snapshot["events"] = [
+        {"ref":ref("buy-old","2025-12-01T00:00:00Z"),"account":"acct-a","sequence":"1","currency":"RUB","kind":"fill","cash":"-200","uid":"X","quantity":"2","price":"100"},
+        {"ref":ref("transfer-out",move),"account":"acct-a","sequence":"2","currency":"RUB","kind":"securityTransfer","cash":"0","uid":"X","quantity":"-2","link":"st-open"},
+        {"ref":ref("transfer-in",move),"account":"acct-b","sequence":"2","currency":"RUB","kind":"securityTransfer","cash":"0","uid":"X","quantity":"2","link":"st-open"},
+    ]
+    snapshot["initialLots"] = [
+        {"ref":ref("opening-lot",a),"account":"acct-b","uid":"X","quantity":"2","unitRub":"100",
+         "acquired":"2025-12-01T00:00:00Z","acquiredRef":"buy-old","transferLink":"st-open","currency":"RUB"},
+    ]
+    snapshot["coverage"] = []
+    for account, opened_at in opened.items():
+        for stream in ("events", "cash", "positions", "marks", "balances"):
+            coverage_ref = ref(f"{account}-{stream}", opened_at)
+            coverage_ref["received"] = b
+            snapshot["coverage"].append({"ref":coverage_ref,"account":account,"stream":stream,
+                "from":opened_at,"to":b,"opened":opened_at,"complete":True})
+    snapshot["coverage"].append({"ref":ref("acct-b-lots",a),"account":"acct-b","stream":"initialLots",
+        "from":a,"to":a,"complete":True})
+    return snapshot
+
+
 class HandCheckedExamples(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -459,6 +512,122 @@ class IncompleteAndExactnessTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["openStart"]["value"], "10")
         self.assertEqual(report["metrics"]["closed"]["value"], "130")
 
+    def test_initial_lot_source_currency_and_old_acquisition_need_provenance(self):
+        def census_snapshot():
+            snapshot = load("window")
+            a = snapshot["a"]["at"]
+            snapshot["initialLots"] = [
+                {"ref":{"id":"lot-4","source":"fixture","effective":"2026-01-01T02:00:00Z","received":a,"digest":"1"},
+                 "account":"acct-a","uid":"share-1","quantity":"4","unitRub":"100","acquired":"2026-01-01T02:00:00Z","currency":"RUB"},
+                {"ref":{"id":"lot-3","source":"fixture","effective":"2026-01-01T03:00:00Z","received":a,"digest":"1"},
+                 "account":"acct-a","uid":"share-1","quantity":"3","unitRub":"120","acquired":"2026-01-01T03:00:00Z","currency":"RUB"},
+            ]
+            add_lot_census(snapshot, "acct-a")
+            for row in snapshot["coverage"]:
+                if row["stream"] == "events":
+                    row["from"] = a
+            return snapshot
+
+        missing_currency = census_snapshot()
+        for lot in missing_currency["initialLots"]:
+            lot.pop("currency")
+        report = calculate(missing_currency)
+        self.assertIsNone(report["totalRub"])
+        self.assertTrue(any("currency is missing" in issue for issue in report["issues"]))
+
+        unbound = census_snapshot()
+        next(row for row in unbound["coverage"] if row["stream"] == "initialLots")["ref"]["source"] = "other-source"
+        report = calculate(unbound)
+        self.assertIsNone(report["totalRub"])
+        self.assertTrue(any("coverage source" in issue for issue in report["issues"]))
+
+        old_acquisition = census_snapshot()
+        for lot in old_acquisition["initialLots"]:
+            lot["acquired"] = "2025-12-01T00:00:00Z"
+            lot["ref"]["effective"] = lot["acquired"]
+            lot["ref"]["received"] = old_acquisition["a"]["at"]
+        report = calculate(old_acquisition)
+        self.assertIsNone(report["totalRub"])
+        self.assertTrue(any("initial lot evidence is invalid" in issue for issue in report["issues"]))
+
+    def test_preopening_lot_transfer_preserves_acquisition_and_basis(self):
+        snapshot = preopening_transfer_snapshot()
+        report = calculate(snapshot)
+        self.assertEqual(report["totalRub"], "20")
+        self.assertEqual(report["metrics"]["openStart"]["value"], "40")
+        self.assertEqual(report["metrics"]["openEnd"]["value"], "60")
+        evidence = " ".join(report["metrics"]["openStart"]["refs"])
+        for ref_id in ("opening-lot", "buy-old", "transfer-out", "transfer-in"):
+            self.assertIn(ref_id, evidence)
+
+    def test_preopening_foreign_lot_carries_its_acquisition_rate_reference(self):
+        snapshot = preopening_transfer_snapshot()
+        snapshot["initialLots"][0].update(currency="USD", unitRub="9000")
+        for event in snapshot["events"]:
+            event["currency"] = "USD"
+        for name, price, nav in (("a", "120", "24000"), ("b", "130", "33800")):
+            snapshot[name]["marks"][0].update(currency="USD", price=price)
+            snapshot[name]["bankNav"][1]["amount"] = nav
+        def rate(date, value):
+            at = f"{date}T00:00:00Z"
+            return {"ref":{"id":f"usd-{date}","source":"fixture","effective":at,
+                            "received":at,"digest":date},"currency":"USD","date":date,
+                    "nominal":"1","value":value}
+        snapshot["rates"] = [rate("2025-12-01", "90"), rate("2026-01-02", "100"), rate("2026-01-03", "130")]
+        report = calculate(snapshot)
+        self.assertEqual(report["totalRub"], "9800")
+        evidence = " ".join(report["metrics"]["openStart"]["refs"])
+        for ref_id in ("buy-old", "transfer-out", "transfer-in", "opening-lot", "usd-2025-12-01"):
+            self.assertIn(ref_id, evidence)
+
+    def test_preopening_transfer_lot_rejects_unproven_fifo_links(self):
+        mutations = {
+            "one omitted pair member": lambda s: s["initialLots"][0].pop("acquiredRef"),
+            "other omitted pair member": lambda s: s["initialLots"][0].pop("transferLink"),
+            "wrong-source transfer leg": lambda s: s["events"][2]["ref"].update(source="other"),
+            "wrong account acquisition id": lambda s: s["events"][0].update(account="acct-b"),
+            "nonzero transfer cash": lambda s: s["events"][1].update(cash="1"),
+            "currency mismatch": lambda s: s["events"][2].update(currency="USD"),
+            "lot currency mismatch": lambda s: s["initialLots"][0].update(currency="USD"),
+            "inventory predates transfer": lambda s: s["initialLots"][0]["ref"].update(effective="2025-12-31T00:00:00Z"),
+            "competing older FIFO lot": lambda s: s["events"].insert(0, {
+                "ref":{"id":"older-buy","source":"fixture","effective":"2025-12-01T06:00:00Z",
+                       "received":"2025-12-01T06:00:00Z","digest":"older"},
+                "account":"acct-a","sequence":"2","currency":"RUB","kind":"fill","cash":"-200",
+                "uid":"X","quantity":"2","price":"100"}),
+            "sender sells acquired lot": lambda s: s["events"].insert(1, {
+                "ref":{"id":"sender-sale","source":"fixture","effective":"2025-12-20T00:00:00Z",
+                       "received":"2025-12-20T00:00:00Z","digest":"sale"},
+                "account":"acct-a","sequence":"2","currency":"RUB","kind":"fill","cash":"100",
+                "uid":"X","quantity":"-1","price":"100"}),
+            "sender coverage gap": lambda s: next(row for row in s["coverage"]
+                if row["account"] == "acct-a" and row["stream"] == "events").__setitem__("from", "2025-12-10T00:00:00Z"),
+            "reused transfer pair": lambda s: s["initialLots"].append({
+                **s["initialLots"][0], "ref":{**s["initialLots"][0]["ref"], "id":"second-lot", "digest":"second"}}),
+            "recipient trade before census": lambda s: s["events"].append({
+                "ref":{"id":"recipient-sale","source":"fixture","effective":"2026-01-01T18:00:00Z",
+                       "received":"2026-01-01T18:00:00Z","digest":"sale"},
+                "account":"acct-b","sequence":"3","currency":"RUB","kind":"fill","cash":"130",
+                "uid":"X","quantity":"-1","price":"130"}),
+            "recipient trade later sequence at transfer instant": lambda s: s["events"].append({
+                "ref":{"id":"same-time-sale","source":"fixture","effective":"2026-01-01T12:00:00Z",
+                       "received":"2026-01-01T12:00:00Z","digest":"same-time"},
+                "account":"acct-b","sequence":"3","currency":"RUB","kind":"fill","cash":"130",
+                "uid":"X","quantity":"-1","price":"130"}),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(case=label):
+                snapshot = preopening_transfer_snapshot()
+                mutate(snapshot)
+                if label == "competing older FIFO lot":
+                    snapshot["events"][1]["ref"]["effective"] = "2025-12-01T12:00:00Z"
+                    snapshot["events"][1]["ref"]["received"] = "2025-12-01T12:00:00Z"
+                    snapshot["initialLots"][0]["acquired"] = "2025-12-01T12:00:00Z"
+                report = calculate(snapshot)
+                self.assertIsNone(report["totalRub"])
+                self.assertFalse(report["allTime"])
+                self.assertTrue(any("initial lot" in issue or "security transfer" in issue for issue in report["issues"]))
+
     def test_future_and_conflicting_open_dates_are_not_all_time(self):
         for change in ("future", "conflict"):
             with self.subTest(change=change):
@@ -473,6 +642,92 @@ class IncompleteAndExactnessTests(unittest.TestCase):
                 self.assertIsNone(report["totalRub"])
                 self.assertFalse(report["allTime"])
                 self.assertTrue(any("opening" in issue or "precedes" in issue for issue in report["issues"]))
+
+    def test_multiple_account_openings_need_independent_zero_state(self):
+        snapshot = load("transfer")
+        a = snapshot["a"]["at"]
+        opens = {"acct-a": a, "acct-b": "2026-01-01T12:00:00Z"}
+        for row in snapshot["coverage"]:
+            row["opened"] = opens[row["account"]]
+        for row in snapshot["a"]["cash"] + snapshot["a"]["bankNav"]:
+            row["amount"] = "0"
+        for row in snapshot["b"]["cash"] + snapshot["b"]["bankNav"]:
+            row["amount"] = "100" if row["account"] == "acct-a" else "200"
+        snapshot["events"] = [
+            {"ref":{"id":f"fund-{account}","source":"fixture","effective":at,"received":at,"digest":account},
+             "account":account,"currency":"RUB","sequence":"1","kind":"fund","cash":amount}
+            for account, amount, at in (("acct-a", "100", "2026-01-01T06:00:00Z"),
+                                         ("acct-b", "200", "2026-01-01T18:00:00Z"))
+        ]
+        report = calculate(snapshot)
+        self.assertEqual(report["totalRub"], "0")
+        self.assertTrue(report["allTime"])
+        self.assertEqual(report["metrics"]["funding"]["value"], "300")
+
+        on_boundary = load("transfer")
+        for row in on_boundary["coverage"]:
+            row["opened"] = opens[row["account"]]
+        on_boundary["a"]["cash"] = [dict(row, amount="100" if row["account"] == "acct-a" else "0")
+                                     for row in on_boundary["a"]["cash"]]
+        on_boundary["a"]["bankNav"] = [dict(row, amount="100" if row["account"] == "acct-a" else "0")
+                                        for row in on_boundary["a"]["bankNav"]]
+        on_boundary["b"]["cash"] = [dict(row, amount="100" if row["account"] == "acct-a" else "200")
+                                     for row in on_boundary["b"]["cash"]]
+        on_boundary["b"]["bankNav"] = [dict(row, amount="100" if row["account"] == "acct-a" else "200")
+                                        for row in on_boundary["b"]["bankNav"]]
+        on_boundary["events"] = [
+            {"ref":{"id":"fund-at-a","source":"fixture","effective":a,"received":a,"digest":"1"},
+             "account":"acct-a","currency":"RUB","sequence":"1","kind":"fund","cash":"100"},
+            {"ref":{"id":"fund-after-a","source":"fixture","effective":"2026-01-01T18:00:00Z",
+                "received":"2026-01-01T18:00:00Z","digest":"2"},"account":"acct-b","currency":"RUB",
+             "sequence":"1","kind":"fund","cash":"200"},
+        ]
+        report = calculate(on_boundary)
+        self.assertEqual(report["totalRub"], "0")
+        self.assertFalse(report["allTime"])
+
+        nonzero = load("transfer")
+        for row in nonzero["coverage"]:
+            row["opened"] = opens[row["account"]]
+        nonzero["a"]["cash"] = [dict(row, amount="0" if row["account"] == "acct-a" else "-100")
+                                   for row in nonzero["a"]["cash"]]
+        nonzero["a"]["bankNav"] = [dict(row, amount="0") for row in nonzero["a"]["bankNav"]]
+        nonzero["a"]["positions"] = [{"ref":{"id":"preopen-position","source":"fixture","effective":a,
+            "received":a,"digest":"1"},"account":"acct-b","uid":"share-x","quantity":"1"}]
+        nonzero["a"]["marks"] = [{"ref":{"id":"preopen-mark","source":"fixture","effective":a,
+            "received":a,"digest":"1"},"uid":"share-x","currency":"RUB","price":"100"}]
+        nonzero["events"] = []
+        report = calculate(nonzero)
+        self.assertIsNone(report["totalRub"])
+        self.assertFalse(report["allTime"])
+        self.assertTrue(any("nonzero" in issue or "does not prove a zero state" in issue for issue in report["issues"]))
+
+    def test_coverage_is_source_qualified_and_requires_continuity_for_empty_streams(self):
+        unrelated = load("window")
+        for row in unrelated["coverage"]:
+            row["ref"]["source"] = "different-unbound-source"
+        report = calculate(unrelated)
+        self.assertIsNone(report["totalRub"])
+        self.assertTrue(any("coverage source" in issue for issue in report["issues"]))
+        self.assertTrue(all(metric["value"] is None for metric in report["metrics"].values()))
+
+        gap = load("window")
+        a, b = gap["a"]["at"], gap["b"]["at"]
+        rows = [row for row in gap["coverage"] if row["stream"] == "events"]
+        base = rows.pop()
+        first = dict(base, to="2026-01-01T03:40:00Z", ref=dict(base["ref"], id="event-window-1"))
+        second = dict(base, **{"from":"2026-01-01T03:50:00Z", "to":b}, ref=dict(base["ref"], id="event-window-2"))
+        gap["coverage"] = [row for row in gap["coverage"] if row["stream"] != "events"] + [first, second]
+        report = calculate(gap)
+        self.assertIsNone(report["totalRub"])
+        self.assertTrue(any("incomplete events coverage" in issue for issue in report["issues"]))
+
+        empty_gap = load("transfer")
+        empty_gap["coverage"] = [row for row in empty_gap["coverage"]
+                                 if not (row["account"] == "acct-b" and row["stream"] == "positions")]
+        report = calculate(empty_gap)
+        self.assertIsNone(report["totalRub"])
+        self.assertTrue(any("positions coverage" in issue for issue in report["issues"]))
 
     def test_refund_requires_unique_prior_charge_and_cumulative_limit(self):
         orphan = load("partial")
@@ -497,6 +752,32 @@ class IncompleteAndExactnessTests(unittest.TestCase):
         report = calculate(valid)
         self.assertEqual(report["metrics"]["taxes"]["value"], "0")
         self.assertFalse(any("refund" in issue for issue in report["issues"]))
+
+        for seq, allowed in (("9", True), ("10", True), ("8", False), ("7", False)):
+            same_time = load("partial")
+            charge = same_time["events"][7]
+            charge["link"] = "tax-charge"
+            refund = {"ref":{"id":"same-time-refund","source":"fixture","effective":charge["ref"]["effective"],
+                "received":charge["ref"]["effective"],"digest":seq},"account":"acct-a","sequence":seq,
+                "currency":"RUB","kind":"tax","cash":"3","link":"tax-charge"}
+            same_time["events"].append(refund)
+            same_time["b"]["cash"][0]["amount"] = "711"
+            same_time["b"]["bankNav"][0]["amount"] = "961"
+            report = calculate(same_time)
+            with self.subTest(sequence=seq):
+                self.assertEqual(report["metrics"]["taxes"]["value"], "0" if allowed else None)
+                self.assertEqual(report["totalRub"], "161" if allowed else None)
+        repeated_sequence = load("partial")
+        charge = repeated_sequence["events"][7]
+        charge["link"] = "tax-charge"
+        repeated_sequence["events"].append({"ref":{"id":"later-refund","source":"fixture","effective":"2026-01-01T09:30:00Z",
+            "received":"2026-01-01T09:30:00Z","digest":"same-sequence"},"account":"acct-a","sequence":"8",
+            "currency":"RUB","kind":"tax","cash":"3","link":"tax-charge"})
+        repeated_sequence["b"]["cash"][0]["amount"] = "711"
+        repeated_sequence["b"]["bankNav"][0]["amount"] = "961"
+        report = calculate(repeated_sequence)
+        self.assertEqual(report["metrics"]["taxes"]["value"], "0")
+        self.assertEqual(report["totalRub"], "161")
 
         over = load("partial")
         charge = over["events"][7]
@@ -525,7 +806,28 @@ class IncompleteAndExactnessTests(unittest.TestCase):
             row["opened"] = "2025-12-29T00:00:00Z"
         report = calculate(prior)
         self.assertIsNone(report["metrics"]["taxes"]["value"])
-        self.assertTrue(any("refunds exceed" in issue for issue in report["issues"]))
+        self.assertTrue(any("continuous history" in issue for issue in report["issues"]))
+
+        covered = load("partial")
+        covered["events"] = [event for event in covered["events"] if event["kind"] != "tax"]
+        covered["events"].extend([
+            {"ref":{"id":"covered-tax-charge","source":"fixture","effective":"2025-12-30T00:00:00Z","received":"2025-12-30T00:00:00Z","digest":"1"},
+             "account":"acct-a","sequence":"8","currency":"RUB","kind":"tax","cash":"-3","link":"covered-charge"},
+            {"ref":{"id":"covered-prior-refund","source":"fixture","effective":"2025-12-31T00:00:00Z","received":"2025-12-31T00:00:00Z","digest":"2"},
+             "account":"acct-a","sequence":"9","currency":"RUB","kind":"tax","cash":"1","link":"covered-charge"},
+            {"ref":{"id":"covered-period-refund","source":"fixture","effective":"2026-01-01T09:30:00Z","received":"2026-01-01T09:30:00Z","digest":"3"},
+             "account":"acct-a","sequence":"10","currency":"RUB","kind":"tax","cash":"2","link":"covered-charge"},
+        ])
+        for row in covered["coverage"]:
+            row["from"] = "2025-12-29T00:00:00Z"
+            row["opened"] = "2025-12-29T00:00:00Z"
+        covered["a"]["cash"][0]["amount"] = "-2"
+        covered["a"]["bankNav"][0]["amount"] = "-2"
+        covered["b"]["cash"][0]["amount"] = "711"
+        covered["b"]["bankNav"][0]["amount"] = "961"
+        report = calculate(covered)
+        self.assertEqual(report["metrics"]["taxes"]["value"], "-2")
+        self.assertEqual(report["totalRub"], "163")
 
     def test_future_boundary_evidence_and_nonpositive_share_prices_are_unknown(self):
         for boundary_name, group in (("a", "cash"), ("a", "positions"), ("a", "marks"), ("a", "bankNav"),
@@ -542,7 +844,10 @@ class IncompleteAndExactnessTests(unittest.TestCase):
                 else:
                     self.assertIsNone(report["metrics"]["navEnd"]["value"])
                 self.assertEqual(report["cashReconciliation"], [])
-                self.assertTrue(any("invalid or future boundary evidence" in issue for issue in report["issues"]))
+                self.assertTrue(any("invalid evidence for boundary" in issue for issue in report["issues"]))
+                self.assertEqual(report["holdings"], [])
+                self.assertTrue(all(metric["value"] is None and metric["displayRub"] is None
+                                    for metric in report["metrics"].values()))
 
         for price in ("0", "-125"):
             with self.subTest(price=price):
@@ -572,6 +877,11 @@ class IncompleteAndExactnessTests(unittest.TestCase):
         self.assertIsNone(report["totalRub"])
         self.assertIsNone(report["metrics"]["openStart"]["value"])
         self.assertTrue(any("non-positive initial share basis" in issue for issue in report["issues"]))
+
+        late_received = load("partial")
+        late_received["b"]["marks"][0]["ref"]["received"] = "2099-01-01T00:00:00Z"
+        report = calculate(late_received)
+        self.assertEqual(report["totalRub"], "158")
 
     def test_timestamp_and_impossible_fx_dates_are_rejected(self):
         for value in ("2026-01-02T23:00:00Z", "2026-02-30"):
