@@ -69,6 +69,24 @@ const next = slot + periodMs;
 - [ ] `page` сверяет claim и старый курсор, возвращает число вставленных версий. Уникальный ключ `(stream,id,version)`. Разные значения одной версии — конфликт. Пустой финал сохраняет последнюю позицию. Проверить rollback при обрыве, повтор страницы, устаревшее поколение, UTC rollback, DST, выключение во время работы и скачок на год.
 - [ ] Повторить команду теста. Коммит `feat: persist schedule claims and import checkpoints`.
 
+#### Task 1. Уточнение для цикла 4/6
+
+- [ ] В `core/src/background.test.ts` на `efefc94` воспроизвести оба отказа BG1.1 на отдельных профилях. Использовать существующие `journal()` и `schedule()`.
+
+```ts
+for (const outcome of ['passed', 'paused'] as const) {
+  const j = journal();
+  j.addSchedule(schedule());
+  const claim = j.claim('id', 120001, 'timer')!;
+  j.finish(claim.runId, outcome);
+  j.updateSchedule({ ...schedule(), revision: 2, timeZone: 'UTC' });
+  assert.equal(j.claim('id', outcome === 'passed' ? 120001 : 180001, 'timer'), null);
+}
+```
+
+- [ ] В `core/src/background/store.ts` читать старые сроки и состояние внутри транзакции правки. При замене сетки вычислить `maxSlot` запросом `SELECT MAX(slot) FROM claims WHERE schedule_id=?`. При наличии истории использовать `dueSlot(firstDue, periodMs, maxSlot)?.nextDue ?? firstDue`. Добавить `resumeSchedule(id: string, revision: number): void` с предикатами BG1.1 и проверкой изменения одной строки.
+- [ ] Проверить pending после изменения зоны и отката часов, смену периода с совпадающим выданным слотом, отключение и включение обоими API, паузу после правки периода, устаревший и успешный resume. Сохранить тест импорта старым активным claim. Повторить `npx tsx --test core/src/background.test.ts`, проверки и независимые оценки того же SHA. Коммит `fix: preserve schedule progress and require explicit resume`.
+
 ### Task 2. Общий путь запуска и решения
 
 Создать `core/src/background/runtime.ts`, `core/src/background/participation.ts`, `core/src/background-runtime.test.ts`. Изменить `core/src/model/background.ts`, `core/src/harness.ts`, `core/src/model/harness.ts`, `core/src/orchestrator.ts`, `core/src/proc.ts`, `core/src/store.ts`, `scripts/harness-run.ts`. Сохранить принятые контракты графа.
