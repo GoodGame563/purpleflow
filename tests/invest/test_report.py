@@ -61,6 +61,44 @@ class HandCheckedExamples(unittest.TestCase):
         self.assertEqual(gap["metrics"]["control"]["value"], "157")
         self.assertEqual(gap["metrics"]["delta"]["value"], "1")
         self.assertTrue(any("reconciliation mismatch" in issue for issue in gap["issues"]))
+        self.assertFalse(gap["allTime"])
+
+    def test_account_currency_cash_reconciliation_catches_offsetting_differences(self):
+        snapshot = load("transfer")
+        snapshot["b"]["cash"][0]["amount"] = "299"
+        snapshot["b"]["cash"][1]["amount"] = "101"
+        snapshot["b"]["bankNav"][0]["amount"] = "299"
+        snapshot["b"]["bankNav"][1]["amount"] = "101"
+        result = calculate(snapshot)
+        self.assertEqual(result["metrics"]["delta"]["value"], "0")
+        self.assertIsNone(result["totalRub"])
+        self.assertFalse(result["allTime"])
+        rows = {(row["account"], row["currency"]): row for row in result["cashReconciliation"]}
+        self.assertEqual(rows[("acct-a", "RUB")]["delta"], "1")
+        self.assertEqual(rows[("acct-b", "RUB")]["delta"], "-1")
+
+    def test_cash_fx_includes_ruble_value_of_actual_exchange_legs(self):
+        snapshot = load("fx")
+        account = snapshot["accounts"][0]
+        start, end, trade = snapshot["a"]["at"], snapshot["b"]["at"], "2026-01-03T00:00:00Z"
+        ref = lambda ident, at: {"id":ident,"source":"fixture","effective":at,"received":at,"digest":"1"}
+        snapshot["a"]["cash"] = [{"ref":ref("rub-a",start),"account":account,"currency":"RUB","amount":"1000"}]
+        snapshot["a"]["positions"] = []
+        snapshot["a"]["marks"] = []
+        snapshot["a"]["bankNav"] = [{"ref":ref("nav-a",start),"account":account,"currency":"RUB","amount":"1000"}]
+        snapshot["b"]["cash"] = [{"ref":ref("usd-b",end),"account":account,"currency":"USD","amount":"10"}]
+        snapshot["b"]["positions"] = []
+        snapshot["b"]["marks"] = []
+        snapshot["b"]["bankNav"] = [{"ref":ref("nav-b",end),"account":account,"currency":"RUB","amount":"1000"}]
+        snapshot["events"] = [
+            {"ref":ref("fx-rub",trade),"account":account,"sequence":"1","currency":"RUB","kind":"fx","cash":"-1000","link":"exchange-1"},
+            {"ref":ref("fx-usd",trade),"account":account,"sequence":"2","currency":"USD","kind":"fx","cash":"10","link":"exchange-1"},
+        ]
+        result = calculate(snapshot)
+        self.assertEqual(result["metrics"]["cashFx"]["value"], "0")
+        self.assertEqual(result["metrics"]["detail"]["value"], "0")
+        self.assertEqual(result["metrics"]["control"]["value"], "0")
+        self.assertEqual(result["totalRub"], "0")
 
     def test_half_even_display_discloses_rounded_parts_adjustment(self):
         snapshot = load("partial")
@@ -84,6 +122,20 @@ class IncompleteAndExactnessTests(unittest.TestCase):
         self.assertIsNone(result["metrics"]["openEnd"]["value"])
         self.assertTrue(any("missing official rate USD" in issue for issue in result["issues"]))
 
+    def test_large_exact_outputs_are_formatted_without_input_dec_limits(self):
+        snapshot = load("partial")
+        snapshot["b"]["marks"][0]["price"] = "90000000000000000000000000000000000000"
+        result = calculate(snapshot)
+        self.assertIsNone(result["totalRub"])
+        self.assertEqual(result["metrics"]["navEnd"]["value"], "180000000000000000000000000000000000708")
+        snapshot = load("fx")
+        snapshot["b"]["marks"][0]["price"] = "7.000000000000000001"
+        next(rate for rate in snapshot["rates"] if rate["date"] == "2026-01-04")["value"] = "100.000000000000000001"
+        result = calculate(snapshot)
+        self.assertEqual(result["holdings"][0]["marketRub"]["value"], "700.000000000000000107000000000000000001")
+        self.assertEqual(result["metrics"]["navEnd"]["value"], "900.000000000000000109000000000000000001")
+        self.assertIsNone(result["totalRub"])
+
     def test_non_terminating_fx_ratio_is_refused_without_losing_report(self):
         snapshot = load("fx")
         next(rate for rate in snapshot["rates"] if rate["date"] == "2026-01-02")["nominal"] = "3"
@@ -102,6 +154,7 @@ class IncompleteAndExactnessTests(unittest.TestCase):
         result = calculate(snapshot)
         self.assertIsNone(result["totalRub"])
         self.assertTrue(any("events coverage" in issue for issue in result["issues"]))
+        self.assertFalse(result["allTime"])
 
     def test_explicit_unsupported_event_blocks_total_with_reason(self):
         snapshot = load("partial")
@@ -113,7 +166,29 @@ class IncompleteAndExactnessTests(unittest.TestCase):
         snapshot["events"].append(event)
         result = calculate(snapshot)
         self.assertIsNone(result["totalRub"])
+        self.assertFalse(result["allTime"])
         self.assertTrue(any("unsupported event unsupported-1" in issue for issue in result["issues"]))
+
+    def test_conflicting_duplicate_event_pages_have_stable_money_and_hash(self):
+        snapshot = load("partial")
+        conflict = dict(snapshot["events"][6])
+        conflict["cash"] = "-6"
+        snapshot["events"].append(conflict)
+        first = calculate(snapshot)
+        snapshot["events"].reverse()
+        second = calculate(snapshot)
+        self.assertIsNone(first["totalRub"])
+        self.assertEqual(first["metrics"]["fees"]["value"], "10")
+        self.assertEqual(first["metrics"]["fees"]["value"], second["metrics"]["fees"]["value"])
+        self.assertEqual(first["snapshotHash"], second["snapshotHash"])
+        self.assertTrue(any("conflicting duplicate event" in issue for issue in first["issues"]))
+
+    def test_orphaned_correction_blocks_report_total(self):
+        snapshot = load("partial")
+        snapshot["events"][6]["supersedes"] = "missing-digest"
+        result = calculate(snapshot)
+        self.assertIsNone(result["totalRub"])
+        self.assertTrue(any("unresolved correction predecessor" in issue for issue in result["issues"]))
 
     def test_correct_fractional_quantities_and_fifo_partial_sales(self):
         snapshot = load("partial")
@@ -177,6 +252,88 @@ class IncompleteAndExactnessTests(unittest.TestCase):
         self.assertEqual(result["holdings"][0]["account"], "acct-b")
         self.assertEqual(result["holdings"][0]["basisRub"]["value"], "200")
         self.assertEqual(result["holdings"][0]["openRub"]["value"], "40")
+
+    def test_transferred_older_lot_keeps_fifo_priority_over_recipient_inventory(self):
+        snapshot = load("transfer")
+        a, b = snapshot["a"]["at"], snapshot["b"]["at"]
+        ref = lambda ident, at: {"id":ident,"source":"fixture","effective":at,"received":at,"digest":"1"}
+        snapshot["a"]["cash"] = [
+            {"ref":ref("a-rub",a),"account":"acct-a","currency":"RUB","amount":"0"},
+            {"ref":ref("b-rub",a),"account":"acct-b","currency":"RUB","amount":"0"},
+        ]
+        snapshot["a"]["positions"] = [
+            {"ref":ref("a-pos",a),"account":"acct-a","uid":"X","quantity":"2"},
+            {"ref":ref("b-pos",a),"account":"acct-b","uid":"X","quantity":"2"},
+        ]
+        snapshot["a"]["marks"] = [{"ref":ref("a-mark",a),"uid":"X","currency":"RUB","price":"200"}]
+        snapshot["a"]["bankNav"] = [
+            {"ref":ref("a-nav",a),"account":"acct-a","currency":"RUB","amount":"400"},
+            {"ref":ref("b-nav",a),"account":"acct-b","currency":"RUB","amount":"400"},
+        ]
+        snapshot["b"]["cash"] = [{"ref":ref("b-cash",b),"account":"acct-b","currency":"RUB","amount":"300"}]
+        snapshot["b"]["positions"] = [{"ref":ref("b-pos-end",b),"account":"acct-b","uid":"X","quantity":"3"}]
+        snapshot["b"]["marks"] = [{"ref":ref("b-mark",b),"uid":"X","currency":"RUB","price":"300"}]
+        snapshot["b"]["bankNav"] = [{"ref":ref("b-nav-end",b),"account":"acct-b","currency":"RUB","amount":"1200"}]
+        t1, t2 = "2025-12-01T00:00:00Z", "2025-12-02T00:00:00Z"
+        move, sale = "2026-01-01T12:00:00Z", "2026-01-01T18:00:00Z"
+        snapshot["events"] = [
+            {"ref":ref("buy-a",t1),"account":"acct-a","sequence":"1","currency":"RUB","kind":"fill","cash":"-200","quantity":"2","price":"100","uid":"X"},
+            {"ref":ref("buy-b",t2),"account":"acct-b","sequence":"1","currency":"RUB","kind":"fill","cash":"-400","quantity":"2","price":"200","uid":"X"},
+            {"ref":ref("out",move),"account":"acct-a","sequence":"2","currency":"RUB","kind":"securityTransfer","cash":"0","quantity":"-2","uid":"X","link":"st-priority"},
+            {"ref":ref("in",move),"account":"acct-b","sequence":"2","currency":"RUB","kind":"securityTransfer","cash":"0","quantity":"2","uid":"X","link":"st-priority"},
+            {"ref":ref("sale",sale),"account":"acct-b","sequence":"3","currency":"RUB","kind":"fill","cash":"300","quantity":"-1","price":"300","uid":"X"},
+        ]
+        for row in snapshot["coverage"]:
+            row["from"] = "2025-11-30T00:00:00Z"
+            row["opened"] = row["from"]
+        result = calculate(snapshot)
+        self.assertEqual(result["metrics"]["closed"]["value"], "200")
+        self.assertEqual(result["metrics"]["openStart"]["value"], "200")
+        self.assertEqual(result["metrics"]["openEnd"]["value"], "400")
+        self.assertEqual(result["holdings"][0]["basisRub"]["value"], "500")
+        self.assertEqual(result["totalRub"], "400")
+
+    def test_initial_lot_transfer_preserves_fifo_and_refs(self):
+        snapshot = load("transfer")
+        a, b = snapshot["a"]["at"], snapshot["b"]["at"]
+        ref = lambda ident, at: {"id":ident,"source":"fixture","effective":at,"received":at,"digest":"1"}
+        snapshot["a"]["cash"] = [
+            {"ref":ref("a-rub",a),"account":"acct-a","currency":"RUB","amount":"0"},
+            {"ref":ref("b-rub",a),"account":"acct-b","currency":"RUB","amount":"0"},
+        ]
+        snapshot["a"]["positions"] = [
+            {"ref":ref("a-pos",a),"account":"acct-a","uid":"X","quantity":"2"},
+            {"ref":ref("b-pos",a),"account":"acct-b","uid":"X","quantity":"2"},
+        ]
+        snapshot["a"]["marks"] = [{"ref":ref("a-mark",a),"uid":"X","currency":"RUB","price":"200"}]
+        snapshot["a"]["bankNav"] = [
+            {"ref":ref("a-nav",a),"account":"acct-a","currency":"RUB","amount":"400"},
+            {"ref":ref("b-nav",a),"account":"acct-b","currency":"RUB","amount":"400"},
+        ]
+        snapshot["b"]["cash"] = [{"ref":ref("b-cash",b),"account":"acct-b","currency":"RUB","amount":"300"}]
+        snapshot["b"]["positions"] = [{"ref":ref("b-pos-end",b),"account":"acct-b","uid":"X","quantity":"3"}]
+        snapshot["b"]["marks"] = [{"ref":ref("b-mark",b),"uid":"X","currency":"RUB","price":"300"}]
+        snapshot["b"]["bankNav"] = [{"ref":ref("b-nav-end",b),"account":"acct-b","currency":"RUB","amount":"1200"}]
+        snapshot["events"] = [
+            {"ref":ref("out","2026-01-01T12:00:00Z"),"account":"acct-a","sequence":"2","currency":"RUB","kind":"securityTransfer","cash":"0","quantity":"-2","uid":"X","link":"st-initial"},
+            {"ref":ref("in","2026-01-01T12:00:00Z"),"account":"acct-b","sequence":"2","currency":"RUB","kind":"securityTransfer","cash":"0","quantity":"2","uid":"X","link":"st-initial"},
+            {"ref":ref("sale","2026-01-01T18:00:00Z"),"account":"acct-b","sequence":"3","currency":"RUB","kind":"fill","cash":"300","quantity":"-1","price":"300","uid":"X"},
+        ]
+        snapshot["initialLots"] = [
+            {"ref":ref("old-a","2025-12-01T00:00:00Z"),"account":"acct-a","uid":"X","quantity":"2","unitRub":"100","acquired":"2025-12-01T00:00:00Z","currency":"RUB"},
+            {"ref":ref("new-b","2025-12-02T00:00:00Z"),"account":"acct-b","uid":"X","quantity":"2","unitRub":"200","acquired":"2025-12-02T00:00:00Z","currency":"RUB"},
+        ]
+        for row in snapshot["coverage"]:
+            row["from"] = "2025-11-30T00:00:00Z"
+            row["opened"] = row["from"]
+        result = calculate(snapshot)
+        self.assertEqual(result["metrics"]["closed"]["value"], "200")
+        self.assertEqual(result["holdings"][0]["basisRub"]["value"], "500")
+        self.assertEqual(result["totalRub"], "400")
+
+    def test_rate_sources_are_in_metric_evidence(self):
+        result = calculate(load("fx"))
+        self.assertTrue(any("rate-2026-01-04" in ref for ref in result["metrics"]["openEnd"]["refs"]))
 
 
 class DeterministicCliTests(unittest.TestCase):

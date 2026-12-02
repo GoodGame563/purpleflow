@@ -21,6 +21,18 @@ class DecimalTests(unittest.TestCase):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 dec(wrong)
 
+    def test_exact_fill_product_uses_context160_and_normalization_trims_zeros(self):
+        source = load_partial()
+        source["events"][1].update(quantity="1", price="12345678901234567890123456789",
+                                   cash="-12345678901234567890123456789")
+        source["events"][0]["cash"] = "1000.00"
+        normalized = normalize(source)
+        self.assertEqual(normalized["events"][1]["cash"], "-12345678901234567890123456789")
+        self.assertEqual(normalized["events"][0]["cash"], "1000")
+        source["events"][1]["cash"] = "-12345678901234567890123456790"
+        with self.assertRaisesRegex(ValueError, "fill cash"):
+            normalize(source)
+
     def test_canonical_rejects_binary_float(self):
         with self.assertRaises(ValueError):
             canonical({"amount": 0.1})
@@ -42,14 +54,22 @@ class NormalizeTests(unittest.TestCase):
         source = load_partial()
         original = deepcopy(source["events"][6])
         revised = deepcopy(original)
-        revised["ref"] = dict(revised["ref"], digest="f2-corrected", supersedes="f2")
+        revised["ref"] = dict(revised["ref"], digest="f2-corrected")
+        revised["supersedes"] = "f2"
         revised["cash"] = "-6"
-        source["events"][6] = revised
+        source["events"].append(revised)
         normalized = normalize(source)
         fees = [e for e in normalized["events"] if e["kind"] == "fee"]
         self.assertEqual(len(fees), 1)
         self.assertEqual(fees[0]["cash"], "-6")
         self.assertFalse(any("correction" in issue for issue in normalized["issues"]))
+        self.assertEqual(canonical(normalized), canonical(normalize(normalized)))
+
+    def test_orphaned_supersedes_does_not_publish_as_original(self):
+        source = load_partial()
+        source["events"][6]["supersedes"] = "missing-digest"
+        normalized = normalize(source)
+        self.assertTrue(any("unresolved correction predecessor" in issue for issue in normalized["issues"]))
 
     def test_conflicting_correction_branches_are_retained_as_issue(self):
         source = load_partial()
@@ -64,6 +84,18 @@ class NormalizeTests(unittest.TestCase):
         normalized = normalize(source)
         self.assertTrue(any("unresolved correction chain" in issue for issue in normalized["issues"]))
         self.assertEqual(sum(event["kind"] == "fee" for event in normalized["events"]), 3)
+
+    def test_conflicting_same_digest_pages_are_stable_across_order(self):
+        source = load_partial()
+        other = deepcopy(source["events"][6])
+        other["cash"] = "-6"
+        source["events"].append(other)
+        first = normalize(source)
+        source["events"].reverse()
+        second = normalize(source)
+        self.assertEqual(canonical(first), canonical(second))
+        self.assertEqual(len([e for e in first["events"] if e["kind"] == "fee"]), 2)
+        self.assertTrue(any("conflicting duplicate event" in issue for issue in first["issues"]))
 
     def test_invalid_fill_cash_and_unselected_account_are_rejected(self):
         source = load_partial()

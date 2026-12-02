@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, Inexact, localcontext
 from typing import Any
 
 
@@ -29,6 +29,14 @@ def dec(value: str) -> Decimal:
     if result.is_zero() and value.startswith("-"):
         raise ValueError("negative zero is not allowed")
     return result
+
+
+def decimal_text(value: Decimal) -> str:
+    """Format exact results without reapplying input digit/scale limits."""
+    if value.is_zero():
+        return "0"
+    result = format(value, "f")
+    return result.rstrip("0").rstrip(".") if "." in result else result
 
 
 def _no_binary_floats(value: Any) -> None:
@@ -81,29 +89,54 @@ def _ref(ref: Any) -> dict:
 def _validate_decimal_fields(item: dict, fields: tuple[str, ...]) -> None:
     for field in fields:
         if field in item and item[field] is not None:
-            dec(item[field])
+            item[field] = decimal_text(dec(item[field]))
 
 
 def _unique_versions(items: list[dict], label: str, issues: list[str]) -> list[dict]:
     """Deduplicate page overlap and apply only unambiguous digest correction chains."""
-    by_id: dict[tuple[str, str, str], dict[str, dict]] = {}
-    for item in items:
+    by_id: dict[tuple[str, str, str], dict[str, dict[bytes, dict]]] = {}
+    def add(item: dict, *, include_proof: bool = True) -> None:
+        item = dict(item)
+        proof = item.pop("_correctionProof", [])
+        if not isinstance(proof, list) or any(not isinstance(row, dict) for row in proof):
+            issues.append(f"invalid correction proof for {label} ref {item.get('ref', {}).get('id', '?')}")
+            proof = []
+        if include_proof:
+            for previous in proof:
+                add(previous, include_proof=False)
         ref = item["ref"]
         scope = (item.get("account", ""), ref["source"], ref["id"])
         bucket = by_id.setdefault(scope, {})
         digest = ref["digest"]
         encoded = canonical(item)
-        if digest in bucket:
-            if canonical(bucket[digest]) != encoded:
-                issues.append(f"conflicting duplicate {label} ref {ref['id']} digest {digest}")
-            continue
-        bucket[digest] = item
+        variants = bucket.setdefault(digest, {})
+        if encoded in variants:
+            return
+        if variants:
+            display_id = "/".join(part for part in scope if part)
+            issues.append(f"conflicting duplicate {label} ref {display_id} digest {digest}")
+        variants[encoded] = item
+
+    for item in items:
+        add(item)
 
     result: list[dict] = []
-    for (account, source, ref_id), versions in sorted(by_id.items()):
+    for (account, source, ref_id), digest_variants in sorted(by_id.items()):
         display_id = "/".join(part for part in (account, source, ref_id) if part)
+        versions = {digest: next(iter(variants.values())) for digest, variants in digest_variants.items()}
+        conflicted = {digest for digest, variants in digest_variants.items() if len(variants) > 1}
+        if conflicted:
+            for digest, variants in sorted(digest_variants.items()):
+                result.extend(variants[key] for key in sorted(variants))
+            if len(versions) > 1 or any(item["ref"].get("supersedes") for variants in digest_variants.values() for item in variants.values()):
+                issues.append(f"unresolved correction chain for {label} ref {display_id}")
+            continue
         if len(versions) == 1:
-            result.extend(versions.values())
+            digest, item = next(iter(versions.items()))
+            predecessor = item["ref"].get("supersedes")
+            if predecessor is not None:
+                issues.append(f"unresolved correction predecessor for {label} ref {display_id}: {predecessor}")
+            result.append(item)
             continue
         superseded: dict[str, list[str]] = {}
         for digest, item in versions.items():
@@ -127,7 +160,9 @@ def _unique_versions(items: list[dict], label: str, issues: list[str]) -> list[d
                 cursor = previous
             valid = valid and len(visited) == len(versions) and cursor == roots[0]
         if valid:
-            result.append(versions[leaves[0]])
+            selected = dict(versions[leaves[0]])
+            selected["_correctionProof"] = [dict(versions[digest]) for digest in sorted(versions) if digest != leaves[0]]
+            result.append(selected)
         else:
             issues.append(f"unresolved correction chain for {label} ref {display_id}")
             result.extend(versions[digest] for digest in sorted(versions))
@@ -138,7 +173,7 @@ def _event_key(event: dict) -> tuple:
     return (
         _instant(event["ref"]["effective"], "event.effective"),
         int(event["sequence"]), event["account"], event["ref"]["source"],
-        event["ref"]["id"], event["ref"]["digest"],
+        event["ref"]["id"], event["ref"]["digest"], canonical(event),
     )
 
 
@@ -191,11 +226,11 @@ def _normalize_boundary(boundary: dict, accounts: set[str], label: str, issues: 
             "marks": lambda x: (x.get("uid", ""), x.get("ref", {}).get("id", "")),
             "bankNav": lambda x: (x.get("account", ""), x.get("currency", ""), x["ref"]["id"]),
         }
-        result[name] = sorted(normalized, key=row_keys[name])
+        result[name] = sorted(normalized, key=lambda row: (*row_keys[name](row), canonical(row)))
     return result
 
 
-def normalize(snapshot: dict) -> dict:
+def _normalize(snapshot: dict) -> dict:
     """Validate and deterministically normalize a P10 snapshot.
 
     Ambiguous data is retained with explicit issues so consumers can show known
@@ -232,6 +267,15 @@ def normalize(snapshot: dict) -> dict:
             raise ValueError("events must be objects")
         event = dict(raw)
         event["ref"] = _ref(event.get("ref"))
+        if "supersedes" in event:
+            if not isinstance(event["supersedes"], str) or not event["supersedes"]:
+                raise ValueError("event.supersedes must be a non-empty digest")
+            if "supersedes" in event["ref"] and event["ref"]["supersedes"] != event["supersedes"]:
+                issues.append(f"conflicting supersedes declarations for event {event['ref']['id']}")
+                event["ref"]["supersedes"] = f"__conflict__:{event['supersedes']}|{event['ref']['supersedes']}"
+            else:
+                event["ref"]["supersedes"] = event["supersedes"]
+            event.pop("supersedes")
         if event.get("account") not in account_set:
             raise ValueError("event references an unselected account")
         if event.get("kind") not in _EVENT_KINDS:
@@ -242,11 +286,11 @@ def normalize(snapshot: dict) -> dict:
             raise ValueError("event currency is required")
         if not isinstance(event.get("sequence"), str) or not _SEQUENCE.fullmatch(event["sequence"]):
             raise ValueError("event sequence must be a canonical non-negative integer string")
-        dec(event.get("cash"))
+        event["cash"] = decimal_text(dec(event.get("cash")))
         if "quantity" in event:
-            dec(event["quantity"])
+            event["quantity"] = decimal_text(dec(event["quantity"]))
         if "price" in event:
-            dec(event["price"])
+            event["price"] = decimal_text(dec(event["price"]))
         if event["kind"] == "fill":
             if not event.get("uid") or "quantity" not in event or "price" not in event:
                 raise ValueError("fill requires uid, signed quantity and price")
@@ -319,9 +363,10 @@ def normalize(snapshot: dict) -> dict:
         nominal, value = dec(rate.get("nominal")), dec(rate.get("value"))
         if nominal <= 0 or value <= 0:
             raise ValueError("rate nominal and value must be positive")
+        rate["nominal"], rate["value"] = decimal_text(nominal), decimal_text(value)
         normalized_rates.append(rate)
     normalized_rates = _unique_versions(normalized_rates, "rate", issues)
-    normalized_rates.sort(key=lambda r: (r["date"], r["currency"], r["ref"]["id"], r["ref"]["digest"]))
+    normalized_rates.sort(key=lambda r: (r["date"], r["currency"], r["ref"]["id"], r["ref"]["digest"], canonical(r)))
 
     coverage = snapshot.get("coverage", [])
     if not isinstance(coverage, list):
@@ -339,7 +384,7 @@ def normalize(snapshot: dict) -> dict:
             _instant(row["opened"], "coverage.opened")
         normalized_coverage.append(row)
     normalized_coverage = _unique_versions(normalized_coverage, "coverage", issues)
-    normalized_coverage.sort(key=lambda r: (r["account"], r["stream"], r["from"], r["to"], r["ref"]["id"]))
+    normalized_coverage.sort(key=lambda r: (r["account"], r["stream"], r["from"], r["to"], r["ref"]["id"], canonical(r)))
 
     initial_lots = snapshot.get("initialLots", [])
     if not isinstance(initial_lots, list):
@@ -357,12 +402,13 @@ def normalize(snapshot: dict) -> dict:
             raise ValueError("initial lot quantity must be non-zero and basis non-negative")
         if quantity < 0 and lot.get("shortConfirmed") is not True:
             issues.append(f"unconfirmed initial short lot {lot['ref']['id']}")
+        lot["quantity"], lot["unitRub"] = decimal_text(quantity), decimal_text(unit_rub)
         _instant(lot.get("acquired"), "initialLot.acquired")
         if "currency" in lot and (not isinstance(lot["currency"], str) or not lot["currency"]):
             raise ValueError("initial lot currency must be non-empty")
         normalized_lots.append(lot)
     normalized_lots = _unique_versions(normalized_lots, "initial lot", issues)
-    normalized_lots.sort(key=lambda r: (r["account"], r["uid"], r["acquired"], r["ref"]["id"]))
+    normalized_lots.sort(key=lambda r: (r["account"], r["uid"], r["acquired"], r["ref"]["id"], canonical(r)))
 
     result["events"] = normalized_events
     result["rates"] = normalized_rates
@@ -370,3 +416,11 @@ def normalize(snapshot: dict) -> dict:
     result["initialLots"] = normalized_lots
     result["issues"] = sorted(set(issues))
     return result
+
+
+def normalize(snapshot: dict) -> dict:
+    """Normalize under the same high precision and exactness policy as reports."""
+    with localcontext() as ctx:
+        ctx.prec = 160
+        ctx.traps[Inexact] = True
+        return _normalize(snapshot)

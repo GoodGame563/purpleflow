@@ -246,6 +246,20 @@
       "currency": "RUB",
       "kind": "withdraw",
       "cash": "-200"
+    },
+    {
+      "ref": {
+        "id": "fee-1",
+        "source": "fixture",
+        "effective": "2026-01-01T07:00:00Z",
+        "received": "2026-01-01T07:00:01Z",
+        "digest": "f2"
+      },
+      "account": "acct-a",
+      "sequence": "7",
+      "currency": "RUB",
+      "kind": "fee",
+      "cash": "-4"
     }
   ],
   "rates": [],

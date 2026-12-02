@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, Inexact, ROUND_HALF_EVEN, localcontext
 
-from .history import canonical, dec, normalize
+from .history import canonical, dec, decimal_text, normalize
 
 
 ZERO = Decimal("0")
@@ -37,10 +37,7 @@ def _s(value: Decimal | None) -> str | None:
         return None
     if value.is_zero():
         return "0"
-    out = format(value, "f")
-    if "." in out:
-        out = out.rstrip("0").rstrip(".")
-    return out
+    return decimal_text(value)
 
 
 def _display(value: Decimal | None) -> str | None:
@@ -68,10 +65,32 @@ class Lot:
     currency: str
     acquired: str
     refs: tuple[str, ...]
+    sequence: int | None = None
+    origin_account: str = ""
 
 
 class MissingRate(ValueError):
     pass
+
+
+def _insert_lot(queue: deque[Lot], lot: Lot, issues: list[str], key: tuple[str, str]) -> None:
+    current = list(queue)
+    for existing in current:
+        if _dt(existing.acquired) == _dt(lot.acquired):
+            ordered_same_account = (
+                existing.origin_account == lot.origin_account
+                and existing.sequence is not None and lot.sequence is not None
+                and existing.sequence != lot.sequence
+            )
+            if not ordered_same_account:
+                issues.append(f"ambiguous FIFO acquisition order for {key[0]} {key[1]} at {lot.acquired}")
+    current.append(lot)
+    current.sort(key=lambda item: (
+        _dt(item.acquired), item.sequence if item.sequence is not None else -1,
+        item.origin_account, item.refs,
+    ))
+    queue.clear()
+    queue.extend(current)
 
 
 def _rates(snapshot: dict) -> dict[tuple[str, str], Decimal]:
@@ -92,6 +111,17 @@ def _rate(currency: str, at: str, table: dict[tuple[str, str], Decimal]) -> Deci
     if key not in table:
         raise MissingRate(f"missing official rate {currency} for Moscow date {key[1]}")
     return table[key]
+
+
+def _rate_refs(snapshot: dict, currency: str, at: str) -> list[str]:
+    if currency == "RUB":
+        return []
+    date_key = _moscow_date(at)
+    return sorted({
+        _ref_key(row["ref"])
+        for row in snapshot["rates"]
+        if row["currency"] == currency and row["date"][:10] == date_key
+    })
 
 
 def _position_map(boundary: dict) -> dict[tuple[str, str], Decimal]:
@@ -121,6 +151,38 @@ def _cash_map(boundary: dict) -> dict[tuple[str, str], Decimal]:
     for row in boundary["cash"]:
         result[(row["account"], row["currency"])] += dec(row["amount"])
     return dict(result)
+
+
+def _cash_reconciliation(snapshot: dict, period_events: list[dict]) -> tuple[list[dict], list[str]]:
+    opening, ending = _cash_map(snapshot["a"]), _cash_map(snapshot["b"])
+    movements: dict[tuple[str, str], Decimal] = defaultdict(lambda: ZERO)
+    refs: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for event in period_events:
+        key = (event["account"], event["currency"])
+        movements[key] += dec(event["cash"])
+        refs[key].extend(_refs([event]))
+    rows: list[dict] = []
+    issues: list[str] = []
+    for boundary in (snapshot["a"], snapshot["b"]):
+        for cash in boundary["cash"]:
+            refs[(cash["account"], cash["currency"])].extend(_refs([cash]))
+    for account, currency in sorted(set(opening) | set(ending) | set(movements)):
+        key = (account, currency)
+        expected = opening.get(key, ZERO) + movements.get(key, ZERO)
+        actual = ending.get(key, ZERO)
+        delta = expected - actual
+        row_issues = []
+        if delta != 0:
+            reason = f"cash reconciliation mismatch for {account} {currency}: expected {_s(expected)}, observed {_s(actual)}, delta {_s(delta)}"
+            issues.append(reason)
+            row_issues.append(reason)
+        rows.append({
+            "account": account, "currency": currency,
+            "opening": _s(opening.get(key, ZERO)), "movement": _s(movements.get(key, ZERO)),
+            "expectedEnding": _s(expected), "observedEnding": _s(actual), "delta": _s(delta),
+            "refs": sorted(set(refs[key])), "issues": row_issues,
+        })
+    return rows, issues
 
 
 def _coverage(snapshot: dict, a: str, b: str, *, all_time: bool = False) -> tuple[bool, list[str]]:
@@ -185,10 +247,12 @@ def replay(snapshot: dict) -> dict:
             if qty == 0 or unit_rub < 0 or _dt(initial["acquired"]) > at_a:
                 issues.append(f"invalid initial lot {initial['ref']['id']}")
                 continue
-            queues[(initial["account"], initial["uid"])].append(Lot(
+            initial_key = (initial["account"], initial["uid"])
+            _insert_lot(queues[initial_key], Lot(
                 qty, unit_rub, initial.get("currency", "RUB"), initial["acquired"],
                 (_ref_key(initial["ref"], initial["account"]),),
-            ))
+                None, initial["account"],
+            ), issues, initial_key)
 
         transfer_groups: dict[str, list[dict]] = defaultdict(list)
         for event in events:
@@ -220,7 +284,8 @@ def replay(snapshot: dict) -> dict:
                     issues.append(f"cannot transfer short lot {link}")
                     return
                 size = min(lot.quantity, remaining)
-                moved.append(Lot(size, lot.unit_rub, lot.currency, lot.acquired, tuple(sorted(set(lot.refs + _refs(pair))))))
+                moved.append(Lot(size, lot.unit_rub, lot.currency, lot.acquired,
+                                 tuple(sorted(set(lot.refs + tuple(_refs(pair))))), lot.sequence, lot.origin_account))
                 lot.quantity -= size
                 remaining -= size
                 if lot.quantity == 0:
@@ -228,7 +293,21 @@ def replay(snapshot: dict) -> dict:
             if remaining != 0:
                 issues.append(f"security transfer exceeds source position {link}")
                 return
-            queues[target_key].extend(moved)
+            destination = queues[target_key]
+            merged = list(destination) + moved
+            for idx, lot in enumerate(merged):
+                for other in merged[idx + 1:]:
+                    if _dt(lot.acquired) == _dt(other.acquired):
+                        known_order = (lot.origin_account == other.origin_account and lot.sequence is not None
+                                       and other.sequence is not None and lot.sequence != other.sequence)
+                        if not known_order:
+                            issues.append(f"ambiguous FIFO acquisition order in transfer {link} for {target_key[0]} {target_key[1]}")
+            merged.sort(key=lambda item: (
+                _dt(item.acquired), item.sequence if item.sequence is not None else -1,
+                item.origin_account, item.refs,
+            ))
+            destination.clear()
+            destination.extend(merged)
 
         for event in events:
             effective = _dt(event["ref"]["effective"])
@@ -258,6 +337,7 @@ def replay(snapshot: dict) -> dict:
                 size = min(abs(lot.quantity), abs(remaining))
                 side = 1 if lot.quantity > 0 else -1
                 realized_refs.extend(lot.refs)
+                realized_refs.extend(_rate_refs(normalized, event["currency"], event["ref"]["effective"]))
                 if unit_rub is None or lot.unit_rub is None:
                     closed = None
                 elif closed is not None:
@@ -269,7 +349,10 @@ def replay(snapshot: dict) -> dict:
             if remaining != 0:
                 if remaining < 0 and event.get("shortConfirmed") is not True:
                     issues.append(f"unconfirmed short opening {event['ref']['id']}")
-                queue.append(Lot(remaining, unit_rub, event["currency"], event["ref"]["effective"], _refs([event])))
+                _insert_lot(queue, Lot(remaining, unit_rub, event["currency"], event["ref"]["effective"],
+                                       tuple(_refs([event]) + _rate_refs(normalized, event["currency"], event["ref"]["effective"])),
+                                       int(event["sequence"]), event["account"]), issues,
+                            (event["account"], event["uid"]))
             if effective > at_a:
                 if closed is not None:
                     closed += realized
@@ -331,6 +414,8 @@ def calculate(snapshot: dict) -> dict:
             report_issues.append(str(exc))
 
         period_events = [e for e in normalized["events"] if a_dt < _dt(e["ref"]["effective"]) <= b_dt]
+        cash_reconciliation, cash_reconciliation_issues = _cash_reconciliation(normalized, period_events)
+        report_issues.extend(cash_reconciliation_issues)
         replay_result = replay(normalized)
         report_issues.extend(replay_result["issues"])
 
@@ -344,6 +429,7 @@ def calculate(snapshot: dict) -> dict:
             metric_name = {"dividend": "dividends", "coupon": "coupons", "fee": "fees",
                            "tax": "taxes", "fund": "funding", "withdraw": "withdrawals"}[kind]
             event_refs[metric_name].extend(_refs([event]))
+            event_refs[metric_name].extend(_rate_refs(normalized, event["currency"], event["ref"]["effective"]))
             try:
                 rub = dec(event["cash"]) * _rate(event["currency"], event["ref"]["effective"], table)
             except (MissingRate, Inexact) as exc:
@@ -360,6 +446,7 @@ def calculate(snapshot: dict) -> dict:
             cash_by_key = _cash_map(boundary)
             for row in boundary["cash"]:
                 refs.extend(_refs([row]))
+                refs.extend(_rate_refs(normalized, row["currency"], boundary["at"]))
                 try:
                     total += dec(row["amount"]) * _rate(row["currency"], boundary["at"], table)
                 except (MissingRate, Inexact) as exc:
@@ -377,10 +464,12 @@ def calculate(snapshot: dict) -> dict:
                 if price is None:
                     refs.extend(_refs([r for r in boundary["positions"] if (r["account"], r["uid"]) == key]))
                     refs.extend(_refs(mark_rows))
+                    refs.extend(_rate_refs(normalized, currency, boundary["at"]))
                     problems.append(f"conflicting marks for uid {key[1]} at {boundary['at']}")
                     continue
                 refs.extend(_refs([r for r in boundary["positions"] if (r["account"], r["uid"]) == key]))
                 refs.extend(_refs(mark_rows))
+                refs.extend(_rate_refs(normalized, currency, boundary["at"]))
                 try:
                     total += quantity * price * _rate(currency, boundary["at"], table)
                 except (MissingRate, Inexact) as exc:
@@ -414,6 +503,7 @@ def calculate(snapshot: dict) -> dict:
                 refs.extend(_refs([r for r in boundary["positions"] if (r["account"], r["uid"]) == key]))
                 refs.extend(_refs(mark_rows))
                 refs.extend(ref for lot in lots for ref in lot.refs)
+                refs.extend(_rate_refs(normalized, currency, boundary["at"]))
                 if any(lot.unit_rub is None for lot in lots):
                     problems.append(f"missing FIFO basis for {key[0]} {key[1]} at {boundary['at']}")
                     continue
@@ -445,6 +535,11 @@ def calculate(snapshot: dict) -> dict:
         for currency in currencies:
             cash_fx_refs.extend(_refs([row for row in normalized["a"]["cash"] if row["currency"] == currency]))
             cash_fx_refs.extend(_refs([e for e in period_events if e["currency"] == currency and e["kind"] != "securityTransfer"]))
+            cash_fx_refs.extend(_rate_refs(normalized, currency, a_at))
+            cash_fx_refs.extend(_rate_refs(normalized, currency, b_at))
+            for event in period_events:
+                if event["currency"] == currency and event["kind"] != "securityTransfer":
+                    cash_fx_refs.extend(_rate_refs(normalized, currency, event["ref"]["effective"]))
             try:
                 rate_a = _rate(currency, a_at, table)
                 rate_b = _rate(currency, b_at, table)
@@ -461,6 +556,28 @@ def calculate(snapshot: dict) -> dict:
         else:
             cash_fx_value = cash_fx
 
+        # An exchange uses real cash legs; record their official-RUB difference at trade time.
+        fx_pairs: dict[str, list[dict]] = defaultdict(list)
+        for event in period_events:
+            if event["kind"] == "fx" and event.get("link"):
+                fx_pairs[event["link"]].append(event)
+        for link, pair in fx_pairs.items():
+            if len(pair) != 2:
+                cash_fx_value = None
+                report_issues.append(f"cannot value incomplete FX pair {link}")
+                continue
+            try:
+                exchange_rub = sum((dec(event["cash"]) * _rate(event["currency"], event["ref"]["effective"], table)
+                                    for event in pair), ZERO)
+                if cash_fx_value is not None:
+                    cash_fx_value += exchange_rub
+                for event in pair:
+                    cash_fx_refs.extend(_refs([event]))
+                    cash_fx_refs.extend(_rate_refs(normalized, event["currency"], event["ref"]["effective"]))
+            except (MissingRate, Inexact) as exc:
+                cash_fx_value = None
+                report_issues.append(str(exc))
+
         # Compare independently reported bank NAV values to reconstructed boundary NAV.
         bank_values: list[Decimal | None] = []
         bank_refs: list[list[str]] = []
@@ -471,6 +588,7 @@ def calculate(snapshot: dict) -> dict:
             problems: list[str] = []
             for row in boundary["bankNav"]:
                 refs.extend(_refs([row]))
+                refs.extend(_rate_refs(normalized, row["currency"], boundary["at"]))
                 try:
                     value += dec(row["amount"]) * _rate(row["currency"], boundary["at"], table)
                 except (MissingRate, Inexact) as exc:
@@ -487,8 +605,8 @@ def calculate(snapshot: dict) -> dict:
         coverage_all, all_time_problems = _coverage(normalized, a_at, b_at, all_time=True)
         # The start boundary must coincide with the proved opening of every account for all-time.
         opening_dates = [row.get("opened") for row in normalized["coverage"] if row.get("stream") == "events" and row.get("account") in normalized["accounts"] and row.get("opened")]
-        all_time = bool(coverage_all and opening_dates and all(_dt(a_at) <= _dt(value) for value in opening_dates))
-        if not all_time:
+        all_time_proven = bool(coverage_all and opening_dates and all(_dt(a_at) <= _dt(value) for value in opening_dates))
+        if not all_time_proven:
             all_time_problems.append("selected period does not begin at a proven opening of every selected account")
 
         closed = replay_result["closed"]
@@ -524,6 +642,7 @@ def calculate(snapshot: dict) -> dict:
             report_issues.extend(normalized["issues"])
         complete = (coverage_period and not normalized["issues"] and not replay_result["issues"]
                     and not report_issues and detail is not None and control is not None and delta == 0)
+        all_time = bool(all_time_proven and complete)
         total = detail if complete else None
 
         formulas = {
@@ -534,7 +653,7 @@ def calculate(snapshot: dict) -> dict:
             "coupons": "sum gross coupon postings converted at each effective-date rate",
             "fees": "negative of signed fee postings; linked refunds reduce fees",
             "taxes": "negative of actually withheld tax postings; linked refunds reduce taxes",
-            "cashFx": "opening cash × rate change + each signed cash flow × (end rate − event rate)",
+            "cashFx": "opening cash × rate change + signed cash flows × (end rate − event rate) + exchange legs valued in RUB at event rates",
             "navStart": "independent cash plus marked securities at boundary a in RUB",
             "navEnd": "independent cash plus marked securities at boundary b in RUB",
             "funding": "positive selected-account external funding in RUB",
@@ -557,8 +676,10 @@ def calculate(snapshot: dict) -> dict:
         metrics["delta"] = _metric(delta, formulas["delta"], sum(metric_refs.values(), []), report_issues)
         metrics["bankNavStart"] = _metric(bank_values[0], "broker-reported estimate at a", bank_refs[0], bank_problems[0])
         metrics["bankNavEnd"] = _metric(bank_values[1], "broker-reported estimate at b", bank_refs[1], bank_problems[1])
-        for metric in metrics.values():
-            metric["displayRub"] = _display(None if metric["value"] is None else dec(metric["value"]))
+        metric_numeric = dict(metric_values, detail=detail, control=control, delta=delta,
+                              bankNavStart=bank_values[0], bankNavEnd=bank_values[1])
+        for name, metric in metrics.items():
+            metric["displayRub"] = _display(metric_numeric[name])
 
         display_total = _display(total)
         display_adjustment = None
@@ -611,7 +732,7 @@ def calculate(snapshot: dict) -> dict:
             "method": "fifo-rub-1", "snapshotHash": digest, "allTime": all_time,
             "totalRub": _s(total), "metrics": metrics, "issues": sorted(set(report_issues)),
             "displayTotalRub": display_total, "displayAdjustmentRub": display_adjustment,
-            "holdings": holdings,
+            "holdings": holdings, "cashReconciliation": cash_reconciliation,
         }
 
 
