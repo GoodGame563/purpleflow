@@ -2,16 +2,24 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import type { NewProject, ProjectMember, ProjectMembers, ProjectAccess, ProjectAccessLevel } from '../model/project.js';
 import { writeAtomic } from '../store.js';
 
-type StoredProject = ProjectMembers & { access: Record<string, Record<string, ProjectAccessLevel>> };
+type StoredProject = ProjectMembers & { accessVersion?: number; access: Record<string, Record<string, ProjectAccessLevel>> };
 type RegistryFile = { version: 1; projects: StoredProject[] };
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 function canonical(p: string): string {
   return fs.realpathSync.native(path.resolve(p));
+}
+function physicalRoot(rootInput: string): string {
+  if (!path.isAbsolute(rootInput)) throw new Error('Укажите абсолютный путь к репозиторию');
+  const root = canonical(rootInput);
+  if (!samePath(path.resolve(rootInput), root)) throw new Error('Путь к репозиторию проходит через ссылку; укажите физический корень');
+  if (!fs.statSync(root).isDirectory()) throw new Error('Корень репозитория должен быть папкой');
+  return root;
 }
 function samePath(a: string, b: string): boolean {
   const x = path.resolve(a),
@@ -27,6 +35,13 @@ function runGit(bin: string, cwd: string, args: string[], env: NodeJS.ProcessEnv
 }
 function safeGit(bin: string, cwd: string, args: string[], env: NodeJS.ProcessEnv): string {
   return runGit(bin, cwd, ['-c', `core.hooksPath=${path.join(cwd, '.harness', 'hooks-disabled')}`, ...args], env);
+}
+function isolatedGitEnv(source: NodeJS.ProcessEnv, config: string): NodeJS.ProcessEnv {
+  const env = { ...source };
+  for (const key of Object.keys(env)) if (/^GIT_/i.test(key)) delete env[key];
+  env.GIT_CONFIG_GLOBAL = config;
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  return env;
 }
 function load(file: string): RegistryFile {
   if (!fs.existsSync(file)) return { version: 1, projects: [] };
@@ -120,10 +135,25 @@ export class ProjectMembersService {
     writeAtomic(this.file, `${JSON.stringify(registry, null, 2)}\n`);
   }
 
+  /** Serializes trusted execution authorization with ACL and membership writes. */
+  async withProjectAuthority<T>(
+    projectId: string,
+    fn: (state: { project: ProjectMembers; accessVersion: number; stages: ProjectAccess['stages'] }) => Promise<T> | T,
+  ): Promise<T> {
+    return this.locked(async () => {
+      const p = load(this.file).projects.find((x) => x.projectId === projectId);
+      if (!p) throw new Error('Проект не найден');
+      return fn({
+        project: { projectId: p.projectId, version: p.version, members: structuredClone(p.members) },
+        accessVersion: p.accessVersion ?? 1,
+        stages: structuredClone(p.access ?? {}),
+      });
+    });
+  }
+
   private identify(rootInput: string): { root: string; commonDir: string; identity: string } {
     if (!path.isAbsolute(rootInput)) throw new Error('Укажите абсолютный путь к репозиторию');
-    const root = canonical(rootInput);
-    if (!samePath(path.resolve(rootInput), root)) throw new Error('Путь к репозиторию проходит через ссылку; укажите физический корень');
+    const root = physicalRoot(rootInput);
     const st = fs.statSync(root);
     if (!st.isDirectory()) throw new Error('Корень репозитория должен быть папкой');
     const top = runGit(this.gitBin, root, ['rev-parse', '--show-toplevel'], this.env);
@@ -175,31 +205,75 @@ export class ProjectMembersService {
       if ((e as Error).message === 'Родитель уже находится внутри Git-репозитория') throw e;
     }
     const root = path.join(parent, name);
+    const actualIdent = runGit(this.gitBin, parent, ['var', 'GIT_AUTHOR_IDENT'], this.env);
+    const ident = actualIdent.match(/^(.*) <([^<>\r\n]+)> \d+ [+-]\d{4}$/);
+    if (!ident) throw new Error('Git вернул некорректную идентичность автора');
     try {
       fs.mkdirSync(root);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`Папка уже существует: ${root}`, { cause: e });
       throw e;
     }
+    const rootStat = fs.statSync(root);
+    const identity = { path: fs.realpathSync.native(root), dev: String(rootStat.dev), ino: String(rootStat.ino) };
     let phase = 'создание файлов проекта';
+    const ownedTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-init-'));
+    const ownerMarker = path.join(ownedTemp, 'owner.marker');
+    const ownerToken = crypto.randomUUID(),
+      tempPhysical = fs.realpathSync.native(ownedTemp);
+    const verifyRoot = () => {
+      const st = fs.statSync(root);
+      if (
+        !st.isDirectory() ||
+        fs.realpathSync.native(root) !== identity.path ||
+        String(st.dev) !== identity.dev ||
+        String(st.ino) !== identity.ino
+      )
+        throw new Error('Физическая папка проекта изменилась во время создания');
+    };
     try {
+      fs.writeFileSync(ownerMarker, ownerToken, { flag: 'wx' });
+      const template = path.join(ownedTemp, 'template'),
+        hooks = path.join(ownedTemp, 'hooks'),
+        config = path.join(ownedTemp, 'empty.gitconfig');
+      fs.mkdirSync(template);
+      fs.mkdirSync(hooks);
+      fs.writeFileSync(config, '', { flag: 'wx' });
+      const initEnv = isolatedGitEnv(this.env, config);
+      initEnv.GIT_AUTHOR_NAME = ident[1];
+      initEnv.GIT_AUTHOR_EMAIL = ident[2];
+      initEnv.GIT_COMMITTER_NAME = ident[1];
+      initEnv.GIT_COMMITTER_EMAIL = ident[2];
+      verifyRoot();
       fs.mkdirSync(path.join(root, '.harness'));
+      verifyRoot();
       fs.writeFileSync(path.join(root, '.gitignore'), 'node_modules/\ndist/\n.env\n.env.*\n!.env.example\n', { flag: 'wx' });
+      verifyRoot();
       fs.writeFileSync(
         path.join(root, '.harness', 'project.json'),
         `${JSON.stringify({ version: 1, direction: input.direction }, null, 2)}\n`,
         { flag: 'wx' },
       );
       phase = 'git init';
-      safeGit(this.gitBin, root, ['init', '-q', '-b', 'main'], this.env);
+      safeGit(this.gitBin, root, ['init', '-q', '-b', 'main', `--template=${template}`], initEnv);
+      verifyRoot();
       phase = 'initial commit';
-      safeGit(this.gitBin, root, ['add', '--', '.gitignore', '.harness/project.json'], this.env);
-      const staged = safeGit(this.gitBin, root, ['diff', '--cached', '--name-only', '-z'], this.env).split('\0').filter(Boolean).sort();
+      safeGit(this.gitBin, root, ['-c', `core.hooksPath=${hooks}`, 'add', '--', '.gitignore', '.harness/project.json'], initEnv);
+      const staged = safeGit(this.gitBin, root, ['-c', `core.hooksPath=${hooks}`, 'diff', '--cached', '--name-only', '-z'], initEnv)
+        .split('\0')
+        .filter(Boolean)
+        .sort();
       if (JSON.stringify(staged) !== JSON.stringify(['.gitignore', '.harness/project.json']))
         throw new Error('В индекс попали неожиданные файлы; коммит отменён');
-      safeGit(this.gitBin, root, ['commit', '-q', '--no-verify', '-m', 'Initialize Harness project'], this.env);
+      safeGit(
+        this.gitBin,
+        root,
+        ['-c', `core.hooksPath=${hooks}`, 'commit', '-q', '--no-verify', '-m', 'Initialize Harness project'],
+        initEnv,
+      );
+      verifyRoot();
       const member = await this.createMember(root);
-      const record: StoredProject = { projectId: crypto.randomUUID(), version: 1, members: [member], access: {} };
+      const record: StoredProject = { projectId: crypto.randomUUID(), version: 1, accessVersion: 1, members: [member], access: {} };
       await this.locked(() => {
         const r = load(this.file);
         r.projects.push(record);
@@ -208,27 +282,34 @@ export class ProjectMembersService {
       return { projectId: record.projectId, version: record.version, members: structuredClone(record.members) };
     } catch (e) {
       throw new Error(`Проект создан в ${root}, этап «${phase}» не завершён: ${(e as Error).message}`, { cause: e });
+    } finally {
+      try {
+        if (
+          fs.existsSync(ownerMarker) &&
+          fs.readFileSync(ownerMarker, 'utf8') === ownerToken &&
+          fs.realpathSync.native(ownedTemp) === tempPhysical &&
+          path.dirname(tempPhysical) === fs.realpathSync.native(os.tmpdir())
+        )
+          fs.rmSync(tempPhysical, { recursive: true, force: true });
+      } catch {
+        /* leave an unverifiable temporary directory untouched */
+      }
     }
   }
 
   async attachProject(root: string): Promise<ProjectMembers> {
-    const physical = this.identify(root); // Validate physical identity before reading HEAD.
+    const safeRoot = physicalRoot(root);
     return this.locked(() => {
       const r = load(this.file);
-      const existing = r.projects.find((p) =>
-        p.members.some(
-          (m) =>
-            samePath(m.root, physical.root) ||
-            m.commonDir === physical.commonDir ||
-            within(m.root, physical.root) ||
-            within(physical.root, m.root),
-        ),
-      );
-      if (existing) throw new Error('Этот Git-репозиторий уже зарегистрирован; worktree того же Git не является отдельным участником');
+      if (r.projects.some((p) => p.members.some((m) => samePath(m.root, safeRoot) || within(m.root, safeRoot) || within(safeRoot, m.root))))
+        throw new Error('Этот Git-корень уже зарегистрирован или вложен в существующего участника');
+      const physical = this.identify(safeRoot);
+      if (r.projects.some((p) => p.members.some((m) => m.commonDir === physical.commonDir)))
+        throw new Error('Worktree того же Git не является отдельным участником');
       const head = runGit(this.gitBin, physical.root, ['rev-parse', '--verify', 'HEAD^{commit}'], this.env).toLowerCase();
       if (!OID.test(head)) throw new Error('Git вернул неполную или неподдерживаемую ревизию HEAD');
       const member: ProjectMember = { repoId: crypto.randomUUID(), ...physical };
-      const project: StoredProject = { projectId: crypto.randomUUID(), version: 1, members: [member], access: {} };
+      const project: StoredProject = { projectId: crypto.randomUUID(), version: 1, accessVersion: 1, members: [member], access: {} };
       r.projects.push(project);
       this.save(r);
       return { projectId: project.projectId, version: project.version, members: structuredClone(project.members) };
@@ -261,15 +342,21 @@ export class ProjectMembersService {
         Object.fromEntries(Object.entries(rights).filter(([id]) => ids.has(id))),
       ]),
     );
-    return { projectId, memberVersion: p.version, stages };
+    return { projectId, memberVersion: p.version, accessVersion: p.accessVersion ?? 1, stages };
   }
 
-  async saveProjectAccess(projectId: string, memberVersion: number, stages: ProjectAccess['stages']): Promise<ProjectAccess> {
+  async saveProjectAccess(
+    projectId: string,
+    memberVersion: number,
+    accessVersion: number,
+    stages: ProjectAccess['stages'],
+  ): Promise<ProjectAccess> {
     return this.locked(() => {
       const r = load(this.file),
         p = r.projects.find((x) => x.projectId === projectId);
       if (!p) throw new Error('Проект не найден');
       if (p.version !== memberVersion) throw new Error('Список участников изменился; обновите права');
+      if ((p.accessVersion ?? 1) !== accessVersion) throw new Error('Права проекта уже изменились; обновите список');
       if (!stages || typeof stages !== 'object' || Array.isArray(stages)) throw new Error('Некорректная политика доступа');
       const known = new Set(p.members.map((m) => m.repoId));
       const clean: ProjectAccess['stages'] = {};
@@ -284,8 +371,9 @@ export class ProjectMembersService {
         }
       }
       p.access = clean;
+      p.accessVersion = accessVersion + 1;
       this.save(r);
-      return { projectId, memberVersion: p.version, stages: structuredClone(clean) };
+      return { projectId, memberVersion: p.version, accessVersion: p.accessVersion, stages: structuredClone(clean) };
     });
   }
 
@@ -297,12 +385,25 @@ export class ProjectMembersService {
       if (old.version !== version) throw new Error('Версия реестра устарела; обновите список участников');
       if (!roots.length) throw new Error('Проект должен содержать хотя бы одного участника');
       const next: ProjectMember[] = [];
-      const physicalRoots = roots.map((root) => this.identify(root));
+      const safeRoots = roots.map(physicalRoot);
+      for (const x of safeRoots) {
+        if (safeRoots.some((y) => x !== y && (within(x, y) || within(y, x))))
+          throw new Error('Вложенные репозитории нельзя зарегистрировать как независимых участников');
+        if (r.projects.some((p) => p.projectId !== projectId && p.members.some((m) => within(m.root, x) || within(x, m.root))))
+          throw new Error('Репозиторий вложен в участника другого проекта');
+      }
+      const physicalRoots = safeRoots.map((root) => this.identify(root));
       for (const x of physicalRoots) {
         if (next.some((m) => m.commonDir === x.commonDir))
           throw new Error('Один Git-репозиторий нельзя добавить повторно через другую worktree');
-        if (r.projects.some((p) => p.projectId !== projectId && p.members.some((m) => m.commonDir === x.commonDir)))
-          throw new Error('Репозиторий уже принадлежит другому проекту');
+        if (
+          r.projects.some(
+            (p) =>
+              p.projectId !== projectId &&
+              p.members.some((m) => m.commonDir === x.commonDir || within(m.root, x.root) || within(x.root, m.root)),
+          )
+        )
+          throw new Error('Репозиторий уже зарегистрирован или вложен в участника другого проекта');
         const prev = old.members.find((m) => m.identity === x.identity && m.commonDir === x.commonDir);
         next.push(prev ?? { repoId: crypto.randomUUID(), root: x.root, commonDir: x.commonDir, identity: x.identity });
       }
@@ -322,7 +423,13 @@ export class ProjectMembersService {
           Object.fromEntries(Object.entries(rights).filter(([id]) => keep.has(id))),
         ]),
       );
-      const updated: StoredProject = { projectId, version: version + 1, members: next, access };
+      const updated: StoredProject = {
+        projectId,
+        version: version + 1,
+        accessVersion: (old.accessVersion ?? 1) + 1,
+        members: next,
+        access,
+      };
       r.projects[r.projects.indexOf(old)] = updated;
       this.save(r);
       return { projectId: updated.projectId, version: updated.version, members: structuredClone(updated.members) };

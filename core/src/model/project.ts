@@ -24,6 +24,7 @@ export type ProjectAccessLevel = 'none' | 'read' | 'write';
 export interface ProjectAccess {
   projectId: string;
   memberVersion: number;
+  accessVersion: number;
   stages: Record<string, Record<string, ProjectAccessLevel>>;
 }
 

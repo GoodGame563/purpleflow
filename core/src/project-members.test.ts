@@ -53,8 +53,28 @@ test('attach preserves a dirty source index and rejects the same Git through a w
   assert.equal(f.git(root, 'status', '--porcelain'), before);
   const second = path.join(f.root, 'same-history');
   f.git(root, 'worktree', 'add', '--detach', second, head);
-  await assert.rejects(registry.attachProject(second), /уже зарегистрирован/i);
+  await assert.rejects(registry.attachProject(second), /уже зарегистрирован|того же Git/i);
   await assert.rejects(registry.changeMembers(project.projectId, 0, [root]), /устарела/i);
+});
+
+test('membership rejects nesting against every other project before inspecting the candidate repository', async (t) => {
+  const f = fixture(t),
+    registry = f.service(),
+    outer = f.repo(path.join(f.root, 'outer'));
+  const first = await registry.attachProject(outer),
+    nested = path.join(outer, 'nested');
+  fs.mkdirSync(nested);
+  const secondRoot = f.repo(path.join(f.root, 'second'));
+  const second = await registry.attachProject(secondRoot);
+  await assert.rejects(registry.changeMembers(second.projectId, second.version, [nested]), /вложен в участника другого проекта/i);
+  assert.deepEqual(
+    registry.getMembers(first.projectId).members.map((m) => m.root),
+    [outer],
+  );
+  assert.deepEqual(
+    registry.getMembers(second.projectId).members.map((m) => m.root),
+    [secondRoot],
+  );
 });
 
 test('member replacement gives a new identity and never transfers removed access by path', async (t) => {
@@ -89,4 +109,22 @@ test('create requires a configured Git author and validates Windows path compone
     await assert.rejects(registry.createProject({ parent, name, direction: 'code' }), /имя проекта/i);
     assert.deepEqual(fs.readdirSync(parent), before);
   }
+});
+
+test('create ignores configured Git templates and hooks while preserving only its two-file commit', async (t) => {
+  const f = fixture(t),
+    parent = path.join(f.root, 'parent'),
+    template = path.join(f.root, 'hostile-template');
+  fs.mkdirSync(parent);
+  fs.mkdirSync(path.join(template, 'hooks'), { recursive: true });
+  fs.writeFileSync(path.join(template, 'template-marker'), 'must not be copied');
+  fs.writeFileSync(path.join(template, 'hooks', 'post-commit'), 'echo hook-ran > "$GIT_DIR/hook-marker"');
+  fs.appendFileSync(path.join(f.root, 'gitconfig'), `[init]\n\ttemplateDir = ${template.replace(/\\/g, '/')}\n`);
+  const before = fs.readFileSync(path.join(f.root, 'gitconfig'), 'utf8');
+  const project = await f.service().createProject({ parent, name: 'Safe', direction: 'code' });
+  const root = project.members[0].root;
+  assert.deepEqual(f.git(root, 'ls-tree', '-r', '--name-only', 'HEAD').split('\n').sort(), ['.gitignore', '.harness/project.json']);
+  assert.equal(fs.existsSync(path.join(root, '.git', 'template-marker')), false);
+  assert.equal(fs.existsSync(path.join(root, '.git', 'hook-marker')), false);
+  assert.equal(fs.readFileSync(path.join(f.root, 'gitconfig'), 'utf8'), before);
 });

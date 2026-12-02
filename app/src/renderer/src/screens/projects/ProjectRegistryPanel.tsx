@@ -87,19 +87,20 @@ export function ProjectRegistryPanel({ repo }: { repo: string }) {
     await run(async () => {
       const updated = await bridge.core.changeMembers(current.projectId, current.version, [...current.members.map((m) => m.root), root]);
       setProjects((all) => all.map((p) => (p.projectId === updated.projectId ? updated : p)));
+      setAccess(await bridge.core.getProjectAccess(updated.projectId));
     }, 'Участник добавлен. Его права по умолчанию отсутствуют.');
   };
   const removeMember = async (memberRoot: string) => {
     if (!current) return;
-    await run(
-      () =>
-        bridge.core.changeMembers(
-          current.projectId,
-          current.version,
-          current.members.filter((m) => m.root !== memberRoot).map((m) => m.root),
-        ),
-      'Состав проекта обновлён; доступ удалённого участника отозван.',
-    );
+    await run(async () => {
+      const updated = await bridge.core.changeMembers(
+        current.projectId,
+        current.version,
+        current.members.filter((m) => m.root !== memberRoot).map((m) => m.root),
+      );
+      setAccess(await bridge.core.getProjectAccess(updated.projectId));
+      return updated;
+    }, 'Состав проекта обновлён; доступ удалённого участника отозван.');
   };
   const setLevel = (stage: string, repoId: string, level: ProjectAccessLevel) => {
     setAccess((a) => {
@@ -113,7 +114,8 @@ export function ProjectRegistryPanel({ repo }: { repo: string }) {
   const saveAccess = async () => {
     if (!access || !current) return;
     await run(
-      async () => setAccess(await bridge.core.saveProjectAccess(current.projectId, current.version, access.stages)),
+      async () =>
+        setAccess(await bridge.core.saveProjectAccess(current.projectId, access.memberVersion, access.accessVersion, access.stages)),
       'Права этапов сохранены.',
     );
   };

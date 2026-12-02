@@ -48,7 +48,6 @@ import type {
   StorageItem,
   ToolName,
 } from './types.js';
-import type { Pins, Grants } from './model/snapshot.js';
 
 /** .gitignore нового проекта: без зависимостей, сборки и секретов в первом коммите. */
 const DEFAULT_GITIGNORE = `node_modules/
@@ -332,23 +331,14 @@ export class Orchestrator implements CoreApi {
   async getProjectAccess(projectId: string) {
     return this.projectMembersService().getProjectAccess(projectId);
   }
-  async saveProjectAccess(projectId: string, memberVersion: number, stages: ProjectAccess['stages']) {
-    return this.projectMembersService().saveProjectAccess(projectId, memberVersion, stages);
+  async saveProjectAccess(projectId: string, memberVersion: number, accessVersion: number, stages: ProjectAccess['stages']) {
+    return this.projectMembersService().saveProjectAccess(projectId, memberVersion, accessVersion, stages);
   }
   private snapshotsService() {
     const { env, getSettings, dataDir } = this.kernel.opts;
     const git = new Git(getSettings().toolPaths.git || which('git', env) || 'git', env);
     const members = new ProjectMembersService(dataDir, getSettings().toolPaths.git || which('git', env) || 'git', env);
     return new SnapshotsService(dataDir, git, members);
-  }
-  pinProject(projectId: string, refs: Record<string, string>) {
-    return this.snapshotsService().pin(projectId, refs);
-  }
-  allocateProject(projectId: string, executionId: string, pins: Pins, grants: Grants) {
-    return this.snapshotsService().allocate(projectId, executionId, pins, grants);
-  }
-  sealProject(projectId: string, executionId: string, bases: Pins) {
-    return this.snapshotsService().seal(projectId, executionId, bases);
   }
   async checkCommands(dir: string, cmds: Record<string, string>): Promise<Record<string, CommandIssue[]>> {
     return Object.fromEntries(Object.entries(cmds).map(([key, cmd]) => [key, cmd.trim() ? checkCommand(dir, cmd) : []]));

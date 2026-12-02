@@ -35,7 +35,6 @@ import type {
   ProjectMembers,
   ProjectAccess,
 } from './project.js';
-import type { Pins, Grants, SnapshotLease } from './snapshot.js';
 import type { CoreCommand } from './protocol.js';
 import type { DiffFile, ManagerMessage, ModeSuggestion, PreviewState, RunFile, RunSummary } from './run.js';
 import type {
@@ -63,10 +62,12 @@ export interface CoreApi {
   getMembers(projectId: string): Promise<ProjectMembers>;
   listProjectMembers(): Promise<ProjectMembers[]>;
   getProjectAccess(projectId: string): Promise<ProjectAccess>;
-  saveProjectAccess(projectId: string, memberVersion: number, stages: ProjectAccess['stages']): Promise<ProjectAccess>;
-  pinProject(projectId: string, refs: Record<string, string>): Promise<Pins>;
-  allocateProject(projectId: string, executionId: string, pins: Pins, grants: Grants): Promise<SnapshotLease[]>;
-  sealProject(projectId: string, executionId: string, bases: Pins): Promise<Pins>;
+  saveProjectAccess(
+    projectId: string,
+    memberVersion: number,
+    accessVersion: number,
+    stages: ProjectAccess['stages'],
+  ): Promise<ProjectAccess>;
   getHarnessWorkflow(projectPath: string): Promise<HarnessWorkflow>;
   saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow): Promise<HarnessWorkflow>;
   startHarnessRun(projectPath: string, request: string, workflow?: HarnessWorkflow): Promise<HarnessRun>;
