@@ -152,3 +152,31 @@ test('instruction order is stage, project, global and memory requires a real res
   assert.deepEqual(result.memory, []);
   assert.throws(() => resolveSelectedContext(p, '1', { memory: ['memo-a'] }, () => undefined), /P4M_NOT_CONNECTED/);
 });
+
+test('explicit instruction selection cannot reorder or remove rules and preserves same-level snapshot order', () => {
+  const p = freezePolicy({
+    ...policy(),
+    instructions: [
+      { id: 'global-a', digest: '1'.repeat(64), level: 'global' },
+      { id: 'stage-a', digest: '2'.repeat(64), level: 'stage' },
+      { id: 'project-a', digest: '3'.repeat(64), level: 'project' },
+      { id: 'stage-b', digest: '4'.repeat(64), level: 'stage' },
+      { id: 'global-b', digest: '5'.repeat(64), level: 'global' },
+    ],
+  });
+  const resolve = (_kind: 'skill' | 'instruction' | 'memory', source: { id: string; digest: string }) => ({
+    id: source.id,
+    digest: source.digest,
+    text: source.id,
+  });
+  const explicit = resolveSelectedContext(p, '1', { instructions: ['global-b', 'stage-b', 'global-a'] }, resolve);
+  assert.deepEqual(
+    explicit.instructions.map((x) => x.id),
+    ['stage-a', 'stage-b', 'project-a', 'global-a', 'global-b'],
+  );
+  const empty = resolveSelectedContext(p, '1', { instructions: [] }, resolve);
+  assert.deepEqual(
+    empty.instructions.map((x) => x.id),
+    ['stage-a', 'stage-b', 'project-a', 'global-a', 'global-b'],
+  );
+});

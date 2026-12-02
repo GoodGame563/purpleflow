@@ -180,10 +180,10 @@ export function resolveSelectedContext(
     });
   const skillRefs = selections.skill.map((id) => p.skills.find((r) => r.id === id)!);
   const priority = { stage: 0, project: 1, global: 2 } as const;
-  const chosenInstructionIds = new Set(selections.instruction);
+  // Policy instructions are the complete admitted set; a child selection can order/request them,
+  // but cannot remove a required rule. Always preserve the snapshot and its stable level order.
   const instructionRefs = p.instructions
     .map((ref, index) => ({ ref, index }))
-    .filter(({ ref }) => chosenInstructionIds.has(ref.id))
     .sort((a, b) => priority[a.ref.level] - priority[b.ref.level] || a.index - b.index)
     .map(({ ref }) => ref);
   return Object.freeze({
