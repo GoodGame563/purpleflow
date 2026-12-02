@@ -111,6 +111,20 @@ assert.equal(parse({...write,access:'read',capability:'site.read'}).ok,false)
 - [ ] Реализовать проверку графа. Тестировать цикл, ссылку за пределы, дробный индекс, недостижимый узел, скрытый write в ветке read, обход assert на одной дуге слияния, два последовательных submit, next без extract и только halt. Положительные проверки включают ветвление между halt и успешным путём, DAG с множеством сходящихся ветвей, независимые сайты и неизменяемость вложенных объектов.
 - [ ] Повторить тест из core, затем из корня `npm run check`. Просмотреть `git diff --cached --check`, `git diff --cached` и список файлов. Коммит `feat: validate bounded declarative site scripts`. Передать на независимые проверки SHA и фактические результаты. PASS распространяется только на библиотеку.
 
+### Цикл 2/6 подзадачи 1A
+
+Sol обнаружил одну ошибку на `1a400cd2b5a060eb155f54b1410e78377daf40a2`. В `core/src/sites/script.ts` для write проверять префикс `site.` и весь суффикс общим предикатом ID. Суффикс `read` запрещён. Идентификатор operation проверяется независимо и может быть равен `read`. Эффект задаётся полем access и проверяется по маршрутам и шагам. Совпадение с полями конкретной AdapterOperation проверяется отдельно в 1B.
+
+- [ ] В `core/src/site-script.test.ts` добавить к допустимому write из примера три проверки. На исходном SHA первые две должны воспроизвести ошибку.
+
+```ts
+assert.equal(parse({...write,operation:'reply',capability:'site.send'}).ok,true)
+assert.equal(parse({...write,operation:'read',capability:'site.send'}).ok,true)
+assert.equal(parse({...write,operation:'reply',capability:'site.read'}).ok,false)
+```
+
+- [ ] Изменить только проверку capability и тесты. Сохранить остальные правила схемы и тип Parsed без digest доверия. Повторить проверки 1A и передать отдельный коммит на ревью и независимый аудит. Исполнение в этот цикл не входит.
+
 ## 1B–1C. Что пока не запускать
 
 **1B — привязка пакета и проверка доступа.** Сначала принять P3/P5 и согласовать с P4 единственный путь изолированного исполнения. По коду `000078d` в `core/src/adapters/packages.ts` имеются `inspect(directory,runtimePath,dataDir?) → Promise<AdapterPreview>`, `install(preview) → Promise<string>` и синхронный `verifyInstalledPackage(preview)`. Повторно сверить сигнатуры на принятом SHA. Проверять fileHashes исходных байтов, digest и runtimeHash, единственность файла операции, совпадение id/access/capability с AdapterOperation и привязку каждого имени к проверенной схеме. Не передавать runner значения `AdapterServiceConnection.secrets`.
