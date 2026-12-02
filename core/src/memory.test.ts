@@ -78,6 +78,42 @@ function transcriptDerivedLessonFixture(t: TestContext) {
   };
 }
 
+function leaseReentryFixture(t: TestContext) {
+  const dir = tempDir(t);
+  const callbackHook: { current?: (source: string) => void } = {};
+  const registry = trackedRegistry({
+    dataDir: dir,
+    readTranscript: (source) => {
+      const hook = callbackHook.current;
+      callbackHook.current = undefined;
+      hook?.(source);
+      if (source !== 'C') return [];
+      return [
+        { id: 'required', text: 'C required', origin: [], requires: [] },
+        { id: 'extra', text: 'C marker', origin: [], requires: [] },
+      ];
+    },
+  });
+  registry.setGrant(registry.revision, 'B', 'C', { mode: 'transcript' });
+  const bSeed = registry.openLease('B', 'b-seed');
+  assert.equal(registry.select(bSeed, 'C required').items.length, 1);
+  const target = registry.appendOwn(bSeed, 0, 'B target');
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'saved' });
+  registry.setGrant(registry.revision, 'A', 'C', { mode: 'transcript' });
+  const author = registry.openLease('A', 'a-author');
+  const owner = registry.openLease('B', 'b-owner');
+  return {
+    dir,
+    registry,
+    target,
+    author,
+    owner,
+    setReadHook(hook: (source: string) => void) {
+      callbackHook.current = hook;
+    },
+  };
+}
+
 function waitLine(child: ChildProcess): Promise<string> {
   return new Promise((resolve, reject) => {
     let buffer = '';
@@ -506,6 +542,114 @@ test('repeat disclosure rejects changed exact-ref provenance without partial exp
   const withC = registry.openLease('A2', 'a2-with-c');
   assert.equal(registry.select(withC, 'derived after consistent repeat').items.length, 1);
   registry.close();
+});
+
+test('select rejects same-lease nested disclosure and releases the lease lock', (t) => {
+  const { registry, target, author, setReadHook } = leaseReentryFixture(t);
+  const revision = registry.revision;
+  setReadHook((source) => {
+    if (source === 'C') registry.select(author, 'C marker');
+  });
+  assert.throws(() => registry.select(author, 'B target'), /reentry/i);
+  assert.equal(registry.revision, revision);
+  assert.throws(() => registry.appendOwn(author, 1, 'not disclosed', { requires: [target] }), /not disclosed/i);
+
+  assert.equal(registry.select(author, 'B target').items.length, 1);
+  assert.equal(registry.select(author, 'C marker').items.length, 1);
+});
+
+test('appendOwn isolates same-lease nested disclosure and keeps independent lease provenance separate', (t) => {
+  const { registry, author, setReadHook } = leaseReentryFixture(t);
+  assert.equal(registry.select(author, 'B target').items.length, 1);
+  const independent = registry.openLease('A', 'a-independent');
+  let nestedError = '';
+  let independentMarker: Ref | undefined;
+  setReadHook((source) => {
+    if (source !== 'C') return;
+    try {
+      registry.select(author, 'C marker');
+    } catch (error) {
+      nestedError = String(error);
+    }
+    independentMarker = registry.select(independent, 'C marker').items[0]?.ref;
+  });
+
+  const revision = registry.revision;
+  registry.appendOwn(author, 1, 'derived without nested C');
+  assert.match(nestedError, /reentry/i);
+  assert.ok(independentMarker);
+  assert.equal(registry.revision, revision + 1);
+  const firstDerived = registry.select(author, 'derived without nested C').items[0]!;
+  assert.ok(firstDerived.requires.some((ref) => ref.id === 'lesson:b-seed:0'));
+  assert.ok(firstDerived.requires.some((ref) => ref.id === 'required'));
+  assert.equal(
+    firstDerived.requires.some((ref) => ref.id === independentMarker?.id),
+    false,
+  );
+
+  assert.equal(registry.select(author, 'C marker').items.length, 1);
+  registry.appendOwn(author, 2, 'derived after explicit C selection');
+  const secondDerived = registry.select(author, 'derived after explicit C selection').items[0]!;
+  assert.ok(secondDerived.requires.some((ref) => ref.id === independentMarker?.id));
+});
+
+test('propose rejects nested same-lease disclosure without creating a proposal', (t) => {
+  const { dir, registry, target, author, setReadHook } = leaseReentryFixture(t);
+  assert.equal(registry.select(author, 'B target').items.length, 1);
+  const revision = registry.revision;
+  setReadHook((source) => {
+    if (source === 'C') registry.select(author, 'C marker');
+  });
+  assert.throws(() => registry.propose(author, target, 'proposal after C'), /reentry/i);
+  assert.equal(registry.revision, revision);
+  const state = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as {
+    proposals: Array<{ status: string }>;
+  };
+  assert.equal(state.proposals.length, 0);
+
+  const proposal = registry.propose(author, target, 'proposal after C');
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as {
+    proposals: Array<{ id: string; requires: Ref[] }>;
+  };
+  const stored = saved.proposals.find((item) => item.id === proposal)!;
+  assert.ok(stored.requires.some((ref) => ref.id === 'required'));
+  assert.equal(
+    stored.requires.some((ref) => ref.id === 'extra'),
+    false,
+  );
+  assert.equal(registry.select(author, 'C marker').items.length, 1);
+});
+
+test('decideProposal keeps the proposal pending after nested same-lease disclosure is denied', (t) => {
+  const { dir, registry, target, author, owner, setReadHook } = leaseReentryFixture(t);
+  assert.equal(registry.select(author, 'B target').items.length, 1);
+  const proposal = registry.propose(author, target, 'approved with required C');
+  const revision = registry.revision;
+  setReadHook((source) => {
+    if (source === 'C') registry.select(owner, 'C marker');
+  });
+  assert.throws(() => registry.decideProposal(owner, proposal, true), /reentry/i);
+  assert.equal(registry.revision, revision);
+  let state = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as {
+    entries: Array<{ ref: Ref; requires: Ref[] }>;
+    proposals: Array<{ id: string; status: string }>;
+  };
+  assert.equal(state.proposals.find((item) => item.id === proposal)?.status, 'pending');
+  assert.equal(state.entries.filter((item) => item.ref.id === target.id).length, 1);
+
+  assert.equal(registry.select(owner, 'C marker').items.length, 1);
+  registry.decideProposal(owner, proposal, true);
+  state = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as {
+    entries: Array<{ ref: Ref; requires: Ref[] }>;
+    proposals: Array<{ id: string; status: string }>;
+  };
+  const accepted = state.entries.find((item) => item.ref.id === target.id && item.ref.version === 2)!;
+  assert.equal(state.proposals.find((item) => item.id === proposal)?.status, 'accepted');
+  assert.ok(accepted.requires.some((ref) => ref.id === 'required'));
+  assert.equal(
+    accepted.requires.some((ref) => ref.id === 'extra'),
+    false,
+  );
 });
 
 test('transcript callback без provenance блокируется', (t) => {

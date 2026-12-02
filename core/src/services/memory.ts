@@ -271,6 +271,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
 
   let closed = false;
   const leases = new Map<string, LeaseState>();
+  const activeLeaseOperations = new Set<string>();
   const latest = (source: string, id: string) =>
     [...state.entries]
       .filter((entry) => entry.ref.source === source && entry.ref.id === id)
@@ -346,6 +347,17 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     if (!found) throw new Error('Invalid or stale memory lease');
     return found;
   };
+  const beginLeaseOperation = (lease: MemoryLease) => {
+    const session = leaseFor(lease);
+    const token = lease.token;
+    // Callbacks are synchronous; rejecting reentry keeps each provenance snapshot stable until commit.
+    if (activeLeaseOperations.has(token)) throw new Error('Memory lease reentry denied');
+    activeLeaseOperations.add(token);
+    return {
+      session,
+      release: () => activeLeaseOperations.delete(token),
+    };
+  };
   const assertCurrentOperation = (lease: MemoryLease, session: LeaseState, expectedRev: number): void => {
     if (state.rev !== expectedRev) throw new Error('Memory operation became stale during callback');
     if (leaseFor(lease) !== session) throw new Error('Memory operation lease became stale during callback');
@@ -414,244 +426,260 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       return committed;
     },
     select(lease, query, cursor): MemoryPage {
-      const session = leaseFor(lease);
-      const selectionRevision = state.rev;
-      if (typeof query !== 'string' || query.length > 2_000) throw new Error('Invalid memory query');
-      let offset = 0;
-      if (cursor) {
-        try {
-          const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as {
-            rev: number;
-            query: string;
-            lease: string;
-            offset: number;
-          };
-          if (
-            parsed.rev !== state.rev ||
-            parsed.query !== digest(query) ||
-            parsed.lease !== digest(lease.token) ||
-            !Number.isSafeInteger(parsed.offset) ||
-            parsed.offset < 0
-          ) {
-            throw new Error();
-          }
-          offset = parsed.offset;
-        } catch {
-          throw new Error('Invalid or stale memory cursor');
-        }
-      }
-      const sources = new Set(state.entries.map((entry) => entry.ref.source));
-      const transcriptCache = new Map<string, MemoryItem[]>();
-      const transcriptOrder = new Map<string, number>();
-      for (const grant of state.grants) if (grant.reader === session.reader) sources.add(grant.source);
-      const candidates: MemoryItem[] = [];
-      for (const source of sources) {
-        const grant = grantFor(session.reader, source);
-        if (!grant || grant.mode === 'deny') continue;
-        // ACL filtering happens before search, counts, sorting, or pagination.
-        if (grant.mode === 'transcript') {
-          for (const [index, item] of transcriptFor(session.reader, source, transcriptCache).entries()) {
-            transcriptOrder.set(refKey(item.ref), index);
-            if (resolveReadable(session.reader, item.ref, new Set(), transcriptCache)) candidates.push(item);
-          }
-        } else {
-          for (const entry of currentEntriesFor(session.reader, source)) {
-            if (resolveReadable(session.reader, entry.ref, new Set(), transcriptCache)) candidates.push(entry);
+      const { session, release } = beginLeaseOperation(lease);
+      try {
+        const selectionRevision = state.rev;
+        if (typeof query !== 'string' || query.length > 2_000) throw new Error('Invalid memory query');
+        let offset = 0;
+        if (cursor) {
+          try {
+            const parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as {
+              rev: number;
+              query: string;
+              lease: string;
+              offset: number;
+            };
+            if (
+              parsed.rev !== state.rev ||
+              parsed.query !== digest(query) ||
+              parsed.lease !== digest(lease.token) ||
+              !Number.isSafeInteger(parsed.offset) ||
+              parsed.offset < 0
+            ) {
+              throw new Error();
+            }
+            offset = parsed.offset;
+          } catch {
+            throw new Error('Invalid or stale memory cursor');
           }
         }
-      }
-      const normalizedQuery = query.trim().toLocaleLowerCase();
-      const filtered = candidates
-        .filter((item) => !normalizedQuery || item.text.toLocaleLowerCase().includes(normalizedQuery))
-        .sort((a, b) => {
-          const sourceOrder = a.ref.source.localeCompare(b.ref.source);
-          if (sourceOrder) return sourceOrder;
-          const kindOrder = a.ref.kind.localeCompare(b.ref.kind);
-          if (kindOrder) return kindOrder;
-          if (a.ref.kind === 'message' && b.ref.kind === 'message') {
-            return (transcriptOrder.get(refKey(a.ref)) ?? 0) - (transcriptOrder.get(refKey(b.ref)) ?? 0);
+        const sources = new Set(state.entries.map((entry) => entry.ref.source));
+        const transcriptCache = new Map<string, MemoryItem[]>();
+        const transcriptOrder = new Map<string, number>();
+        for (const grant of state.grants) if (grant.reader === session.reader) sources.add(grant.source);
+        const candidates: MemoryItem[] = [];
+        for (const source of sources) {
+          const grant = grantFor(session.reader, source);
+          if (!grant || grant.mode === 'deny') continue;
+          // ACL filtering happens before search, counts, sorting, or pagination.
+          if (grant.mode === 'transcript') {
+            for (const [index, item] of transcriptFor(session.reader, source, transcriptCache).entries()) {
+              transcriptOrder.set(refKey(item.ref), index);
+              if (resolveReadable(session.reader, item.ref, new Set(), transcriptCache)) candidates.push(item);
+            }
+          } else {
+            for (const entry of currentEntriesFor(session.reader, source)) {
+              if (resolveReadable(session.reader, entry.ref, new Set(), transcriptCache)) candidates.push(entry);
+            }
           }
-          return a.ref.id.localeCompare(b.ref.id);
-        });
-      const pageSize = Math.max(1, Math.min(options.pageSize ?? PAGE_SIZE, PAGE_SIZE));
-      const selected = filtered.slice(offset, offset + pageSize);
-      const pendingSnapshots = new Map<string, MemoryItem>();
-      const recordClosure = (item: MemoryItem, pathSeen = new Set<string>()): void => {
-        const key = refKey(item.ref);
-        if (pathSeen.has(key)) throw new Error('STALE_PROVENANCE: cyclic disclosure closure');
-        pathSeen.add(key);
-        const prior = session.provenance.get(key) ?? pendingSnapshots.get(key);
-        if (prior && !sameItemSnapshot(prior, item)) {
-          throw new Error('STALE_PROVENANCE: metadata changed for an exact ref');
         }
-        const snapshot = prior ?? clone(item);
-        pendingSnapshots.set(key, snapshot);
-        for (const required of snapshot.requires) {
-          const dependency = resolveReadable(session.reader, required, new Set(), transcriptCache);
-          if (!dependency) throw new Error('STALE_PROVENANCE: required disclosure is no longer readable');
-          recordClosure(dependency, pathSeen);
+        const normalizedQuery = query.trim().toLocaleLowerCase();
+        const filtered = candidates
+          .filter((item) => !normalizedQuery || item.text.toLocaleLowerCase().includes(normalizedQuery))
+          .sort((a, b) => {
+            const sourceOrder = a.ref.source.localeCompare(b.ref.source);
+            if (sourceOrder) return sourceOrder;
+            const kindOrder = a.ref.kind.localeCompare(b.ref.kind);
+            if (kindOrder) return kindOrder;
+            if (a.ref.kind === 'message' && b.ref.kind === 'message') {
+              return (transcriptOrder.get(refKey(a.ref)) ?? 0) - (transcriptOrder.get(refKey(b.ref)) ?? 0);
+            }
+            return a.ref.id.localeCompare(b.ref.id);
+          });
+        const pageSize = Math.max(1, Math.min(options.pageSize ?? PAGE_SIZE, PAGE_SIZE));
+        const selected = filtered.slice(offset, offset + pageSize);
+        const pendingSnapshots = new Map<string, MemoryItem>();
+        const recordClosure = (item: MemoryItem, pathSeen = new Set<string>()): void => {
+          const key = refKey(item.ref);
+          if (pathSeen.has(key)) throw new Error('STALE_PROVENANCE: cyclic disclosure closure');
+          pathSeen.add(key);
+          const prior = session.provenance.get(key) ?? pendingSnapshots.get(key);
+          if (prior && !sameItemSnapshot(prior, item)) {
+            throw new Error('STALE_PROVENANCE: metadata changed for an exact ref');
+          }
+          const snapshot = prior ?? clone(item);
+          pendingSnapshots.set(key, snapshot);
+          for (const required of snapshot.requires) {
+            const dependency = resolveReadable(session.reader, required, new Set(), transcriptCache);
+            if (!dependency) throw new Error('STALE_PROVENANCE: required disclosure is no longer readable');
+            recordClosure(dependency, pathSeen);
+          }
+          pathSeen.delete(key);
+        };
+        for (const item of selected) recordClosure(item);
+        const nextOffset = offset + selected.length;
+        const next =
+          nextOffset < filtered.length
+            ? Buffer.from(
+                JSON.stringify({ rev: state.rev, query: digest(query), lease: digest(lease.token), offset: nextOffset }),
+              ).toString('base64url')
+            : undefined;
+        if (state.rev !== selectionRevision) throw new Error('Memory selection became stale during callback');
+        if (leaseFor(lease) !== session) throw new Error('Memory lease became stale during callback');
+        for (const item of selected) {
+          if (!resolveReadable(session.reader, item.ref, new Set(), transcriptCache)) {
+            throw new Error('Memory selection access changed during callback');
+          }
         }
-        pathSeen.delete(key);
-      };
-      for (const item of selected) recordClosure(item);
-      const nextOffset = offset + selected.length;
-      const next =
-        nextOffset < filtered.length
-          ? Buffer.from(JSON.stringify({ rev: state.rev, query: digest(query), lease: digest(lease.token), offset: nextOffset })).toString(
-              'base64url',
-            )
-          : undefined;
-      if (state.rev !== selectionRevision) throw new Error('Memory selection became stale during callback');
-      if (leaseFor(lease) !== session) throw new Error('Memory lease became stale during callback');
-      for (const item of selected) {
-        if (!resolveReadable(session.reader, item.ref, new Set(), transcriptCache)) {
-          throw new Error('Memory selection access changed during callback');
+        if (state.rev !== selectionRevision || leaseFor(lease) !== session) {
+          throw new Error('Memory selection became stale before return');
         }
+        for (const [key, item] of pendingSnapshots) session.provenance.set(key, clone(item));
+        for (const item of selected) {
+          const key = refKey(item.ref);
+          if (!session.exposed.has(key)) session.exposed.set(key, clone(session.provenance.get(key)!));
+        }
+        return { items: clone(selected), ...(next ? { next } : {}) };
+      } finally {
+        release();
       }
-      if (state.rev !== selectionRevision || leaseFor(lease) !== session) {
-        throw new Error('Memory selection became stale before return');
-      }
-      for (const [key, item] of pendingSnapshots) session.provenance.set(key, clone(item));
-      for (const item of selected) {
-        const key = refKey(item.ref);
-        if (!session.exposed.has(key)) session.exposed.set(key, clone(session.provenance.get(key)!));
-      }
-      return { items: clone(selected), ...(next ? { next } : {}) };
     },
     appendOwn(lease, ordinal, text, provenance) {
-      const session = leaseFor(lease);
-      const operationRevision = state.rev;
-      if (!Number.isSafeInteger(ordinal) || ordinal < 0 || typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT)
-        throw new Error('Invalid lesson');
-      const existing = state.entries.find(
-        (entry) => entry.ref.source === session.reader && entry.attempt === session.attempt && entry.ordinal === ordinal,
-      );
-      if (existing) {
-        if (existing.text !== text) throw new Error('Lesson ordinal already has different content');
-        return clone(existing.ref);
-      }
-      const lineage = collectProvenance(session, provenance?.requires);
-      const transcriptCache = new Map<string, MemoryItem[]>();
-      for (const item of session.exposed.values()) {
-        if (!resolveReadable(session.reader, item.ref, new Set(), transcriptCache)) {
-          throw new Error('Memory source access is no longer valid');
+      const { session, release } = beginLeaseOperation(lease);
+      try {
+        const operationRevision = state.rev;
+        if (!Number.isSafeInteger(ordinal) || ordinal < 0 || typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT)
+          throw new Error('Invalid lesson');
+        const existing = state.entries.find(
+          (entry) => entry.ref.source === session.reader && entry.attempt === session.attempt && entry.ordinal === ordinal,
+        );
+        if (existing) {
+          if (existing.text !== text) throw new Error('Lesson ordinal already has different content');
+          return clone(existing.ref);
         }
-      }
-      for (const ref of lineage.requires) {
-        if (!resolveReadable(session.reader, ref, new Set(), transcriptCache)) {
-          throw new Error('Memory provenance access is no longer valid');
+        const lineage = collectProvenance(session, provenance?.requires);
+        const transcriptCache = new Map<string, MemoryItem[]>();
+        for (const item of session.exposed.values()) {
+          if (!resolveReadable(session.reader, item.ref, new Set(), transcriptCache)) {
+            throw new Error('Memory source access is no longer valid');
+          }
         }
-      }
-      assertCurrentOperation(lease, session, operationRevision);
-      const id = `lesson:${session.attempt}:${ordinal}`;
-      if (!validId(id)) throw new Error('Attempt id is too long for a lesson ref');
-      const ref: MemoryRef = { source: session.reader, kind: 'entry', id, version: 1, hash: digest(text) };
-      transact(operationRevision, (next) => {
-        next.entries.push({
-          ref,
-          text,
-          origin: lineage.origin,
-          requires: lineage.requires.filter((required) => required.source !== session.reader),
-          attempt: session.attempt,
-          ordinal,
+        for (const ref of lineage.requires) {
+          if (!resolveReadable(session.reader, ref, new Set(), transcriptCache)) {
+            throw new Error('Memory provenance access is no longer valid');
+          }
+        }
+        assertCurrentOperation(lease, session, operationRevision);
+        const id = `lesson:${session.attempt}:${ordinal}`;
+        if (!validId(id)) throw new Error('Attempt id is too long for a lesson ref');
+        const ref: MemoryRef = { source: session.reader, kind: 'entry', id, version: 1, hash: digest(text) };
+        transact(operationRevision, (next) => {
+          next.entries.push({
+            ref,
+            text,
+            origin: lineage.origin,
+            requires: lineage.requires.filter((required) => required.source !== session.reader),
+            attempt: session.attempt,
+            ordinal,
+          });
         });
-      });
-      return clone(ref);
+        return clone(ref);
+      } finally {
+        release();
+      }
     },
     propose(lease, target, text) {
-      const session = leaseFor(lease);
-      const operationRevision = state.rev;
-      validateRef(target);
-      if (target.kind !== 'entry' || target.source === session.reader) throw new Error('Proposal must target another source');
-      const transcriptCache = new Map<string, MemoryItem[]>();
-      if (!session.exposed.has(refKey(target)) || !resolveReadable(session.reader, target, new Set(), transcriptCache))
-        throw new Error('Proposal target is not currently readable');
-      if (typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT) throw new Error('Invalid proposed text');
-      const lineage = collectProvenance(session, [target]);
-      if (!resolveReadable(session.reader, target, new Set(), transcriptCache))
-        throw new Error('Proposal target access is no longer valid');
-      for (const ref of lineage.requires) {
-        if (!resolveReadable(session.reader, ref, new Set(), transcriptCache)) {
-          throw new Error('Proposal author access is no longer valid');
-        }
-      }
-      assertCurrentOperation(lease, session, operationRevision);
-      const id = randomBytes(18).toString('hex');
-      transact(operationRevision, (next) => {
-        next.proposals.push({
-          id,
-          author: session.reader,
-          target: clone(target),
-          text,
-          origin: lineage.origin,
-          requires: lineage.requires,
-          status: 'pending',
-        });
-      });
-      return id;
-    },
-    decideProposal(lease, id, accept) {
-      const session = leaseFor(lease);
-      const operationRevision = state.rev;
-      if (!validId(id) || typeof accept !== 'boolean') throw new Error('Invalid proposal decision');
-      const proposal = state.proposals.find((candidate) => candidate.id === id);
-      if (!proposal || proposal.status !== 'pending') throw new Error('Proposal is not pending');
-      if (session.reader !== proposal.target.source) throw new Error('Only the target source owner may decide a proposal');
-      const current = latest(proposal.target.source, proposal.target.id);
-      if (!current || !same(current.ref, proposal.target)) {
-        transact(state.rev, (next) => {
-          const candidate = next.proposals.find((row) => row.id === id)!;
-          candidate.status = 'stale';
-        });
-        throw new Error('Proposal target version is stale');
-      }
-      if (accept) {
+      const { session, release } = beginLeaseOperation(lease);
+      try {
+        const operationRevision = state.rev;
+        validateRef(target);
+        if (target.kind !== 'entry' || target.source === session.reader) throw new Error('Proposal must target another source');
         const transcriptCache = new Map<string, MemoryItem[]>();
-        for (const ref of proposal.requires) {
-          if (!resolveReadable(proposal.author, ref, new Set(), transcriptCache)) {
+        if (!session.exposed.has(refKey(target)) || !resolveReadable(session.reader, target, new Set(), transcriptCache))
+          throw new Error('Proposal target is not currently readable');
+        if (typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT) throw new Error('Invalid proposed text');
+        const lineage = collectProvenance(session, [target]);
+        if (!resolveReadable(session.reader, target, new Set(), transcriptCache))
+          throw new Error('Proposal target access is no longer valid');
+        for (const ref of lineage.requires) {
+          if (!resolveReadable(session.reader, ref, new Set(), transcriptCache)) {
             throw new Error('Proposal author access is no longer valid');
           }
         }
-        const targetAfterCallback = latest(proposal.target.source, proposal.target.id);
-        if (!targetAfterCallback || !same(targetAfterCallback.ref, proposal.target)) {
-          throw new Error('Proposal target version changed during callback');
+        assertCurrentOperation(lease, session, operationRevision);
+        const id = randomBytes(18).toString('hex');
+        transact(operationRevision, (next) => {
+          next.proposals.push({
+            id,
+            author: session.reader,
+            target: clone(target),
+            text,
+            origin: lineage.origin,
+            requires: lineage.requires,
+            status: 'pending',
+          });
+        });
+        return id;
+      } finally {
+        release();
+      }
+    },
+    decideProposal(lease, id, accept) {
+      const { session, release } = beginLeaseOperation(lease);
+      try {
+        const operationRevision = state.rev;
+        if (!validId(id) || typeof accept !== 'boolean') throw new Error('Invalid proposal decision');
+        const proposal = state.proposals.find((candidate) => candidate.id === id);
+        if (!proposal || proposal.status !== 'pending') throw new Error('Proposal is not pending');
+        if (session.reader !== proposal.target.source) throw new Error('Only the target source owner may decide a proposal');
+        const current = latest(proposal.target.source, proposal.target.id);
+        if (!current || !same(current.ref, proposal.target)) {
+          transact(state.rev, (next) => {
+            const candidate = next.proposals.find((row) => row.id === id)!;
+            candidate.status = 'stale';
+          });
+          throw new Error('Proposal target version is stale');
         }
-        for (const ref of proposal.requires) {
-          if (!resolveReadable(proposal.author, ref, new Set(), transcriptCache)) {
-            throw new Error('Proposal author access changed during callback');
+        if (accept) {
+          const transcriptCache = new Map<string, MemoryItem[]>();
+          for (const ref of proposal.requires) {
+            if (!resolveReadable(proposal.author, ref, new Set(), transcriptCache)) {
+              throw new Error('Proposal author access is no longer valid');
+            }
+          }
+          const targetAfterCallback = latest(proposal.target.source, proposal.target.id);
+          if (!targetAfterCallback || !same(targetAfterCallback.ref, proposal.target)) {
+            throw new Error('Proposal target version changed during callback');
+          }
+          for (const ref of proposal.requires) {
+            if (!resolveReadable(proposal.author, ref, new Set(), transcriptCache)) {
+              throw new Error('Proposal author access changed during callback');
+            }
           }
         }
+        assertCurrentOperation(lease, session, operationRevision);
+        transact(operationRevision, (next) => {
+          const candidate = next.proposals.find((row) => row.id === id)!;
+          if (candidate.status !== 'pending' || !same(candidate.target, proposal.target)) {
+            throw new Error('Proposal changed before decision commit');
+          }
+          const targetVersions = next.entries.filter(
+            (entry) => entry.ref.source === proposal.target.source && entry.ref.id === proposal.target.id,
+          );
+          const targetCurrent = targetVersions.sort((a, b) => b.ref.version - a.ref.version)[0];
+          if (!targetCurrent || !same(targetCurrent.ref, proposal.target)) throw new Error('Proposal target version changed before commit');
+          candidate.status = accept ? 'accepted' : 'rejected';
+          if (accept) {
+            const ref: MemoryRef = { ...current.ref, version: current.ref.version + 1, hash: digest(proposal.text) };
+            next.entries.push({
+              ref,
+              text: proposal.text,
+              origin: uniqueRefs([...current.origin, ...proposal.origin, current.ref]),
+              requires: uniqueRefs([
+                ...current.requires.filter((required) => required.source !== session.reader),
+                ...proposal.requires.filter((required) => required.source !== session.reader),
+              ]),
+              attempt: session.attempt,
+              ordinal:
+                next.entries
+                  .filter((entry) => entry.ref.source === session.reader && entry.attempt === session.attempt)
+                  .reduce((max, entry) => Math.max(max, entry.ordinal), -1) + 1,
+            });
+          }
+        });
+      } finally {
+        release();
       }
-      assertCurrentOperation(lease, session, operationRevision);
-      transact(operationRevision, (next) => {
-        const candidate = next.proposals.find((row) => row.id === id)!;
-        if (candidate.status !== 'pending' || !same(candidate.target, proposal.target)) {
-          throw new Error('Proposal changed before decision commit');
-        }
-        const targetVersions = next.entries.filter(
-          (entry) => entry.ref.source === proposal.target.source && entry.ref.id === proposal.target.id,
-        );
-        const targetCurrent = targetVersions.sort((a, b) => b.ref.version - a.ref.version)[0];
-        if (!targetCurrent || !same(targetCurrent.ref, proposal.target)) throw new Error('Proposal target version changed before commit');
-        candidate.status = accept ? 'accepted' : 'rejected';
-        if (accept) {
-          const ref: MemoryRef = { ...current.ref, version: current.ref.version + 1, hash: digest(proposal.text) };
-          next.entries.push({
-            ref,
-            text: proposal.text,
-            origin: uniqueRefs([...current.origin, ...proposal.origin, current.ref]),
-            requires: uniqueRefs([
-              ...current.requires.filter((required) => required.source !== session.reader),
-              ...proposal.requires.filter((required) => required.source !== session.reader),
-            ]),
-            attempt: session.attempt,
-            ordinal:
-              next.entries
-                .filter((entry) => entry.ref.source === session.reader && entry.attempt === session.attempt)
-                .reduce((max, entry) => Math.max(max, entry.ordinal), -1) + 1,
-          });
-        }
-      });
     },
     close() {
       if (closed) return;
