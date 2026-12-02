@@ -165,6 +165,47 @@ assert.equal(p.list(src.project, 14)[0].state, 'uncertain');
 - [ ] Проверить конфликт одного seq, старый seq после снятия, подмену проекта/попытки, hash и срока, отсутствие прав в DTO, точную границу срока и откат часов. Проверить конкурентные ответы, отзыв между чтением и reserve, unknown без права одобрить, повтор settle, reopen после reserve и отказ старого callback. Доказать отсутствие дублей трёх строк и сохранность блокера независимо от будущего выбора каналов.
 - [ ] Внедрить отказ на вставке второго канала, сохранении решения и миграции 2 → 3. Проверить полный rollback и повторное открытие. Сохранить прежний импорт, курсор и активный claim. Выполнить `npx tsx --test core/src/background-participation.test.ts core/src/background.test.ts`, `npm run build:core` и проверки части. Коммит `feat: persist participation requests and fenced decision attempts`. Ревью и аудит подтверждают только хранилище.
 
+#### Task 2A. Исправления цикла 2/6
+
+Ревью Sol на `6f7613dc` выявило 11 отказов в 31 независимой проверке. Штатные 57 проверок журнала и участия и 30 памяти прошли. Task 1 остаётся принятой на 5/6. Исправление ограничить `core/src/background/participation.ts` и `core/src/background-participation.test.ts`. Схему и API оставить прежними.
+
+- [ ] На отдельных профилях для каждой из семи причин вне Ask проверить отказ deny и allowOnce без записи, затем успешные stop и recheck. Для Ask проверить принятие deny с совпадающим хешем, включая null, и отказ allowOnce при null. Для всех команд проверить отказ при подмене хеша.
+- [ ] Воспроизвести обе ветви сверки с существующими помощниками теста. Срок 100, ответы в 99 и ровно в 100. Сначала запустить на исходном кандидате, убедиться в ошибочном resolved.
+
+```ts
+for (const uncertain of [false, true]) {
+  for (const at of [99, 100]) {
+    const p = journal().participation;
+    const b = blocker({ expiresAt: 100 });
+    const q = p.observe(source, 1, b, 10)!;
+    const d = p.reserve(q.ref, 'owner-a', b.policyHash, 'recheck', 11);
+    if (uncertain) {
+      p.settle(d, 'unknown', 12);
+      p.confirm(p.list(source.project, 13)[0].ref, d.decisionId, 'applied', at);
+    } else p.settle(d, 'applied', at);
+    const row = p.observe(source, 1, b, at)!;
+    assert.equal(row.state, at === 100 ? 'expired' : 'open');
+    assert.equal(row.decisions[0].outcome, 'applied');
+    assert.equal(row.deliveries.length, 3);
+    assert.equal(row.ref.version, uncertain ? 4 : 3);
+  }
+}
+```
+
+- [ ] В обоих SELECT решения читать `answer`. Использовать общую функцию перехода по BG3.2 после проверки head, seq, ref, последнего решения и поколения. Проверить снятие и замену блокера до callback и после успешной сверки, перезапуск из applying, поздние callback, повтор confirm и сохранение expired при откате часов.
+- [ ] В `validateHash` проверять `typeof value === 'string' && value.length === 64 && HASH_PATTERN.test(value)`. Подать строку и массив с этой строкой для policyHash, bindingDigest, currentPolicyHash и digest в ref. Проверить null только там, где он допустим. Проверить подмены типов и лишние поля в Source, Link, Blocker и обеих ссылках. После неверного observe правильный ввод с прежним seq должен создать один запрос и три канала. После неверного ответа неизменны история и версия.
+- [ ] Повторить 31 независимую проверку на новом SHA в новых временных профилях. Сохранить миграции 1/2 → 3, откат частичной записи, повторное открытие и запрет старого поколения. Запустить команды ниже. Требовать прохождения всех прежних 87 целевых тестов и новых регрессий. Не подключать 2B/2C.
+
+```powershell
+node --import tsx --test core/src/background.test.ts core/src/background-participation.test.ts core/src/memory.test.ts
+npm.cmd run typecheck -w @purpleflow/core
+npm.cmd run build:core
+npm.cmd run check
+git diff --check
+```
+
+- [ ] Коммит `fix: validate participation answers and preserve unresolved rechecks`. Зафиксировать результаты на точном SHA, передать Sol и независимому аудитору.
+
 #### Task 2B и 2C. Подключение после приёмки зависимостей
 
 Создать `core/src/background/runtime.ts`, `core/src/background/participation.ts`, `core/src/background-runtime.test.ts`. Изменить `core/src/model/background.ts`, `core/src/harness.ts`, `core/src/model/harness.ts`, `core/src/orchestrator.ts`, `core/src/proc.ts`, `core/src/store.ts`, `scripts/harness-run.ts`. Сохранить принятые контракты графа.
