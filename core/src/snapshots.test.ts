@@ -236,8 +236,20 @@ test('seal rejects branch changes and keeps complete unchanged pins', async (t) 
   await service.bind(binding);
   const [lease] = await service.allocate('exec2');
   assert.equal((await service.seal('exec2'))[b.repoId], pins[b.repoId]);
+  const remoteRef = `refs/remotes/${lease.branch}`;
+  f.g(lease.path, 'update-ref', remoteRef, pins[a.repoId]);
+  f.g(lease.path, 'symbolic-ref', 'HEAD', remoteRef);
+  assert.equal(await git.symbolicRef(lease.path), remoteRef);
+  assert.notEqual(await git.currentBranch(lease.path), lease.branch);
+  await assert.rejects(service.seal('exec2'), /Ветка или detached HEAD/i);
   f.g(lease.path, 'symbolic-ref', 'HEAD', 'refs/heads/substituted');
   await assert.rejects(service.seal('exec2'), /Ветка или detached HEAD/i);
+  f.g(lease.path, 'checkout', '--detach', pins[a.repoId]);
+  assert.equal(await git.symbolicRef(lease.path), null);
+  await assert.rejects(service.seal('exec2'), /Ветка или detached HEAD/i);
+  const notRepo = path.join(f.root, 'not-a-repository');
+  fs.mkdirSync(notRepo);
+  await assert.rejects(git.symbolicRef(notRepo), /symbolic-ref|not a git repository/i);
 });
 
 test('a tampered lease path cannot redirect seal to a foreign worktree', async (t) => {
@@ -271,4 +283,208 @@ test('a tampered lease path cannot redirect seal to a foreign worktree', async (
   await assert.rejects(service.seal('exec3'), /журнал рабочих копий старый или повреждён/i);
   assert.equal(await git.head(foreign), before);
   assert.equal(await git.cleanWorktree(foreign), true);
+});
+
+test('coordinator validates every full owner pin, then stage operations never inspect an ungranted participant', async (t) => {
+  const f = fixture(t),
+    data = path.join(f.root, 'data'),
+    one = f.repo('one'),
+    two = f.repo('two');
+  const members = new ProjectMembersService(data, 'git', f.env),
+    project = await members.attachProject(one),
+    expanded = await members.changeMembers(project.projectId, project.version, [one, two]),
+    [a, b] = expanded.members,
+    git = new Git('git', f.env),
+    pins = { [a.repoId]: await git.head(one), [b.repoId]: await git.head(two) },
+    access = await members.saveProjectAccess(project.projectId, expanded.version, 2, { executor: { [a.repoId]: 'write' } }),
+    service = new SnapshotsService(data, git, members),
+    binding = {
+      projectId: project.projectId,
+      runId: 'r',
+      stageId: 'executor',
+      executionId: 'all-pins',
+      memberVersion: expanded.version,
+      accessVersion: access.accessVersion,
+      pins,
+      grants: { [a.repoId]: 'write' as const },
+    };
+  const before = { one: await git.head(one), two: await git.head(two), index: f.g(two, 'ls-files', '--stage') };
+  await assert.rejects(
+    service.bind({ ...binding, pins: { ...pins, [b.repoId]: 'f'.repeat(pins[b.repoId].length) } }),
+    /OID не подтверждён/i,
+  );
+  assert.equal(fs.existsSync(path.join(data, 'project-leases.json')), false);
+  assert.equal(await git.head(one), before.one);
+  assert.equal(await git.head(two), before.two);
+  assert.equal(f.g(two, 'ls-files', '--stage'), before.index);
+
+  await service.bind(binding);
+  const touched: string[] = [];
+  const stageGit = new Proxy(git, {
+    get(target, key, receiver) {
+      const method = Reflect.get(target, key, receiver);
+      if (typeof method !== 'function') return method;
+      return (...args: unknown[]) => {
+        const pathArg = args.find((x) => typeof x === 'string' && (x === one || x === two));
+        if (typeof pathArg === 'string') touched.push(pathArg);
+        return method.apply(target, args);
+      };
+    },
+  });
+  const stage = new SnapshotsService(data, stageGit, members);
+  const leases = await stage.allocate('all-pins');
+  const candidate = await stage.seal('all-pins');
+  assert.equal(leases.length, 1);
+  assert.equal(leases[0].repoId, a.repoId);
+  assert.equal(candidate[b.repoId], pins[b.repoId]);
+  assert.ok(touched.includes(one));
+  assert.equal(touched.includes(two), false);
+  assert.equal(await git.head(two), before.two);
+  assert.equal(f.g(two, 'ls-files', '--stage'), before.index);
+  assert.deepEqual(fs.readdirSync(two).sort(), ['.git', 'README.md']);
+});
+
+test('a full 64-character SHA-256 pin is validated as a commit before binding', async (t) => {
+  const f = fixture(t),
+    data = path.join(f.root, 'data'),
+    repo = path.join(f.root, 'sha256');
+  fs.mkdirSync(repo);
+  try {
+    f.g(repo, 'init', '-q', '--object-format=sha256', '-b', 'main');
+  } catch {
+    t.skip('установленный Git не поддерживает репозиторий SHA-256');
+    return;
+  }
+  fs.writeFileSync(path.join(repo, 'README.md'), 'sha256 fixture\n');
+  f.g(repo, 'add', '--', 'README.md');
+  f.g(repo, 'commit', '-q', '-m', 'fixture');
+  const members = new ProjectMembersService(data, 'git', f.env),
+    project = await members.attachProject(repo),
+    member = project.members[0],
+    git = new Git('git', f.env),
+    base = await git.head(repo),
+    access = await members.saveProjectAccess(project.projectId, project.version, 1, { executor: { [member.repoId]: 'write' } }),
+    service = new SnapshotsService(data, git, members),
+    binding = {
+      projectId: project.projectId,
+      runId: 'sha256',
+      stageId: 'executor',
+      executionId: 'sha256-run',
+      memberVersion: project.version,
+      accessVersion: access.accessVersion,
+      pins: { [member.repoId]: base },
+      grants: { [member.repoId]: 'write' as const },
+    };
+  assert.equal(base.length, 64);
+  await assert.rejects(service.bind({ ...binding, pins: { [member.repoId]: 'f'.repeat(64) } }), /OID не подтверждён/i);
+  assert.equal(fs.existsSync(path.join(data, 'project-leases.json')), false);
+  await service.bind(binding);
+  assert.equal((await service.allocate('sha256-run')).length, 1);
+});
+
+test('a membership change invalidates a registered binding before allocation reads Git', async (t) => {
+  const f = fixture(t),
+    data = path.join(f.root, 'data'),
+    one = f.repo('one'),
+    two = f.repo('two');
+  const members = new ProjectMembersService(data, 'git', f.env),
+    project = await members.attachProject(one),
+    id = project.members[0].repoId,
+    git = new Git('git', f.env),
+    pins = { [id]: await git.head(one) },
+    access = await members.saveProjectAccess(project.projectId, project.version, 1, { executor: { [id]: 'write' } }),
+    binding = {
+      projectId: project.projectId,
+      runId: 'membership',
+      stageId: 'executor',
+      executionId: 'membership-run',
+      memberVersion: project.version,
+      accessVersion: access.accessVersion,
+      pins,
+      grants: { [id]: 'write' as const },
+    };
+  await new SnapshotsService(data, git, members).bind(binding);
+  await members.changeMembers(project.projectId, project.version, [one, two]);
+  let gitCalls = 0;
+  const guardedGit = new Proxy(git, {
+    get(target, key, receiver) {
+      const method = Reflect.get(target, key, receiver);
+      if (typeof method !== 'function') return method;
+      return (...args: unknown[]) => {
+        gitCalls++;
+        return method.apply(target, args);
+      };
+    },
+  });
+  const afterChange = new SnapshotsService(data, guardedGit, members);
+  await assert.rejects(afterChange.allocate('membership-run'), /Состав или права изменились/i);
+  assert.equal(gitCalls, 0);
+  assert.equal(fs.existsSync(path.join(data, 'project-worktrees')), false);
+});
+
+test('lease directory identity survives restart and rejects a copied .git pointer before Git reads', async (t) => {
+  const f = fixture(t),
+    data = path.join(f.root, 'data'),
+    repo = f.repo('one');
+  const members = new ProjectMembersService(data, 'git', f.env),
+    project = await members.attachProject(repo),
+    id = project.members[0].repoId,
+    git = new Git('git', f.env),
+    base = await git.head(repo),
+    access = await members.saveProjectAccess(project.projectId, project.version, 1, { executor: { [id]: 'read' } }),
+    binding = {
+      projectId: project.projectId,
+      runId: 'identity',
+      stageId: 'executor',
+      executionId: 'identity-run',
+      memberVersion: project.version,
+      accessVersion: access.accessVersion,
+      pins: { [id]: base },
+      grants: { [id]: 'read' as const },
+    };
+  const service = new SnapshotsService(data, git, members);
+  await service.bind(binding);
+  const [lease] = await service.allocate('identity-run');
+  const journalPath = path.join(data, 'project-leases.json');
+  const journal = JSON.parse(fs.readFileSync(journalPath, 'utf8')) as {
+    entries: { leases: { path: string; identity?: { path: string; dev: string; ino: string } }[] }[];
+  };
+  const identity = journal.entries[0].leases[0].identity;
+  assert.ok(identity);
+  assert.deepEqual(identity, {
+    path: fs.realpathSync.native(lease.path),
+    dev: String(fs.statSync(lease.path).dev),
+    ino: String(fs.statSync(lease.path).ino),
+  });
+  const restarted = new SnapshotsService(data, git, members);
+  assert.deepEqual(await restarted.allocate('identity-run'), [lease]);
+  assert.deepEqual(await restarted.seal('identity-run'), binding.pins);
+
+  let gitCalls = 0;
+  const guardedGit = new Proxy(git, {
+    get(target, key, receiver) {
+      const method = Reflect.get(target, key, receiver);
+      if (typeof method !== 'function') return method;
+      return (...args: unknown[]) => {
+        gitCalls++;
+        return method.apply(target, args);
+      };
+    },
+  });
+  const afterRestart = new SnapshotsService(data, guardedGit, members);
+  journal.entries[0].leases[0].identity = undefined;
+  fs.writeFileSync(journalPath, JSON.stringify(journal));
+  await assert.rejects(afterRestart.allocate('identity-run'), /Физическая идентичность аренды не подтверждена/i);
+  await assert.rejects(afterRestart.seal('identity-run'), /Физическая идентичность аренды не подтверждена/i);
+  assert.equal(gitCalls, 0);
+  journal.entries[0].leases[0].identity = identity;
+  fs.writeFileSync(journalPath, JSON.stringify(journal));
+
+  const moved = `${lease.path}.moved`;
+  fs.renameSync(lease.path, moved);
+  fs.cpSync(moved, lease.path, { recursive: true });
+  await assert.rejects(afterRestart.allocate('identity-run'), /Физическая идентичность аренды изменилась/i);
+  assert.equal(gitCalls, 0);
+  await assert.rejects(afterRestart.seal('identity-run'), /Физическая идентичность аренды изменилась/i);
+  assert.equal(gitCalls, 0);
 });

@@ -268,6 +268,16 @@ export class Git {
     return r.stdout.trim() || null;
   }
 
+  /** Full symbolic target; null only for a confirmed detached HEAD. */
+  async symbolicRef(dir: string): Promise<string | null> {
+    const r = await run(this.bin, ['symbolic-ref', '--quiet', 'HEAD'], { cwd: dir, env: this.env });
+    if (r.code === 1 && !r.stderr.trim()) return null;
+    if (r.code !== 0) throw new Error(`Не удалось проверить symbolic-ref HEAD: ${r.stderr.trim()}`);
+    const ref = r.stdout.trim();
+    if (!ref.startsWith('refs/')) throw new Error('Git вернул некорректную полную ссылку HEAD');
+    return ref;
+  }
+
   /** Отпечаток состояния репозитория: HEAD и незакоммиченные изменения — сравнить «до» и «после», не меняя index. */
   async fingerprint(dir: string): Promise<string> {
     const head = (await this.git(dir, ['rev-parse', 'HEAD']).catch(() => '')).trim();

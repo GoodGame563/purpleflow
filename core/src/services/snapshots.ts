@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Git } from '../git.js';
-import type { Grants, Pins, SnapshotLease } from '../model/snapshot.js';
+import type { Grants, Pins, SnapshotLease, SnapshotLeaseIdentity } from '../model/snapshot.js';
 import type { ProjectMembersService } from './project-members.js';
 import { writeAtomic } from '../store.js';
 
@@ -17,9 +17,9 @@ export interface ExecutionBinding {
   pins: Pins;
   grants: Grants;
 }
-type StoredLease = SnapshotLease & { projectId: string; mode: 'read' | 'write' };
+type StoredLease = SnapshotLease & { projectId: string; mode: 'read' | 'write'; identity?: SnapshotLeaseIdentity };
 type JournalEntry = { binding: ExecutionBinding; leases: StoredLease[] };
-type LeaseFile = { version: 2; entries: JournalEntry[] };
+type LeaseFile = { version: 3; entries: JournalEntry[] };
 
 export function pinKey(pins: Pins): string {
   if (!pins || typeof pins !== 'object' || Array.isArray(pins)) throw new Error('Некорректный набор ревизий');
@@ -83,10 +83,10 @@ export class SnapshotsService {
     this.lockDir = `${this.file}.lock`;
   }
   private read(): LeaseFile {
-    if (!fs.existsSync(this.file)) return { version: 2, entries: [] };
+    if (!fs.existsSync(this.file)) return { version: 3, entries: [] };
     try {
       const x = JSON.parse(fs.readFileSync(this.file, 'utf8')) as LeaseFile;
-      if (x.version !== 2 || !Array.isArray(x.entries)) throw new Error();
+      if (x.version !== 3 || !Array.isArray(x.entries)) throw new Error();
       for (const e of x.entries) {
         const b = normalizedBinding(e.binding);
         if (!exact(b, e.binding) || !Array.isArray(e.leases)) throw new Error();
@@ -105,6 +105,8 @@ export class SnapshotsService {
             l.branch !== branch ||
             !samePath(l.path, leasePath)
           )
+            throw new Error();
+          if (l.identity && (!path.isAbsolute(l.identity.path) || !/^[0-9]+$/.test(l.identity.dev) || !/^[0-9]+$/.test(l.identity.ino)))
             throw new Error();
         }
       }
@@ -139,6 +141,28 @@ export class SnapshotsService {
   private save(x: LeaseFile) {
     writeAtomic(this.file, `${JSON.stringify(x, null, 2)}\n`);
   }
+  private leaseIdentity(dir: string): SnapshotLeaseIdentity {
+    const physical = fs.realpathSync.native(dir),
+      stat = fs.statSync(physical);
+    if (!stat.isDirectory() || !samePath(physical, dir)) throw new Error(`Путь аренды не является её физическим каталогом: ${dir}`);
+    return { path: physical, dev: String(stat.dev), ino: String(stat.ino) };
+  }
+  private verifyLeaseIdentity(lease: StoredLease): void {
+    if (!lease.identity) throw new Error(`Физическая идентичность аренды не подтверждена: ${lease.path}`);
+    if (!exact(this.leaseIdentity(lease.path), lease.identity)) throw new Error(`Физическая идентичность аренды изменилась: ${lease.path}`);
+  }
+  private async persistLeaseIdentity(binding: ExecutionBinding, repoId: string, identity: SnapshotLeaseIdentity): Promise<void> {
+    await this.locked(() => {
+      const journal = this.read();
+      const entry = journal.entries.find((x) => x.binding.projectId === binding.projectId && x.binding.executionId === binding.executionId);
+      if (!entry || !exact(entry.binding, binding)) throw new Error('Привязка исполнения изменилась при фиксации аренды');
+      const lease = entry.leases.find((x) => x.repoId === repoId);
+      if (!lease) throw new Error('Резерв аренды не найден');
+      if (lease.identity && !exact(lease.identity, identity)) throw new Error('Физическая идентичность аренды уже закреплена иначе');
+      lease.identity = identity;
+      this.save(journal);
+    });
+  }
 
   /** Trusted coordinator/test fixture only; caller supplied grants are checked against saved owner ACL. */
   async bind(input: ExecutionBinding): Promise<void> {
@@ -163,11 +187,17 @@ export class SnapshotsService {
         return true;
       });
       if (alreadyBound) return;
-      for (const id of Object.keys(binding.grants)) {
-        const member = known.get(id)!;
+      // The trusted coordinator validates every owner pin before any stage projection is issued.
+      for (const member of project.members) {
         this.members.verifyMember(member);
-        const actual = await this.git.revParse(member.root, binding.pins[id]);
-        if (actual.toLowerCase() !== binding.pins[id]) throw new Error(`Закреплённый commit OID не подтверждён для ${id}`);
+        const expected = binding.pins[member.repoId];
+        let actual: string;
+        try {
+          actual = await this.git.revParse(member.root, expected);
+        } catch (e) {
+          throw new Error(`Закреплённый commit OID не подтверждён для ${member.repoId}`, { cause: e });
+        }
+        if (actual.toLowerCase() !== expected) throw new Error(`Закреплённый commit OID не подтверждён для ${member.repoId}`);
       }
       await this.locked(async () => {
         const journal = this.read();
@@ -216,24 +246,50 @@ export class SnapshotsService {
         return current.leases;
       });
       for (const l of leases) {
+        if (fs.existsSync(l.path)) this.verifyLeaseIdentity(l);
+        else if (l.identity) throw new Error(`Подтверждённая аренда исчезла; автоматическое пересоздание запрещено: ${l.path}`);
+      }
+      // Validate every granted source and base before creating any worktree.
+      for (const l of leases) {
+        const member = byId.get(l.repoId)!;
+        this.members.verifyMember(member);
+        let actualBase: string;
+        try {
+          actualBase = await this.git.revParse(member.root, l.base);
+        } catch (e) {
+          throw new Error(`Закреплённая база участника ${l.repoId} больше не подтверждается`, { cause: e });
+        }
+        if (actualBase.toLowerCase() !== l.base.toLowerCase())
+          throw new Error(`Закреплённая база участника ${l.repoId} больше не подтверждается`);
+      }
+      for (const l of leases) {
+        const member = byId.get(l.repoId)!;
+        if (!fs.existsSync(l.path)) {
+          if (l.branch) await this.git.addWorktree(member.root, l.path, l.branch, l.base);
+          else await this.git.addDetachedWorktree(member.root, l.path, l.base);
+          const identity = this.leaseIdentity(l.path);
+          await this.persistLeaseIdentity(entry.binding, l.repoId, identity);
+          l.identity = identity;
+        }
+      }
+      // Check every directory before the first Git read from a leased tree.
+      for (const l of leases) this.verifyLeaseIdentity(l);
+      for (const l of leases) {
         const member = byId.get(l.repoId)!;
         this.members.verifyMember(member);
         const actualBase = await this.git.revParse(member.root, l.base);
         if (actualBase.toLowerCase() !== l.base.toLowerCase())
           throw new Error(`Закреплённая база участника ${l.repoId} больше не подтверждается`);
-        if (fs.existsSync(l.path)) {
-          if (
-            !(await this.git.worktreeExists(member.root, l.path)) ||
-            path.resolve(fs.realpathSync.native(l.path)) !== path.resolve(l.path) ||
-            !samePath(await this.git.commonDir(l.path), member.commonDir) ||
-            (await this.git.head(l.path)).toLowerCase() !== l.base.toLowerCase() ||
-            (await this.git.currentBranch(l.path)) !== l.branch
-          )
-            throw new Error(`Арендованный путь не соответствует привязке: ${l.path}`);
-        } else if (l.branch) await this.git.addWorktree(member.root, l.path, l.branch, l.base);
-        else await this.git.addDetachedWorktree(member.root, l.path, l.base);
+        if (
+          !(await this.git.worktreeExists(member.root, l.path)) ||
+          !samePath(await this.git.commonDir(l.path), member.commonDir) ||
+          (await this.git.head(l.path)).toLowerCase() !== l.base.toLowerCase() ||
+          (await this.git.symbolicRef(l.path)) !== (l.branch ? `refs/heads/${l.branch}` : null)
+        )
+          throw new Error(`Арендованный путь не соответствует привязке: ${l.path}`);
+        this.verifyLeaseIdentity(l);
       }
-      return leases.map(({ projectId: _p, mode: _m, ...l }) => l);
+      return leases.map(({ projectId: _p, mode: _m, identity: _identity, ...l }) => l);
     });
   }
   async seal(executionId: string): Promise<Pins> {
@@ -251,6 +307,7 @@ export class SnapshotsService {
         throw new Error('Состав участников изменился');
       const byId = new Map(project.members.map((m) => [m.repoId, m]));
       const candidate: Record<string, string> = { ...entry.binding.pins };
+      for (const l of entry.leases) this.verifyLeaseIdentity(l);
       for (const l of entry.leases) {
         const m = byId.get(l.repoId)!;
         this.members.verifyMember(m);
@@ -261,8 +318,9 @@ export class SnapshotsService {
           !samePath(await this.git.commonDir(l.path), m.commonDir)
         )
           throw new Error(`Физическая идентичность рабочей копии изменилась: ${l.repoId}`);
-        const branch = await this.git.currentBranch(l.path);
-        if (branch !== l.branch) throw new Error(`Ветка или detached HEAD не совпадает с арендой ${l.repoId}`);
+        const ref = await this.git.symbolicRef(l.path);
+        if (ref !== (l.branch ? `refs/heads/${l.branch}` : null))
+          throw new Error(`Ветка или detached HEAD не совпадает с арендой ${l.repoId}`);
         const head = await this.git.head(l.path);
         if (l.mode === 'read') {
           if (head.toLowerCase() !== l.base.toLowerCase() || !(await this.git.cleanWorktree(l.path)))
@@ -272,6 +330,7 @@ export class SnapshotsService {
           if (!(await this.git.cleanWorktree(l.path))) throw new Error(`Незакоммиченные изменения в аренде ${l.repoId}`);
           candidate[l.repoId] = head.toLowerCase();
         }
+        this.verifyLeaseIdentity(l);
       }
       pinKey(candidate);
       return candidate;
