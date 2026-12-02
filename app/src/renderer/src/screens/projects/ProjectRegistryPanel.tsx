@@ -1,5 +1,5 @@
 import type { ProjectAccess, ProjectMembers, ProjectAccessLevel } from '@purpleflow/core';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '../../components/ui';
 import { bridge, cleanErr } from '../../lib/api';
 
@@ -23,6 +23,8 @@ export function ProjectRegistryPanel({ repo }: { repo: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [showAccessScrollHint, setShowAccessScrollHint] = useState(false);
+  const accessScrollRef = useRef<HTMLDivElement>(null);
   const current = useMemo(() => projects.find((p) => p.projectId === selected) ?? null, [projects, selected]);
 
   const refresh = useCallback(async () => {
@@ -43,6 +45,19 @@ export function ProjectRegistryPanel({ repo }: { repo: string }) {
       .then(setAccess)
       .catch((e) => setError(cleanErr(e)));
   }, [selected]);
+  useEffect(() => {
+    const node = accessScrollRef.current;
+    if (!node) {
+      setShowAccessScrollHint(false);
+      return;
+    }
+    const updateOverflow = () => setShowAccessScrollHint(node.scrollWidth > node.clientWidth + 1);
+    updateOverflow();
+    const observer = new ResizeObserver(updateOverflow);
+    observer.observe(node);
+    if (node.firstElementChild) observer.observe(node.firstElementChild);
+    return () => observer.disconnect();
+  }, [current?.projectId, current?.members.length]);
 
   const run = async (fn: () => Promise<unknown>, message: string) => {
     setBusy(true);
@@ -171,10 +186,10 @@ export function ProjectRegistryPanel({ repo }: { repo: string }) {
             <strong>Участники и физические корни</strong>
             {current.members.map((m) => (
               <div key={m.repoId} className="project-registry-member">
-                <code>{m.root}</code>
+                <code title={m.root}>{m.root}</code>
                 <span className="muted">repo {m.repoId.slice(0, 8)}</span>
                 {current.members.length > 1 && (
-                  <button className="link" onClick={() => void removeMember(m.root)}>
+                  <button className="link" aria-label={`Удалить участника ${m.root}`} onClick={() => void removeMember(m.root)}>
                     Удалить участника
                   </button>
                 )}
@@ -184,42 +199,64 @@ export function ProjectRegistryPanel({ repo }: { repo: string }) {
           {access && (
             <div className="project-access-wrap">
               <strong>Права по этапам</strong>
-              <div className="project-access-table" role="table" aria-label="Права участников проекта по этапам">
-                <div
-                  className="project-access-row is-head"
-                  role="row"
-                  style={{ gridTemplateColumns: `minmax(130px, 1.2fr) repeat(${current.members.length}, minmax(110px, 1fr))` }}
-                >
-                  <span>Этап</span>
-                  {current.members.map((m) => (
-                    <span key={m.repoId}>{m.root.split(/[\\/]/).filter(Boolean).at(-1)}</span>
-                  ))}
-                </div>
-                {STAGES.map(([stage, label]) => (
+              <div
+                className="project-access-scroll"
+                role="region"
+                aria-label="Права участников проекта по этапам, прокручиваемая таблица"
+                tabIndex={0}
+                ref={accessScrollRef}
+                onKeyDown={(event) => {
+                  if (event.target === event.currentTarget && (event.key === 'ArrowRight' || event.key === 'ArrowLeft')) {
+                    event.preventDefault();
+                    event.currentTarget.scrollBy({ left: event.key === 'ArrowRight' ? 120 : -120 });
+                  }
+                }}
+              >
+                <div className="project-access-table" role="table" aria-label="Права участников проекта по этапам">
                   <div
-                    className="project-access-row"
+                    className="project-access-row is-head"
                     role="row"
-                    key={stage}
                     style={{ gridTemplateColumns: `minmax(130px, 1.2fr) repeat(${current.members.length}, minmax(110px, 1fr))` }}
                   >
-                    <span>{label}</span>
+                    <span role="columnheader">Этап</span>
                     {current.members.map((m) => (
-                      <select
-                        key={m.repoId}
-                        aria-label={`${label}, ${m.root}`}
-                        value={access.stages[stage]?.[m.repoId] ?? 'none'}
-                        onChange={(e) => setLevel(stage, m.repoId, e.target.value as ProjectAccessLevel)}
-                      >
-                        {LEVELS.map((x) => (
-                          <option key={x} value={x}>
-                            {LEVEL_LABEL[x]}
-                          </option>
-                        ))}
-                      </select>
+                      <span key={m.repoId} role="columnheader" title={m.root} aria-label={m.root}>
+                        {m.root.split(/[\\/]/).filter(Boolean).at(-1)}
+                      </span>
                     ))}
                   </div>
-                ))}
+                  {STAGES.map(([stage, label]) => (
+                    <div
+                      className="project-access-row"
+                      role="row"
+                      key={stage}
+                      style={{ gridTemplateColumns: `minmax(130px, 1.2fr) repeat(${current.members.length}, minmax(110px, 1fr))` }}
+                    >
+                      <span role="rowheader">{label}</span>
+                      {current.members.map((m) => (
+                        <div key={m.repoId} role="cell">
+                          <select
+                            aria-label={`${label}, ${m.root}`}
+                            value={access.stages[stage]?.[m.repoId] ?? 'none'}
+                            onChange={(e) => setLevel(stage, m.repoId, e.target.value as ProjectAccessLevel)}
+                          >
+                            {LEVELS.map((x) => (
+                              <option key={x} value={x}>
+                                {LEVEL_LABEL[x]}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ))}
+                    </div>
+                  ))}
+                </div>
               </div>
+              {showAccessScrollHint && (
+                <p className="project-access-scroll-hint" role="status">
+                  Прокрутите таблицу по горизонтали, чтобы увидеть все репозитории.
+                </p>
+              )}
               <Button disabled={busy} onClick={() => void saveAccess()}>
                 Сохранить права
               </Button>

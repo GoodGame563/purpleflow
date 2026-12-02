@@ -414,6 +414,11 @@
   max-width: 100%;
   min-width: 0;
 }
+.project-registry-actions select,
+.project-registry-select select,
+.project-access-row select {
+  min-height: 32px;
+}
 .project-registry-select {
   display: flex;
   flex-direction: column;
@@ -435,12 +440,27 @@
 .project-registry-member code {
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .project-registry-member .link {
   margin-left: auto;
 }
-.project-access-wrap {
+.project-access-scroll {
+  min-width: 0;
   overflow-x: auto;
+  padding: 2px 2px 6px;
+  border-radius: var(--r-s);
+  scrollbar-color: var(--text-3) var(--bg-2);
+  scrollbar-width: thin;
+}
+.project-access-scroll:focus-visible {
+  outline: 2px solid var(--accent-hi);
+  outline-offset: 3px;
+}
+.project-access-scroll-hint {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--fs-12);
 }
 .project-access-table {
   display: grid;
@@ -455,7 +475,16 @@
 }
 .project-access-row.is-head {
   font-size: var(--fs-12);
-  color: var(--text-4);
+  color: var(--text-1);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.project-access-row > [role='cell'] {
+  min-width: 0;
+}
+.project-access-row select:focus-visible {
+  outline: 2px solid var(--accent-hi);
+  outline-offset: 1px;
 }
 .overview-card h3,
 .overview-runs h3,

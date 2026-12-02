@@ -6,23 +6,47 @@ import { launch, makeSandbox, quit } from './harness';
 
 test('registry distinguishes create, attach and add-member; rights are explicit and durable', async () => {
   const box = makeSandbox();
+  const isolated = Object.fromEntries(
+    Object.entries({
+      HOME: 'home',
+      USERPROFILE: 'user-profile',
+      APPDATA: 'appdata',
+      LOCALAPPDATA: 'local-appdata',
+      TMP: 'tmp',
+      TEMP: 'temp',
+      CODEX_HOME: 'codex-home',
+      XDG_CONFIG_HOME: 'xdg-config',
+      XDG_DATA_HOME: 'xdg-data',
+      XDG_CACHE_HOME: 'xdg-cache',
+      XDG_STATE_HOME: 'xdg-state',
+    }).map(([key, folder]) => {
+      const location = path.join(box.root, `isolated-${folder}`);
+      fs.mkdirSync(location, { recursive: true });
+      return [key, location];
+    }),
+  );
   const gitconfig = path.join(box.root, 'isolated-gitconfig');
   fs.writeFileSync(gitconfig, '[user]\n\tname = Synthetic Owner\n\temail = synthetic@example.invalid\n');
-  const l = await launch(box, { GIT_CONFIG_GLOBAL: gitconfig, GIT_CONFIG_NOSYSTEM: '1' });
+  const l = await launch(box, { ...isolated, GIT_CONFIG_GLOBAL: gitconfig, GIT_CONFIG_NOSYSTEM: '1' });
   const { page } = l;
   try {
-    const secondRepo = path.join(box.root, 'api');
-    fs.mkdirSync(secondRepo);
-    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: secondRepo });
-    fs.writeFileSync(path.join(secondRepo, 'README.md'), 'synthetic api\n');
-    execFileSync('git', ['-c', 'user.name=Synthetic Owner', '-c', 'user.email=synthetic@example.invalid', 'add', '--', 'README.md'], {
-      cwd: secondRepo,
-    });
-    execFileSync(
-      'git',
-      ['-c', 'user.name=Synthetic Owner', '-c', 'user.email=synthetic@example.invalid', 'commit', '-q', '-m', 'fixture'],
-      { cwd: secondRepo },
-    );
+    const makeRepo = (root: string, label: string) => {
+      fs.mkdirSync(root, { recursive: true });
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: root });
+      fs.writeFileSync(path.join(root, 'README.md'), `${label}\n`);
+      execFileSync('git', ['-c', 'user.name=Synthetic Owner', '-c', 'user.email=synthetic@example.invalid', 'add', '--', 'README.md'], {
+        cwd: root,
+      });
+      execFileSync(
+        'git',
+        ['-c', 'user.name=Synthetic Owner', '-c', 'user.email=synthetic@example.invalid', 'commit', '-q', '-m', 'fixture'],
+        { cwd: root },
+      );
+    };
+    const secondRepo = path.join(box.root, 'very-long-company-integration-service-adapter-directory', 'service');
+    const thirdRepo = path.join(box.root, 'very-long-company-integration-worker-runtime-directory', 'service');
+    makeRepo(secondRepo, 'synthetic api');
+    makeRepo(thirdRepo, 'synthetic worker');
     await l.app.evaluate(({ dialog }, dir) => {
       dialog.showOpenDialog = (async () => ({ canceled: false, filePaths: [dir] })) as typeof dialog.showOpenDialog;
     }, box.repo);
@@ -60,6 +84,100 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     await registry.getByRole('button', { name: 'Добавить репозиторий' }).click();
     await expect(registry).toContainText('Участник добавлен');
     await expect(registry.locator('.project-registry-member')).toHaveCount(2);
+    await l.app.evaluate(({ dialog }, dir) => {
+      dialog.showOpenDialog = (async () => ({ canceled: false, filePaths: [dir] })) as typeof dialog.showOpenDialog;
+    }, thirdRepo);
+    await registry.getByRole('button', { name: 'Добавить репозиторий' }).click();
+    await expect(registry).toContainText('Участник добавлен');
+    await expect(registry.locator('.project-registry-member')).toHaveCount(3);
+
+    for (const root of [child, secondRepo, thirdRepo]) {
+      const removeButton = registry.getByRole('button', { name: `Удалить участника ${root}` });
+      await expect(removeButton).toBeVisible();
+      await expect(removeButton).toHaveText('Удалить участника');
+      await expect(registry.getByRole('columnheader', { name: root })).toHaveAttribute('title', root);
+      await expect(registry.locator('.project-registry-member code').filter({ hasText: root })).toHaveAttribute('title', root);
+    }
+    const controls = registry.locator('.project-access-row:not(.is-head) select');
+    await expect(controls).toHaveCount(18);
+    const stages = ['Подготовка', 'Исполнитель', 'Проверки', 'Ревью', 'Визуальная приёмка', 'Аудит'];
+    for (const stage of stages) {
+      for (const root of [child, secondRepo, thirdRepo])
+        await expect(registry.getByRole('combobox', { name: `${stage}, ${root}` })).toHaveCount(1);
+    }
+
+    const contrastAtCurrentSize = async () =>
+      registry.locator('[role="columnheader"]').evaluateAll((headers) => {
+        const parse = (value: string) => {
+          const parts = value.match(/[\d.]+/g)?.map(Number) ?? [];
+          return parts.length >= 3 ? [parts[0], parts[1], parts[2], parts.length > 3 ? parts[3] : 1] : null;
+        };
+        const composite = (front: number[], back: number[]) => {
+          const alpha = front[3];
+          return [0, 1, 2, 3].map((i) => (i === 3 ? alpha + back[3] * (1 - alpha) : front[i] * alpha + back[i] * (1 - alpha)));
+        };
+        const luminance = (color: number[]) => {
+          const linear = color.slice(0, 3).map((part) => {
+            const value = part / 255;
+            return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+          });
+          return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+        };
+        return headers.map((header) => {
+          const foreground = parse(getComputedStyle(header).color)!;
+          let background = [0, 0, 0, 1];
+          const ancestors: Element[] = [];
+          for (let node = header.parentElement; node; node = node.parentElement) ancestors.push(node);
+          for (const ancestor of ancestors.reverse()) {
+            const color = parse(getComputedStyle(ancestor).backgroundColor);
+            if (color && color[3] > 0) background = composite(color, background);
+          }
+          const front = luminance(composite(foreground, background));
+          const back = luminance(background);
+          return (Math.max(front, back) + 0.05) / (Math.min(front, back) + 0.05);
+        });
+      });
+    await page.setViewportSize({ width: 900, height: 900 });
+    await expect.poll(async () => Math.min(...(await contrastAtCurrentSize()))).toBeGreaterThanOrEqual(4.5);
+    const scroller = registry.getByRole('region', { name: 'Права участников проекта по этапам, прокручиваемая таблица' });
+    await expect(scroller).toBeVisible();
+    await expect(registry.locator('.project-access-scroll-hint')).toContainText('Прокрутите таблицу по горизонтали');
+    expect(await registry.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+    expect(await scroller.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+    const controlHeights = await controls.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
+    expect(Math.min(...controlHeights)).toBeGreaterThanOrEqual(32);
+    const removeLast = registry.getByRole('button', { name: `Удалить участника ${thirdRepo}` });
+    await removeLast.focus();
+    await page.keyboard.press('Tab');
+    await expect(scroller).toBeFocused();
+    await page.keyboard.press('ArrowRight');
+    expect(await scroller.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
+    await page.keyboard.press('Tab');
+    await expect(controls.first()).toBeFocused();
+    for (let index = 1; index < 18; index++) await page.keyboard.press('Tab');
+    await expect(controls.last()).toBeFocused();
+    const horizontallyVisible = (locator: ReturnType<typeof registry.getByRole>) =>
+      locator.evaluate((el) => {
+        const bounds = el.getBoundingClientRect();
+        return bounds.left >= 0 && bounds.right <= window.innerWidth;
+      });
+    await expect(registry.getByText('Права по этапам', { exact: true })).toBeVisible();
+    await expect(registry.getByRole('button', { name: 'Сохранить права' })).toBeVisible();
+    expect(await horizontallyVisible(registry.getByText('Права по этапам', { exact: true }))).toBe(true);
+    expect(await horizontallyVisible(registry.getByRole('button', { name: 'Сохранить права' }))).toBe(true);
+    const lastControlBounds = await controls.last().boundingBox(),
+      scrollerBounds = await scroller.boundingBox();
+    expect(lastControlBounds).not.toBeNull();
+    expect(scrollerBounds).not.toBeNull();
+    expect(lastControlBounds!.x).toBeGreaterThanOrEqual(scrollerBounds!.x);
+    expect(lastControlBounds!.x + lastControlBounds!.width).toBeLessThanOrEqual(scrollerBounds!.x + scrollerBounds!.width);
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await expect.poll(async () => Math.min(...(await contrastAtCurrentSize()))).toBeGreaterThanOrEqual(4.5);
+    await expect(registry.locator('.project-access-scroll-hint')).toHaveCount(0);
+    expect(await registry.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+
     await registry.getByLabel(`Исполнитель, ${secondRepo}`).selectOption('write');
     await registry.getByRole('button', { name: 'Сохранить права' }).click();
     await expect(registry).toContainText('Права этапов сохранены');
@@ -68,6 +186,83 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     };
     const savedChild = saved.projects.find((p) => p.members.some((m) => m.root === child));
     expect(savedChild?.access.executor?.[savedChild.members.find((m) => m.root === secondRepo)!.repoId]).toBe('write');
+    expect(savedChild?.members).toHaveLength(3);
+
+    await registry.getByRole('button', { name: `Удалить участника ${thirdRepo}` }).click();
+    await expect(registry).toContainText('Состав проекта обновлён');
+    await expect(registry.locator('.project-registry-member')).toHaveCount(2);
+    await page.getByRole('button', { name: 'Проекты', exact: true }).click();
+    const firstMenu = page.getByRole('menu', { name: 'Последние проекты' });
+    await firstMenu.getByRole('menuitem', { name: 'Все проекты' }).click();
+    const firstGrid = page.locator('.project-grid');
+    await expect(firstGrid).toBeVisible();
+    await firstGrid.evaluate(async (el) =>
+      Promise.all(el.getAnimations({ subtree: true }).map((animation) => animation.finished.catch(() => undefined))),
+    );
+    const visibleTwoMemberTags = page.getByText('Harness · участников: 2', { exact: true });
+    await expect(visibleTwoMemberTags).toHaveCount(2);
+    await expect(visibleTwoMemberTags.first()).toBeVisible();
+    await expect(page.getByText('Harness · участников: 3', { exact: true })).toHaveCount(0);
+    const childCard = page.locator('.project-card:not(.is-add)').filter({ hasText: 'harness-child' });
+    await expect(childCard).toBeVisible();
+    await childCard.click();
+    await expect(page.getByRole('tab', { name: /Обзор/ })).toBeVisible();
+    const reopenedRegistry = page.locator('.project-registry');
+    const updated = JSON.parse(fs.readFileSync(path.join(box.profile, 'data', 'project-members.json'), 'utf8')) as {
+      projects: {
+        projectId: string;
+        version: number;
+        accessVersion: number;
+        members: { root: string }[];
+        access: Record<string, Record<string, string>>;
+      }[];
+    };
+    const liveProject = updated.projects.find((p) => p.members.some((m) => m.root === child))!;
+    await reopenedRegistry.getByLabel('Зарегистрированный проект').selectOption(liveProject.projectId);
+    await expect(reopenedRegistry.locator('.project-registry-member')).toHaveCount(2);
+    await page.evaluate(
+      async ({ projectId, version, accessVersion, access }) =>
+        (
+          window as unknown as {
+            purpleflow: {
+              core: {
+                saveProjectAccess: (
+                  id: string,
+                  memberVersion: number,
+                  currentAccessVersion: number,
+                  stages: Record<string, Record<string, string>>,
+                ) => Promise<unknown>;
+              };
+            };
+          }
+        ).purpleflow.core.saveProjectAccess(projectId, version, accessVersion, access),
+      {
+        projectId: liveProject.projectId,
+        version: liveProject.version,
+        accessVersion: liveProject.accessVersion,
+        access: liveProject.access,
+      },
+    );
+    await reopenedRegistry.getByRole('button', { name: 'Сохранить права' }).click();
+    await expect(reopenedRegistry.getByRole('alert')).toContainText('Права проекта уже изменились; обновите список');
+
+    await page.getByRole('button', { name: 'Проекты', exact: true }).click();
+    const menu = page.getByRole('menu', { name: 'Последние проекты' });
+    await menu.getByRole('menuitem', { name: 'Все проекты' }).click();
+    const grid = page.locator('.project-grid');
+    await expect(grid).toBeVisible();
+    await grid.evaluate(async (el) =>
+      Promise.all(el.getAnimations({ subtree: true }).map((animation) => animation.finished.catch(() => undefined))),
+    );
+    const oneMemberTags = page.getByText('Harness · участников: 1', { exact: true });
+    await expect(oneMemberTags).toHaveCount(1);
+    await expect(oneMemberTags.first()).toBeVisible();
+    const twoMemberTags = page.getByText('Harness · участников: 2', { exact: true });
+    await expect(twoMemberTags).toHaveCount(2);
+    await expect(twoMemberTags.first()).toBeVisible();
+    await expect(page.getByText('Harness · участников: 3', { exact: true })).toHaveCount(0);
+    const visibleCards = page.locator('.project-card:not(.is-add)');
+    await expect(visibleCards.filter({ hasText: 'Harness · участников: 1' }).first()).toBeVisible();
 
     expect(l.errors).toEqual([]);
   } finally {
