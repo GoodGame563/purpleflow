@@ -306,3 +306,19 @@ test('transport checks the installed snapshot again after the synchronous pre-sp
     (error: unknown) => (error as { code?: string }).code === 'PACKAGE_CHANGED',
   );
 });
+
+test('Windows transport preserves receipt publication failure and unverified stop state', { skip: process.platform !== 'win32' }, async (t) => {
+  const fWithOwner = await fixture(t, 'node', 'receipt-failure', {
+    localOwner: (preview) => {
+      const port = localOwner(preview)!;
+      const seed = port.prepare();
+      const target = { ...seed.target, ref: { ...seed.target.ref, attemptId: 'a14f47bd-427e-4e16-a1c3-1d3eb6cf490c' } };
+      return { prepare: () => ({ binary: seed.binary, target }), lookup: port.lookup.bind(port) };
+    },
+  });
+  await assert.rejects(
+    fWithOwner.invoke('execute', { x: 1, y: 2 }),
+    (error: unknown) => (error as { code?: string; localStop?: string }).code === 'RECEIPT_FAILED' &&
+      (error as { localStop?: string }).localStop === 'unverified',
+  );
+});

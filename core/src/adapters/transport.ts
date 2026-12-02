@@ -34,6 +34,15 @@ const messages: Record<string, string> = {
   RECEIPT_FAILED: 'Не удалось сохранить подтверждение локальной остановки.',
   OWNER_UNAVAILABLE: 'Владелец локального процесса Windows недоступен.',
 };
+const SAFE_NATIVE_CODES = new Set([
+  'CREATE_JOB_FAILED', 'SET_JOB_LIMITS_FAILED', 'FRAME_TOO_LARGE', 'BAD_STOP_FRAME', 'CONTROL_EOF',
+  'START_REQUIRED', 'BAD_START', 'BAD_EXECUTABLE', 'BAD_CWD', 'BAD_ARGV', 'BAD_LIMITS', 'BAD_ENV',
+  'CREATE_PIPE_FAILED', 'PIPE_NONINHERIT_FAILED', 'ATTR_SIZE_QUERY_FAILED', 'ATTR_LIST_INIT_FAILED',
+  'JOB_LIST_ATTRIBUTE_FAILED', 'HANDLE_LIST_ATTRIBUTE_FAILED', 'CREATE_PROCESS_FAILED', 'VERIFY_JOB_FAILED',
+  'PROCESS_NOT_IN_JOB', 'RESUME_FAILED', 'WAIT_PROCESS_FAILED', 'PROCESS_EXIT_UNVERIFIED', 'GET_EXIT_CODE_FAILED',
+  'OUTPUT_DRAIN_TIMEOUT', 'JOB_NOT_EMPTY', 'TERMINATE_JOB_FAILED', 'QUERY_JOB_FAILED', 'INPUT_REQUIRED',
+  'BAD_CONTROL_FRAME', 'CONTROL_ERROR', 'BAD_RECEIPT_ARGS', 'RECEIPT_FAILED', 'OWNER_INTERNAL',
+]);
 export class AdapterTransportError extends Error {
   constructor(
     readonly code: string,
@@ -443,12 +452,14 @@ export async function invoke(
     group,
     onStderr: processStderr,
   });
+  if (result.spawnError === 'RECEIPT_FAILED') fail('RECEIPT_FAILED', 'unverified');
   if (eventFailureCode) fail(eventFailureCode);
+  if (result.spawnError && SAFE_NATIVE_CODES.has(result.spawnError))
+    fail(result.spawnError, result.localStop === 'unverified' ? 'unverified' : undefined);
   if (result.spawnError?.startsWith('OWNER_')) {
     if (admissionFailureCode) fail(admissionFailureCode, result.localStop === 'unverified' ? 'unverified' : undefined);
     if (result.spawnError === 'OWNER_CALLBACK_FAILED') fail('ACCESS', result.localStop === 'unverified' ? 'unverified' : undefined);
     if (result.spawnError === 'OWNER_UNAVAILABLE' || result.spawnError === 'OWNER_BAD_OPTIONS') fail('OWNER_UNAVAILABLE');
-    if (result.spawnError === 'RECEIPT_FAILED') fail('RECEIPT_FAILED', 'unverified');
     fail('EXIT', result.localStop === 'unverified' ? 'unverified' : undefined);
   }
   if (result.limitExceeded) fail('LIMIT', result.localStop === 'verified' ? undefined : 'unverified');

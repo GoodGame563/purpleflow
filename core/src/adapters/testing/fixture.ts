@@ -29,7 +29,8 @@ export type FixtureMode =
   | 'reason-array'
   | 'protocol-two'
   | 'import-helper'
-  | 'timeout';
+  | 'timeout'
+  | 'receipt-failure';
 const operation = {
   id: 'add',
   title: 'Add',
@@ -74,6 +75,7 @@ const fs = require('node:fs');
 let raw = ''; process.stdin.setEncoding('utf8'); process.stdin.on('data', x => raw += x); process.stdin.on('end', () => {
  const r = JSON.parse(raw);
  ${mode === 'timeout' ? 'setInterval(() => {}, 1000); return;' : ''}
+ ${mode === 'receipt-failure' ? `const root = require('node:path').resolve(process.env.TEMP, '..', '..', 'local-stops'); fs.writeFileSync(require('node:path').join(root, 'a14f47bd-427e-4e16-a1c3-1d3eb6cf490c.json'), '{}');` : ''}
  ${mode === 'env-report' ? `fs.writeFileSync('env-report.json', JSON.stringify(process.env));` : ''}
  ${mode === 'bad-utf8' ? `process.stdout.write(Buffer.from([255])); return;` : ''}
  ${mode === 'stdout-overflow' ? `process.stdout.write('x'.repeat(1048577)); return;` : ''}
@@ -122,7 +124,7 @@ export async function fixture(
   t: TestContext,
   runtime: 'python' | 'node',
   mode: FixtureMode = 'normal',
-  options: { localOwner?: LocalOwnerPort } = {},
+  options: { localOwner?: LocalOwnerPort | ((preview: AdapterPreview) => LocalOwnerPort) } = {},
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `adapter-${runtime}-`));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -148,7 +150,7 @@ export async function fixture(
           sha256: createHash('sha256').update(fs.readFileSync(helperPath)).digest('hex'),
         })
       : undefined;
-  const localOwner = options.localOwner ?? generatedOwner;
+  const localOwner = typeof options.localOwner === 'function' ? options.localOwner(preview) : options.localOwner ?? generatedOwner;
   return {
     preview,
     invoke: (
