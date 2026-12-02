@@ -333,6 +333,10 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     if (!found) throw new Error('Invalid or stale memory lease');
     return found;
   };
+  const assertCurrentOperation = (lease: MemoryLease, session: LeaseState, expectedRev: number): void => {
+    if (state.rev !== expectedRev) throw new Error('Memory operation became stale during callback');
+    if (leaseFor(lease) !== session) throw new Error('Memory operation lease became stale during callback');
+  };
   const transact = (expectedRev: number, mutate: (next: State) => void): number => {
     if (closed) throw new Error('Memory registry is closed');
     if (expectedRev !== state.rev) throw new Error(`Memory revision conflict: expected ${state.rev}, received ${expectedRev}`);
@@ -508,14 +512,24 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     },
     propose(lease, target, text) {
       const session = leaseFor(lease);
+      const operationRevision = state.rev;
       validateRef(target);
       if (target.kind !== 'entry' || target.source === session.reader) throw new Error('Proposal must target another source');
-      if (!session.exposed.has(refKey(target)) || !resolveReadable(session.reader, target))
+      const transcriptCache = new Map<string, MemoryItem[]>();
+      if (!session.exposed.has(refKey(target)) || !resolveReadable(session.reader, target, new Set(), transcriptCache))
         throw new Error('Proposal target is not currently readable');
       if (typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT) throw new Error('Invalid proposed text');
       const lineage = collectProvenance(session, [target]);
+      if (!resolveReadable(session.reader, target, new Set(), transcriptCache))
+        throw new Error('Proposal target access is no longer valid');
+      for (const ref of lineage.requires) {
+        if (!resolveReadable(session.reader, ref, new Set(), transcriptCache)) {
+          throw new Error('Proposal author access is no longer valid');
+        }
+      }
+      assertCurrentOperation(lease, session, operationRevision);
       const id = randomBytes(18).toString('hex');
-      transact(state.rev, (next) => {
+      transact(operationRevision, (next) => {
         next.proposals.push({
           id,
           author: session.reader,
@@ -530,6 +544,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     },
     decideProposal(lease, id, accept) {
       const session = leaseFor(lease);
+      const operationRevision = state.rev;
       if (!validId(id) || typeof accept !== 'boolean') throw new Error('Invalid proposal decision');
       const proposal = state.proposals.find((candidate) => candidate.id === id);
       if (!proposal || proposal.status !== 'pending') throw new Error('Proposal is not pending');
@@ -543,11 +558,33 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         throw new Error('Proposal target version is stale');
       }
       if (accept) {
-        for (const ref of proposal.requires)
-          if (!resolveReadable(proposal.author, ref)) throw new Error('Proposal author access is no longer valid');
+        const transcriptCache = new Map<string, MemoryItem[]>();
+        for (const ref of proposal.requires) {
+          if (!resolveReadable(proposal.author, ref, new Set(), transcriptCache)) {
+            throw new Error('Proposal author access is no longer valid');
+          }
+        }
+        const targetAfterCallback = latest(proposal.target.source, proposal.target.id);
+        if (!targetAfterCallback || !same(targetAfterCallback.ref, proposal.target)) {
+          throw new Error('Proposal target version changed during callback');
+        }
+        for (const ref of proposal.requires) {
+          if (!resolveReadable(proposal.author, ref, new Set(), transcriptCache)) {
+            throw new Error('Proposal author access changed during callback');
+          }
+        }
       }
-      transact(state.rev, (next) => {
+      assertCurrentOperation(lease, session, operationRevision);
+      transact(operationRevision, (next) => {
         const candidate = next.proposals.find((row) => row.id === id)!;
+        if (candidate.status !== 'pending' || !same(candidate.target, proposal.target)) {
+          throw new Error('Proposal changed before decision commit');
+        }
+        const targetVersions = next.entries.filter(
+          (entry) => entry.ref.source === proposal.target.source && entry.ref.id === proposal.target.id,
+        );
+        const targetCurrent = targetVersions.sort((a, b) => b.ref.version - a.ref.version)[0];
+        if (!targetCurrent || !same(targetCurrent.ref, proposal.target)) throw new Error('Proposal target version changed before commit');
         candidate.status = accept ? 'accepted' : 'rejected';
         if (accept) {
           const ref: MemoryRef = { ...current.ref, version: current.ref.version + 1, hash: digest(proposal.text) };

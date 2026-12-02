@@ -38,6 +38,46 @@ function trackedRegistry(options: Parameters<typeof createMemoryRegistry>[0]): R
   return registry;
 }
 
+function transcriptDerivedLessonFixture(t: TestContext) {
+  const dir = tempDir(t);
+  const messageText = 'C synthetic support';
+  const sourceMessage: Ref = {
+    source: 'C',
+    kind: 'message',
+    id: 'm1',
+    version: 1,
+    hash: createHash('sha256').update(messageText).digest('hex'),
+  };
+  let onTranscriptRead: (() => void) | undefined;
+  const registry = trackedRegistry({
+    dataDir: dir,
+    readTranscript: (source) => {
+      assert.equal(source, 'C');
+      onTranscriptRead?.();
+      return [{ id: 'm1', text: messageText, origin: [], requires: [] }];
+    },
+  });
+  registry.setGrant(registry.revision, 'B', 'C', { mode: 'transcript' });
+  const b = registry.openLease('B', 'b1');
+  assert.equal(registry.select(b, messageText).items[0]?.ref.hash, sourceMessage.hash);
+  const target = registry.appendOwn(b, 1, 'derived B lesson', { requires: [sourceMessage] });
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'saved' });
+  registry.setGrant(registry.revision, 'A', 'C', { mode: 'transcript' });
+  const author = registry.openLease('A', 'a1');
+  assert.equal(registry.select(author, 'derived B lesson').items[0]?.ref.id, target.id);
+  const owner = registry.openLease('B', 'b2');
+  return {
+    dir,
+    registry,
+    author,
+    owner,
+    target,
+    setTranscriptReadHook(hook: () => void) {
+      onTranscriptRead = hook;
+    },
+  };
+}
+
 function waitLine(child: ChildProcess): Promise<string> {
   return new Promise((resolve, reject) => {
     let buffer = '';
@@ -142,6 +182,43 @@ test('принять предложение может только владел
     [1, 2],
   );
   assert.throws(() => registry.decideProposal(owner, proposal, true), /pending/i);
+});
+
+test('propose не сохраняет предложение, если transcript callback отзывает lease автора', (t) => {
+  const { dir, registry, author, target, setTranscriptReadHook } = transcriptDerivedLessonFixture(t);
+  const revision = registry.revision;
+  setTranscriptReadHook(() => registry.setGrant(registry.revision, 'A', 'B', { mode: 'deny' }));
+  assert.throws(() => registry.propose(author, target, 'stale proposal'), /lease|stale|revision|access/i);
+  assert.equal(registry.revision, revision + 1);
+  const state = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as {
+    entries: Array<{ ref: Ref }>;
+    proposals: Array<{ target: Ref }>;
+  };
+  assert.equal(state.proposals.length, 0);
+  assert.equal(state.entries.filter((entry) => entry.ref.source === 'B' && entry.ref.id === target.id).length, 1);
+});
+
+test('decideProposal не создаёт v2, если transcript callback отзывает доступ автора', (t) => {
+  const { dir, registry, author, owner, target, setTranscriptReadHook } = transcriptDerivedLessonFixture(t);
+  const proposal = registry.propose(author, target, 'accepted only while authorized');
+  const revision = registry.revision;
+  setTranscriptReadHook(() => registry.setGrant(registry.revision, 'A', 'B', { mode: 'deny' }));
+  assert.throws(() => registry.decideProposal(owner, proposal, true), /lease|stale|revision|access/i);
+  assert.equal(registry.revision, revision + 1);
+  const state = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as {
+    entries: Array<{ ref: Ref }>;
+    proposals: Array<{ id: string; status: string }>;
+  };
+  assert.equal(state.entries.filter((entry) => entry.ref.source === 'B' && entry.ref.id === target.id).length, 1);
+  assert.equal(state.proposals.find((candidate) => candidate.id === proposal)?.status, 'pending');
+});
+
+test('callback-backed proposal owner flow succeeds when grants remain current', (t) => {
+  const { registry, author, owner, target, setTranscriptReadHook } = transcriptDerivedLessonFixture(t);
+  setTranscriptReadHook(() => {});
+  const proposal = registry.propose(author, target, 'accepted with current ACL');
+  registry.decideProposal(owner, proposal, true);
+  assert.equal(registry.select(owner, 'accepted with current ACL').items[0]?.ref.version, 2);
 });
 
 test('ревизия транзакции конфликтует, рестарт сохраняет данные, пропажа/порча блокируют', (t) => {
