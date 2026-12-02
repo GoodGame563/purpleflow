@@ -554,7 +554,6 @@ test('parallel probes receive distinct roots and cleanup of one preserves the ot
   const roots = [...f.fakeFs.entries.keys()].filter((key) => key.includes('harness-probe-') && !key.endsWith('.harness-profile-owner'));
   assert.ok(new Set(roots).size >= 2);
   const firstOwnerMarker = markerPath(f);
-  const firstRoot = firstOwnerMarker.slice(0, -'\\.harness-profile-owner'.length);
   const markers = [...f.fakeFs.entries.keys()].filter((key) => key.endsWith('\\.harness-profile-owner'));
   const secondRoot = markers.find((key) => key !== firstOwnerMarker)!.slice(0, -'\\.harness-profile-owner'.length);
   await first.dispose();

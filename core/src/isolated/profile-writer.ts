@@ -753,7 +753,6 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
         if (!modelText || !configText || !restrictedCatalog(modelText, effort, owner.bundledModels) || !restrictedConfig(configText))
           throw new ProfileError('PROFILE_PROBE_CONFIG_DENIED');
         const catalogPath = p.join(profilePath, 'catalog.json');
-        const configPath = p.join(profilePath, 'config.toml');
         const currentExe = await canonicalNoLinks(services, exeFile.canonical);
         if (
           !equal(p, currentExe.canonical, exeFile.canonical) ||

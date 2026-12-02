@@ -119,7 +119,7 @@ test('native read-only inspector verifies KnownFolders and denies unsafe synthet
   assert.equal(fields[0], 'OK1');
   assert.equal(fields.length, 9);
   const paths = fields.slice(1).map((field) => Buffer.from(field, 'base64').toString('utf8'));
-  const [base, positive, unsafeParent, unsafeChild, inheritParent, inheritChild, syntheticParent] = paths;
+  const [base, positive, _unsafeParent, unsafeChild, _inheritParent, inheritChild, syntheticParent] = paths;
   assert.ok(base.toLowerCase().startsWith(known.localAppData.toLowerCase() + path.win32.sep));
   const cleanup = await verifyFixtureTree(paths);
   t.after(cleanup);

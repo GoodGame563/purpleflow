@@ -174,7 +174,7 @@ function wrappedOperation<T>(
       owner.cleanupPermitted = false;
       owner.cleanupAttempted = false;
       owner.firstFailureCode ??= getSafeProfileFailureCode(error);
-      let stopUnverified = false;
+      let stopUnverified: boolean;
       try {
         stopUnverified = (await owner.writer.stopActiveChild()).stopUnverified;
       } catch {

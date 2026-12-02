@@ -622,8 +622,17 @@ async function main() {
   } finally {
     if (codexCreated) {
       const current = await readFile(codexExe).catch(() => undefined);
-      if (!current || !current.equals(codexBytes)) throw new Error('CODEX_FIXTURE_IDENTITY_CHANGED');
-      await unlink(codexExe);
+      if (!current || !current.equals(codexBytes)) {
+        process.stderr.write('CODEX_FIXTURE_CLEANUP_IDENTITY_CHANGED\n');
+        process.exitCode = 1;
+      } else {
+        try {
+          await unlink(codexExe);
+        } catch {
+          process.stderr.write('CODEX_FIXTURE_CLEANUP_FAILED\n');
+          process.exitCode = 1;
+        }
+      }
     }
   }
 }
