@@ -52,10 +52,17 @@ RUNTIME_FILES = (
     "/lib/x86_64-linux-gnu/libcap.so.2",
     "/lib/x86_64-linux-gnu/libpcre2-8.so.0",
 )
+INTERRUPTED = False
 
 
 def interrupt(signum, _frame):
-    raise InterruptedError("isolated job interrupted")
+    global INTERRUPTED
+    INTERRUPTED = True
+
+
+def check_interrupted() -> None:
+    if INTERRUPTED:
+        raise InterruptedError("isolated job interrupted")
 
 
 signal.signal(signal.SIGTERM, interrupt)
@@ -456,6 +463,7 @@ def run_bwrap(mode: str, access: str, entries: list[dict], timeout_ms: int, bwra
             else:
                 # This fixed CPU loop exists only to qualify wall-time supervision.
                 argv.extend(["--", "/bin/dash", "-c", "while :; do :; done"])
+            started = time.monotonic()
             proc = subprocess.Popen(
                 argv,
                 stdin=subprocess.DEVNULL,
@@ -467,7 +475,7 @@ def run_bwrap(mode: str, access: str, entries: list[dict], timeout_ms: int, bwra
                 preexec_fn=set_limits,
             )
             try:
-                stdout, stderr, status = collect_process(proc, timeout_ms / 1000)
+                stdout, stderr, status = collect_process(proc, timeout_ms / 1000, started)
             except BaseException:
                 kill_process_group(proc)
                 raise
@@ -503,33 +511,64 @@ def set_limits() -> None:
         resource.setrlimit(kind, values)
 
 
-def kill_process_group(proc: subprocess.Popen) -> None:
+def process_group_exists(process_group: int) -> bool:
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(process_group, 0)
     except ProcessLookupError:
-        pass
-    try:
-        proc.wait(timeout=1)
-    except subprocess.TimeoutExpired:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def reap_group_until(proc: subprocess.Popen, deadline: float) -> bool:
+    while True:
+        proc.poll()
+        if not process_group_exists(proc.pid):
+            return proc.returncode is not None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.02, remaining))
+
+
+def kill_process_group(proc: subprocess.Popen) -> None:
+    process_group = proc.pid
+    if process_group <= 1:
+        fail("refusing to signal an invalid process group")
+    if process_group_exists(process_group):
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            os.killpg(process_group, signal.SIGTERM)
         except ProcessLookupError:
             pass
-        proc.wait()
+    if reap_group_until(proc, time.monotonic() + 0.35):
+        return
+    if process_group_exists(process_group):
+        try:
+            os.killpg(process_group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    if not reap_group_until(proc, time.monotonic() + 1.0):
+        fail("unable to confirm isolated process group stopped")
 
 
-def collect_process(proc: subprocess.Popen, timeout: float):
+def collect_process(proc: subprocess.Popen, timeout: float, started: float | None = None):
     assert proc.stdout is not None and proc.stderr is not None
     stdout_data = bytearray()
     stderr_data = bytearray()
     streams = {proc.stdout.fileno(): stdout_data, proc.stderr.fileno(): stderr_data}
-    started = time.monotonic()
-    while streams:
-        remaining = timeout - (time.monotonic() - started)
+    deadline = (time.monotonic() if started is None else started) + timeout
+    while streams or proc.poll() is None:
+        if INTERRUPTED:
+            kill_process_group(proc)
+            raise InterruptedError("isolated job interrupted")
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             kill_process_group(proc)
             return bytes(stdout_data), bytes(stderr_data), 124
-        ready, _, _ = select.select(list(streams), [], [], min(0.1, remaining))
+        ready, _, _ = select.select(list(streams), [], [], min(0.05, remaining)) if streams else ([], [], [])
+        if not streams and proc.poll() is None:
+            time.sleep(min(0.05, remaining))
         for descriptor in ready:
             chunk = os.read(descriptor, 65536)
             if not chunk:
@@ -540,18 +579,15 @@ def collect_process(proc: subprocess.Popen, timeout: float):
                 kill_process_group(proc)
                 return bytes(stdout_data[:MAX_OUTPUT]), b"output limit exceeded", 125
             target.extend(chunk)
-        if proc.poll() is not None and not ready:
-            for descriptor in list(streams):
-                chunk = os.read(descriptor, 65536)
-                if chunk:
-                    target = streams[descriptor]
-                    if len(target) + len(chunk) > MAX_OUTPUT:
-                        kill_process_group(proc)
-                        return bytes(stdout_data[:MAX_OUTPUT]), b"output limit exceeded", 125
-                    target.extend(chunk)
-                else:
-                    streams.pop(descriptor, None)
-    status = proc.wait()
+    status = proc.poll()
+    if status is None:
+        fail("isolated process exit was not confirmed")
+    if INTERRUPTED:
+        kill_process_group(proc)
+        raise InterruptedError("isolated job interrupted")
+    if process_group_exists(proc.pid):
+        kill_process_group(proc)
+        fail("isolated descendants remained after leader exit")
     return bytes(stdout_data), bytes(stderr_data), status
 
 
@@ -563,6 +599,7 @@ def main() -> int:
             fail("invalid worker digest")
         job = json.loads(read_frame(sys.stdin.buffer))
         mode, access, files, timeout_ms = validate_job(job)
+        check_interrupted()
         bwrap = bwrap_runtime()
         manifest_path = os.path.join(tempfile.gettempdir(), "harness-runtime-manifest-" + str(os.getpid()))
         manifest = runtime_manifest(worker_digest, bwrap, files, mode, access)

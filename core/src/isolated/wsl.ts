@@ -21,7 +21,7 @@ export const DASH_SYNTAX_REF: Ref = Object.freeze({
 const MAX_FRAME = 24 * 1024 * 1024;
 const MAX_WORKER = 1024 * 1024;
 const BWRAP_SHA256 = 'e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71';
-const WORKER_SHA256 = 'ff953d8da058f837c2fc386b17f310e0b81715ed66ae9bf589393b62fcda61e0';
+const WORKER_SHA256 = 'adf46e39041be6d13cf881df0cd38878259316bc1184cdc85932c0b4260253aa';
 const BOOTSTRAP_SCRIPT = String.raw`
 import hashlib, json, os, shutil, stat, subprocess, tempfile
 
@@ -110,31 +110,57 @@ print(json.dumps({'status':'installed','path':final}))
 `;
 
 const LAUNCHER_SCRIPT = String.raw`
-import ctypes, hashlib, os, shutil, signal, struct, subprocess, sys, tempfile
+import ctypes, hashlib, os, select, shutil, signal, struct, subprocess, sys, tempfile, time
 
 MAX_FRAME = 24 * 1024 * 1024
+MAX_STDERR = 1024 * 1024
 worker_process = None
 workspace = None
 def read_frame(stream, maximum):
-    header = stream.read(4)
-    if len(header) != 4: raise ValueError('missing framed input')
+    def read_exact(size):
+        value = bytearray()
+        while len(value) < size:
+            chunk = os.read(stream, size - len(value))
+            if not chunk: raise ValueError('truncated framed input')
+            value.extend(chunk)
+        return bytes(value)
+    header = read_exact(4)
     size = struct.unpack('>I', header)[0]
     if size < 2 or size > maximum: raise ValueError('framed input exceeds limit')
-    data = stream.read(size)
-    if len(data) != size: raise ValueError('truncated framed input')
-    return data
+    return read_exact(size)
 def stop(signum, frame):
     global worker_process, workspace
-    if worker_process is not None and worker_process.poll() is None:
-        try: os.killpg(worker_process.pid, signal.SIGTERM)
-        except ProcessLookupError: pass
-        try: worker_process.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            try: os.killpg(worker_process.pid, signal.SIGKILL)
-            except ProcessLookupError: pass
-            worker_process.wait()
+    if worker_process is not None:
+        try: stop_group(worker_process)
+        except BaseException as error:
+            try: sys.stderr.write('unable to confirm worker cleanup: ' + type(error).__name__ + '\\n')
+            except BaseException: pass
+            os._exit(125)
     if workspace is not None: shutil.rmtree(workspace, ignore_errors=True)
     raise SystemExit(128 + signum)
+def group_exists(process_group):
+    try: os.killpg(process_group, 0)
+    except ProcessLookupError: return False
+    except PermissionError: return True
+    return True
+def wait_group_gone(proc, deadline):
+    while True:
+        proc.poll()
+        if not group_exists(proc.pid): return proc.returncode is not None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0: return False
+        time.sleep(min(0.02, remaining))
+def stop_group(proc):
+    if proc.pid <= 1: raise RuntimeError('invalid worker process group')
+    if group_exists(proc.pid):
+        try: os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError: pass
+    if wait_group_gone(proc, time.monotonic() + 0.35): return
+    if group_exists(proc.pid):
+        try: os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+    if not wait_group_gone(proc, time.monotonic() + 1.0):
+        raise RuntimeError('unable to confirm worker process group stopped')
 def pdeathsig():
     libc = ctypes.CDLL('libc.so.6', use_errno=True)
     if libc.prctl(1, signal.SIGTERM, 0, 0, 0) != 0: raise OSError(ctypes.get_errno(), 'PR_SET_PDEATHSIG')
@@ -144,10 +170,9 @@ signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGHUP, stop)
 pdeathsig()
 expected = sys.argv[1] if len(sys.argv) == 2 else ''
-worker = read_frame(sys.stdin.buffer, 1024 * 1024)
+worker = read_frame(0, 1024 * 1024)
 if hashlib.sha256(worker).hexdigest() != expected: raise SystemExit('worker digest mismatch')
-request = read_frame(sys.stdin.buffer, MAX_FRAME)
-if sys.stdin.buffer.read(1): raise SystemExit('trailing framed input')
+request = read_frame(0, MAX_FRAME)
 home = os.path.expanduser('~')
 workspace = tempfile.mkdtemp(prefix='harness-wsl-launch-')
 os.chmod(workspace, 0o700)
@@ -164,20 +189,45 @@ except BaseException:
     shutil.rmtree(workspace, ignore_errors=True)
     raise
 try:
-    out, err = worker_process.communicate(input=struct.pack('>I', len(request)) + request, timeout=132)
-except BaseException:
-    try: os.killpg(worker_process.pid, signal.SIGTERM)
-    except ProcessLookupError: pass
-    try: worker_process.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        try: os.killpg(worker_process.pid, signal.SIGKILL)
-        except ProcessLookupError: pass
-        worker_process.wait()
+    worker_process.stdin.write(struct.pack('>I', len(request)) + request)
+    worker_process.stdin.close()
+    stdout_data, stderr_data = bytearray(), bytearray()
+    streams = {worker_process.stdout.fileno(): stdout_data, worker_process.stderr.fileno(): stderr_data}
+    deadline = time.monotonic() + 132
+    while streams or worker_process.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0: raise TimeoutError('worker response deadline exceeded')
+        ready = select.select([0, *streams], [], [], min(0.05, remaining))[0]
+        if 0 in ready:
+            if os.read(0, 1): raise RuntimeError('trailing framed input')
+            raise RuntimeError('client disconnected')
+        for descriptor in ready:
+            if descriptor == 0: continue
+            chunk = os.read(descriptor, 65536)
+            if not chunk:
+                streams.pop(descriptor, None)
+                continue
+            target = streams[descriptor]
+            limit = MAX_FRAME + 4 if descriptor == worker_process.stdout.fileno() else MAX_STDERR
+            if len(target) + len(chunk) > limit: raise RuntimeError('worker output limit exceeded')
+            target.extend(chunk)
+    code = worker_process.poll()
+    if code is None: raise RuntimeError('worker exit was not confirmed')
+    if group_exists(worker_process.pid):
+        stop_group(worker_process)
+        raise RuntimeError('worker descendants remained after leader exit')
+    if select.select([0], [], [], 0)[0]:
+        if os.read(0, 1): raise RuntimeError('trailing framed input')
+        raise RuntimeError('client disconnected')
+    out, err = bytes(stdout_data), bytes(stderr_data)
+except BaseException as error:
+    try: stop_group(worker_process)
+    except BaseException:
+        shutil.rmtree(workspace, ignore_errors=True)
+        raise RuntimeError('worker cleanup could not be confirmed') from error
     shutil.rmtree(workspace, ignore_errors=True)
     raise
-code = worker_process.returncode
 shutil.rmtree(workspace, ignore_errors=True)
-if len(out) > MAX_FRAME + 4: raise SystemExit('worker response exceeded limit')
 if err: sys.stderr.buffer.write(err)
 sys.stdout.buffer.write(out); sys.stdout.buffer.flush()
 raise SystemExit(code)
@@ -228,6 +278,7 @@ function runWsl(
     const terminate = () => {
       if (settled || terminationStarted || child.pid === undefined) return;
       terminationStarted = true;
+      child.stdin.destroy();
       treeKill(child.pid, 'SIGTERM', () => undefined);
       forceTimer = setTimeout(() => {
         if (!settled && child.pid !== undefined) treeKill(child.pid, 'SIGKILL', () => undefined);
@@ -282,7 +333,10 @@ function runWsl(
     child.stdin.once('error', (error) => {
       inputError = error;
     });
-    if (input) child.stdin.end(input);
+    if (input)
+      child.stdin.write(input, (error) => {
+        if (error) inputError = error;
+      });
     else child.stdin.end();
   });
 }
@@ -375,7 +429,7 @@ async function run(mode: 'syntax' | 'diagnostics' | 'timeout-probe', job: Job, s
   validateHostJob(job);
   const worker = await readFile(workerFilePath());
   const workerDigest = createHash('sha256').update(worker).digest('hex');
-  if (workerDigest !== WORKER_SHA256) throw new Error('isolated worker digest mismatch');
+  if (workerDigest !== WORKER_SHA256) throw new Error(`isolated worker digest mismatch: ${workerDigest}`);
   const serialized = Buffer.from(
     JSON.stringify({
       mode,

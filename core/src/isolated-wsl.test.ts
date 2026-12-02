@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   bootstrapIsolatedWsl,
   DASH_SYNTAX_REF,
@@ -35,6 +39,33 @@ function job(access: Policy['access'], script: string): Job {
   return { policy: policy(access), program: DASH_SYNTAX_REF, files: [file(script)], timeoutMs: 10_000 };
 }
 
+const workerPath = fileURLToPath(new URL('./isolated/worker.py', import.meta.url));
+
+function wslPython(script: string, args: string[] = [], input?: Buffer): string {
+  return execFileSync('wsl.exe', ['--distribution', 'Ubuntu', '--cd', '/', '--exec', '/usr/bin/python3', '-I', '-c', script, ...args], {
+    encoding: 'utf8',
+    input,
+    timeout: 10_000,
+    windowsHide: true,
+  });
+}
+
+function listWorkerTemps(): string[] {
+  return JSON.parse(
+    wslPython(
+      "import json,os; print(json.dumps(sorted(name for name in os.listdir('/tmp') if name.startswith(('harness-wsl-launch-','harness-wsl-project-','harness-wsl-scratch-')))))",
+    ),
+  ) as string[];
+}
+
+function listWorkerProcesses(): number[] {
+  return JSON.parse(
+    wslPython(
+      "import json,os; result=[]\nfor pid in os.listdir('/proc'):\n if pid.isdigit():\n  try:\n   comm=open('/proc/'+pid+'/comm').read().strip()\n   cmd=open('/proc/'+pid+'/cmdline','rb').read()\n   if comm in ('bwrap','dash') or b'harness-wsl-launch-' in cmd: result.append(int(pid))\n  except (FileNotFoundError,PermissionError,ProcessLookupError): pass\nprint(json.dumps(sorted(result)))",
+    ),
+  ) as number[];
+}
+
 test('isolated WSL uses a verified private runtime and both filesystem policies', async () => {
   await bootstrapIsolatedWsl();
   const readonly = job('read-only', 'echo ok\n');
@@ -67,6 +98,108 @@ test('isolated WSL wall-time and abort stop the Linux process group', async () =
   const timer = setTimeout(() => controller.abort(), 1200);
   await assert.rejects(pending, /aborted/);
   clearTimeout(timer);
+  const after = await runIsolatedProgram(job('read-only', 'echo ok\n'), new AbortController().signal);
+  assert.equal(after.exitCode, 0);
+});
+
+test('supervisor enforces its single deadline after stdout or stderr EOF', () => {
+  const fixture = String.raw`
+import json, os, signal, subprocess, sys, time
+source = sys.stdin.buffer.read()
+worker = {'__name__': 'isolated_worker_fixture'}
+exec(compile(source, 'worker.py', 'exec'), worker)
+def run_case(close_fds, sleep_seconds, timeout, expected, threshold):
+    close_code = ''.join('os.close(%d);' % fd for fd in close_fds)
+    code = 'import os,time;' + close_code + 'time.sleep(%r)' % sleep_seconds
+    process = subprocess.Popen([sys.executable, '-I', '-c', code], stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
+    started = time.monotonic()
+    _, _, status = worker['collect_process'](process, timeout)
+    elapsed = time.monotonic() - started
+    assert status == expected, (status, elapsed)
+    assert elapsed < threshold, elapsed
+    assert process.poll() is not None
+    assert not worker['process_group_exists'](process.pid)
+run_case((1,), 0.15, 2.0, 0, 0.8)
+run_case((2,), 0.15, 2.0, 0, 0.8)
+run_case((1,2), 0.15, 2.0, 0, 0.8)
+run_case((1,2), 0.70, 0.10, 124, 0.65)
+close_code = 'import os,time;os.close(1);os.close(2);time.sleep(2)'
+process = subprocess.Popen([sys.executable, '-I', '-c', close_code], stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True, start_new_session=True)
+signal.signal(signal.SIGALRM, worker['interrupt'])
+signal.setitimer(signal.ITIMER_REAL, 0.15)
+started = time.monotonic()
+try:
+    worker['collect_process'](process, 5.0)
+    raise AssertionError('cancel signal was ignored after output EOF')
+except InterruptedError:
+    worker['kill_process_group'](process)
+finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+assert time.monotonic() - started < 0.65
+assert process.poll() is not None
+assert not worker['process_group_exists'](process.pid)
+print('supervisor EOF fixtures passed')
+`;
+  const workerBytes = readFileSync(workerPath);
+  assert.match(wslPython(fixture, [], workerBytes), /supervisor EOF fixtures passed/);
+});
+
+test('WSL launcher detects client death before job timeout, cleans Linux scratch, and permits next run', async () => {
+  await bootstrapIsolatedWsl();
+  const baseline = new Set(listWorkerTemps());
+  const baselineProcesses = new Set(listWorkerProcesses());
+  const moduleUrl = new URL('./isolated/wsl.ts', import.meta.url).href;
+  const childCode = `import {runIsolatedWslTimeoutProbe} from ${JSON.stringify(moduleUrl)}; console.log('CLIENT_FIXTURE_STARTED'); await runIsolatedWslTimeoutProbe(${JSON.stringify(policy())}, new AbortController().signal, 30_000);`;
+  const childEnv: NodeJS.ProcessEnv = {};
+  for (const key of ['SystemRoot', 'WINDIR', 'PATH', 'TEMP', 'TMP']) {
+    const value = process.env[key];
+    if (value) childEnv[key] = value;
+  }
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', childCode], {
+    cwd: process.cwd(),
+    env: childEnv,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+  });
+  let started = false;
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (text: string) => {
+    if (text.includes('CLIENT_FIXTURE_STARTED')) started = true;
+  });
+  const waitExit = new Promise<number | null>((resolve) => child.once('exit', (code) => resolve(code)));
+  const deadline = Date.now() + 10_000;
+  let sawLiveWorkspace = false;
+  let sawLiveProcess = false;
+  let ownedProcessIds: number[] = [];
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null) break;
+    const liveTemps = new Set(listWorkerTemps());
+    const liveProcesses = new Set(listWorkerProcesses());
+    sawLiveWorkspace = [...liveTemps].some((name) => !baseline.has(name));
+    sawLiveProcess = [...liveProcesses].some((pid) => !baselineProcesses.has(pid));
+    if (sawLiveWorkspace && sawLiveProcess) {
+      ownedProcessIds = [...liveProcesses].filter((pid) => !baselineProcesses.has(pid));
+      break;
+    }
+    await delay(100);
+  }
+  assert.equal(started, true, 'client fixture did not report startup');
+  assert.equal(sawLiveWorkspace && sawLiveProcess, true, 'long WSL job did not create an owned Linux process and workspace');
+  const killedAt = Date.now();
+  child.kill('SIGKILL');
+  await waitExit;
+  let remaining = [...listWorkerTemps()].filter((name) => !baseline.has(name));
+  let remainingProcesses = listWorkerProcesses().filter((pid) => ownedProcessIds.includes(pid));
+  while ((remaining.length || remainingProcesses.length) && Date.now() - killedAt < 5000) {
+    await delay(100);
+    remaining = [...listWorkerTemps()].filter((name) => !baseline.has(name));
+    remainingProcesses = listWorkerProcesses().filter((pid) => ownedProcessIds.includes(pid));
+  }
+  assert.deepEqual(remaining, [], 'client death left Linux launcher or job scratch behind');
+  assert.deepEqual(remainingProcesses, [], 'client death left an isolated bwrap or dash process behind');
+  assert.ok(Date.now() - killedAt < 5000, 'client-death cleanup waited for the job deadline');
   const after = await runIsolatedProgram(job('read-only', 'echo ok\n'), new AbortController().signal);
   assert.equal(after.exitCode, 0);
 });
