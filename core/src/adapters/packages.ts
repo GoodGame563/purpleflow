@@ -176,6 +176,7 @@ function listFiles(root: string): string[] {
 }
 function verifyInstalled(directory: string, preview: AdapterPreview) {
   const manifest = parseManifest(fs.readFileSync(path.join(directory, 'adapter.json')));
+  if (canonical(manifest as unknown as Json) !== canonical(preview.manifest as unknown as Json)) fail('PACKAGE_CHANGED', '/manifest');
   if (hash(fs.readFileSync(path.join(directory, 'adapter.json'))) !== hash(fs.readFileSync(path.join(preview.directory, 'adapter.json'))))
     fail('PACKAGE_CHANGED', '/adapter.json');
   for (const entry of preview.fileHashes) {
@@ -186,11 +187,10 @@ function verifyInstalled(directory: string, preview: AdapterPreview) {
   const actual = listFiles(directory).map((p) => path.relative(directory, p).replace(/\\/g, '/'));
   if (actual.length !== expected.size || actual.some((p) => !expected.has(p))) fail('PACKAGE_CHANGED', '/files');
   if (manifest.id !== preview.manifest.id || manifest.version !== preview.manifest.version) fail('PACKAGE_CHANGED', '/manifest');
+  if (inspectAt(directory, preview.runtimePath, preview.dataDir).digest !== preview.digest) fail('PACKAGE_CHANGED');
 }
 
 export function verifyInstalledPackage(preview: AdapterPreview): void {
   if (!preview.installedPath) fail('PACKAGE_CHANGED');
   verifyInstalled(preview.installedPath as string, preview);
-  const actual = inspectAt(preview.installedPath as string, preview.runtimePath, preview.dataDir);
-  if (actual.digest !== preview.digest) fail('PACKAGE_CHANGED');
 }

@@ -6,6 +6,8 @@ const forbiddenKeys = new Set(['__proto__', 'prototype', 'constructor']);
 const scalarType = (v: unknown) => (v === null ? 'null' : typeof v);
 
 export function inspectSchema(schema: unknown): AdapterIssue | null {
+  if (!schema || typeof schema !== 'object' || Array.isArray(schema) || (schema as { type?: unknown }).type !== 'object')
+    return { code: 'SCHEMA', path: '' };
   return schemaIssue(schema);
 }
 
@@ -59,6 +61,14 @@ function schemaIssue(schema: unknown, path = '', depth = 0): AdapterIssue | null
       if (expected !== undefined && actual !== expected) return { code: 'SCHEMA', path: pointer(pointer(path, 'enum'), i) };
       expected = actual;
     }
+    const type = s.type;
+    const enumMatches =
+      type === 'string'
+        ? expected === 'string'
+        : type === 'boolean'
+          ? expected === 'boolean'
+          : expected === 'number' && (type !== 'integer' || s.enum.every((v) => Number.isSafeInteger(v)));
+    if (!enumMatches) return { code: 'SCHEMA', path: pointer(path, 'enum') };
   }
   return null;
 }
