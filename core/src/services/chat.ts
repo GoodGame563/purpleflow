@@ -54,7 +54,9 @@ const group = (id: string) => `chat:${id}`;
 const asks = new Map<string, Map<string, (a: AgyPermissionAnswer | 'expired') => void>>();
 
 /** Ответ человека на запрос разрешения agy в «Правках». */
-export function answerChatPermission(id: string, requestId: string, answer: AgyPermissionAnswer): void {
+export function answerChatPermission(k: Kernel, id: string, requestId: string, answer: AgyPermissionAnswer): void {
+  const chat = read(k, id);
+  if (chat) assertCurrentSupportedMemoryRoute(k, chat);
   const r = asks.get(id)?.get(requestId);
   if (!r) throw new Error('Запрос уже не ждёт ответа');
   r(answer);
@@ -96,10 +98,26 @@ function assertSupportedMemoryRoute(k: Kernel, chat: ChatFile): void {
   if (Object.hasOwn(chat, 'memoryRoute')) k.preflightStrictRoute();
 }
 
+/** Check the live object and persisted route so stale cached chat state cannot reopen a legacy path. */
+function assertCurrentSupportedMemoryRoute(k: Kernel, chat: ChatFile): void {
+  assertSupportedMemoryRoute(k, chat);
+  const file = chatFile(k, chat.id);
+  try {
+    const persisted: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!persisted || typeof persisted !== 'object' || Object.hasOwn(persisted, 'memoryRoute')) k.preflightStrictRoute();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+    if ((error as Error).message.startsWith('STRICT_UNAVAILABLE')) throw error;
+    throw new Error('STRICT_UNAVAILABLE: persisted chat route cannot be verified', { cause: error });
+  }
+}
+
 /** Trusted registry callback: legacy and incomplete messages are intentionally not transferable. */
-export function readChatTranscript(k: Kernel, source: string): MemoryTranscriptMessage[] {
+export function readChatTranscript(k: Kernel, source: string, ids?: readonly string[]): MemoryTranscriptMessage[] {
   const chat = must(k, source);
-  const messages = chat.messages.filter((message) => !message.pending && !message.queued);
+  if (ids && (ids.length > 10_000 || new Set(ids).size !== ids.length)) throw new Error('Invalid exact transcript selection');
+  const selectedIds = ids ? new Set(ids) : undefined;
+  const messages = chat.messages.filter((message) => (!selectedIds || selectedIds.has(message.id)) && !message.pending && !message.queued);
   return messages.map((message) => {
     if (!message.memoryLabels || !Array.isArray(message.memoryLabels.origin) || !Array.isArray(message.memoryLabels.requires)) {
       throw new Error('Legacy chat history has no verified provenance');
@@ -118,6 +136,7 @@ const deleted = new Set<string>();
 
 function save(k: Kernel, chat: ChatFile) {
   if (deleted.has(chat.id)) return;
+  assertCurrentSupportedMemoryRoute(k, chat);
   chat.updatedAt = new Date().toISOString();
   writeAtomic(chatFile(k, chat.id), JSON.stringify(chat, null, 2));
   k.emit({ type: 'chat.updated', chat: structuredClone(chat), busy: k.chatBusy.has(chat.id) });
@@ -210,6 +229,7 @@ export function updateChat(
   patch: Partial<Pick<ChatFile, 'title' | 'agent' | 'model' | 'effort' | 'edits' | 'fullAccess' | 'dirs' | 'mockups'>>,
 ): ChatFile {
   const chat = must(k, id);
+  assertCurrentSupportedMemoryRoute(k, chat);
   if (patch.mockups !== undefined) {
     const m = patch.mockups.filter((f) => /\.pen$/i.test(f) && fs.existsSync(f));
     chat.mockups = m.length ? m : undefined;
@@ -274,7 +294,7 @@ function dirsBlock(dirs: string[]): string {
 }
 
 export async function deleteChat(k: Kernel, id: string): Promise<void> {
-  assertSupportedMemoryRoute(k, must(k, id));
+  assertCurrentSupportedMemoryRoute(k, must(k, id));
   deleted.add(id);
   liveOf(k).delete(id);
   await killGroup(group(id));
@@ -287,7 +307,7 @@ export async function deleteChat(k: Kernel, id: string): Promise<void> {
 }
 
 export async function stopChat(k: Kernel, id: string): Promise<void> {
-  assertSupportedMemoryRoute(k, must(k, id));
+  assertCurrentSupportedMemoryRoute(k, must(k, id));
   await killGroup(group(id));
 }
 
@@ -370,7 +390,7 @@ const saveAttachments = (k: Kernel, id: string, files: { name: string; data: Uin
 export async function sendChat(k: Kernel, id: string, text: string, files: { name: string; data: Uint8Array }[] = []): Promise<void> {
   if (!text.trim() && !files.length) throw new Error('Пустое сообщение');
   const chat = must(k, id);
-  assertSupportedMemoryRoute(k, chat);
+  assertCurrentSupportedMemoryRoute(k, chat);
   const attachments = saveAttachments(k, id, files);
   chat.messages.push({
     id: crypto.randomUUID(),
@@ -400,7 +420,7 @@ export async function sendChat(k: Kernel, id: string, text: string, files: { nam
  */
 export async function allowChatMcp(k: Kernel, id: string, t: { server: string; tool: string; always?: boolean }): Promise<void> {
   const chat = must(k, id);
-  assertSupportedMemoryRoute(k, chat);
+  assertCurrentSupportedMemoryRoute(k, chat);
   const tool = { server: t.server, tool: t.tool };
   const has = (l?: { server: string; tool: string }[]) => l?.some((x) => x.server === tool.server && x.tool === tool.tool);
   if (t.always) {
@@ -426,7 +446,7 @@ export function needsFullAccess(parts: ChatPart[]): boolean {
  * Смена режима начинает новую сессию — переписка уйдёт агенту пересказом.
  */
 export async function grantChatFullAccess(k: Kernel, id: string): Promise<void> {
-  assertSupportedMemoryRoute(k, must(k, id));
+  assertCurrentSupportedMemoryRoute(k, must(k, id));
   if (k.chatBusy.has(id)) throw new Error('Агент отвечает — дайте доступ после ответа');
   updateChat(k, id, { edits: true, fullAccess: true });
   await sendChat(k, id, 'Включил полный доступ — повтори то, что не пустила песочница.');
@@ -438,7 +458,7 @@ export async function grantChatFullAccess(k: Kernel, id: string): Promise<void> 
  */
 export async function compactChat(k: Kernel, id: string): Promise<void> {
   const chat = must(k, id);
-  assertSupportedMemoryRoute(k, chat);
+  assertCurrentSupportedMemoryRoute(k, chat);
   if (chat.agent !== 'claude' || chat.session?.agent !== 'claude')
     throw new Error(
       chat.agent === 'claude' ? 'Сжимать пока нечего — сессия начнётся с первым сообщением' : `${chat.agent} сжимает контекст сам`,
@@ -449,17 +469,21 @@ export async function compactChat(k: Kernel, id: string): Promise<void> {
 
 /** Ходы чата, пока есть очередь; compact — сначала сжать контекст. */
 async function drive(k: Kernel, chat: ChatFile, compact = false): Promise<void> {
-  assertSupportedMemoryRoute(k, chat);
+  assertCurrentSupportedMemoryRoute(k, chat);
   const id = chat.id;
   k.chatBusy.add(id);
   liveOf(k).set(id, chat);
   try {
-    if (compact) await turn(k, chat, [], true);
+    if (compact) {
+      await turn(k, chat, [], true);
+      assertCurrentSupportedMemoryRoute(k, chat);
+    }
     // Пока есть очередь — ход за ходом: сообщения, присланные во время ответа, уходят следующим ходом.
     for (;;) {
       const batch = chat.messages.filter((m) => m.queued);
       if (!batch.length || !liveOf(k).has(id)) break;
       await turn(k, chat, batch);
+      assertCurrentSupportedMemoryRoute(k, chat);
     }
   } finally {
     k.chatBusy.delete(id);
@@ -473,6 +497,7 @@ async function drive(k: Kernel, chat: ChatFile, compact = false): Promise<void> 
 /** Убрать сообщение из очереди, пока оно не ушло агенту. */
 export function unqueueChat(k: Kernel, id: string, messageId: string): ChatFile {
   const chat = must(k, id);
+  assertCurrentSupportedMemoryRoute(k, chat);
   const m = chat.messages.find((x) => x.id === messageId);
   if (!m?.queued) throw new Error('Сообщение уже ушло агенту');
   chat.messages = chat.messages.filter((x) => x.id !== messageId);
@@ -485,7 +510,7 @@ export function unqueueChat(k: Kernel, id: string, messageId: string): ChatFile 
  * compact — служебный ход без сообщений человека: /compact в текущей сессии claude.
  */
 async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = false): Promise<void> {
-  assertSupportedMemoryRoute(k, chat);
+  assertCurrentSupportedMemoryRoute(k, chat);
   const id = chat.id;
   const first = compact ? chat.messages.length : chat.messages.indexOf(batch[0]);
   const prevMessages = chat.messages.slice(0, first).filter((m) => !m.queued);
@@ -538,6 +563,7 @@ async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = f
     // Агент чата мог быть выключен в настройках — отвечает включённый, со своей моделью по умолчанию.
     const agent = enabledAgent(s, chat.agent);
     const tools = await k.tools([agent]);
+    assertCurrentSupportedMemoryRoute(k, chat);
     // Сессия дизайна без проекта работает в папке макета — рядом его картинки.
     const cwd = chat.projectPath ?? (chat.design ? path.dirname(chat.design.file) : path.join(chatFilesDir(k, id), 'work'));
     fs.mkdirSync(cwd, { recursive: true });
@@ -546,12 +572,14 @@ async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = f
       !compact && chat.projectPath && chat.edits && (await k.hasTool('git')) ? new Git((await k.tools(['git'])).git, k.opts.env) : null;
     const repo = git && chat.projectPath && (await git.isRepo(chat.projectPath)) ? chat.projectPath : null;
     const before = git && repo ? await snapshot(git, repo) : null;
+    assertCurrentSupportedMemoryRoute(k, chat);
 
     const session = chat.session?.agent === agent ? chat.session.id : undefined;
     // Браузер для агента (pw): открывает ядро, экран — во вкладке «Браузер» чата.
     const browser = compact
       ? null
       : await chatBrowser(k, { id, dir: chatFilesDir(k, id), text: said, readOnly: !chat.edits }).catch(() => null);
+    assertCurrentSupportedMemoryRoute(k, chat);
     const sys = systemPrompt(k, chat, cwd) + (browser ? `\n${browser.block}` : '');
     const images = attachments.filter(isImageFile);
     const others = attachments.filter((f) => !isImageFile(f));
@@ -699,10 +727,12 @@ async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = f
       // Сессия сохраняется, только если claude успел её начать.
       if (res.ok || parts.length) chat.session = { agent, id: sessionId };
     }
+    assertCurrentSupportedMemoryRoute(k, chat);
     // Продолжение упало сразу: сессия могла истечь. Следующее сообщение начнёт новую, история уйдёт пересказом — иначе чат не оживёт.
     if (session && !res.ok && !res.stopped && !parts.length) chat.session = undefined;
     if (git && repo && before) {
       const after = await snapshot(git, repo);
+      assertCurrentSupportedMemoryRoute(k, chat);
       changed = [...after].filter(([f, t]) => before.get(f) !== t).map(([f]) => f);
       for (const f of before.keys()) if (!after.has(f)) changed.push(f);
     }
@@ -769,6 +799,7 @@ export function cleanTitle(text: string): string {
  */
 async function nameChat(k: Kernel, id: string, was: string): Promise<void> {
   const first = must(k, id);
+  assertCurrentSupportedMemoryRoute(k, first);
   const user =
     first.messages
       .find((m) => m.role === 'user')
@@ -799,6 +830,7 @@ async function nameChat(k: Kernel, id: string, was: string): Promise<void> {
     // Пока ждали, чат могли удалить или изменить: берём живой экземпляр (идёт следующий ход) или свежий с диска.
     const chat = read(k, id);
     if (chat) {
+      assertCurrentSupportedMemoryRoute(k, chat);
       delete chat.titling;
       // Человек успел переименовать — его название остаётся.
       if (title && chat.title === was) chat.title = title;
@@ -810,6 +842,7 @@ async function nameChat(k: Kernel, id: string, was: string): Promise<void> {
 /** Черновик задачи для конвейера по переписке: формулировку пишет модель, вложения переходят в задачу. */
 export async function chatToTask(k: Kernel, id: string): Promise<NextPartDraft> {
   const chat = must(k, id);
+  assertCurrentSupportedMemoryRoute(k, chat);
   const talk = chat.messages
     .filter((m) => !m.pending && m.text.trim())
     .slice(-30)
@@ -817,7 +850,9 @@ export async function chatToTask(k: Kernel, id: string): Promise<NextPartDraft> 
     .join('\n\n');
   if (!talk) throw new Error('В чате пока нечего превращать в задачу');
   const prompt = `Ниже переписка человека с ассистентом о проекте. Сформулируй по ней задачу для разработчика: что сделать и зачем, важные детали и решения из переписки, критерии готовности. Пиши по-русски, коротко и конкретно, в Markdown, без вступления и без обращения к человеку. Верни только текст задачи.\n\n---\n\n${talk}`;
+  assertCurrentSupportedMemoryRoute(k, chat);
   const res = await service(k, { prompt, group: `${group(id)}:task`, timeoutMs: 3 * 60_000 });
+  assertCurrentSupportedMemoryRoute(k, must(k, id));
   if (!res.ok || !res.text.trim()) throw new Error(res.error ?? 'Не получилось сформулировать задачу');
   const attachments = chat.messages.flatMap((m) => m.attachments ?? []).filter((f) => fs.existsSync(f));
   return { projectPath: chat.projectPath ?? '', task: res.text.trim(), attachments, rest: [] };
@@ -845,18 +880,23 @@ export async function chatChangedFiles(k: Kernel, id: string): Promise<string[]>
 /** Приложение проекта чата во вкладке «Браузер»: команды «Запуск приложения» и «Адрес» из настроек проекта. */
 export async function startChatPreview(k: Kernel, id: string): Promise<PreviewState> {
   const chat = must(k, id);
-  return launchPreview(k, id, () => {
+  assertCurrentSupportedMemoryRoute(k, chat);
+  const preview = await launchPreview(k, id, () => {
+    assertCurrentSupportedMemoryRoute(k, chat);
     if (!chat.projectPath) throw new Error('У чата нет проекта — откройте адрес вручную.');
     const cfg = getProjectConfig(k, chat.projectPath);
     if (!cfg?.runCommand || !cfg.appUrl)
       throw new Error('Задайте «Запуск приложения» и «Адрес» в настройках проекта (раздел «Проекты») или откройте адрес вручную.');
     return { repo: chat.projectPath, cwd: chat.projectPath, runCommand: cfg.runCommand, appUrl: cfg.appUrl };
   });
+  assertCurrentSupportedMemoryRoute(k, must(k, id));
+  return preview;
 }
 
 /** Рабочая папка чата без проекта: агент работает в ней, вкладка «Файлы» показывает её. */
 export function chatWorkDir(k: Kernel, id: string): string {
-  must(k, id);
+  const chat = must(k, id);
+  assertCurrentSupportedMemoryRoute(k, chat);
   const dir = path.join(chatFilesDir(k, id), 'work');
   fs.mkdirSync(dir, { recursive: true });
   return dir;

@@ -915,6 +915,7 @@ test('strict route fails before attachment persistence or legacy execution and r
     );
     await assert.rejects(core.stopChat(chat.id), /STRICT_UNAVAILABLE/);
     await assert.rejects(core.deleteChat(chat.id), /STRICT_UNAVAILABLE/);
+    await assert.rejects(core.answerChatPermission(chat.id, 'unrelated-request', 'deny'), /STRICT_UNAVAILABLE/);
     assert.equal(runs, 0);
     assert.equal(fs.existsSync(path.join(core.kernel.opts.dataDir, 'chats', chat.id, 'files')), false);
     const ownerView = (await core.getChat(chat.id))!.chat;
@@ -925,6 +926,146 @@ test('strict route fails before attachment persistence or legacy execution and r
     assert.throws(() => readChatTranscript(core.kernel, chat.id), /no verified provenance/);
     assert.equal(fs.existsSync(chatPath), true);
     core.kernel.closeMemoryServices();
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test('readChatTranscript filters exact IDs before requiring provenance from messages', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-chat-exact-transcript-'));
+  try {
+    const core = makeCore({});
+    const chat = await core.createChat({ projectPath: project, agent: 'claude' });
+    const chatPath = path.join(core.kernel.opts.dataDir, 'chats', `${chat.id}.json`);
+    const persisted = JSON.parse(fs.readFileSync(chatPath, 'utf8')) as ChatFile;
+    persisted.messages = [
+      {
+        id: 'selected-message',
+        role: 'assistant',
+        at: new Date().toISOString(),
+        text: 'selected transcript marker',
+        memoryLabels: { origin: [], requires: [] },
+      },
+      { id: 'unselected-legacy', role: 'assistant', at: new Date().toISOString(), text: 'legacy unlabelled transcript' },
+    ];
+    fs.writeFileSync(chatPath, JSON.stringify(persisted));
+
+    assert.deepEqual(
+      readChatTranscript(core.kernel, chat.id, ['selected-message']).map((message) => message.id),
+      ['selected-message'],
+    );
+    assert.throws(() => readChatTranscript(core.kernel, chat.id), /no verified provenance/);
+    assert.throws(() => readChatTranscript(core.kernel, chat.id, ['selected-message', 'selected-message']), /Invalid exact transcript/);
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test('strict chatToTask and updateChat reject before legacy service', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-chat-task-route-'));
+  try {
+    const calls: AgentRunOptions[] = [];
+    const core = makeCore({
+      claude: async (options: AgentRunOptions) => {
+        calls.push(options);
+        if (options.prompt.includes('Ниже переписка')) {
+          const chatPath = path.join(core.kernel.opts.dataDir, 'chats', `${chat.id}.json`);
+          const persisted = JSON.parse(fs.readFileSync(chatPath, 'utf8')) as ChatFile;
+          persisted.memoryRoute = { mode: 'strict', attempt: 'task-route-attempt', protected: true };
+          fs.writeFileSync(chatPath, JSON.stringify(persisted));
+          return { ok: true, text: 'synthetic task draft', usage: emptyUsage() };
+        }
+        options.onStep?.({ kind: 'text', text: 'synthetic chat answer', delta: true });
+        return { ok: true, text: 'synthetic chat answer', usage: emptyUsage() };
+      },
+    });
+    const chat = await core.createChat({ projectPath: project, agent: 'claude' });
+    await core.sendChat(chat.id, 'Синтетическая задача для конвертации');
+    await untilIdle(core, chat.id);
+    const chatPath = path.join(core.kernel.opts.dataDir, 'chats', `${chat.id}.json`);
+    const persisted = JSON.parse(fs.readFileSync(chatPath, 'utf8')) as ChatFile;
+    persisted.memoryRoute = { mode: 'strict', attempt: 'task-route-attempt', protected: true };
+    fs.writeFileSync(chatPath, JSON.stringify(persisted));
+
+    await assert.rejects(core.chatToTask(chat.id), /STRICT_UNAVAILABLE/);
+    assert.equal(calls.length, 1);
+    await assert.rejects(core.updateChat(chat.id, { title: 'must not save' }), /STRICT_UNAVAILABLE/);
+    const after = JSON.parse(fs.readFileSync(chatPath, 'utf8')) as ChatFile;
+    assert.equal(after.title, persisted.title);
+    assert.deepEqual(after.memoryRoute, persisted.memoryRoute);
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test('chatToTask discards a callback result if the persisted route becomes strict while it waits', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-chat-task-race-'));
+  try {
+    const taskChat: { current?: ChatFile } = {};
+    let calls = 0;
+    const core = makeCore({
+      claude: async (options: AgentRunOptions) => {
+        calls++;
+        if (options.prompt.includes('Ниже переписка')) {
+          const chatPath = path.join(core.kernel.opts.dataDir, 'chats', `${taskChat.current!.id}.json`);
+          const persisted = JSON.parse(fs.readFileSync(chatPath, 'utf8')) as ChatFile;
+          persisted.memoryRoute = { mode: 'strict', attempt: 'task-race-attempt', protected: true };
+          fs.writeFileSync(chatPath, JSON.stringify(persisted));
+          return { ok: true, text: 'late synthetic draft', usage: emptyUsage() };
+        }
+        options.onStep?.({ kind: 'text', text: 'synthetic answer', delta: true });
+        return { ok: true, text: 'synthetic answer', usage: emptyUsage() };
+      },
+    });
+    taskChat.current = await core.createChat({ projectPath: project, agent: 'claude' });
+    await core.sendChat(taskChat.current.id, 'Synthetic task race seed');
+    await untilIdle(core, taskChat.current.id);
+
+    await assert.rejects(core.chatToTask(taskChat.current.id), /STRICT_UNAVAILABLE/);
+    assert.equal(calls, 2);
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(core.kernel.opts.dataDir, 'chats', `${taskChat.current.id}.json`), 'utf8'),
+    ) as ChatFile;
+    assert.equal(persisted.memoryRoute?.attempt, 'task-race-attempt');
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test('title callback cannot overwrite a strict route persisted while naming waits', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-chat-title-route-race-'));
+  try {
+    const activeChat: { current?: ChatFile } = {};
+    const calls: AgentRunOptions[] = [];
+    const core = makeCore(
+      {
+        claude: async (options: AgentRunOptions) => {
+          calls.push(options);
+          if (options.prompt.includes('Придумай короткое название')) {
+            const chatPath = path.join(core.kernel.opts.dataDir, 'chats', `${activeChat.current!.id}.json`);
+            const persisted = JSON.parse(fs.readFileSync(chatPath, 'utf8')) as ChatFile;
+            persisted.memoryRoute = { mode: 'strict', attempt: 'title-race-attempt', protected: true };
+            fs.writeFileSync(chatPath, JSON.stringify(persisted));
+            return { ok: true, text: 'Late Title', usage: emptyUsage() };
+          }
+          options.onStep?.({ kind: 'text', text: 'Synthetic title race answer', delta: true });
+          return { ok: true, text: 'Synthetic title race answer', usage: emptyUsage() };
+        },
+      },
+      { chatTitles: true },
+    );
+    activeChat.current = await core.createChat({ projectPath: project, agent: 'claude' });
+    await core.sendChat(activeChat.current.id, 'Synthetic title race seed');
+    for (let i = 0; i < 50 && !calls.some((call) => call.prompt.includes('Придумай короткое название')); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(calls.filter((call) => call.prompt.includes('Придумай короткое название')).length, 1);
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(core.kernel.opts.dataDir, 'chats', `${activeChat.current.id}.json`), 'utf8'),
+    ) as ChatFile;
+    assert.equal(persisted.title, 'Synthetic title race seed');
+    assert.equal(persisted.memoryRoute?.attempt, 'title-race-attempt');
   } finally {
     fs.rmSync(project, { recursive: true, force: true });
   }

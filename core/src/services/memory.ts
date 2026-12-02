@@ -85,7 +85,7 @@ interface LeaseState {
 export interface MemoryRegistryOptions {
   dataDir: string;
   /** Called only after a transcript grant for this exact reader/source pair is validated. */
-  readTranscript?: (source: string) => MemoryTranscriptMessage[];
+  readTranscript?: (source: string, ids?: readonly string[]) => MemoryTranscriptMessage[];
   /** Trusted adapter policy for the current connection/account state. Omission denies all external data. */
   externalPolicy?: ExternalPolicy;
   pageSize?: number;
@@ -391,16 +391,38 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     }
     return [...current.values()];
   };
-  const transcriptFor = (reader: string, source: string, cache?: Map<string, MemoryItem[]>, allowOwnerHistory = false): MemoryItem[] => {
+  const transcriptFor = (
+    reader: string,
+    source: string,
+    cache?: Map<string, MemoryItem[]>,
+    allowOwnerHistory = false,
+    selectedMessageIds?: readonly string[],
+  ): MemoryItem[] => {
     const grant = grantFor(reader, source);
     if ((!allowOwnerHistory && reader === source) || (reader !== source && grant?.mode !== 'transcript') || !options.readTranscript)
       return [];
-    const cached = cache?.get(source);
+    if (selectedMessageIds && selectedMessageIds.length > 10_000) throw new Error('Invalid exact transcript selection');
+    const selectedIds = selectedMessageIds ? new Set(selectedMessageIds) : undefined;
+    if (selectedIds && selectedIds.size !== selectedMessageIds!.length) throw new Error('Duplicate exact transcript message ID');
+    if (selectedIds) for (const id of selectedIds) if (!validId(id)) throw new Error('Invalid exact transcript message ID');
+    const fullCacheKey = `${source}\0full`;
+    const selectedCacheKey = selectedIds ? `${source}\0set\0${digest(JSON.stringify([...selectedIds].sort()))}` : fullCacheKey;
+    const cached =
+      cache?.get(selectedCacheKey) ??
+      (selectedIds
+        ? (() => {
+            const perId = [...selectedIds].map((id) => cache?.get(`${source}\0id\0${id}`));
+            return perId.every((items): items is MemoryItem[] => items !== undefined) ? perId.flat() : undefined;
+          })()
+        : undefined);
     if (cached) return cached;
     const messageIds = new Set<string>();
-    const rawMessages = options.readTranscript(source);
+    const rawMessages = options.readTranscript(source, selectedMessageIds ? [...selectedIds!] : undefined);
     if (!Array.isArray(rawMessages)) throw new Error('Invalid transcript result');
-    const items = rawMessages.map((rawMessage) => {
+    const items: MemoryItem[] = [];
+    for (const rawMessage of rawMessages) {
+      // For exact reads, discard unrelated records before cloning or touching their text/provenance.
+      if (selectedIds && (!rawMessage || typeof rawMessage !== 'object' || !selectedIds.has(rawMessage.id))) continue;
       const message = clone(rawMessage);
       if (!validId(message.id) || typeof message.text !== 'string') throw new Error('Invalid transcript message');
       if (messageIds.has(message.id)) throw new Error('Duplicate transcript message ID');
@@ -409,14 +431,15 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         throw new Error('Transcript provenance is missing; strict transcript access is blocked');
       }
       for (const dependency of [...message.origin, ...message.requires]) validateDependency(dependency);
-      return {
+      items.push({
         ref: { source, kind: 'message' as const, id: message.id, version: 1, hash: digest(message.text) },
         text: message.text,
         origin: message.origin,
         requires: message.requires,
-      };
-    });
-    cache?.set(source, items);
+      });
+    }
+    cache?.set(selectedCacheKey, items);
+    for (const item of items) cache?.set(`${source}\0id\0${item.ref.id}`, [item]);
     return items;
   };
   const resolveReadable = (
@@ -438,7 +461,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       if (grant.mode === 'saved' && latest(ref.source, ref.id)?.ref.version !== ref.version && reader !== ref.source) return undefined;
       item = found;
     } else {
-      item = transcriptFor(reader, ref.source, transcriptCache).find((candidate) => same(candidate.ref, ref));
+      item = transcriptFor(reader, ref.source, transcriptCache, false, [ref.id]).find((candidate) => same(candidate.ref, ref));
     }
     if (!item) return undefined;
     for (const required of item.requires) {
@@ -471,7 +494,9 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     const item =
       ref.kind === 'entry'
         ? entryFor(ref)
-        : transcriptFor(reader, ref.source, transcriptCache).find((candidate) => same(candidate.ref, ref));
+        : transcriptFor(reader, ref.source, transcriptCache, false, ref.kind === 'message' ? [ref.id] : undefined).find((candidate) =>
+            same(candidate.ref, ref),
+          );
     return !!item?.requires.some(
       (dependency) => dependency.kind === 'external' || closureHasExternal(reader, dependency, new Set(seen), transcriptCache),
     );
@@ -512,7 +537,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       if (explicitlyDenied(session.reader, ref.source)) return undefined;
       item = resolveScoped(leaseByToken(session.parentToken), ref, direct, seen, transcriptCache);
     } else if (session.window && ref.kind === 'message' && ref.source === session.reader) {
-      item = transcriptFor(session.reader, ref.source, transcriptCache, true).find((candidate) => same(candidate.ref, ref));
+      item = transcriptFor(session.reader, ref.source, transcriptCache, true, [ref.id]).find((candidate) => same(candidate.ref, ref));
     } else {
       item = resolveReadable(session.reader, session.attempt, ref, new Set(), transcriptCache);
     }
@@ -877,13 +902,13 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       try {
         const operationRevision = state.rev;
         const externalContext = { reader: session.reader, attempt: session.attempt };
-        const policyRevision = externalRevision(externalContext);
         if (!Array.isArray(refs) || refs.length > 10_000) throw new Error('Invalid exact memory selection');
-        const selectedRefs = refs.map((ref) => {
+        const selectedRefs = clone(refs);
+        selectedRefs.forEach((ref) => {
           validateRef(ref);
-          return clone(ref);
         });
         if (new Set(selectedRefs.map(refKey)).size !== selectedRefs.length) throw new Error('Duplicate exact memory ref');
+        const policyRevision = externalRevision(externalContext);
         const transcriptCache = new Map<string, MemoryItem[]>();
         const selected = selectedRefs.map((ref) => resolveScoped(session, ref, true, new Set(), transcriptCache));
         if (selected.some((item) => !item)) throw new Error('Exact memory selection is unavailable');
@@ -919,8 +944,8 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         assertExternalRevision(context, policyRevision);
         assertCurrentOperation(lease, session, operationRevision);
         const snapshot = clone(labels);
-        session.issuedLabels.set(labelsKey(snapshot), snapshot);
-        return snapshot;
+        session.issuedLabels.set(labelsKey(snapshot), clone(snapshot));
+        return clone(snapshot);
       } finally {
         release();
       }
@@ -930,20 +955,21 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       try {
         const operationRevision = state.rev;
         const context = { reader: session.reader, attempt: session.attempt };
-        const policyRevision = externalRevision(context);
-        if (!labels || !Array.isArray(labels.origin) || !Array.isArray(labels.requires)) throw new Error('Invalid memory labels');
-        const copied: MemoryLabels = {
-          origin: labels.origin.map((dependency) => {
+        const copied = clone(labels);
+        if (!copied || !Array.isArray(copied.origin) || !Array.isArray(copied.requires)) throw new Error('Invalid memory labels');
+        const normalized: MemoryLabels = {
+          origin: copied.origin.map((dependency) => {
             validateDependency(dependency);
-            return clone(dependency);
+            return dependency;
           }),
-          requires: labels.requires.map((dependency) => {
+          requires: copied.requires.map((dependency) => {
             validateDependency(dependency);
-            return clone(dependency);
+            return dependency;
           }),
         };
-        const trusted = session.issuedLabels.get(labelsKey(copied));
+        const trusted = session.issuedLabels.get(labelsKey(normalized));
         if (!trusted) throw new Error('Memory labels were not issued by this lease');
+        const policyRevision = externalRevision(context);
         for (const dependency of trusted.requires) {
           if (dependency.kind === 'external') {
             if (session.parentToken || !externalAllowed(context, dependency, 'read')) {
@@ -1229,7 +1255,9 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
           const item =
             dependency.kind === 'entry'
               ? entryFor(dependency)
-              : transcriptFor(session.reader, dependency.source, transcriptCache).find((candidate) => same(candidate.ref, dependency));
+              : transcriptFor(session.reader, dependency.source, transcriptCache, false, [dependency.id]).find((candidate) =>
+                  same(candidate.ref, dependency),
+                );
           if (!item) throw new Error('External provenance dependency is unavailable');
           const itemKey = refKey(dependency);
           const prior = session.provenance.get(itemKey) ?? pendingItems.get(itemKey);

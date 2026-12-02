@@ -8,6 +8,7 @@ import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { test, type TestContext } from 'node:test';
+import type { MemoryLabels } from './model/memory.js';
 import { createMemoryRegistry, matches, type Ref } from './services/memory.js';
 
 const registries = new Map<string, Set<ReturnType<typeof createMemoryRegistry>>>();
@@ -1341,6 +1342,105 @@ test('scoped owner history is available only through exact trusted selection', (
     [historyText[0]],
   );
   assert.deepEqual(r.select(scoped, 'owner history two').items, []);
+});
+
+test('readExact snapshots requested refs before policy callbacks can mutate the caller array', (t) => {
+  const dir = tempDir(t);
+  const requested: Ref[] = [];
+  const replacement: { current?: Ref } = {};
+  const r = trackedRegistry({
+    dataDir: dir,
+    externalPolicy: {
+      revision: () => {
+        if (replacement.current) requested[0] = replacement.current;
+        return 'revision-1';
+      },
+      allowed: () => true,
+    },
+  });
+  const owner = r.openLease('A', 'owner');
+  const first = r.appendOwn(owner, 0, 'first exact marker');
+  const second = r.appendOwn(owner, 1, 'second exact marker');
+  const scoped = r.openScoped('A', 'exact', { ownSaved: true, connected: [], exact: [] });
+  requested.push(first);
+  replacement.current = second;
+
+  assert.deepEqual(
+    r.readExact(scoped, requested).map((item) => item.ref),
+    [first],
+  );
+  assert.deepEqual(requested, [second]);
+});
+
+test('exact own transcript reads skip unrelated unlabelled messages before inspecting metadata', (t) => {
+  const dir = tempDir(t);
+  const text = 'selected exact history';
+  const selected: Ref = {
+    source: 'A',
+    kind: 'message',
+    id: 'm1',
+    version: 1,
+    hash: createHash('sha256').update(text).digest('hex'),
+  };
+  const malformedLegacy = Object.defineProperty({ id: 'legacy' }, 'text', {
+    get() {
+      throw new Error('unselected transcript text was inspected');
+    },
+  });
+  let suppliedIds: readonly string[] | undefined;
+  let records: unknown[] = [{ id: 'm1', text, origin: [], requires: [] }, malformedLegacy];
+  const r = trackedRegistry({
+    dataDir: dir,
+    readTranscript: (_source, ids) => {
+      suppliedIds = ids;
+      return records as never;
+    },
+  });
+  const scoped = r.openScoped('A', 'exact-history', { ownSaved: false, connected: [], exact: [selected] });
+
+  assert.deepEqual(
+    r.readExact(scoped, [selected]).map((item) => item.text),
+    [text],
+  );
+  assert.deepEqual(suppliedIds, ['m1']);
+  records = [{ id: 'm2', text: 'selected but unlabelled' }];
+  const unlabelled: Ref = {
+    ...selected,
+    id: 'm2',
+    hash: createHash('sha256').update('selected but unlabelled').digest('hex'),
+  };
+  const expanded = r.openScoped('A', 'exact-history-expanded', { ownSaved: false, connected: [], exact: [selected, unlabelled] });
+  assert.throws(() => r.readExact(expanded, [unlabelled]), /provenance is missing/);
+});
+
+test('recordDerivedRead snapshots labels before policy callbacks can mutate them', (t) => {
+  const dir = tempDir(t);
+  let labelsToMutate: MemoryLabels | undefined;
+  const r = trackedRegistry({
+    dataDir: dir,
+    externalPolicy: {
+      revision: () => {
+        if (labelsToMutate) {
+          labelsToMutate.requires = [];
+          labelsToMutate = undefined;
+        }
+        return 'revision-1';
+      },
+      allowed: () => true,
+    },
+  });
+  const owner = r.openLease('A', 'owner');
+  const selected = r.appendOwn(owner, 0, 'selected dependency');
+  const scoped = r.openScoped('A', 'derived', { ownSaved: false, connected: [], exact: [selected] });
+  r.readExact(scoped, [selected]);
+  const labels = r.currentLabels(scoped);
+  assert.deepEqual(labels.requires, [selected]);
+  labelsToMutate = labels;
+
+  r.recordDerivedRead(scoped, labels);
+
+  assert.deepEqual(labels.requires, []);
+  assert.deepEqual(r.currentLabels(scoped).requires, [selected]);
 });
 
 test('scoped transcript callback revocation aborts selection before registering a page', (t) => {

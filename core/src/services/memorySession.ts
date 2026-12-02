@@ -19,6 +19,13 @@ export interface SessionRef {
   runtimeId: string;
 }
 
+declare const sessionHandleBrand: unique symbol;
+
+/** Broker-minted identity used by callers. Its runtime object has no readable session fields. */
+export interface SessionHandle {
+  readonly [sessionHandleBrand]: true;
+}
+
 export interface StopResult {
   session: SessionRef;
   state: 'confirmed' | 'unknown';
@@ -31,20 +38,21 @@ export interface StrictPort {
 }
 
 export interface SessionBroker {
-  open(attempt: string): Promise<SessionRef>;
-  delegate(parent: SessionRef, attempt: string): Promise<SessionRef>;
-  search(session: SessionRef, query: string, cursor?: string): MemoryPage;
-  selected(session: SessionRef): MemoryItem[];
-  labels(session: SessionRef): MemoryLabels;
-  readDerived(session: SessionRef, labels: MemoryLabels): void;
-  authorize(session: SessionRef, action: InstructionAction): InstructionGate;
-  finishLesson(session: SessionRef, ordinal: number, text: string): MemoryRef;
+  open(attempt: string): Promise<SessionHandle>;
+  delegate(parent: SessionHandle, attempt: string): Promise<SessionHandle>;
+  search(session: SessionHandle, query: string, cursor?: string): MemoryPage;
+  selected(session: SessionHandle): MemoryItem[];
+  labels(session: SessionHandle): MemoryLabels;
+  readDerived(session: SessionHandle, labels: MemoryLabels): void;
+  authorize(session: SessionHandle, action: InstructionAction): InstructionGate;
+  finishLesson(session: SessionHandle, ordinal: number, text: string): MemoryRef;
   invalidate(attempt: string): Promise<StopResult[]>;
 }
 
 interface ActiveSession {
   job: Job;
   ref: SessionRef;
+  handle: SessionHandle;
   lease: MemoryLease;
   parentAttempt?: string;
   state: 'active' | 'invalidating' | 'unknown' | 'stopped';
@@ -129,26 +137,26 @@ function validateLabels(value: unknown): asserts value is MemoryLabels {
 }
 
 function validateJob(value: Job, attempt: string, instructions: InstructionService): Job {
+  const job = clone(value);
   if (
-    !value ||
-    !validId(value.attempt) ||
-    value.attempt !== attempt ||
-    !validId(value.project) ||
-    !validId(value.reader) ||
-    !validId(value.snapshot) ||
-    !validId(value.stage) ||
-    (value.parentAttempt !== undefined && !validId(value.parentAttempt)) ||
-    !value.window ||
-    typeof value.window !== 'object' ||
-    typeof value.window.ownSaved !== 'boolean' ||
-    !Array.isArray(value.window.connected) ||
-    !Array.isArray(value.window.exact)
+    !job ||
+    !validId(job.attempt) ||
+    job.attempt !== attempt ||
+    !validId(job.project) ||
+    !validId(job.reader) ||
+    !validId(job.snapshot) ||
+    !validId(job.stage) ||
+    (job.parentAttempt !== undefined && !validId(job.parentAttempt)) ||
+    !job.window ||
+    typeof job.window !== 'object' ||
+    typeof job.window.ownSaved !== 'boolean' ||
+    !Array.isArray(job.window.connected) ||
+    !Array.isArray(job.window.exact)
   )
     throw new Error('Saved memory job is invalid');
-  for (const source of value.window.connected) if (!validId(source)) throw new Error('Saved memory job has an invalid source');
-  for (const ref of value.window.exact) validateRef(ref);
-  validateLabels(value.orderLabels);
-  const job = clone(value);
+  for (const source of job.window.connected) if (!validId(source)) throw new Error('Saved memory job has an invalid source');
+  for (const ref of job.window.exact) validateRef(ref);
+  validateLabels(job.orderLabels);
   const snapshot = instructions.getSnapshot(job.snapshot);
   if (snapshot.attempt !== job.attempt || snapshot.project !== job.project || !snapshot.stages.some((stage) => stage.id === job.stage)) {
     throw new Error('Instruction snapshot does not match the saved memory job');
@@ -175,14 +183,15 @@ export function createSessionBroker(
   port?: StrictPort,
 ): SessionBroker {
   const sessions = new Map<string, ActiveSession>();
+  const handles = new WeakMap<object, ActiveSession>();
   const pending = new Map<string, PendingAdmission>();
   const orphaned = new Map<string, OrphanedSession>();
 
   const unavailable = () => new Error('STRICT_UNAVAILABLE: no trusted P4 session port is configured');
-  const bySession = (input: SessionRef): ActiveSession => {
-    if (!input || typeof input !== 'object' || !validId(input.attempt)) throw new Error('Invalid memory session reference');
-    const record = sessions.get(input.attempt);
-    if (!record || record.state !== 'active' || record.ref.generation !== input.generation || record.ref.runtimeId !== input.runtimeId)
+  const bySession = (input: SessionHandle): ActiveSession => {
+    if (!input || typeof input !== 'object') throw new Error('Invalid memory session handle');
+    const record = handles.get(input as object);
+    if (!record || record.state !== 'active' || sessions.get(record.job.attempt) !== record)
       throw new Error('Memory session is invalid, revoked, or stale');
     return record;
   };
@@ -193,7 +202,7 @@ export function createSessionBroker(
     if (record.state !== 'active' || sessions.get(record.job.attempt) !== record)
       throw new Error('Memory session was revoked during validation');
   };
-  const withSession = <T>(input: SessionRef, effect: (record: ActiveSession) => T, action?: InstructionAction): T => {
+  const withSession = <T>(input: SessionHandle, effect: (record: ActiveSession) => T, action?: InstructionAction): T => {
     const record = bySession(input);
     if (record.busy) throw new Error('Memory session reentry denied');
     record.busy = true;
@@ -210,7 +219,7 @@ export function createSessionBroker(
     }
   };
 
-  const openAttempt = async (attempt: string, expectedParent?: ActiveSession): Promise<SessionRef> => {
+  const openAttempt = async (attempt: string, expectedParent?: ActiveSession): Promise<SessionHandle> => {
     if (!port) throw unavailable();
     if (!validId(attempt)) throw new Error('Invalid memory job attempt');
     if (sessions.has(attempt) || pending.has(attempt) || orphaned.has(attempt)) throw new Error('Memory attempt already has a session');
@@ -221,7 +230,7 @@ export function createSessionBroker(
     pending.set(attempt, pendingAdmission);
     let ref: SessionRef | undefined;
     try {
-      const loaded = loadJob(attempt);
+      const loaded = clone(loadJob(attempt));
       const job = validateJob(loaded, attempt, instructions);
       if (job.parentAttempt) {
         if (!expectedParent || job.parentAttempt !== expectedParent.job.attempt)
@@ -240,15 +249,6 @@ export function createSessionBroker(
       if (pendingAdmission.cancelled) throw new Error('Memory admission was revoked while waiting');
       if (expectedParent) assertCurrent(expectedParent);
       const lease = memory.openScoped(job.reader, job.attempt, job.window, expectedParent?.lease);
-      const record: ActiveSession = {
-        job,
-        ref,
-        lease,
-        ...(expectedParent ? { parentAttempt: expectedParent.job.attempt } : {}),
-        state: 'active',
-        busy: false,
-        issuedLabels: new Map(),
-      };
       if (job.orderLabels.origin.length || job.orderLabels.requires.length) {
         const direct = job.orderLabels.requires.filter((dependency): dependency is MemoryRef => dependency.kind !== 'external');
         if (
@@ -271,8 +271,20 @@ export function createSessionBroker(
         memory.retire(lease);
         throw new Error('Memory admission was revoked before activation');
       }
+      const handle = Object.freeze(Object.create(null)) as SessionHandle;
+      const record: ActiveSession = {
+        job,
+        ref,
+        handle,
+        lease,
+        ...(expectedParent ? { parentAttempt: expectedParent.job.attempt } : {}),
+        state: 'active',
+        busy: false,
+        issuedLabels: new Map(),
+      };
+      handles.set(handle as object, record);
       sessions.set(attempt, record);
-      return clone(ref);
+      return handle;
     } catch (error) {
       if (ref) {
         let stopped: StopResult | undefined;
@@ -302,6 +314,7 @@ export function createSessionBroker(
     },
     delegate(parentRef, attempt) {
       if (!port) throw unavailable();
+      if (!validId(attempt)) throw new Error('Invalid memory job attempt');
       const parent = bySession(parentRef);
       if (parent.busy) throw new Error('Memory session reentry denied');
       parent.busy = true;
@@ -316,6 +329,8 @@ export function createSessionBroker(
       }
     },
     search(session, query, cursor) {
+      if (typeof query !== 'string' || (cursor !== undefined && typeof cursor !== 'string'))
+        throw new Error('Invalid memory search request');
       return withSession(session, (record) => memory.select(record.lease, query, cursor));
     },
     selected(session) {
@@ -325,23 +340,39 @@ export function createSessionBroker(
       return withSession(session, (record) => {
         const labels = memory.currentLabels(record.lease);
         const copy = clone(labels);
-        record.issuedLabels.set(labelsKey(copy), copy);
-        return copy;
+        record.issuedLabels.set(labelsKey(copy), clone(copy));
+        return clone(copy);
       });
     },
     readDerived(session, labels) {
+      const record = bySession(session);
+      if (record.busy) throw new Error('Memory session reentry denied');
+      const capturedLabels = clone(labels);
+      validateLabels(capturedLabels);
       withSession(session, (record) => {
-        validateLabels(labels);
-        const snapshot = record.issuedLabels.get(labelsKey(labels));
+        const snapshot = record.issuedLabels.get(labelsKey(capturedLabels));
         if (!snapshot) throw new Error('Derived memory labels were not issued by this session');
         memory.recordDerivedRead(record.lease, clone(snapshot));
       });
     },
     authorize(session, action) {
+      const record = bySession(session);
+      if (record.busy) throw new Error('Memory session reentry denied');
+      const capturedAction = clone(action);
+      if (
+        !capturedAction ||
+        typeof capturedAction !== 'object' ||
+        !validId(capturedAction.attempt) ||
+        !validId(capturedAction.snapshot) ||
+        !validId(capturedAction.stage) ||
+        typeof capturedAction.actionId !== 'string' ||
+        typeof capturedAction.scope !== 'string'
+      )
+        throw new Error('Invalid instruction action');
       return withSession(
         session,
         (record) => {
-          const captured = clone(action);
+          const captured = capturedAction;
           if (captured.attempt !== record.job.attempt || captured.snapshot !== record.job.snapshot || captured.stage !== record.job.stage)
             return { state: 'unavailable', reason: 'action-does-not-match-saved-job' };
           const gate = instructions.gate(captured);
@@ -357,7 +388,7 @@ export function createSessionBroker(
             return { state: 'unavailable', reason: `strict-session-changed-after-gate: ${(error as Error).message}` };
           }
         },
-        action,
+        capturedAction,
       );
     },
     finishLesson(session, ordinal, text) {

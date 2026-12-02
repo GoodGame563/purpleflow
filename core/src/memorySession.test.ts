@@ -5,7 +5,14 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createInstructionService, type InstructionAction, type InstructionSnapshotRequest } from './services/instructions.js';
 import { createMemoryRegistry } from './services/memory.js';
-import { createSessionBroker, type Job, type SessionRef, type StopResult, type StrictPort } from './services/memorySession.js';
+import {
+  createSessionBroker,
+  type Job,
+  type SessionHandle,
+  type SessionRef,
+  type StopResult,
+  type StrictPort,
+} from './services/memorySession.js';
 
 const contexts = new Set<{ close(): void }>();
 
@@ -98,13 +105,21 @@ test('broker binds session to saved job and uses exact memory refs and instructi
   memory.setGrant(memory.revision, 'A', 'B', { mode: 'saved' });
   const saved = job(snapshot.id, 'attempt-1', { window: { ownSaved: true, connected: [], exact: [allowed] } });
   let admitted: Job | undefined;
+  let admittedRef: SessionRef | undefined;
+  let assertCalls = 0;
   const port = testPort({
     onAdmit: (value) => {
       admitted = value;
     },
+    onAssert: (value) => {
+      admittedRef = value;
+      assertCalls++;
+    },
   });
   const broker = createSessionBroker(memory, instructions, () => structuredClone(saved), port);
   const session = await broker.open('attempt-1');
+  assert.equal(Object.keys(session).length, 0);
+  assert.equal(Object.isFrozen(session), true);
   assert.equal(admitted?.attempt, 'attempt-1');
   assert.deepEqual(
     broker.search(session, 'canary').items.map((item) => item.ref),
@@ -130,8 +145,10 @@ test('broker binds session to saved job and uses exact memory refs and instructi
   };
   assert.deepEqual(broker.authorize(session, action), { state: 'ready' });
   assert.deepEqual(broker.authorize(session, action), { state: 'denied', reason: 'action-already-consumed' });
-  const forged = { ...session, runtimeId: 'agent-chosen-runtime' };
+  const forged = structuredClone(admittedRef) as unknown as SessionHandle;
+  const priorAssertCalls = assertCalls;
   assert.throws(() => broker.search(forged, ''), /invalid, revoked, or stale/);
+  assert.equal(assertCalls, priorAssertCalls);
   const lesson = broker.finishLesson(session, 0, 'synthetic derived lesson');
   assert.equal(memory.select(memory.openLease('A', 'owner'), 'synthetic derived lesson').items[0]?.ref.id, lesson.id);
   const stops = await broker.invalidate('attempt-1');
@@ -179,12 +196,95 @@ test('unavailable instruction analysis blocks authorization even with a test ses
 test('mismatched stop confirmation keeps the attempt unavailable for retry', async (t) => {
   const { instructions, memory } = fixture(t);
   const snapshot = addSnapshot(instructions);
-  const port = testPort({ stop: (session) => ({ session: { ...session, runtimeId: 'other-runtime' }, state: 'confirmed' }) });
+  let stoppedRef: SessionRef | undefined;
+  const port = testPort({
+    stop: (session) => {
+      stoppedRef = structuredClone(session);
+      return { session: { ...session, runtimeId: 'other-runtime' }, state: 'confirmed' };
+    },
+  });
   const broker = createSessionBroker(memory, instructions, () => job(snapshot.id), port);
   const session = await broker.open('attempt-1');
-  assert.deepEqual(await broker.invalidate('attempt-1'), [{ session, state: 'unknown' }]);
+  assert.deepEqual(await broker.invalidate('attempt-1'), [{ session: stoppedRef, state: 'unknown' }]);
   await assert.rejects(broker.open('attempt-1'), /already has a session/);
   assert.throws(() => broker.selected(session), /invalid, revoked, or stale/);
+});
+
+test('session handle identity is private to its broker and each new attempt gets a new handle', async (t) => {
+  const { instructions, memory } = fixture(t);
+  const firstSnapshot = addSnapshot(instructions, 'attempt-1');
+  const secondSnapshot = addSnapshot(instructions, 'attempt-2');
+  const port = testPort();
+  const firstBroker = createSessionBroker(
+    memory,
+    instructions,
+    (attempt) => job(attempt === 'attempt-1' ? firstSnapshot.id : secondSnapshot.id, attempt),
+    port,
+  );
+  const firstHandle = await firstBroker.open('attempt-1');
+  const forgedCopy = structuredClone(firstHandle) as SessionHandle;
+  assert.throws(() => firstBroker.search(forgedCopy, 'anything'), /invalid, revoked, or stale/);
+
+  await firstBroker.invalidate('attempt-1');
+  const secondHandle = await firstBroker.open('attempt-2');
+  assert.notEqual(secondHandle, firstHandle);
+  assert.throws(() => firstBroker.search(firstHandle, 'anything'), /invalid, revoked, or stale/);
+
+  const secondBroker = createSessionBroker(memory, instructions, () => job(firstSnapshot.id), testPort());
+  assert.throws(() => secondBroker.search(secondHandle, 'anything'), /invalid, revoked, or stale/);
+});
+
+test('broker captures derived labels and action effects before live-port callbacks can mutate caller inputs', async (t) => {
+  let analyzedAction: InstructionAction | undefined;
+  const { instructions, memory } = fixture(t, {
+    analyze: ({ action }) => {
+      analyzedAction = structuredClone(action);
+      return { status: 'checked', conflicts: [] };
+    },
+  });
+  const snapshot = addSnapshot(instructions);
+  const seed = memory.openLease('B', 'seed');
+  const selected = memory.appendOwn(seed, 0, 'captured dependency marker');
+  const originalAction: InstructionAction = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write',
+    actionId: 'write-file',
+    scope: 'report',
+    effect: { filename: 'original.md' },
+  };
+  let labelsToMutate: ReturnType<typeof memory.currentLabels> | undefined;
+  let actionToMutate: InstructionAction | undefined;
+  const port = testPort({
+    onAssert: () => {
+      if (labelsToMutate) {
+        labelsToMutate.requires = [];
+        labelsToMutate = undefined;
+      }
+      if (actionToMutate) {
+        actionToMutate.effect = { filename: 'changed-by-callback.md' };
+        actionToMutate = undefined;
+      }
+    },
+  });
+  memory.setGrant(memory.revision, 'A', 'B', { mode: 'saved' });
+  const broker = createSessionBroker(
+    memory,
+    instructions,
+    () => job(snapshot.id, 'attempt-1', { reader: 'A', window: { ownSaved: false, connected: ['B'], exact: [] } }),
+    port,
+  );
+  const handle = await broker.open('attempt-1');
+  broker.search(handle, 'captured dependency');
+  const labels = broker.labels(handle);
+  assert.deepEqual(labels.requires, [selected]);
+  labelsToMutate = labels;
+  broker.readDerived(handle, labels);
+  assert.deepEqual(broker.labels(handle).requires, [selected]);
+
+  actionToMutate = originalAction;
+  assert.deepEqual(broker.authorize(handle, originalAction), { state: 'ready' });
+  assert.deepEqual(analyzedAction?.effect, { filename: 'original.md' });
 });
 
 test('revoking a parent while admission waits cancels the exact returned session before activation', async (t) => {
