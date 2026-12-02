@@ -42,6 +42,7 @@ type Mode =
   | 'queued-alias'
   | 'content-refusal-cleanup'
   | 'bundled-early-close'
+  | 'bundled-late-error-no-close'
   | 'handoff-control'
   | 'handoff-early-close'
   | 'handoff-delayed-close'
@@ -54,7 +55,8 @@ type Mode =
   | 'handoff-nonzero-close'
   | 'handoff-zero-close'
   | 'handoff-error-inner-check'
-  | 'handoff-error-outer-check';
+  | 'handoff-error-outer-check'
+  | 'handoff-postcheck-stop-error';
 
 const syntheticCatalog = JSON.stringify({
   models: [
@@ -132,6 +134,7 @@ function parseArgs(): [string, string, string, Mode] {
       'queued-alias',
       'content-refusal-cleanup',
       'bundled-early-close',
+      'bundled-late-error-no-close',
       'handoff-control',
       'handoff-early-close',
       'handoff-delayed-close',
@@ -145,6 +148,7 @@ function parseArgs(): [string, string, string, Mode] {
       'handoff-zero-close',
       'handoff-error-inner-check',
       'handoff-error-outer-check',
+      'handoff-postcheck-stop-error',
     ].includes(mode ?? '')
   ) {
     throw new Error('FIXTURE_ARGUMENTS_INVALID');
@@ -165,6 +169,7 @@ async function main() {
     const codexSha = createHash('sha256').update(codexBytes).digest('hex');
     const calls: Array<{ exe: string; args: string[]; env: NodeJS.ProcessEnv; shell: boolean }> = [];
     let appServerChild: FixtureChild | undefined;
+    let bundledChild: FixtureChild | undefined;
     let resolveAppServerSpawn!: () => void;
     const appServerSpawned = new Promise<void>((resolve) => (resolveAppServerSpawn = resolve));
     let resolveKill!: () => void;
@@ -173,6 +178,7 @@ async function main() {
       const child = new FixtureChild();
       calls.push({ exe, args: [...args], env: { ...options.env }, shell: options.shell === true });
       if (args[0] === 'debug' && args[1] === 'models' && args[2] === '--bundled') {
+        bundledChild = child;
         if (mode === 'bundled-early-close') {
           child.exitCode = 1;
           child.stdin.destroy();
@@ -183,6 +189,27 @@ async function main() {
         }
         queueMicrotask(() => {
           child.emit('spawn');
+          if (mode === 'bundled-late-error-no-close') {
+            child.killAction = () => true;
+            child.stdout.end(
+              JSON.stringify({
+                models: [
+                  {
+                    slug: 'gpt-6-luna',
+                    supported_reasoning_levels: ['low', 'medium', 'high'],
+                    shell_type: 'default',
+                    apply_patch_tool_type: 'default',
+                    tool_mode: 'default',
+                    experimental_supported_tools: ['shell'],
+                    multi_agent_version: 'fixture',
+                    node_repl_disabled: false,
+                  },
+                ],
+              }),
+            );
+            setTimeout(() => child.emit('error', new Error('spawn SECRET_SYNTHETIC_LATE_CHILD_ERROR')), 10);
+            return;
+          }
           child.stdout.end(
             JSON.stringify({
               models: [
@@ -208,6 +235,11 @@ async function main() {
           if (mode === 'handoff-kill-throws') throw new Error('SYNTHETIC_KILL_REFUSED');
           if (mode === 'handoff-kill-false') return false;
           if (mode === 'handoff-unverified') return true;
+          if (mode === 'handoff-postcheck-stop-error') {
+            child.emit('error', new Error('spawn SECRET_SYNTHETIC_STOP_ERROR'));
+            child.closeWith(-4058);
+            return true;
+          }
           return mode === 'handoff-control';
         };
         resolveAppServerSpawn();
@@ -379,6 +411,31 @@ async function main() {
       return;
     }
 
+    if (mode === 'bundled-late-error-no-close') {
+      const first = writer.bundled();
+      await new Promise<void>((resolve) => setTimeout(resolve, 30));
+      const queued = alias.writeNew('catalog.json', '{}');
+      await assert.rejects(first, (error: Error & { stopUnverified?: boolean }) => {
+        assert.equal(error.message, 'PROFILE_SPAWN_FAILED');
+        assert.equal(error.stopUnverified, true);
+        assert.equal(error.stack?.includes('SECRET_SYNTHETIC_LATE_CHILD_ERROR'), false);
+        return true;
+      });
+      await assert.rejects(queued, /PROFILE_FAILED/);
+      assert.equal(calls.length, 1, 'only synthetic bundled discovery ran');
+      assert.equal(appServerChild, undefined);
+      const before = await readdir(root);
+      const beforeChild = await readdir(childPath);
+      assert.deepEqual(before, ['.harness-profile-base-owner', childName].sort());
+      assert.deepEqual(beforeChild, ['.harness-profile-owner']);
+      await assert.rejects(writer.dispose(), /PROFILE_FAILED/);
+      assert.deepEqual(await readdir(root), before);
+      assert.deepEqual(await readdir(childPath), beforeChild);
+      bundledChild?.closeWith(1);
+      await manuallyDisposeOwnedBase();
+      return;
+    }
+
     if (mode === 'base-check-failure' || mode === 'post-base-check-failure' || mode === 'queued-alias') {
       const marker = await readFile(path.join(root, '.harness-profile-base-owner'), 'utf8');
       if (mode === 'base-check-failure') {
@@ -439,7 +496,15 @@ async function main() {
       };
       const beforeRoot = await readdir(root);
       const beforeChild = await readdir(childPath);
-      if (['handoff-delayed-close', 'handoff-kill-false', 'handoff-kill-throws', 'handoff-unverified'].includes(mode))
+      if (
+        [
+          'handoff-delayed-close',
+          'handoff-kill-false',
+          'handoff-kill-throws',
+          'handoff-unverified',
+          'handoff-postcheck-stop-error',
+        ].includes(mode)
+      )
         failRootCheckNumber = 2;
 
       if (mode === 'handoff-control') {
@@ -461,7 +526,8 @@ async function main() {
         mode === 'handoff-nonzero-close' ||
         mode === 'handoff-zero-close' ||
         mode === 'handoff-error-inner-check' ||
-        mode === 'handoff-error-outer-check'
+        mode === 'handoff-error-outer-check' ||
+        mode === 'handoff-postcheck-stop-error'
       ) {
         const expectedCode =
           mode === 'handoff-error' ||
@@ -470,9 +536,11 @@ async function main() {
           mode === 'handoff-error-inner-check' ||
           mode === 'handoff-error-outer-check'
             ? 'PROFILE_SPAWN_FAILED'
-            : mode === 'handoff-zero-close'
-              ? 'PROFILE_PROBE_ENDED'
-              : 'PROFILE_PROBE_FAILED';
+            : mode === 'handoff-postcheck-stop-error'
+              ? 'PROFILE_BASE_NATIVE_CHECK_INJECTED'
+              : mode === 'handoff-zero-close'
+                ? 'PROFILE_PROBE_ENDED'
+                : 'PROFILE_PROBE_FAILED';
         const first = writer.startProbe('high');
         await appServerSpawned;
         const queued = alias.bundled();
@@ -485,7 +553,7 @@ async function main() {
         });
         await assert.rejects(queued, /PROFILE_FAILED/);
         assert.ok(appServerChild);
-        assert.equal(appServerChild.killCount, mode === 'handoff-error-no-close' ? 1 : 0);
+        assert.equal(appServerChild.killCount, mode === 'handoff-error-no-close' || mode === 'handoff-postcheck-stop-error' ? 1 : 0);
         await assert.rejects(alias.bundled(), /PROFILE_FAILED/);
         await assert.rejects(writer.dispose(), /PROFILE_FAILED/);
         assert.deepEqual(await readdir(root), beforeRoot);

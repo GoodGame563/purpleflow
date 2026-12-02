@@ -16,7 +16,10 @@ export type ProfileDirectoryRegistration = Readonly<{ path: string; identity: Di
 export type StopResult = Readonly<{ verified: boolean; stopUnverified: boolean }>;
 export type RegisteredProfileWriter = ProfileWriter & {
   profileRegistration(): ProfileDirectoryRegistration;
-  assertNoActiveChild(): void;
+  failureCode(): string | undefined;
+  latchFailure(code: string): string;
+  raceProcessFailure<T>(operation: Promise<T>): Promise<T>;
+  assertNoActiveChild(allowCleanupOnly?: boolean): void;
   assertProcessTransfer(child: ChildProcessWithoutNullStreams): void;
   stopActiveChild(): Promise<StopResult>;
 };
@@ -81,12 +84,16 @@ type Registration = {
   child?: SupervisedChild;
   childClosed: boolean;
   stopUnverified: boolean;
+  stopPromise?: Promise<StopResult>;
   bundledStarted: boolean;
   probeStarted: boolean;
 };
 type SupervisedChild = {
   process: ChildProcessWithoutNullStreams;
   close: Promise<void>;
+  failure: Promise<string>;
+  resolveFailure: (code: string) => void;
+  failureNotified: boolean;
   spawnReady: Promise<void>;
   resolveSpawnReady: () => void;
   spawnObserved: boolean;
@@ -139,12 +146,48 @@ export function safeProfileFailure(code: string, stopUnverified = false): Error 
   return error;
 }
 
+function notifyChildFailure(record: SupervisedChild, code: string): void {
+  if (record.failureNotified) return;
+  record.firstFailureCode = code;
+  record.failureNotified = true;
+  record.resolveFailure(code);
+}
+
+function latchFailure(owner: Registration, cause: unknown, fallback = 'PROFILE_OPERATION_FAILED'): string {
+  if (!owner.firstFailureCode) {
+    owner.firstFailureCode = safeFailureCode(cause, fallback);
+    owner.state = 'failed';
+    owner.cleanupPermitted = false;
+    owner.cleanupAttempted = false;
+  }
+  if (owner.child) notifyChildFailure(owner.child, owner.firstFailureCode);
+  return owner.firstFailureCode;
+}
+
+function rejectLatchedFailure(owner: Registration, cleanupOnlyAllowed: boolean, stopUnverified: boolean): never {
+  const code = owner.firstFailureCode ?? 'PROFILE_OPERATION_FAILED';
+  const mayGrantCleanup = cleanupOnlyAllowed && !stopUnverified;
+  owner.state = 'failed';
+  owner.cleanupPermitted = mayGrantCleanup;
+  owner.cleanupAttempted = false;
+  owner.stopUnverified = owner.stopUnverified || stopUnverified;
+  const error = new ProfileError(code);
+  error.ownerId = owner.id;
+  error.cleanupOnlyAllowed = mayGrantCleanup;
+  error.stopUnverified = owner.stopUnverified;
+  throw error;
+}
+
 function registerChild(owner: Registration, child: ChildProcessWithoutNullStreams): SupervisedChild {
   let resolveClosed!: () => void;
+  let resolveFailure!: (code: string) => void;
   let resolveSpawnReady!: () => void;
   const record: SupervisedChild = {
     process: child,
     close: new Promise<void>((resolve) => (resolveClosed = resolve)),
+    failure: new Promise<string>((resolve) => (resolveFailure = resolve)),
+    resolveFailure: (code) => resolveFailure(code),
+    failureNotified: false,
     spawnReady: new Promise<void>((resolve) => (resolveSpawnReady = resolve)),
     resolveSpawnReady: () => resolveSpawnReady(),
     spawnObserved: false,
@@ -165,8 +208,8 @@ function registerChild(owner: Registration, child: ChildProcessWithoutNullStream
   });
   child.once('error', () => {
     record.errorObserved = true;
-    record.firstFailureCode ??= 'PROFILE_SPAWN_FAILED';
-    owner.firstFailureCode ??= record.firstFailureCode;
+    const code = latchFailure(owner, new ProfileError('PROFILE_SPAWN_FAILED'));
+    notifyChildFailure(record, code);
     record.resolveSpawnReady();
   });
   const closed = (code: number | null = child.exitCode, signal: NodeJS.Signals | null = child.signalCode) => {
@@ -216,6 +259,14 @@ function assertProbeTransfer(record: SupervisedChild): void {
   }
 }
 
+function raceChildFailure<T>(record: SupervisedChild, operation: Promise<T>): Promise<T> {
+  if (record.firstFailureCode) return Promise.reject(new ProfileError(record.firstFailureCode));
+  const failure = record.failure.then((code) => {
+    throw new ProfileError(code);
+  });
+  return Promise.race([operation, failure]);
+}
+
 async function waitForChildClose(owner: Registration, record: SupervisedChild, timeoutMs = 2000): Promise<boolean> {
   if (record.closeObserved) return true;
   const timeout = Math.max(1, Math.min(30000, timeoutMs));
@@ -255,7 +306,13 @@ async function stopActiveChild(owner: Registration, timeoutMs?: number): Promise
     owner.stopUnverified = true;
     return { verified: false, stopUnverified: true };
   }
-  return stopChild(owner, owner.child, timeoutMs);
+  if (owner.stopPromise) return owner.stopPromise;
+  if (owner.child.closeObserved) {
+    owner.stopPromise = Promise.resolve({ verified: true, stopUnverified: owner.child.stopUnverified });
+    return owner.stopPromise;
+  }
+  owner.stopPromise = stopChild(owner, owner.child, timeoutMs);
+  return owner.stopPromise;
 }
 
 function norm(p: ProfilePath, value: string): string {
@@ -461,18 +518,8 @@ async function checkOwned(services: ProfileServices, owner: Registration, cleanu
 
 function fail(owner: Registration, cause: unknown, cleanupOnlyAllowed = false, stopUnverified = false): never {
   if (owner.state !== 'ready') throw new ProfileError('PROFILE_FAILED');
-  const mayGrantCleanup = cleanupOnlyAllowed && !stopUnverified;
-  const code = owner.firstFailureCode ?? safeFailureCode(cause);
-  owner.state = 'failed';
-  owner.firstFailureCode = code;
-  owner.cleanupPermitted = mayGrantCleanup;
-  owner.cleanupAttempted = false;
-  owner.stopUnverified = stopUnverified;
-  const error = new ProfileError(code);
-  error.ownerId = owner.id;
-  error.cleanupOnlyAllowed = mayGrantCleanup;
-  error.stopUnverified = stopUnverified;
-  throw error;
+  latchFailure(owner, cause);
+  return rejectLatchedFailure(owner, cleanupOnlyAllowed, stopUnverified);
 }
 
 /** Internal capability check used by the Core wrapper after a delegated request refusal. */
@@ -577,33 +624,46 @@ function restrictedCatalog(text: string, effort: string, originals?: Map<string,
     return false;
   }
 }
-function capture(record: SupervisedChild, maxBytes: number): Promise<string> {
+function capture(owner: Registration, record: SupervisedChild, maxBytes: number): Promise<string> {
   const child = record.process;
   return new Promise((resolve, reject) => {
     let output = '';
     let bytes = 0;
-    let failed = false;
-    const overflow = () => {
-      if (failed) return;
-      failed = true;
-      reject(new ProfileError('PROFILE_OUTPUT_LIMIT'));
+    let settled = false;
+    const cleanupOutput = () => {
+      child.stdout.removeListener('data', onStdout);
+      child.stderr.removeListener('data', onStderr);
     };
-    child.stdout.on('data', (chunk: Buffer | string) => {
+    const settle = (finish: () => void) => {
+      if (settled) return;
+      settled = true;
+      cleanupOutput();
+      finish();
+    };
+    const fail = (cause: unknown) => {
+      const code = latchFailure(owner, cause);
+      settle(() => reject(new ProfileError(code)));
+    };
+    const onStdout = (chunk: Buffer | string) => {
+      if (settled) return;
       const text = chunk.toString();
       bytes += Buffer.byteLength(text);
-      if (bytes > maxBytes) overflow();
+      if (bytes > maxBytes) fail(new ProfileError('PROFILE_OUTPUT_LIMIT'));
       else output += text;
-    });
-    child.stderr.on('data', (chunk: Buffer | string) => {
+    };
+    const onStderr = (chunk: Buffer | string) => {
+      if (settled) return;
       bytes += Buffer.byteLength(chunk.toString());
-      if (bytes > maxBytes) overflow();
-    });
+      if (bytes > maxBytes) fail(new ProfileError('PROFILE_OUTPUT_LIMIT'));
+    };
+    child.stdout.on('data', onStdout);
+    child.stderr.on('data', onStderr);
+    void record.failure.then((code) => settle(() => reject(new ProfileError(code))));
     void record.close.then(() => {
-      if (failed) return;
-      failed = true;
-      if (record.firstFailureCode) reject(new ProfileError(record.firstFailureCode));
-      else if (record.closeCode === 0 && record.closeSignal === null) resolve(output);
-      else reject(new ProfileError('PROFILE_PROBE_FAILED'));
+      if (record.firstFailureCode) settle(() => reject(new ProfileError(record.firstFailureCode!)));
+      else if (!record.spawnObserved) fail(new ProfileError('PROFILE_SPAWN_FAILED'));
+      else if (record.closeCode === 0 && record.closeSignal === null) settle(() => resolve(output));
+      else fail(new ProfileError('PROFILE_PROBE_FAILED'));
     });
   });
 }
@@ -676,6 +736,7 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
   const env = childEnv(profilePath, services.envSource, p === path.win32);
   const writer: RegisteredProfileWriter = {
     async bundled() {
+      if (owner.state !== 'ready') throw new ProfileError('PROFILE_FAILED');
       try {
         await checkOwned(services, owner);
         if (owner.files.size || owner.bundledStarted) throw new ProfileError('PROFILE_BUNDLED_ORDER');
@@ -699,28 +760,35 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
           throw new ProfileError('PROFILE_SPAWN_FAILED');
         }
         const record = registerChild(owner, child);
-        const captured = capture(record, MAX_CAPTURE).then(
+        const captured = capture(owner, record, MAX_CAPTURE).then(
           (output) => ({ output, error: undefined as unknown }),
           (error: unknown) => ({ output: undefined, error }),
         );
         await waitForSpawn(record, services.stopTimeoutMs);
-        if (record.firstFailureCode) throw new ProfileError(record.firstFailureCode);
+        if (owner.firstFailureCode || record.firstFailureCode) throw new ProfileError(owner.firstFailureCode ?? record.firstFailureCode!);
         const capturedResult = await captured;
         if (capturedResult.error) throw capturedResult.error;
         const output = capturedResult.output!;
-        const bundled = JSON.parse(output) as { models?: Record<string, unknown>[] };
+        let bundled: { models?: Record<string, unknown>[] };
+        try {
+          bundled = JSON.parse(output) as { models?: Record<string, unknown>[] };
+        } catch {
+          throw new ProfileError('PROFILE_CATALOG_INVALID');
+        }
         if (!Array.isArray(bundled.models) || bundled.models.length === 0) throw new ProfileError('PROFILE_CATALOG_INVALID');
         owner.bundledModels = new Map(
           bundled.models.filter((model) => typeof model.slug === 'string').map((model) => [String(model.slug), structuredClone(model)]),
         );
-        await checkOwned(services, owner);
+        await raceChildFailure(record, checkOwned(services, owner));
         return output;
       } catch (error) {
+        latchFailure(owner, error);
         const stopped = await stopActiveChild(owner, services.stopTimeoutMs);
-        return fail(owner, error, false, stopped.stopUnverified);
+        return rejectLatchedFailure(owner, false, stopped.stopUnverified);
       }
     },
     async writeNew(name, text) {
+      if (owner.state !== 'ready') throw new ProfileError('PROFILE_FAILED');
       try {
         await checkOwned(services, owner);
         if (!ALLOWED.has(name) || owner.files.has(name)) throw new ProfileError('PROFILE_FILE_DENIED');
@@ -740,10 +808,12 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
         owner.files.set(name, { text, identity });
         await checkOwned(services, owner);
       } catch (error) {
+        if (owner.firstFailureCode) return rejectLatchedFailure(owner, false, owner.stopUnverified);
         return fail(owner, error, error instanceof InputRefusal);
       }
     },
     async startProbe(effort) {
+      if (owner.state !== 'ready') throw new ProfileError('PROFILE_FAILED');
       try {
         await checkOwned(services, owner);
         if (!owner.childClosed || owner.probeStarted) throw new ProfileError('PROFILE_PROCESS_RUNNING');
@@ -785,12 +855,13 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
         owner.probeStarted = true;
         await waitForSpawn(record, services.stopTimeoutMs);
         assertProbeTransfer(record);
-        await checkOwned(services, owner);
+        await raceChildFailure(record, checkOwned(services, owner));
         assertProbeTransfer(record);
         return child;
       } catch (error) {
+        latchFailure(owner, error);
         const stopped = await stopActiveChild(owner, services.stopTimeoutMs);
-        return fail(owner, error, false, stopped.stopUnverified);
+        return rejectLatchedFailure(owner, false, stopped.stopUnverified);
       }
     },
     async dispose() {
@@ -799,6 +870,7 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
       if (owner.state !== 'ready' && !cleanupOnly) throw new ProfileError('PROFILE_FAILED');
       owner.cleanupAttempted = true;
       try {
+        if (cleanupOnly && owner.child?.errorObserved) throw new ProfileError('PROFILE_FAILED');
         await checkOwned(services, owner, cleanupOnly);
         if (!owner.childClosed) throw new ProfileError('PROFILE_PROCESS_RUNNING');
         const names = await fs.readdir(profilePath);
@@ -827,8 +899,20 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
     profileRegistration() {
       return Object.freeze({ path: profilePath, identity: authorityIdentity });
     },
-    assertNoActiveChild() {
-      if (owner.child?.firstFailureCode) throw new ProfileError(owner.child.firstFailureCode);
+    failureCode() {
+      return owner.firstFailureCode;
+    },
+    latchFailure(code) {
+      return latchFailure(owner, new ProfileError(SAFE_CODE.test(code) ? code : 'PROFILE_OPERATION_FAILED'));
+    },
+    raceProcessFailure<T>(operation: Promise<T>) {
+      return owner.child ? raceChildFailure(owner.child, operation) : operation;
+    },
+    assertNoActiveChild(allowCleanupOnly = false) {
+      const cleanupOnly = allowCleanupOnly && owner.cleanupPermitted && !owner.cleanupAttempted;
+      if (owner.firstFailureCode && !cleanupOnly) throw new ProfileError(owner.firstFailureCode);
+      if (owner.child?.firstFailureCode && (!cleanupOnly || owner.child.errorObserved))
+        throw new ProfileError(owner.child.firstFailureCode);
       if (owner.stopUnverified) throw new ProfileError('PROFILE_STOP_UNVERIFIED');
       if (!owner.childClosed) throw new ProfileError('PROFILE_PROCESS_RUNNING');
     },

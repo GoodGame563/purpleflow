@@ -162,25 +162,31 @@ function wrappedOperation<T>(
     if (owner.state !== 'ready') throw failed();
     let baseChecked = false;
     try {
-      await assertBaseOwned(inspector, owner);
+      await owner.writer.raceProcessFailure(assertBaseOwned(inspector, owner));
       baseChecked = true;
+      const alreadyFailed = owner.writer.failureCode();
+      if (alreadyFailed) throw safeProfileFailure(alreadyFailed);
       const result = await operation();
-      await assertBaseOwned(inspector, owner);
+      await owner.writer.raceProcessFailure(assertBaseOwned(inspector, owner));
+      const failedDuringPostcheck = owner.writer.failureCode();
+      if (failedDuringPostcheck) throw safeProfileFailure(failedDuringPostcheck);
       verifyResult?.(result);
       return result;
     } catch (error) {
       const requestedCleanup = baseChecked && isProfileCleanupOnlyAllowed(error);
+      const firstCode = owner.firstFailureCode ?? owner.writer.failureCode() ?? getSafeProfileFailureCode(error);
       owner.state = 'failed';
       owner.cleanupPermitted = false;
       owner.cleanupAttempted = false;
-      owner.firstFailureCode ??= getSafeProfileFailureCode(error);
+      owner.firstFailureCode = firstCode;
+      owner.writer.latchFailure(firstCode);
       let stopUnverified: boolean;
       try {
         stopUnverified = (await owner.writer.stopActiveChild()).stopUnverified;
       } catch {
         stopUnverified = true;
       }
-      owner.stopUnverified = stopUnverified;
+      owner.stopUnverified = owner.stopUnverified || stopUnverified;
       if (requestedCleanup && !stopUnverified) {
         try {
           await verifyBaseRegistration(inspector, owner, true);
@@ -189,7 +195,7 @@ function wrappedOperation<T>(
           owner.cleanupPermitted = false;
         }
       }
-      throw safeProfileFailure(owner.firstFailureCode, stopUnverified);
+      throw safeProfileFailure(firstCode, owner.stopUnverified);
     }
   });
 }
@@ -219,7 +225,7 @@ function wrapWriter(inspector: WindowsProfileInspector, owner: BaseRegistration)
         owner.cleanupPermitted = false;
         try {
           await verifyBaseRegistration(inspector, owner, cleanupOnly);
-          owner.writer.assertNoActiveChild();
+          owner.writer.assertNoActiveChild(cleanupOnly);
           await owner.writer.dispose();
           owner.state = 'failed';
           await verifyBaseMarkerAfterChildCleanup(inspector, owner);

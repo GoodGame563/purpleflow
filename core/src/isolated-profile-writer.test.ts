@@ -238,9 +238,10 @@ class FakeChild extends EventEmitter {
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
   killCount = 0;
+  killAction?: () => boolean;
   kill() {
     this.killCount++;
-    return true;
+    return this.killAction?.() ?? true;
   }
   closeWith(code: number, signal: NodeJS.Signals | null = null) {
     this.exitCode = code;
@@ -252,7 +253,14 @@ class FakeChild extends EventEmitter {
     this.emit('close', signal === null ? code : null, signal);
   }
 }
-function fixture(tempBase?: string, configure?: (fs: MemoryFs) => void, appServerEvents?: (child: FakeChild) => void, spawnThrows = false) {
+function fixture(
+  tempBase?: string,
+  configure?: (fs: MemoryFs) => void,
+  appServerEvents?: (child: FakeChild) => void,
+  spawnThrows = false,
+  bundledEvents?: (child: FakeChild) => void,
+  bundledErrorBeforeSpawn = false,
+) {
   const paths = layout(tempBase);
   const fakeFs = new MemoryFs(paths);
   configure?.(fakeFs);
@@ -274,11 +282,20 @@ function fixture(tempBase?: string, configure?: (fs: MemoryFs) => void, appServe
       const child = new FakeChild();
       children.push(child);
       queueMicrotask(() => {
-        child.emit('spawn');
         if (args[0] === 'debug') {
-          child.stdout.end(originalModelText);
-          child.closeWith(0);
-        } else appServerEvents?.(child);
+          if (bundledEvents && bundledErrorBeforeSpawn) bundledEvents(child);
+          else {
+            child.emit('spawn');
+            if (bundledEvents) bundledEvents(child);
+            else {
+              child.stdout.end(originalModelText);
+              child.closeWith(0);
+            }
+          }
+        } else {
+          child.emit('spawn');
+          appServerEvents?.(child);
+        }
       });
       return child as never;
     }) as ProfileServices['spawn'],
@@ -600,6 +617,17 @@ test('one verified cleanup is allowed after a request-content refusal; successfu
   assert.deepEqual(f.fakeFs.mutations, afterCleanup);
 });
 
+test('a later child error revokes cleanup-only permission after a content refusal', async () => {
+  const f = fixture();
+  const w = await writer(f);
+  await w.bundled();
+  const before = [...f.fakeFs.mutations];
+  await assert.rejects(w.writeNew('catalog.json', '{"models":[]}'), /PROFILE_CATALOG_DENIED/);
+  f.children[0]!.emit('error', new Error('spawn SECRET_AFTER_REFUSAL_ERROR'));
+  await assert.rejects(w.dispose(), /PROFILE_FAILED/);
+  assert.deepEqual(f.fakeFs.mutations, before);
+});
+
 test('a failed disposal after a live child is closed permanently cannot retry cleanup', async () => {
   const f = fixture();
   const w = await writer(f);
@@ -651,6 +679,63 @@ test('child error without close uses bounded stop and leaves cleanup permanently
     return true;
   });
   assert.equal(f.children[1].killCount, 1);
+  await assert.rejects(w.dispose(), /PROFILE_FAILED/);
+  assert.deepEqual(f.fakeFs.mutations, mutations);
+});
+
+test('late bundled child error rejects capture, starts one bounded stop, and cannot restore cleanup', async () => {
+  let releaseSpawn!: () => void;
+  const spawned = new Promise<void>((resolve) => (releaseSpawn = resolve));
+  const f = fixture(undefined, undefined, undefined, false, (child) => {
+    releaseSpawn();
+    setTimeout(() => child.emit('error', new Error('spawn SECRET_LATE_CHILD_ERROR')), 0);
+  });
+  const w = await writer(f);
+  const before = [...f.fakeFs.mutations];
+  const first = w.bundled();
+  await spawned;
+  await assert.rejects(first, (error: Error & { stopUnverified?: boolean }) => {
+    assert.equal(error.message, 'PROFILE_SPAWN_FAILED');
+    assert.equal(error.stopUnverified, true);
+    assert.equal(error.message.includes('SECRET_LATE_CHILD_ERROR'), false);
+    assert.equal(error.stack?.includes('SECRET_LATE_CHILD_ERROR'), false);
+    return true;
+  });
+  assert.equal(f.children[0]?.killCount, 1);
+  await assert.rejects(w.dispose(), /PROFILE_FAILED/);
+  assert.deepEqual(f.fakeFs.mutations, before);
+  f.children[0]!.closeWith(-4058);
+  await assert.rejects(w.bundled(), /PROFILE_FAILED/);
+  await assert.rejects(w.dispose(), /PROFILE_FAILED/);
+  assert.equal(f.children[0]?.killCount, 1, 'late close does not trigger a retry or restore the writer');
+});
+
+test('ownership refusal remains the first cause when stop emits a later child error and close', async () => {
+  const state: { fakeFs?: MemoryFs; profilePath: string } = { profilePath: '' };
+  const secret = 'SECRET_SECONDARY_STOP_ERROR';
+  const f = fixture(undefined, undefined, (child) => {
+    const profileEntry = state.fakeFs!.entries.get(state.fakeFs!.key(state.profilePath))!;
+    profileEntry.id++;
+    child.killAction = () => {
+      child.emit('error', new Error('spawn ' + secret));
+      child.closeWith(-4058);
+      return true;
+    };
+  });
+  state.fakeFs = f.fakeFs;
+  const w = await writer(f);
+  await w.bundled();
+  await w.writeNew('catalog.json', modelText);
+  await w.writeNew('config.toml', configText);
+  state.profilePath = w.profileRegistration().path;
+  const mutations = [...f.fakeFs.mutations];
+  await assert.rejects(w.startProbe('high'), (error: Error) => {
+    assert.equal(error.message, 'PROFILE_IDENTITY_CHANGED');
+    assert.equal(error.message.includes(secret), false);
+    assert.equal(error.stack?.includes(secret), false);
+    return true;
+  });
+  assert.equal(f.children[1]?.killCount, 1);
   await assert.rejects(w.dispose(), /PROFILE_FAILED/);
   assert.deepEqual(f.fakeFs.mutations, mutations);
 });
