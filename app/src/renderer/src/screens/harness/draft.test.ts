@@ -50,7 +50,7 @@ test('workflow editing round trip preserves exact arguments, instructions, profi
 
 test('millisecond timeout round trips without binary floating point loss', () => {
   for (const timeoutMs of [1, 1001, 1003, 1005, 2007, 86400000]) {
-    const source = structuredClone(workflow);
+    const source: HarnessWorkflow = structuredClone(workflow);
     source.stages[0].timeoutMs = timeoutMs;
     assert.deepEqual(buildWorkflow(workflowDraft(source)), source);
   }

@@ -14,11 +14,22 @@ export type HarnessStage = { id: string; title: string; role: HarnessRole; timeo
   | { kind: 'external'; profile: HarnessProfile }
 );
 
-export interface HarnessWorkflow {
+export interface HarnessLinear {
   version: 1;
   name: string;
   stages: HarnessStage[];
 }
+
+export type HarnessEdge = { from: string; to: string } & ({ on: 'pass' | 'fail'; maxReturns?: never } | { on: 'fail'; maxReturns: number });
+
+export interface HarnessGraph {
+  version: 2;
+  name: string;
+  stages: HarnessStage[];
+  edges: HarnessEdge[];
+}
+
+export type HarnessWorkflow = HarnessLinear | HarnessGraph;
 
 export interface HarnessEvidence {
   cycle: number;

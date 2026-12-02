@@ -6,6 +6,7 @@ import { writeAtomic } from './store.js';
 import { redactDiagnostics } from './redact.js';
 import { trace } from './trace.js';
 import type { HarnessEvidence, HarnessProfile, HarnessRole, HarnessRun, HarnessStageResult, HarnessWorkflow } from './model/harness.js';
+import { compileGraph } from './harness-graph.js';
 
 const roles: HarnessRole[] = ['planner', 'executor', 'checks', 'reviewer', 'visual', 'auditor'];
 const now = () => new Date().toISOString();
@@ -40,7 +41,7 @@ function strength(p: HarnessProfile): number {
 /** Unknown model pairs cannot claim a stronger reviewer. Program-only workflows need no agent profile. */
 export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
   object(value);
-  if (value.version !== 1) throw new Error('Unsupported workflow version');
+  if (value.version !== 1 && value.version !== 2) throw new Error('Unsupported workflow version');
   text(value.name, 'workflow name', 200);
   if (!Array.isArray(value.stages) || value.stages.length < 1 || value.stages.length > 50) throw new Error('Expected 1–50 stages');
   const ids = new Set<string>();
@@ -64,6 +65,14 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
     } else throw new Error('Invalid stage kind');
   }
   const workflow = structuredClone(value) as unknown as HarnessWorkflow;
+  if (workflow.version === 2) {
+    for (const stage of workflow.stages) {
+      if (stage.role !== 'checks' || (stage.kind !== 'external' && !(stage.kind === 'program' && stage.isolation === 'trusted-host')))
+        throw new Error('Graph stages must be checks using external reports or trusted-host programs');
+    }
+    compileGraph(workflow);
+    return workflow;
+  }
   const executors = workflow.stages.filter((s) => s.role === 'executor' && s.kind !== 'program');
   if (executors.length > 1)
     throw new Error('Multiple agent/external executors are unsupported in one cycle; retry starts a fresh candidate');
@@ -321,6 +330,7 @@ export class HarnessService {
     text(request, 'request', 100000);
     const project = await this.project(projectPath);
     const config = validateHarnessWorkflow(workflow ?? (await this.getWorkflow(project)));
+    if (config.version === 2) throw new Error('Harness graph execution is not available yet');
     this.checkProgramTrust(project, config);
     const rev = await this.revision(project);
     if (!rev.clean) throw new Error('Project must have a clean committed revision before starting');
@@ -371,6 +381,7 @@ export class HarnessService {
 
   private async drive(run: HarnessRun): Promise<HarnessRun> {
     try {
+      if (run.workflow.version === 2) throw new Error('Harness graph execution is not available yet');
       return await this.advance(run);
     } catch (error) {
       const result = this.stages(run).find((s) => s.status !== 'passed') ?? this.stages(run).at(-1)!;
@@ -508,6 +519,7 @@ export class HarnessService {
     return this.locked(id, async () => {
       const run = this.load(id);
       if (!run) throw new Error('Harness run not found');
+      if (run.workflow.version === 2) throw new Error('Harness graph retry is not available yet');
       // Executor is allowed to commit its candidate while the workflow waits; other roles cannot change it.
       const result = this.stages(run).find((s) => s.status === 'waiting');
       const stage = run.workflow.stages.find((s) => s.id === stageId);
