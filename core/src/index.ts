@@ -1,4 +1,5 @@
 export * from './types.js';
+export type { BackgroundClaim, BackgroundPage, BackgroundSchedule, BackgroundJournal } from './model/background.js';
 export { Orchestrator } from './orchestrator.js';
 export type { CoreOptions } from './runtime.js';
 export { STAGE_TITLES } from './stage-info.js';
