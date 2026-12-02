@@ -1,0 +1,323 @@
+# Isolated Agents Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Запустить реальные соседние этапы Codex с различными точными наборами инструментов и навыков, изолированными проверками и отчётами одного кандидата.
+
+**Architecture:** Встроить режим app-server в существующий адаптер Codex. Брокер Core владеет Git и разрешениями. Программы работают в отдельной WSL2-копии разрешённого дерева.
+
+**Tech Stack:** TypeScript, Node 22, Electron, Codex stdio JSON-RPC, Git, Python 3 stdlib, libseccomp, Ubuntu noble x86_64, Bubblewrap.
+
+**Spec:** [P4 и воспроизводимые пробы](../../specs/isolated-agents.md). Для каждого задания приложить эту спецификацию, исходную ревизию и [процесс](../../specs/development-process.md).
+
+## Global Constraints
+
+- База `96bdd24`. Перед стартом сверить новые контракты общего движка, памяти, Git и P3/P5. Не создавать второй движок или реестр разрешений.
+- Luna 6 пишет в своей ветке/worktree. Sol 6.1 проверяет точный коммит. Отдельная Astra 6.2 аудирует. Terra 6.1 проверяет UI. Максимум шесть циклов части, включая первый.
+- Каждая задача заканчивается отдельным коммитом после ревью diff и проверок. В качестве evidence записывать SHA, команду, результат, недоказанные возможности. Повторить после интеграции.
+- При недоступности указанных в шапке навыков исполнять шаги по AGENTS.md с той же независимостью ролей.
+- Не менять глобальный NVM. Для Windows proof добавить в PATH только текущего процесса `C:\Users\radio\.codex\tools\node-v22.23.5-win-x64`. Команды тестов ниже из корня после `npm ci`.
+- Не включать локальные профили, бинарники, credentials и реальные исходные данные других чатов в Git. Диагностика бесплатная, live отдельно.
+- Старые trusted-host и external остаются видимыми режимами. Запрещён автоматический переход на них. Программный маршрут вызывает ноль моделей, включая подготовку и preflight.
+
+## Файлы и стыки
+
+| Узел                                                                                      | Ответственность                                            |
+| ----------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `core/src/model/harness.ts`, `core/src/isolated/policy.ts`                                | Версионированный снимок, привязка к источникам и правам    |
+| `core/src/agents/codex.ts`, `core/src/isolated/codex-session.ts`                          | Новый вход, конфигурация, stdio и локальная проба          |
+| `core/src/isolated/wsl.ts`, `core/assets/isolated/worker.py`                              | Единственный запуск Linux-программы, контроль результата   |
+| `core/src/isolated/workspace.ts`, `broker.ts` в том же каталоге                           | Ревизии, разрешённая проекция, проверка вызова и изменений |
+| `core/src/harness.ts`, `core/src/orchestrator.ts`                                         | Подключение к переходам, locks и восстановлению            |
+| `app/src/shared/ipc.ts`, `app/src/main/index.ts`, `app/src/renderer/src/screens/harness/` | Существующие IPC и экран, вход и объяснение результата     |
+
+---
+
+### Task 1. Политика и снимок
+
+**Files** — модель Harness, policy.ts, `core/src/isolated-policy.test.ts`.
+
+**Interfaces** — `freezePolicy(p: Policy): Readonly<Policy>` принимает уже разрешённые ссылки. `authorize(p: Policy, id: string, currentEpoch: string): Ref` проверяет актуальность и выдаёт одну ссылку. Проверка содержимого и источника обязательна отдельно.
+
+```ts
+type Ref = { id: string; digest: string };
+type Policy = {
+  version: 1;
+  executionId: string;
+  epoch: string;
+  model: string;
+  effort: string;
+  access: 'read-only' | 'project-only';
+  roots: Array<{ repoId: string; sha: string; access: 'read-only' | 'project-only' }>;
+  skills: Ref[];
+  tools: Ref[];
+  memory: Array<Ref & { sourceId: string; grantId: string }>;
+  instructions: Array<Ref & { level: 'stage' | 'project' | 'global' }>;
+};
+```
+
+- [ ] Зафиксировать красный тест пустого списка, отзыва и независимости снимка.
+
+```ts
+const ref = { id: 'harness_read', digest: 'a'.repeat(64) };
+const p: Policy = {
+  version: 1,
+  executionId: 'e1',
+  epoch: '1',
+  model: 'gpt-6-luna',
+  effort: 'high',
+  access: 'read-only',
+  roots: [],
+  skills: [],
+  tools: [ref],
+  memory: [],
+  instructions: [],
+};
+const saved = freezePolicy(p);
+p.tools.length = 0;
+assert.deepEqual(authorize(saved, ref.id, '1'), ref);
+assert.throws(() => authorize(saved, ref.id, '2'), /revoked/);
+assert.throws(() => authorize(freezePolicy(p), ref.id, '1'), /denied/);
+```
+
+- [ ] `npx tsx --test core/src/isolated-policy.test.ts` должен упасть без модуля.
+- [ ] Разрешать точные зарегистрированные ID. Дубликаты, неизвестные поля, неверный digest, неподдерживаемый effort, несовместимые права и неполный источник дают код ошибки. Пустые массивы очищают наследование. Глубоко копировать и заморозить все вложения.
+- [ ] Проверять разрешения до получения текста. Возвращать текст и digest из одной версии источника. Сохранить порядок этап → проект → общие. Поручение отдельно. Явное противоречие правилам ставит зависимый шаг на ожидание с источником, вопросом и областью ответа. Не обещать алгоритмического распознавания всех смысловых конфликтов.
+- [ ] Добавить тест выбора A из A/B, отзыва B у производной A и отсутствия маркеров B/родительского чата в сообщении ребёнку. Без сервиса памяти ненулевой выбор блокируется. Сохранять происхождение производных.
+- [ ] Повторить тест, `npm run typecheck -w @purpleflow/core`, проверить diff. Коммит `feat: freeze isolated stage permissions and context sources`.
+
+### Task 2. Реальный Desktop CLI с динамическими функциями
+
+**Files** — codex.ts, codex-session.ts, `core/src/isolated-codex.test.ts`, `core/scripts/check-isolated-codex.ts`.
+
+**Interfaces** — использовать `detectCodexRuntime` из `core/src/codex-runtime.ts`, типы результатов PurpleFlow и общий redactor. Экспортировать из адаптера `runIsolatedCodex`, старый `runCodex` оставить для прежних сценариев.
+
+```ts
+type Tool = { type: 'function'; name: string; description: string; inputSchema: object };
+type Call = {
+  threadId: string;
+  turnId: string;
+  callId: string;
+  namespace: null;
+  tool: string;
+  arguments: unknown;
+};
+type Dispatch = (call: Call, signal: AbortSignal) => Promise<string>;
+type Session = {
+  policy: Policy;
+  input: string;
+  tools: Tool[];
+  dispatch: Dispatch;
+  signal: AbortSignal;
+};
+type Reply = { threadId: string; model: string; effort: string; report: unknown };
+type RunIsolatedCodex = (session: Session) => Promise<Reply>;
+```
+
+- [ ] Написать локальный интеграционный тест с настоящим CLI и HTTP SSE. Сервер в отдельном процессе без доступа к credentials. На каждое обращение отдавать следующий item. Обёртка ответа воспроизводит пробу.
+
+```js
+const send = (res, id, item) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  for (const event of [
+    { type: 'response.created', response: { id } },
+    { type: 'response.output_item.done', item },
+    { type: 'response.completed', response: { id, output: [item] } },
+  ])
+    res.write('data: ' + JSON.stringify(event) + '\n\n');
+  res.end();
+};
+const allowed = {
+  type: 'function_call',
+  namespace: 'functions',
+  name: 'harness_check',
+  call_id: 'c1',
+  arguments: '{}',
+};
+```
+
+- [ ] `npx tsx core/scripts/check-isolated-codex.ts` обязан завершаться ненулевым кодом без реализации, CLI или квалификации. Никакого skip → PASS.
+- [ ] Точно воспроизвести TOML и преобразование каталога из спеки. Путь каталога и effort через сериализованные `-c` на процесс. Не использовать `codexArgs` с включённой сетью. Выделить общие для двух режимов проверки версии, события, лимиты, завершение и очистку.
+- [ ] Доверенный exe по абсолютному пути и digest. Нейтральные HOME/USERPROFILE/APPDATA и TEMP, закрытый CODEX_HOME Harness, только необходимые системные пути. Запретить proxy override, переменные запуска интерпретаторов, чужие aliases, наследование env и родительских инструкций. Диагностика в отдельном пустом доме. Проверять системные слои до старта MCP. Защитить каталог от подмены ссылкой.
+- [ ] Отдельный официальный вход в рабочий профиль. Состояние через `account/read` без refresh, сохранять только факт и способ входа. Ни одного запроса токенов. Отказ входа не закрывает подготовку программ.
+- [ ] Проверить `app-server --print-startup-config`, `config/read`, `skills/list`, `mcpServerStatus/list` с пагинацией. Не логировать их тела. Посторонний слой, навык, сервер, неполный список, warning о проигнорированном ограничении блокируют до turn.
+- [ ] Реализовать bounded newline JSON-RPC, handshake и thread/start из спеки. В `turn/start` использовать `outputSchema` для отчёта. Сверять модель и effort по ответу thread/start, запретить `model/rerouted`. Различать каталог, запрос, ответ CLI и фактическое подтверждение провайдера.
+- [ ] Привязать dispatch к текущим threadId/turnId. Несовпадение, неявная namespace, повтор callId, неизвестный серверный request или approval не выполняют действие. Отвечать разрешённому вызову `{success:true,contentItems:[{type:'inputText',text}]}`. На timeout/EOF/interrupt завершать дерево и все ожидающие Promise.
+- [ ] Проверять точный состав функций во всех запросах, маркер `$fake`, фиктивные MCP, AGENTS, hooks и каждую запрещённую функцию из спеки. Добавить контроль отказа при снятии ограничения каталога. Два параллельных запуска с различными моделями и пустым набором у второго не разделяют конфиг.
+- [ ] `npx tsx --test core/src/isolated-codex.test.ts core/src/agents.test.ts` и локальная проба. Коммит `feat: run fresh Codex sessions with verified dynamic tools`.
+
+### Task 3. Реальный изолированный запуск программы
+
+**Files** — wsl.ts, worker.py, `core/src/isolated-wsl.test.ts`, `core/scripts/check-isolated-wsl.ts`. Добавить worker в сборку ресурсов Core и проверку установленного приложения.
+
+```ts
+type BlobEntry = { repoId: string; path: string; sha256: string; bytes: Uint8Array };
+type Job = { policy: Policy; program: Ref; files: BlobEntry[]; timeoutMs: number };
+type JobResult = { exitCode: number; stdout: string; stderr: string; files: BlobEntry[] };
+type RunJob = (job: Job, signal: AbortSignal) => Promise<JobResult>;
+```
+
+- [ ] В `check-isolated-wsl.ts` перенести Bash-пробу спеки в проверки обеих политик и отказа за пределами копии. Добавить контроль содержимого внешнего canary, socket EPERM, недоступность /mnt/c, /proc и соседнего workspace.
+- [ ] `npx tsx core/scripts/check-isolated-wsl.ts` должен падать до запуска настоящего sandbox.
+- [ ] Разделить bootstrap и запуск. Извлечь проверенный bwrap в приватный versioned каталог Linux. Для рабочего запуска сеть установки не нужна. Создать манифест файлов runtime, argv, BPF и digest. Первый работающий инструмент — read-only проверка синтаксиса проекта `/bin/dash -n /work/main/check.sh` без подстановки пользовательских аргументов.
+- [ ] Запускать `wsl.exe --distribution Ubuntu --cd / --exec /usr/bin/python3 -I` с доверенным worker фиксированного digest. Только stdin/stdout pipes, framed JSON с ограниченной длиной. Закрывать лишние fd. Передавать файлы по байтам, без Windows mount проекта, gitdir или общих кэшей.
+- [ ] Worker проверяет манифест заново, создаёт Linux-копию 0700 и sandbox из спеки. Обычный UID, отдельные namespace, точные ro-bind, сброс capabilities/env, BPF по умолчанию EPERM. Остальные syscall разрешать только после отдельного теста runtime. Не открывать WSL interop, сеть, vsock или io_uring.
+- [ ] Ограничить размер scratch, число и размер файлов, память, CPU, вывод, wall time. Внешний Linux supervisor контролирует время и разрыв канала. До экспорта дождаться остановки всего дерева. При kill Windows-клиента в Linux не остаётся работающих команд.
+- [ ] Сериализовать только обычные файлы после lstat/open без следования ссылкам. Отказ для symlink/hardlink/socket/FIFO, коллизий имён, изменения RO и превышения квоты. Невалидный набор отбрасывается целиком.
+- [ ] Проверить отрицательный синтаксис `if then` даёт ненулевой код, корректный `echo ok` — 0. Одновременные пробы не видят друг друга. Повторить реальную пробу и `npx tsx --test core/src/isolated-wsl.test.ts`. Коммит `feat: isolate approved programs in WSL namespaces`.
+
+### Task 4. Брокер и ревизии
+
+**Files** — workspace.ts, broker.ts, harness.ts, orchestrator.ts, `core/src/isolated-broker.test.ts` и harness.test.ts. Использовать `Git.addWorktree` из `core/src/git.ts` после проверки доверия репозитория. Не вызывать `prepareWorkspace` с копированием env и подготовкой зависимостей.
+
+```ts
+type Candidate = { repoId: string; base: string; sha: string; branch: string };
+type Lease = {
+  executionId: string;
+  tools: Tool[];
+  dispatch: Dispatch;
+  seal(): Promise<Candidate[]>;
+  close(): Promise<void>;
+};
+type OpenLease = (p: Policy, signal: AbortSignal) => Promise<Lease>;
+```
+
+- [ ] Написать тесты пути как виртуального относительного ключа. Запретить незаявленные repoId, иные варианты регистра и общие каталоги конфигурации.
+
+```ts
+for (const path of ['../outside', '/etc/data', 'C:/x', 'a:b', 'NUL', '.git/config', 'x.']) {
+  assert.throws(() => validateEntryPath(path));
+}
+assert.equal(validateEntryPath('src/main.ts'), 'src/main.ts');
+```
+
+- [ ] `npx tsx --test core/src/isolated-broker.test.ts` должен падать без брокера.
+- [ ] `validateEntryPath(path: string): string` возвращает тот же проверенный ключ. Отвергать backslash, UNC, dot segments, пустые компоненты, управляющие символы, reserved devices, NTFS aliases, Unicode-коллизии. Проверить gitdir/common-dir, alternates, replace refs, конфиги, filters/hooks и fsmonitor до запуска Git. Использовать чистый env и безопасный профиль Git. Непроверяемое местоположение блокировать.
+- [ ] Писатель получает новую ветку/worktree на точном SHA каждого разрешённого репозитория. В проекцию из Git blobs включать только явно разрешённые обычные файлы. Исключать secrets, .env, инструкции автоматического подключения, конфиги CLI, gitlinks и ссылки. Сканировать ввод, вывод и изменения. Не обещать распознавание произвольных неизвестных секретов.
+- [ ] Инструменты `harness_list`, `harness_read`, `harness_write` и зарегистрированные программы. Аргументы с закрытой схемой. При записи обязателен ожидаемый хеш или null для создания. Поиск только внутри проекции. Для программы каждый ID манифеста задаёт точное действие и набор разрешённых данных. Произвольные команды Windows невозможны.
+- [ ] Dispatch повторно сверяет текущие права, состояние сессии, epoch и хеш операции. Один владелец изменений lease. События содержат ID, решение, время, код результата, очищенное резюме. Raw prompt/stdout/arguments не писать. Счётчик отказов отделить от реально выполненных операций.
+- [ ] `seal` проверяет полный diff и базы, сохраняет изменения при наличии Git-права на локальный коммит. Исключённые из проекции исходные файлы не удалять. Не исполнять код кандидата на хосте. Не публиковать и не сливать в пользовательскую папку. Частичный набор коммитов при сбое остаётся незавершённым до сверки.
+- [ ] Изменить `advance`, `inspect`, `evidence` и retry на общий резолвер кандидата. В изолированном режиме проверять SHA отдельно от пользовательского HEAD. Проверки и независимые RO-копии получают строго этот набор SHA. Запретить trusted-host проверки недоверенного кандидата без отдельного права. Старый внешний режим сохраняет свой контракт.
+- [ ] После успешного turn и проверки отчёта Core сам присваивает actor по thread, SHA, цикл и телеметрию. Ненулевой check, пустой отчёт, дрейф, таймаут, повтор, другая роль или модель запрещают pass. Перезапуск между commit и report сверяет журнал без повторного эффекта.
+- [ ] Проверить два репозитория, недоступность третьего, junction, грязную исходную папку, дрейф при ожидании и конкурентное завершение. `npx tsx --test core/src/isolated-broker.test.ts core/src/harness.test.ts`. Коммит `feat: gate candidate worktrees and stage tools in Harness`.
+
+### Task 5. GUI и сквозная приёмка
+
+**Files** — IPC и main из таблицы, `HarnessScreen.tsx`, `draft.ts`, `draft.test.ts`, `app/e2e/isolated-agents.spec.ts`, `docs/specs/isolated-agents.md`.
+
+**Interfaces** — `preflightHarnessStage(projectId, stageId, draftDigest)` возвращает безопасный снимок с причинами ограничений. `loginHarnessCodex()` инициирует официальный вход по явному действию пользователя. Никаких путей, команд, ключей или provider URL из renderer.
+
+- [ ] Тест рабочего экрана без входа и при изменении настроек после проверки.
+
+```ts
+await expect(page.getByText('Требуется вход в Codex')).toBeVisible();
+await expect(page.getByRole('button', { name: 'Войти в Codex' })).toBeEnabled();
+await expect(page.getByRole('button', { name: 'Запустить агента' })).toBeDisabled();
+```
+
+- [ ] `npm run test:e2e -w @purpleflow/app -- isolated-agents` должен падать до появления элементов.
+- [ ] Показать выбор зарегистрированного инструмента, навыка, источника, репозитория, режима, модели и effort. До запуска показать приоритет и различия между запрошенным и подтверждённым, в том числе отсутствие live-подтверждения. Backend перепроверяет digest при запуске. Устаревший результат preflight не включает кнопку.
+- [ ] Добавить действия входа и диагностики WSL без автоматической установки. Показать журнал реальных операций, отказов, ревизии и независимые отчёты. Отключённое ревью или аудит видно в снимке. Для разработки Harness отключение запрещено.
+- [ ] На локальной фикстуре соседние стадии с разными навыками, один писатель и один читатель. Запрещённая запись, отзыв памяти, отсутствие чужого маркера и restart проверяются по файлам и журналу. Terra проверяет доступность причины и действия на узком и широком окне. Снимок не содержит login URL или секреты.
+- [ ] После отдельного входа и разрешения на расход запустить реальную задачу исправления check.sh. Luna исправляет файл. Dash проверяет синтаксис в WSL. Sol независимо проверяет изменение. Astra отдельно аудирует. Зафиксировать ID/модель/effort, разные threadId, реальный вызов инструмента, единый candidate SHA, отказ внешнего чтения и неизменность исходной папки.
+- [ ] `npm run check`, `npm run test:e2e`, обе реальные локальные пробы и smoke установленной сборки. Синтетические, локальные и живые результаты записать отдельно. При отсутствии входа или модели live остаётся открытым. Коммит `feat: expose isolated agent setup and evidence in desktop`.
+
+## Приложение к задаче 2. Воспроизводимая локальная проба
+
+Сохранить блок в отдельный временный `replay.mjs`. Из корня запустить `node <replay.mjs> <абсолютный путь codex.exe> gpt-6-luna`. На базе подготовки все четыре slug из спецификации вернули `OFFLINE OK` при high. Временный профиль создаётся заново, без входа. CLI предупредил, что в TEMP не создаёт PATH aliases. Это короткая проба протокола конкретной сборки. Для рабочего квалификатора нужны разбор структуры каталога инструментов, отрицательные тесты, все настройки и проверки из задачи 2. Не переносить проверку имён регулярным выражением в production.
+
+<!-- prettier-ignore -->
+```js
+import {mkdtempSync,readFileSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {execFileSync,spawn} from 'node:child_process';
+import {createInterface} from 'node:readline';
+import {createServer} from 'node:http';
+import {createHash} from 'node:crypto';
+import assert from 'node:assert/strict';
+
+const [exe, model] = process.argv.slice(2);
+assert.equal(createHash('sha256').update(readFileSync(exe)).digest('hex'),
+  '2a1ec3f1dd463fd30224be4c0c67d3fe83d3d863a3d7539ccad366952436d2aa');
+const cwd = mkdtempSync(join(tmpdir(),'harness-offline-'));
+const env = {SystemRoot:process.env.SystemRoot, CODEX_HOME:cwd, HOME:cwd,
+  USERPROFILE:cwd, APPDATA:cwd, LOCALAPPDATA:cwd, TEMP:cwd, TMP:cwd};
+const bundled = execFileSync(exe,['debug','models','--bundled'],{cwd,env,maxBuffer:20e6});
+const entry = JSON.parse(bundled).models.find(x=>x.slug===model);
+Object.assign(entry,{shell_type:'disabled',apply_patch_tool_type:null,tool_mode:null,
+  experimental_supported_tools:[],multi_agent_version:null,node_repl_disabled:true});
+const catalog = join(cwd,'catalog.json');
+writeFileSync(catalog,JSON.stringify({models:[entry]}));
+const spec = readFileSync('docs/specs/isolated-agents.md','utf8');
+const fence = String.fromCharCode(96).repeat(3);
+const config = spec.split(fence+'toml')[1].split(fence)[0];
+let step = 0, served = 0;
+const server = createServer(async(q,r)=>{
+  if(q.url!=='/v1/responses') return r.writeHead(404).end();
+  let body=''; for await(const part of q) body+=part;
+  const d=JSON.parse(body);
+  assert.equal(d.model,model);
+  assert.equal(d.reasoning.effort,'high');
+  if(!step) assert.deepEqual([...body.matchAll(/"name":"([^"]+)"/g)].map(m=>m[1]),
+    ['functions','harness_check']);
+  if(step===1) assert.match(body,/unsupported call: shell_command/);
+  if(step===2) assert.match(body,/SAFE/);
+  const item = [
+    {type:'function_call',name:'shell_command',call_id:'c1',arguments:'{"command":"echo test"}'},
+    {type:'function_call',namespace:'functions',name:'harness_check',call_id:'c2',arguments:'{}'},
+    {type:'message',role:'assistant',content:[{type:'output_text',text:'ok'}]}
+  ][step++];
+  assert.ok(item);
+  const id='r'+step;
+  r.setHeader('Content-Type','text/event-stream');
+  for(const event of [{type:'response.created',response:{id}},
+      {type:'response.output_item.done',item},{type:'response.completed',response:{id,output:[item]}}])
+    r.write('data: '+JSON.stringify(event)+'\n\n');
+  r.end();
+});
+await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+writeFileSync(join(cwd,'config.toml'),[
+  'model_provider="localp4"',config,'[model_providers.localp4]','name="p4"',
+  'base_url="http://127.0.0.1:'+server.address().port+'/v1"',
+  'wire_api="responses"','supports_websockets=false'
+].join('\n'));
+const child=spawn(exe,['app-server','--strict-config','-c','model_catalog_json='+JSON.stringify(catalog),
+  '-c','model_reasoning_effort="high"'],{cwd,env});
+child.stderr.resume();
+const send=m=>child.stdin.write(JSON.stringify(m)+'\n');
+process.exitCode=1;
+const timer=setTimeout(()=>child.kill(),15000);
+child.on('exit',()=>{clearTimeout(timer);server.closeAllConnections();server.close()});
+createInterface({input:child.stdout}).on('line',line=>{
+  const m=JSON.parse(line);
+  assert.ok(!m.error);
+  if(m.id===1 && m.result){
+    send({method:'initialized'});
+    send({id:2,method:'thread/start',params:{cwd,model,approvalPolicy:'never',
+      sandbox:'read-only',ephemeral:true,allowProviderModelFallback:false,
+      environments:[],selectedCapabilityRoots:[],dynamicTools:[{type:'function',
+        name:'harness_check',description:'safe check',inputSchema:{type:'object',properties:{}}}]}});
+  }
+  if(m.id===2 && m.result){
+    assert.equal(m.result.model,model);
+    assert.equal(m.result.reasoningEffort,'high');
+    send({id:3,method:'turn/start',params:{threadId:m.result.thread.id,environments:[],
+      effort:'high',input:[{type:'text',text:'hi'}]}});
+  }
+  if(m.method==='item/tool/call'){
+    assert.equal(m.params.namespace,null);
+    assert.equal(m.params.tool,'harness_check');
+    served++;
+    send({id:m.id,result:{success:true,contentItems:[{type:'inputText',text:'SAFE'}]}});
+  }
+  if(m.method==='turn/completed'){
+    assert.deepEqual([step,served,m.params.turn.status],[3,1,'completed']);
+    console.log('OFFLINE OK',model);
+    process.exitCode=0;
+    child.kill();
+  }
+});
+send({id:1,method:'initialize',params:{clientInfo:{name:'p4',version:'1'},
+  capabilities:{experimentalApi:true}}});
+```
