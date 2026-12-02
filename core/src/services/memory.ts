@@ -3,6 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   MemoryEntry,
+  MemoryDependency,
+  ExternalRef,
+  ExternalAccessContext,
+  ExternalPolicy,
   MemoryGrant,
   MemoryItem,
   MemoryLease,
@@ -13,7 +17,19 @@ import type {
 } from '../model/memory.js';
 import { acquireMemoryWriterLock, type MemoryWriterLock } from './memoryLock.js';
 
-export type { MemoryEntry, MemoryGrant, MemoryItem, MemoryLease, MemoryPage, MemoryRef, MemoryRegistry } from '../model/memory.js';
+export type {
+  ExternalAccessContext,
+  ExternalPolicy,
+  ExternalRef,
+  MemoryDependency,
+  MemoryEntry,
+  MemoryGrant,
+  MemoryItem,
+  MemoryLease,
+  MemoryPage,
+  MemoryRef,
+  MemoryRegistry,
+} from '../model/memory.js';
 export type { MemoryRef as Ref } from '../model/memory.js';
 
 export interface MemoryRuntime extends MemoryRegistry {
@@ -24,10 +40,11 @@ export interface MemoryRuntime extends MemoryRegistry {
 interface Proposal {
   id: string;
   author: string;
+  authorAttempt?: string;
   target: MemoryRef;
   text: string;
-  origin: MemoryRef[];
-  requires: MemoryRef[];
+  origin: MemoryDependency[];
+  requires: MemoryDependency[];
   status: 'pending' | 'accepted' | 'rejected' | 'stale';
 }
 
@@ -46,12 +63,20 @@ interface LeaseState {
   exposed: Map<string, MemoryItem>;
   /** Immutable-by-convention snapshots for direct items and their required closure. */
   provenance: Map<string, MemoryItem>;
+  /** External resources actually disclosed by a trusted adapter. */
+  externalExposed: Map<string, ExternalRef>;
+  /** Immutable external dependency snapshots, including nested closure. */
+  externalProvenance: Map<string, ExternalRef>;
+  /** Required dependencies returned with each actually disclosed external object. */
+  externalRequirements: Map<string, MemoryDependency[]>;
 }
 
 export interface MemoryRegistryOptions {
   dataDir: string;
   /** Called only after a transcript grant for this exact reader/source pair is validated. */
   readTranscript?: (source: string) => MemoryTranscriptMessage[];
+  /** Trusted adapter policy for the current connection/account state. Omission denies all external data. */
+  externalPolicy?: ExternalPolicy;
   pageSize?: number;
 }
 
@@ -64,12 +89,14 @@ const writers = new Set<string>();
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
 const digest = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
-const refKey = (ref: MemoryRef) => JSON.stringify([ref.source, ref.kind, ref.id, ref.version, ref.hash]);
+const refKey = (ref: MemoryRef) => JSON.stringify(['memory', ref.source, ref.kind, ref.id, ref.version, ref.hash]);
+const externalKey = (ref: ExternalRef) => JSON.stringify(['external', ref.source, ref.account, ref.resource, ref.version, ref.hash]);
+const dependencyKey = (ref: MemoryDependency) => (ref.kind === 'external' ? externalKey(ref) : refKey(ref));
 const grantKey = (reader: string, source: string) => JSON.stringify([reader, source]);
 const same = (left: MemoryRef, right: MemoryRef) => refKey(left) === refKey(right);
-const sameRefSet = (left: MemoryRef[], right: MemoryRef[]) => {
-  const leftKeys = new Set(left.map(refKey));
-  const rightKeys = new Set(right.map(refKey));
+const sameRefSet = (left: MemoryDependency[], right: MemoryDependency[]) => {
+  const leftKeys = new Set(left.map(dependencyKey));
+  const rightKeys = new Set(right.map(dependencyKey));
   return leftKeys.size === rightKeys.size && [...leftKeys].every((key) => rightKeys.has(key));
 };
 const sameItemSnapshot = (left: MemoryItem, right: MemoryItem) =>
@@ -91,6 +118,34 @@ function validateRef(value: unknown): asserts value is MemoryRef {
   }
   const allowed = new Set(['source', 'kind', 'id', 'version', 'hash']);
   if (Object.keys(ref).some((key) => !allowed.has(key))) throw new Error('Invalid memory ref fields');
+}
+
+function validateExternalRef(value: unknown): asserts value is ExternalRef {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid external ref');
+  const ref = value as Record<string, unknown>;
+  if (
+    ref.kind !== 'external' ||
+    !validId(ref.source) ||
+    !validId(ref.account) ||
+    !validId(ref.resource) ||
+    typeof ref.version !== 'string' ||
+    !ref.version.length ||
+    ref.version.length > 256 ||
+    typeof ref.hash !== 'string' ||
+    !HASH.test(ref.hash)
+  ) {
+    throw new Error('Invalid external ref');
+  }
+  const allowed = new Set(['kind', 'source', 'account', 'resource', 'version', 'hash']);
+  if (Object.keys(ref).some((key) => !allowed.has(key))) throw new Error('Invalid external ref fields');
+}
+
+function validateDependency(value: unknown): asserts value is MemoryDependency {
+  if (value && typeof value === 'object' && (value as Record<string, unknown>).kind === 'external') {
+    validateExternalRef(value);
+  } else {
+    validateRef(value);
+  }
 }
 
 function validateGrant(value: unknown, source: string): asserts value is MemoryGrant {
@@ -159,7 +214,7 @@ function validateState(value: unknown): asserts value is State {
     if (!validId(entry.attempt) || !Number.isSafeInteger(entry.ordinal) || entry.ordinal < 0)
       throw new Error('Invalid persisted entry identity');
     if (!Array.isArray(entry.origin) || !Array.isArray(entry.requires)) throw new Error('Invalid persisted provenance');
-    for (const ref of [...entry.origin, ...entry.requires]) validateRef(ref);
+    for (const ref of [...entry.origin, ...entry.requires]) validateDependency(ref);
     const key = refKey(entry.ref);
     if (refs.has(key)) throw new Error('Duplicate persisted memory ref');
     refs.add(key);
@@ -185,16 +240,22 @@ function validateState(value: unknown): asserts value is State {
   for (const raw of state.proposals) {
     if (!raw || typeof raw !== 'object') throw new Error('Invalid persisted proposal');
     const proposal = raw as Proposal;
-    if (Object.keys(proposal).some((key) => !['id', 'author', 'target', 'text', 'origin', 'requires', 'status'].includes(key)))
+    if (
+      Object.keys(proposal).some(
+        (key) => !['id', 'author', 'authorAttempt', 'target', 'text', 'origin', 'requires', 'status'].includes(key),
+      )
+    )
       throw new Error('Unknown persisted proposal fields');
     if (!validId(proposal.id) || !validId(proposal.author) || typeof proposal.text !== 'string' || proposal.text.length > MAX_TEXT) {
       throw new Error('Invalid persisted proposal');
     }
     validateRef(proposal.target);
+    if (proposal.authorAttempt !== undefined && !validId(proposal.authorAttempt))
+      throw new Error('Invalid persisted proposal author attempt');
     if (proposal.target.kind !== 'entry' || !['pending', 'accepted', 'rejected', 'stale'].includes(proposal.status))
       throw new Error('Invalid persisted proposal');
     if (!Array.isArray(proposal.origin) || !Array.isArray(proposal.requires)) throw new Error('Invalid persisted proposal provenance');
-    for (const ref of [...proposal.origin, ...proposal.requires]) validateRef(ref);
+    for (const ref of [...proposal.origin, ...proposal.requires]) validateDependency(ref);
     if (proposalIds.has(proposal.id)) throw new Error('Duplicate persisted proposal');
     proposalIds.add(proposal.id);
   }
@@ -281,6 +342,32 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     if (reader === source) return { mode: 'saved' };
     return state.grants.find((row) => row.reader === reader && row.source === source)?.grant;
   };
+  const externalAllowed = (context: ExternalAccessContext, ref: ExternalRef, purpose: 'read' | 'publish', recipient?: string): boolean => {
+    if (!options.externalPolicy) return false;
+    try {
+      return options.externalPolicy.allowed(context, clone(ref), purpose, recipient) === true;
+    } catch {
+      return false;
+    }
+  };
+  const externalRevision = (context: ExternalAccessContext): string | undefined => {
+    if (!options.externalPolicy) return undefined;
+    try {
+      const revision = options.externalPolicy.revision(context);
+      if (typeof revision !== 'string' || !revision || revision.length > 256) return undefined;
+      return revision;
+    } catch {
+      return undefined;
+    }
+  };
+  const assertExternalRevision = (context: ExternalAccessContext, expected: string | undefined): void => {
+    if (!options.externalPolicy) {
+      if (expected !== undefined) throw new Error('External policy became unavailable');
+      return;
+    }
+    const current = externalRevision(context);
+    if (expected === undefined || current !== expected) throw new Error('External policy became stale');
+  };
   const currentEntriesFor = (reader: string, source: string): MemoryEntry[] => {
     const grant = grantFor(reader, source);
     if (!grant || grant.mode === 'deny' || grant.mode === 'transcript') return [];
@@ -319,6 +406,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
   };
   const resolveReadable = (
     reader: string,
+    attempt: string,
     ref: MemoryRef,
     pathSeen = new Set<string>(),
     transcriptCache?: Map<string, MemoryItem[]>,
@@ -338,8 +426,40 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       item = transcriptFor(reader, ref.source, transcriptCache).find((candidate) => same(candidate.ref, ref));
     }
     if (!item) return undefined;
-    for (const required of item.requires) if (!resolveReadable(reader, required, new Set(pathSeen), transcriptCache)) return undefined;
+    for (const required of item.requires) {
+      if (!resolveDependencyReadable({ reader, attempt }, required, new Set(pathSeen), transcriptCache)) return undefined;
+    }
     return item;
+  };
+  const resolveDependencyReadable = (
+    context: ExternalAccessContext,
+    dependency: MemoryDependency,
+    pathSeen = new Set<string>(),
+    transcriptCache?: Map<string, MemoryItem[]>,
+  ): MemoryDependency | MemoryItem | undefined => {
+    if (dependency.kind === 'external') {
+      const key = externalKey(dependency);
+      if (pathSeen.has(key) || pathSeen.size >= 256 || !externalAllowed(context, dependency, 'read')) return undefined;
+      return clone(dependency);
+    }
+    return resolveReadable(context.reader, context.attempt, dependency, pathSeen, transcriptCache);
+  };
+  const closureHasExternal = (
+    reader: string,
+    ref: MemoryRef,
+    seen = new Set<string>(),
+    transcriptCache?: Map<string, MemoryItem[]>,
+  ): boolean => {
+    const key = refKey(ref);
+    if (seen.has(key) || seen.size >= 256) return false;
+    seen.add(key);
+    const item =
+      ref.kind === 'entry'
+        ? entryFor(ref)
+        : transcriptFor(reader, ref.source, transcriptCache).find((candidate) => same(candidate.ref, ref));
+    return !!item?.requires.some(
+      (dependency) => dependency.kind === 'external' || closureHasExternal(reader, dependency, new Set(seen), transcriptCache),
+    );
   };
   const leaseFor = (lease: MemoryLease): LeaseState => {
     if (closed) throw new Error('Memory registry is closed');
@@ -379,8 +499,8 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       if (!lease.exposed.has(refKey(ref))) throw new Error('Provenance ref was not disclosed to this lease');
     }
     const items = [...lease.exposed.values()];
-    const origin = new Map<string, MemoryRef>();
-    const requires = new Map<string, MemoryRef>();
+    const origin = new Map<string, MemoryDependency>();
+    const requires = new Map<string, MemoryDependency>();
     const addLineage = (ref: MemoryRef, visited = new Set<string>()) => {
       const key = refKey(ref);
       if (visited.has(key)) return;
@@ -388,11 +508,24 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       origin.set(key, ref);
       const item = lease.provenance.get(key) ?? (ref.kind === 'entry' ? entryFor(ref) : undefined);
       if (item) {
-        for (const inherited of item.origin) origin.set(refKey(inherited), inherited);
+        for (const inherited of item.origin) origin.set(dependencyKey(inherited), inherited);
         for (const required of item.requires) {
-          requires.set(refKey(required), required);
-          addLineage(required, visited);
+          requires.set(dependencyKey(required), required);
+          if (required.kind === 'external') addExternalLineage(required, visited);
+          else addLineage(required, visited);
         }
+      }
+    };
+    const addExternalLineage = (ref: ExternalRef, visited = new Set<string>()) => {
+      const key = externalKey(ref);
+      if (visited.has(key)) return;
+      visited.add(key);
+      origin.set(key, ref);
+      requires.set(key, ref);
+      for (const required of lease.externalRequirements.get(key) ?? []) {
+        requires.set(dependencyKey(required), required);
+        if (required.kind === 'external') addExternalLineage(required, visited);
+        else addLineage(required, visited);
       }
     };
     for (const item of items) {
@@ -400,6 +533,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       requires.set(refKey(ref), ref);
       addLineage(ref);
     }
+    for (const ref of lease.externalExposed.values()) addExternalLineage(ref);
     for (const ref of explicit) requires.set(refKey(ref), ref);
     return { origin: [...origin.values()], requires: [...requires.values()] };
   };
@@ -412,7 +546,15 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       if (closed) throw new Error('Memory registry is closed');
       if (!validId(reader) || !validId(attempt)) throw new Error('Invalid lease identity');
       const token = randomBytes(32).toString('base64url');
-      leases.set(token, { reader, attempt, exposed: new Map(), provenance: new Map() });
+      leases.set(token, {
+        reader,
+        attempt,
+        exposed: new Map(),
+        provenance: new Map(),
+        externalExposed: new Map(),
+        externalProvenance: new Map(),
+        externalRequirements: new Map(),
+      });
       return Object.freeze({ token });
     },
     setGrant(rev, reader, source, grant) {
@@ -429,6 +571,8 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       const { session, release } = beginLeaseOperation(lease);
       try {
         const selectionRevision = state.rev;
+        const externalContext = { reader: session.reader, attempt: session.attempt };
+        const policyRevision = externalRevision(externalContext);
         if (typeof query !== 'string' || query.length > 2_000) throw new Error('Invalid memory query');
         let offset = 0;
         if (cursor) {
@@ -465,11 +609,11 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
           if (grant.mode === 'transcript') {
             for (const [index, item] of transcriptFor(session.reader, source, transcriptCache).entries()) {
               transcriptOrder.set(refKey(item.ref), index);
-              if (resolveReadable(session.reader, item.ref, new Set(), transcriptCache)) candidates.push(item);
+              if (resolveReadable(session.reader, session.attempt, item.ref, new Set(), transcriptCache)) candidates.push(item);
             }
           } else {
             for (const entry of currentEntriesFor(session.reader, source)) {
-              if (resolveReadable(session.reader, entry.ref, new Set(), transcriptCache)) candidates.push(entry);
+              if (resolveReadable(session.reader, session.attempt, entry.ref, new Set(), transcriptCache)) candidates.push(entry);
             }
           }
         }
@@ -489,6 +633,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         const pageSize = Math.max(1, Math.min(options.pageSize ?? PAGE_SIZE, PAGE_SIZE));
         const selected = filtered.slice(offset, offset + pageSize);
         const pendingSnapshots = new Map<string, MemoryItem>();
+        const pendingExternalSnapshots = new Map<string, ExternalRef>();
         const recordClosure = (item: MemoryItem, pathSeen = new Set<string>()): void => {
           const key = refKey(item.ref);
           if (pathSeen.has(key)) throw new Error('STALE_PROVENANCE: cyclic disclosure closure');
@@ -500,9 +645,15 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
           const snapshot = prior ?? clone(item);
           pendingSnapshots.set(key, snapshot);
           for (const required of snapshot.requires) {
-            const dependency = resolveReadable(session.reader, required, new Set(), transcriptCache);
+            const dependency = resolveDependencyReadable(
+              { reader: session.reader, attempt: session.attempt },
+              required,
+              new Set(),
+              transcriptCache,
+            );
             if (!dependency) throw new Error('STALE_PROVENANCE: required disclosure is no longer readable');
-            recordClosure(dependency, pathSeen);
+            if (required.kind === 'external') pendingExternalSnapshots.set(externalKey(required), clone(required));
+            else recordClosure(dependency as MemoryItem, pathSeen);
           }
           pathSeen.delete(key);
         };
@@ -517,14 +668,16 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         if (state.rev !== selectionRevision) throw new Error('Memory selection became stale during callback');
         if (leaseFor(lease) !== session) throw new Error('Memory lease became stale during callback');
         for (const item of selected) {
-          if (!resolveReadable(session.reader, item.ref, new Set(), transcriptCache)) {
+          if (!resolveReadable(session.reader, session.attempt, item.ref, new Set(), transcriptCache)) {
             throw new Error('Memory selection access changed during callback');
           }
         }
         if (state.rev !== selectionRevision || leaseFor(lease) !== session) {
           throw new Error('Memory selection became stale before return');
         }
+        assertExternalRevision(externalContext, policyRevision);
         for (const [key, item] of pendingSnapshots) session.provenance.set(key, clone(item));
+        for (const [key, ref] of pendingExternalSnapshots) session.externalProvenance.set(key, clone(ref));
         for (const item of selected) {
           const key = refKey(item.ref);
           if (!session.exposed.has(key)) session.exposed.set(key, clone(session.provenance.get(key)!));
@@ -538,6 +691,8 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       const { session, release } = beginLeaseOperation(lease);
       try {
         const operationRevision = state.rev;
+        const externalContext = { reader: session.reader, attempt: session.attempt };
+        const policyRevision = externalRevision(externalContext);
         if (!Number.isSafeInteger(ordinal) || ordinal < 0 || typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT)
           throw new Error('Invalid lesson');
         const existing = state.entries.find(
@@ -550,15 +705,16 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         const lineage = collectProvenance(session, provenance?.requires);
         const transcriptCache = new Map<string, MemoryItem[]>();
         for (const item of session.exposed.values()) {
-          if (!resolveReadable(session.reader, item.ref, new Set(), transcriptCache)) {
+          if (!resolveReadable(session.reader, session.attempt, item.ref, new Set(), transcriptCache)) {
             throw new Error('Memory source access is no longer valid');
           }
         }
         for (const ref of lineage.requires) {
-          if (!resolveReadable(session.reader, ref, new Set(), transcriptCache)) {
+          if (!resolveDependencyReadable({ reader: session.reader, attempt: session.attempt }, ref, new Set(), transcriptCache)) {
             throw new Error('Memory provenance access is no longer valid');
           }
         }
+        assertExternalRevision(externalContext, policyRevision);
         assertCurrentOperation(lease, session, operationRevision);
         const id = `lesson:${session.attempt}:${ordinal}`;
         if (!validId(id)) throw new Error('Attempt id is too long for a lesson ref');
@@ -568,7 +724,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
             ref,
             text,
             origin: lineage.origin,
-            requires: lineage.requires.filter((required) => required.source !== session.reader),
+            requires: lineage.requires.filter((required) => required.kind === 'external' || required.source !== session.reader),
             attempt: session.attempt,
             ordinal,
           });
@@ -582,26 +738,36 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
       const { session, release } = beginLeaseOperation(lease);
       try {
         const operationRevision = state.rev;
+        const externalContext = { reader: session.reader, attempt: session.attempt };
+        const policyRevision = externalRevision(externalContext);
         validateRef(target);
         if (target.kind !== 'entry' || target.source === session.reader) throw new Error('Proposal must target another source');
         const transcriptCache = new Map<string, MemoryItem[]>();
-        if (!session.exposed.has(refKey(target)) || !resolveReadable(session.reader, target, new Set(), transcriptCache))
+        if (!session.exposed.has(refKey(target)) || !resolveReadable(session.reader, session.attempt, target, new Set(), transcriptCache))
           throw new Error('Proposal target is not currently readable');
         if (typeof text !== 'string' || !text.trim() || text.length > MAX_TEXT) throw new Error('Invalid proposed text');
         const lineage = collectProvenance(session, [target]);
-        if (!resolveReadable(session.reader, target, new Set(), transcriptCache))
+        if (!resolveReadable(session.reader, session.attempt, target, new Set(), transcriptCache))
           throw new Error('Proposal target access is no longer valid');
         for (const ref of lineage.requires) {
-          if (!resolveReadable(session.reader, ref, new Set(), transcriptCache)) {
+          if (!resolveDependencyReadable({ reader: session.reader, attempt: session.attempt }, ref, new Set(), transcriptCache)) {
             throw new Error('Proposal author access is no longer valid');
           }
+          if (
+            ref.kind === 'external' &&
+            !externalAllowed({ reader: session.reader, attempt: session.attempt }, ref, 'publish', target.source)
+          ) {
+            throw new Error('External data is not allowed to be published to this source');
+          }
         }
+        assertExternalRevision(externalContext, policyRevision);
         assertCurrentOperation(lease, session, operationRevision);
         const id = randomBytes(18).toString('hex');
         transact(operationRevision, (next) => {
           next.proposals.push({
             id,
             author: session.reader,
+            authorAttempt: session.attempt,
             target: clone(target),
             text,
             origin: lineage.origin,
@@ -631,21 +797,65 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
           throw new Error('Proposal target version is stale');
         }
         if (accept) {
+          const authorTranscriptCache = new Map<string, MemoryItem[]>();
+          if (
+            !proposal.authorAttempt &&
+            proposal.requires.some(
+              (ref) => ref.kind === 'external' || closureHasExternal(proposal.author, ref, new Set(), authorTranscriptCache),
+            )
+          ) {
+            throw new Error('Proposal author context is unavailable for external provenance');
+          }
+          const authorContext = { reader: proposal.author, attempt: proposal.authorAttempt ?? session.attempt };
+          const authorPolicyRevision = externalRevision(authorContext);
+          const ownerContext = { reader: session.reader, attempt: session.attempt };
+          const ownerPolicyRevision = externalRevision(ownerContext);
           const transcriptCache = new Map<string, MemoryItem[]>();
+          for (const ref of current.requires) {
+            if (!resolveDependencyReadable(ownerContext, ref, new Set(), transcriptCache)) {
+              throw new Error('Proposal target dependency is no longer readable by its owner');
+            }
+          }
           for (const ref of proposal.requires) {
-            if (!resolveReadable(proposal.author, ref, new Set(), transcriptCache)) {
+            if (
+              !resolveDependencyReadable(
+                { reader: proposal.author, attempt: proposal.authorAttempt ?? session.attempt },
+                ref,
+                new Set(),
+                transcriptCache,
+              )
+            ) {
               throw new Error('Proposal author access is no longer valid');
             }
+            if (
+              ref.kind === 'external' &&
+              !externalAllowed({ reader: proposal.author, attempt: proposal.authorAttempt! }, ref, 'publish', proposal.target.source)
+            )
+              throw new Error('External data is no longer allowed to be published to this source');
           }
           const targetAfterCallback = latest(proposal.target.source, proposal.target.id);
           if (!targetAfterCallback || !same(targetAfterCallback.ref, proposal.target)) {
             throw new Error('Proposal target version changed during callback');
           }
           for (const ref of proposal.requires) {
-            if (!resolveReadable(proposal.author, ref, new Set(), transcriptCache)) {
+            if (
+              !resolveDependencyReadable(
+                { reader: proposal.author, attempt: proposal.authorAttempt ?? session.attempt },
+                ref,
+                new Set(),
+                transcriptCache,
+              )
+            ) {
               throw new Error('Proposal author access changed during callback');
             }
+            if (
+              ref.kind === 'external' &&
+              !externalAllowed({ reader: proposal.author, attempt: proposal.authorAttempt! }, ref, 'publish', proposal.target.source)
+            )
+              throw new Error('External publish policy changed during callback');
           }
+          assertExternalRevision(authorContext, authorPolicyRevision);
+          assertExternalRevision(ownerContext, ownerPolicyRevision);
         }
         assertCurrentOperation(lease, session, operationRevision);
         transact(operationRevision, (next) => {
@@ -666,8 +876,8 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
               text: proposal.text,
               origin: uniqueRefs([...current.origin, ...proposal.origin, current.ref]),
               requires: uniqueRefs([
-                ...current.requires.filter((required) => required.source !== session.reader),
-                ...proposal.requires.filter((required) => required.source !== session.reader),
+                ...current.requires.filter((required) => required.kind === 'external' || required.source !== session.reader),
+                ...proposal.requires.filter((required) => required.kind === 'external' || required.source !== session.reader),
               ]),
               attempt: session.attempt,
               ordinal:
@@ -677,6 +887,71 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
             });
           }
         });
+      } finally {
+        release();
+      }
+    },
+    recordRead(lease, ref, requires = []) {
+      const { session, release } = beginLeaseOperation(lease);
+      try {
+        const operationRevision = state.rev;
+        const externalContext = { reader: session.reader, attempt: session.attempt };
+        const policyRevision = externalRevision(externalContext);
+        validateExternalRef(ref);
+        if (!Array.isArray(requires) || requires.length > 10_000) throw new Error('Invalid external provenance');
+        const externalRef = clone(ref);
+        const declared = requires.map((dependency) => {
+          validateDependency(dependency);
+          return clone(dependency);
+        });
+        const context = { reader: session.reader, attempt: session.attempt };
+        if (!externalAllowed(context, externalRef, 'read')) throw new Error('External source access is denied');
+
+        const pendingItems = new Map<string, MemoryItem>();
+        const pendingExternal = new Map<string, ExternalRef>();
+        const transcriptCache = new Map<string, MemoryItem[]>();
+        const visit = (dependency: MemoryDependency, seen: Set<string>): void => {
+          const key = dependencyKey(dependency);
+          if (seen.has(key) || seen.size >= 256) throw new Error('Invalid or cyclic external provenance closure');
+          if (!resolveDependencyReadable(context, dependency, new Set(), transcriptCache)) {
+            throw new Error('External provenance dependency is not currently readable');
+          }
+          if (dependency.kind === 'external') {
+            pendingExternal.set(externalKey(dependency), clone(dependency));
+            return;
+          }
+          const item =
+            dependency.kind === 'entry'
+              ? entryFor(dependency)
+              : transcriptFor(session.reader, dependency.source, transcriptCache).find((candidate) => same(candidate.ref, dependency));
+          if (!item) throw new Error('External provenance dependency is unavailable');
+          const itemKey = refKey(dependency);
+          const prior = session.provenance.get(itemKey) ?? pendingItems.get(itemKey);
+          if (prior && !sameItemSnapshot(prior, item)) throw new Error('STALE_PROVENANCE: metadata changed for an exact ref');
+          const snapshot = prior ?? clone(item);
+          pendingItems.set(itemKey, snapshot);
+          const nextSeen = new Set(seen);
+          nextSeen.add(key);
+          for (const required of snapshot.requires) visit(required, nextSeen);
+        };
+        for (const dependency of declared) visit(dependency, new Set([externalKey(externalRef)]));
+
+        const extKey = externalKey(externalRef);
+        const priorRequirements = session.externalRequirements.get(extKey);
+        if (priorRequirements && !sameRefSet(priorRequirements, declared)) {
+          throw new Error('STALE_PROVENANCE: metadata changed for an exact external ref');
+        }
+        assertExternalRevision(externalContext, policyRevision);
+        assertCurrentOperation(lease, session, operationRevision);
+        // All policy and dependency callbacks have completed. The following in-memory commit is synchronous.
+        session.externalProvenance.set(extKey, clone(externalRef));
+        session.externalExposed.set(extKey, clone(externalRef));
+        session.externalRequirements.set(extKey, clone(priorRequirements ?? declared));
+        for (const [key, item] of pendingItems) session.provenance.set(key, clone(item));
+        for (const [key, dependency] of pendingExternal) session.externalProvenance.set(key, clone(dependency));
+        for (const dependency of declared) {
+          if (dependency.kind === 'external') session.externalProvenance.set(externalKey(dependency), clone(dependency));
+        }
       } finally {
         release();
       }
@@ -694,8 +969,8 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
   };
 }
 
-function uniqueRefs(refs: MemoryRef[]): MemoryRef[] {
-  const result = new Map<string, MemoryRef>();
-  for (const ref of refs) result.set(refKey(ref), ref);
+function uniqueRefs(refs: MemoryDependency[]): MemoryDependency[] {
+  const result = new Map<string, MemoryDependency>();
+  for (const ref of refs) result.set(dependencyKey(ref), ref);
   return [...result.values()];
 }

@@ -194,7 +194,7 @@ test('зависимость от своей записи не требует р
   registry.setGrant(registry.revision, 'A', 'B', { mode: 'saved' });
   const visible = registry.select(registry.openLease('A', 'a1'), 'derived');
   assert.equal(visible.items[0]?.ref.id, derived.id);
-  assert.ok(visible.items[0]?.origin.some((ref) => ref.id === original.id));
+  assert.ok(visible.items[0]?.origin.some((ref) => ref.kind !== 'external' && ref.id === original.id));
   assert.deepEqual(visible.items[0]?.requires, []);
 });
 
@@ -535,8 +535,8 @@ test('repeat disclosure rejects changed exact-ref provenance without partial exp
   const saved = registry.select(a, 'derived after consistent repeat').items[0]!;
   assert.ok(saved.origin.some((source) => source.source === 'C'));
   assert.ok(saved.requires.some((source) => source.source === 'C'));
-  assert.ok(saved.origin.some((source) => source.id === cRef2.id));
-  assert.ok(saved.requires.some((source) => source.id === cRef2.id));
+  assert.ok(saved.origin.some((source) => source.kind !== 'external' && source.id === cRef2.id));
+  assert.ok(saved.requires.some((source) => source.kind !== 'external' && source.id === cRef2.id));
 
   registry.setGrant(registry.revision, 'A2', 'B', { mode: 'transcript' });
   registry.setGrant(registry.revision, 'A2', 'A', { mode: 'saved' });
@@ -584,17 +584,17 @@ test('appendOwn isolates same-lease nested disclosure and keeps independent leas
   assert.ok(independentMarker);
   assert.equal(registry.revision, revision + 1);
   const firstDerived = registry.select(author, 'derived without nested C').items[0]!;
-  assert.ok(firstDerived.requires.some((ref) => ref.id === 'lesson:b-seed:0'));
-  assert.ok(firstDerived.requires.some((ref) => ref.id === 'required'));
+  assert.ok(firstDerived.requires.some((ref) => ref.kind !== 'external' && ref.id === 'lesson:b-seed:0'));
+  assert.ok(firstDerived.requires.some((ref) => ref.kind !== 'external' && ref.id === 'required'));
   assert.equal(
-    firstDerived.requires.some((ref) => ref.id === independentMarker?.id),
+    firstDerived.requires.some((ref) => ref.kind !== 'external' && ref.id === independentMarker?.id),
     false,
   );
 
   assert.equal(registry.select(author, 'C marker').items.length, 1);
   registry.appendOwn(author, 2, 'derived after explicit C selection');
   const secondDerived = registry.select(author, 'derived after explicit C selection').items[0]!;
-  assert.ok(secondDerived.requires.some((ref) => ref.id === independentMarker?.id));
+  assert.ok(secondDerived.requires.some((ref) => ref.kind !== 'external' && ref.id === independentMarker?.id));
 });
 
 test('propose rejects nested same-lease disclosure without creating a proposal', (t) => {
@@ -808,5 +808,225 @@ test('полная переписка сохраняет исходный пор
   assert.deepEqual(
     registry.select(lease, '').items.map((item) => item.text),
     ['line 1', 'line 2'],
+  );
+});
+
+test('recordRead фиксирует только фактически раскрытый внешний ресурс и сохраняет его как обязательную зависимость', (t) => {
+  const dir = tempDir(t);
+  let canReadX = true;
+  const policy = {
+    revision: () => 'drive-policy-v1',
+    allowed: (
+      _context: { reader: string; attempt: string },
+      candidate: { source: string; account: string; resource: string },
+      purpose: string,
+    ) =>
+      purpose === 'read' &&
+      candidate.source === 'drive' &&
+      candidate.account === 'acct-a' &&
+      (candidate.resource === 'Y' || (candidate.resource === 'X' && canReadX)),
+  };
+  const registry = trackedRegistry({ dataDir: dir, externalPolicy: policy });
+  t.after(() => registry.close());
+  const x = {
+    kind: 'external' as const,
+    source: 'drive',
+    account: 'acct-a',
+    resource: 'X',
+    version: 'rev-7',
+    hash: createHash('sha256').update('synthetic X result').digest('hex'),
+  };
+  const y = { ...x, resource: 'Y', hash: createHash('sha256').update('synthetic Y result').digest('hex') };
+  assert.equal(policy.allowed({ reader: 'A', attempt: 'a-external' }, y, 'read'), true);
+  const a = registry.openLease('A', 'a-external');
+  registry.recordRead(a, x);
+  registry.appendOwn(a, 1, 'derived from X');
+  const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as {
+    entries: Array<{ origin: Array<{ kind: string; resource?: string }>; requires: Array<{ kind: string; resource?: string }> }>;
+  };
+  assert.ok(persisted.entries[0]?.origin.some((dependency) => dependency.kind === 'external' && dependency.resource === 'X'));
+  assert.ok(persisted.entries[0]?.requires.some((dependency) => dependency.kind === 'external' && dependency.resource === 'X'));
+  assert.equal(
+    persisted.entries[0]?.requires.some((dependency) => dependency.kind === 'external' && dependency.resource === 'Y'),
+    false,
+  );
+
+  registry.setGrant(registry.revision, 'A2', 'A', { mode: 'saved' });
+  const a2NoExternal = registry.openLease('A2', 'a2-no-x');
+  canReadX = false;
+  assert.deepEqual(registry.select(a2NoExternal, 'derived from X').items, []);
+  canReadX = true;
+  const a2WithExternal = registry.openLease('A2', 'a2-with-x');
+  assert.equal(registry.select(a2WithExternal, 'derived from X').items.length, 1);
+  assert.equal(
+    registry
+      .select(a2WithExternal, 'derived from X')
+      .items[0]?.requires.some((dependency) => dependency.kind === 'external' && dependency.resource === 'Y'),
+    false,
+  );
+  assert.throws(() => registry.recordRead(registry.openLease('A', 'wrong-account'), { ...x, account: 'acct-b' }), /denied/i);
+  const noPolicyDir = tempDir(t);
+  const noPolicy = trackedRegistry({ dataDir: noPolicyDir });
+  const noPolicyLease = noPolicy.openLease('A', 'wrong-registry');
+  assert.throws(() => noPolicy.recordRead(noPolicyLease, x), /denied/i);
+  assert.equal(noPolicy.appendOwn(noPolicyLease, 1, 'no external input').id, 'lesson:wrong-registry:1');
+});
+
+test('external publish policy is checked at proposal and acceptance, retaining a pending proposal on revocation', (t) => {
+  const dir = tempDir(t);
+  let canPublish = false;
+  const externalPolicy = {
+    revision: () => 'drive-policy-v1',
+    allowed: (
+      context: { reader: string; attempt: string },
+      candidate: { source: string; resource: string },
+      purpose: string,
+      recipient?: string,
+    ) =>
+      candidate.source === 'drive' &&
+      candidate.resource === 'X' &&
+      ((purpose === 'read' && context.reader === 'A') ||
+        (purpose === 'publish' && context.reader === 'A' && recipient === 'B' && canPublish)),
+  };
+  const registry = trackedRegistry({ dataDir: dir, externalPolicy });
+  t.after(() => registry.close());
+  const b = registry.openLease('B', 'b-owner');
+  const target = registry.appendOwn(b, 1, 'B original');
+  registry.setGrant(registry.revision, 'A', 'B', { mode: 'saved' });
+  const a = registry.openLease('A', 'a-with-x');
+  const x = {
+    kind: 'external' as const,
+    source: 'drive',
+    account: 'acct-a',
+    resource: 'X',
+    version: 'rev-7',
+    hash: createHash('sha256').update('synthetic X result').digest('hex'),
+  };
+  registry.recordRead(a, x);
+  registry.select(a, 'B original');
+  assert.throws(() => registry.propose(a, target, 'proposal carrying X'), /publish/i);
+  canPublish = true;
+  const proposal = registry.propose(a, target, 'proposal carrying X');
+  canPublish = false;
+  assert.throws(() => registry.decideProposal(b, proposal, true), /publish/i);
+  let persisted = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as {
+    entries: Array<{ ref: Ref; requires: Array<{ kind: string; resource?: string }> }>;
+    proposals: Array<{ id: string; status: string }>;
+  };
+  assert.equal(persisted.proposals.find((candidate) => candidate.id === proposal)?.status, 'pending');
+  assert.equal(persisted.entries.filter((entry) => entry.ref.id === target.id).length, 1);
+  canPublish = true;
+  registry.decideProposal(b, proposal, true);
+  persisted = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as typeof persisted;
+  const accepted = persisted.entries.find((entry) => entry.ref.id === target.id && entry.ref.version === 2)!;
+  assert.ok(accepted.requires.some((dependency) => dependency.kind === 'external' && dependency.resource === 'X'));
+});
+
+test('recordRead rejects an external policy generation change inside the authorizer callback', (t) => {
+  const dir = tempDir(t);
+  let generation = 1;
+  const registry = trackedRegistry({
+    dataDir: dir,
+    externalPolicy: {
+      revision: () => String(generation),
+      allowed: () => {
+        generation++;
+        return true;
+      },
+    },
+  });
+  t.after(() => registry.close());
+  const lease = registry.openLease('A', 'a-revision-change');
+  const x = {
+    kind: 'external' as const,
+    source: 'drive',
+    account: 'acct-a',
+    resource: 'X',
+    version: 'rev-7',
+    hash: createHash('sha256').update('synthetic X result').digest('hex'),
+  };
+  assert.throws(() => registry.recordRead(lease, x), /policy became stale/i);
+  registry.appendOwn(lease, 1, 'no disclosure after policy change');
+  const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as {
+    entries: Array<{ origin: Array<{ kind: string }>; requires: Array<{ kind: string }> }>;
+  };
+  assert.equal(
+    persisted.entries[0]?.origin.some((dependency) => dependency.kind === 'external'),
+    false,
+  );
+  assert.equal(
+    persisted.entries[0]?.requires.some((dependency) => dependency.kind === 'external'),
+    false,
+  );
+});
+
+test('external exact-ref provenance is immutable and repeated reads cannot drop nested dependencies', (t) => {
+  const dir = tempDir(t);
+  let canReadY = true;
+  const registry = trackedRegistry({
+    dataDir: dir,
+    externalPolicy: {
+      revision: () => 'drive-policy-v1',
+      allowed: (_context, candidate) => candidate.resource === 'X' || (candidate.resource === 'Y' && canReadY),
+    },
+  });
+  t.after(() => registry.close());
+  const lease = registry.openLease('A', 'a-external-repeat');
+  const y = {
+    kind: 'external' as const,
+    source: 'drive',
+    account: 'acct-a',
+    resource: 'Y',
+    version: 'rev-2',
+    hash: createHash('sha256').update('synthetic Y result').digest('hex'),
+  };
+  const x = {
+    kind: 'external' as const,
+    source: 'drive',
+    account: 'acct-a',
+    resource: 'X',
+    version: 'rev-7',
+    hash: createHash('sha256').update('synthetic X result').digest('hex'),
+  };
+  registry.recordRead(lease, x, [y]);
+  assert.throws(() => registry.recordRead(lease, x, []), /provenance/i);
+  canReadY = false;
+  assert.throws(() => registry.appendOwn(lease, 1, 'derived from X and Y'), /provenance access/i);
+  canReadY = true;
+  registry.appendOwn(lease, 1, 'derived from X and Y');
+  const saved = registry.select(lease, 'derived from X and Y').items[0]!;
+  assert.ok(saved.requires.some((dependency) => dependency.kind === 'external' && dependency.resource === 'X'));
+  assert.ok(saved.requires.some((dependency) => dependency.kind === 'external' && dependency.resource === 'Y'));
+  assert.equal(
+    saved.requires.some((dependency) => dependency.kind === 'entry' && dependency.source === 'drive'),
+    false,
+  );
+});
+
+test('missing external policy denies result recording before any exposure', (t) => {
+  const dir = tempDir(t);
+  const registry = trackedRegistry({ dataDir: dir });
+  t.after(() => registry.close());
+  const x = {
+    kind: 'external' as const,
+    source: 'drive',
+    account: 'acct-a',
+    resource: 'X',
+    version: 'rev-7',
+    hash: createHash('sha256').update('synthetic X result').digest('hex'),
+  };
+  const lease = registry.openLease('A', 'a-no-policy');
+  assert.throws(() => registry.recordRead(lease, x), /denied/i);
+  registry.appendOwn(lease, 1, 'must have no X lineage');
+  const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'memory', 'v1.json'), 'utf8')) as {
+    entries: Array<{ origin: Array<{ kind: string }>; requires: Array<{ kind: string }> }>;
+  };
+  assert.equal(
+    persisted.entries[0]?.origin.some((dependency) => dependency.kind === 'external'),
+    false,
+  );
+  assert.equal(
+    persisted.entries[0]?.requires.some((dependency) => dependency.kind === 'external'),
+    false,
   );
 });
