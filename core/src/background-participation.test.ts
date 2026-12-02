@@ -139,10 +139,43 @@ test('reserve fences competing replies and validates owner, policy, answer, and 
 test('only ask blockers with a verified current policy can reserve allowOnce', () => {
   const p = journal().participation;
   const notAsk = p.observe(source, 1, blocker({ reason: 'auth' }), 10)!;
-  assert.throws(() => p.reserve(notAsk.ref, 'local-owner', hash('policy-1'), 'allowOnce', 11), /cannot be approved/i);
+  assert.throws(() => p.reserve(notAsk.ref, 'local-owner', hash('policy-1'), 'allowOnce', 11), /cannot be approved|not allowed/i);
   const missingHash = p.observe(source, 2, blocker({ policyHash: null }), 12)!;
-  assert.throws(() => p.reserve(missingHash.ref, 'local-owner', null, 'allowOnce', 13), /cannot be approved|policy/i);
+  assert.throws(() => p.reserve(missingHash.ref, 'local-owner', null, 'allowOnce', 13), /cannot be approved|not allowed|policy/i);
 });
+
+test('Ask permits deny with matching or null policy, while allowOnce still requires a hash', () => {
+  for (const [policyHash, currentPolicyHash] of [
+    [hash('ask-policy'), hash('ask-policy')],
+    [null, null],
+  ] as const) {
+    const p = journal().participation;
+    const request = p.observe(source, policyHash ? 1 : 2, blocker({ policyHash, expiresAt: null }), 10)!;
+    assert.equal(p.reserve(request.ref, 'owner', currentPolicyHash, 'deny', 11).requestId, request.ref.id);
+  }
+});
+
+for (const reason of ['auth', 'access', 'evidence', 'unknown', 'conflict', 'limit', 'interrupted'] as const) {
+  test(`non-Ask ${reason} allows only stop/recheck and rejected replies leave the request unchanged`, () => {
+    const p = journal().participation;
+    const baseSource = { ...source, id: `non-ask-${reason}` };
+    const b = blocker({ reason, expiresAt: null });
+    const request = p.observe(baseSource, 1, b, 10)!;
+    for (const answer of ['deny', 'allowOnce'] as const) {
+      assert.throws(() => p.reserve(request.ref, 'owner', b.policyHash, answer, 11), /not allowed/i);
+      const current = p.list(baseSource.project, 12)[0];
+      assert.equal(current.ref.version, 1);
+      assert.equal(current.state, 'open');
+      assert.equal(current.decisions.length, 0);
+      assert.equal(current.deliveries.length, 3);
+    }
+    for (const answer of ['stop', 'recheck'] as const) {
+      const independent = { ...baseSource, id: `${baseSource.id}-${answer}` };
+      const allowed = p.observe(independent, 1, b, 12)!;
+      assert.equal(p.reserve(allowed.ref, 'owner', b.policyHash, answer, 13).requestId, allowed.ref.id);
+    }
+  });
+}
 
 test('expiry is durable at the exact deadline and clock rollback cannot reopen it', () => {
   const p = journal().participation;
@@ -162,6 +195,51 @@ test('expiry does not infer a result for an answer already in flight', () => {
   assert.equal(current.state, 'uncertain');
   assert.equal(current.decisions[0].outcome, 'unknown');
   assert.throws(() => p.reserve(current.ref, 'owner-b', hash('policy-1'), 'deny', 22), /not open/i);
+});
+
+test('settle and confirm preserve a current recheck as open before expiry and expired at the deadline', () => {
+  for (const viaConfirm of [false, true]) {
+    for (const completedAt of [99, 100]) {
+      const p = journal().participation;
+      const b = blocker({ expiresAt: 100 });
+      const request = p.observe(source, 1, b, 10)!;
+      const decision = p.reserve(request.ref, 'owner', b.policyHash, 'recheck', 11);
+      if (viaConfirm) {
+        p.settle(decision, 'unknown', 12);
+        const uncertain = p.list(source.project, 13)[0];
+        p.confirm(uncertain.ref, decision.decisionId, 'applied', completedAt);
+      } else {
+        p.settle(decision, 'applied', completedAt);
+      }
+      const current = p.observe(source, 1, b, completedAt)!;
+      assert.equal(current.state, completedAt === 100 ? 'expired' : 'open');
+      assert.equal(current.decisions[0].outcome, 'applied');
+      assert.equal(current.ref.version, viaConfirm ? 4 : 3);
+      assert.equal(current.deliveries.length, 3);
+    }
+  }
+});
+
+test('notApplied returns a current recheck to open before expiry and expired at the deadline', () => {
+  for (const viaConfirm of [false, true]) {
+    for (const completedAt of [99, 100]) {
+      const p = journal().participation;
+      const b = blocker({ expiresAt: 100 });
+      const request = p.observe(source, 1, b, 10)!;
+      const decision = p.reserve(request.ref, 'owner', b.policyHash, 'recheck', 11);
+      if (viaConfirm) {
+        p.settle(decision, 'unknown', 12);
+        const uncertain = p.list(source.project, 13)[0];
+        p.confirm(uncertain.ref, decision.decisionId, 'notApplied', completedAt);
+      } else {
+        p.settle(decision, 'notApplied', completedAt);
+      }
+      const current = p.observe(source, 1, b, completedAt)!;
+      assert.equal(current.state, completedAt === 100 ? 'expired' : 'open');
+      assert.equal(current.decisions[0].outcome, 'notApplied');
+      assert.equal(current.ref.version, viaConfirm ? 4 : 3);
+    }
+  }
 });
 
 test('settle records decisions, returns confirmed notApplied to open, and keeps unknown uncertain', () => {
@@ -242,6 +320,41 @@ test('clearing an applying blocker records uncertainty instead of claiming the a
   const [cleared] = p.list(source.project, 13);
   assert.equal(cleared.state, 'uncertain');
   assert.equal(cleared.decisions[0].outcome, 'unknown');
+});
+
+test('clearing or replacing a source head fences late settle and confirm without touching newer state', () => {
+  for (const replacement of [null, blocker({ bindingDigest: hash('replacement'), expiresAt: null })]) {
+    const p = journal().participation;
+    const request = p.observe(source, 1, blocker({ expiresAt: null }), 10)!;
+    const decision = p.reserve(request.ref, 'owner', hash('policy-1'), 'recheck', 11);
+    const newer = p.observe(source, 2, replacement, 12);
+    const before = p.list(source.project, 13);
+    assert.throws(() => p.settle(decision, 'applied', 14), /stale|current source head/i);
+    const uncertain = before.find((item) => item.ref.id === request.ref.id)!;
+    assert.equal(uncertain.decisions[0].outcome, 'unknown');
+    assert.throws(() => p.confirm(uncertain.ref, decision.decisionId, 'applied', 14), /stale|current source head/i);
+    assert.deepEqual(p.list(source.project, 15), before);
+    if (newer) assert.equal(newer.state, 'open');
+  }
+});
+
+test('all digest inputs require JSON strings and invalid observations leave no partial projection', () => {
+  const p = journal().participation;
+  const valid = blocker({ expiresAt: null });
+  const badPolicy = JSON.parse(JSON.stringify({ ...valid, policyHash: [hash('policy-1')] })) as ParticipationBlocker;
+  assert.throws(() => p.observe(source, 1, badPolicy, 10), /hash|digest|string/i);
+  const badBinding = JSON.parse(JSON.stringify({ ...valid, bindingDigest: [valid.bindingDigest] })) as ParticipationBlocker;
+  assert.throws(() => p.observe(source, 1, badBinding, 10), /hash|digest|string/i);
+  const request = p.observe(source, 1, valid, 11)!;
+  assert.throws(() => p.reserve(request.ref, 'owner', [hash('policy-1')] as unknown as string, 'deny', 12), /hash|digest|string/i);
+  assert.throws(
+    () => p.reserve({ ...request.ref, bindingDigest: [valid.bindingDigest] as unknown as string }, 'owner', valid.policyHash, 'deny', 12),
+    /hash|digest|string/i,
+  );
+  assert.equal(p.list(source.project, 13).length, 1);
+  assert.equal(p.list(source.project, 13)[0].ref.version, 1);
+  assert.equal(p.list(source.project, 13)[0].decisions.length, 0);
+  assert.equal(p.list(source.project, 13)[0].deliveries.length, 3);
 });
 
 test('a rejected second delivery insert rolls back head, request, and first channel', () => {

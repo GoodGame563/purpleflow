@@ -5,6 +5,7 @@ import type {
   ParticipationBlocker,
   ParticipationChannel,
   ParticipationDecisionRef,
+  ParticipationAnswer,
   ParticipationOutcome,
   ParticipationRequestRef,
   ParticipationRequestState,
@@ -67,8 +68,10 @@ function exactKeys(value: object, keys: string[], label: string): void {
   }
 }
 
-function validateHash(value: string, label: string): void {
-  if (!HASH_PATTERN.test(value)) throw new TypeError(`${label} must be a lowercase SHA-256 digest`);
+function validateHash(value: unknown, label: string): asserts value is string {
+  if (typeof value !== 'string' || value.length !== 64 || !HASH_PATTERN.test(value)) {
+    throw new TypeError(`${label} must be a lowercase SHA-256 digest string`);
+  }
 }
 
 function canonicalJson(value: unknown): string {
@@ -302,6 +305,24 @@ function currentHead(db: DatabaseSync, row: RequestRow): HeadRow | undefined {
     .get(row.project, row.source_kind, row.source_id) as HeadRow | undefined;
 }
 
+function assertExpectedHead(db: DatabaseSync, row: RequestRow): void {
+  const head = currentHead(db, row);
+  if (!head || head.current_request_id !== row.id || head.source_seq !== row.source_seq) {
+    throw new Error('Participation decision no longer matches the current source head');
+  }
+}
+
+function stateAfterKnownOutcome(
+  row: RequestRow,
+  answer: ParticipationAnswer,
+  outcome: Exclude<ParticipationOutcome, 'unknown'>,
+  now: number,
+): ParticipationRequestState {
+  if (outcome === 'applied' && answer !== 'recheck') return 'resolved';
+  const expiresAt = readExpiredAt(row.blocker_json);
+  return expiresAt !== null && now >= expiresAt ? 'expired' : 'open';
+}
+
 export function createParticipationStore(
   db: DatabaseSync,
   transaction: Transaction,
@@ -384,7 +405,12 @@ export function createParticipationStore(
           throw new Error('Participation request is no longer current');
         const blocker = parseBlocker(due.blocker_json);
         if (currentPolicyHash !== blocker.policyHash) throw new Error('Participation policy changed');
-        if (answer === 'allowOnce' && (currentPolicyHash === null || blocker.reason !== 'ask')) {
+        const askAnswer = answer === 'allowOnce' || answer === 'deny' || answer === 'stop' || answer === 'recheck';
+        const blockedAnswer = answer === 'stop' || answer === 'recheck';
+        if ((blocker.reason === 'ask' && !askAnswer) || (blocker.reason !== 'ask' && !blockedAnswer)) {
+          throw new Error('This answer is not allowed for the current blocker');
+        }
+        if (answer === 'allowOnce' && currentPolicyHash === null) {
           throw new Error('This blocker cannot be approved once');
         }
         const version = due.version + 1;
@@ -420,19 +446,13 @@ export function createParticipationStore(
         if (!row || row.state !== 'applying' || row.version !== ref.version) throw new Error('Stale participation decision');
         const decision = db
           .prepare(
-            'SELECT id FROM participation_decisions WHERE id=? AND request_id=? AND generation=? AND request_version=? AND outcome IS NULL',
+            'SELECT id,answer FROM participation_decisions WHERE id=? AND request_id=? AND generation=? AND request_version=? AND outcome IS NULL',
           )
-          .get(ref.decisionId, row.id, generation, ref.version);
+          .get(ref.decisionId, row.id, generation, ref.version) as { id: string; answer: ParticipationAnswer } | undefined;
         if (!decision) throw new Error('Stale participation decision');
+        assertExpectedHead(db, row);
         db.prepare('UPDATE participation_decisions SET outcome=? WHERE id=?').run(outcome, ref.decisionId);
-        let nextState: ParticipationRequestState;
-        if (outcome === 'applied') nextState = 'resolved';
-        else if (outcome === 'unknown') nextState = 'uncertain';
-        else {
-          const head = currentHead(db, row);
-          const expiresAt = readExpiredAt(row.blocker_json);
-          nextState = head?.current_request_id !== row.id ? 'superseded' : expiresAt !== null && now >= expiresAt ? 'expired' : 'open';
-        }
+        const nextState = outcome === 'unknown' ? 'uncertain' : stateAfterKnownOutcome(row, decision.answer, outcome, now);
         updateState(db, row, nextState, now);
       });
     },
@@ -448,12 +468,19 @@ export function createParticipationStore(
         if (!row) throw new Error('Participation request not found');
         const decision = db
           .prepare(
-            `SELECT id,ref_version,request_version,outcome,
+            `SELECT id,ref_version,request_version,answer,outcome,
               (SELECT max(request_version) FROM participation_decisions WHERE request_id=?) AS latest_version
              FROM participation_decisions WHERE id=? AND request_id=?`,
           )
           .get(row.id, decisionId, row.id) as
-          | { id: string; ref_version: number; request_version: number; outcome: ParticipationOutcome | null; latest_version: number }
+          | {
+              id: string;
+              ref_version: number;
+              request_version: number;
+              answer: ParticipationAnswer;
+              outcome: ParticipationOutcome | null;
+              latest_version: number;
+            }
           | undefined;
         if (!decision || row.state !== 'uncertain' || decision.outcome !== 'unknown') {
           throw new Error('Stale or non-uncertain participation decision');
@@ -466,17 +493,10 @@ export function createParticipationStore(
         ) {
           throw new Error('Stale or non-uncertain participation decision');
         }
+        assertExpectedHead(db, row);
         const head = currentHead(db, row);
-        const state =
-          outcome === 'applied'
-            ? 'resolved'
-            : head?.current_request_id === row.id
-              ? readExpiredAt(row.blocker_json) !== null && now >= (readExpiredAt(row.blocker_json) as number)
-                ? 'expired'
-                : 'open'
-              : head?.current_request_id === null
-                ? 'resolved'
-                : 'superseded';
+        if (!head) throw new Error('Participation decision has no current source head');
+        const state = stateAfterKnownOutcome(row, decision.answer, outcome, now);
         db.prepare("UPDATE participation_decisions SET outcome=? WHERE id=? AND outcome='unknown'").run(outcome, decisionId);
         updateState(db, row, state, now);
       });
