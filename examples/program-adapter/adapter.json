@@ -1,0 +1,36 @@
+{
+  "protocol": 1,
+  "id": "sum",
+  "version": "1.0.0",
+  "title": "Сумма",
+  "runtime": "python",
+  "entry": "sum.py",
+  "files": ["sum.py"],
+  "args": [],
+  "dependencies": [],
+  "secretNames": [],
+  "config": { "type": "object", "properties": {}, "required": [], "additionalProperties": false },
+  "operations": [
+    {
+      "id": "add",
+      "title": "Сложить",
+      "access": "read",
+      "capability": "generic.read",
+      "input": {
+        "type": "object",
+        "properties": { "x": { "type": "integer" }, "y": { "type": "integer" } },
+        "required": ["x", "y"],
+        "additionalProperties": false
+      },
+      "output": { "type": "object", "properties": { "sum": { "type": "integer" } }, "required": ["sum"], "additionalProperties": false },
+      "secrets": { "preflight": [], "execute": [], "status": [] },
+      "timeoutMs": 30000,
+      "retry": { "intervalMs": 1000, "limit": 3 },
+      "status": false,
+      "events": [],
+      "idempotency": "none",
+      "cancelOperation": null,
+      "artifacts": ["receipt"]
+    }
+  ]
+}

@@ -78,6 +78,7 @@ export interface AdapterFacts {
   );
 }
 export interface AdapterRequest extends AdapterEnvelope {
+  connectionId: string;
   destination: string;
   config: Json;
   input: Json;

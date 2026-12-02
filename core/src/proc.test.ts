@@ -121,6 +121,27 @@ test('parseEtime: все формы вывода ps', () => {
   assert.equal(parseEtime('ELAPSED'), null);
 });
 
+test('bounded run limits each byte stream and rejects invalid UTF-8', async () => {
+  const cwd = process.cwd();
+  const env = process.env;
+  const valid = await run(process.execPath, ['-e', 'process.stdout.write("😀")'], { cwd, env, maxBytes: 4, timeoutMs: 5000 });
+  assert.equal(valid.stdout, '😀');
+  assert.equal(valid.encodingError, undefined);
+  const tooMuch = await run(process.execPath, ['-e', 'process.stdout.write("12345")'], { cwd, env, maxBytes: 4, timeoutMs: 5000 });
+  assert.equal(tooMuch.limitExceeded, 'stdout');
+  const stderr = await run(process.execPath, ['-e', 'process.stderr.write("12345")'], { cwd, env, maxBytes: 4, timeoutMs: 5000 });
+  assert.equal(stderr.limitExceeded, 'stderr');
+  const invalid = await run(process.execPath, ['-e', 'process.stdout.write(Buffer.from([255]))'], {
+    cwd,
+    env,
+    maxBytes: 4,
+    timeoutMs: 5000,
+  });
+  assert.equal(invalid.encodingError, true);
+  const input = await run(process.execPath, ['-e', 'process.stdin.resume()'], { cwd, env, input: '12345', maxBytes: 4, timeoutMs: 5000 });
+  assert.equal(input.limitExceeded, 'stdin');
+});
+
 test('killPid: процесс, начавшийся после записи PID, чужой — его не трогаем', { skip: process.platform === 'win32' }, async () => {
   const p = run('sleep', ['30'], { cwd: process.cwd(), env: process.env, group: 'g-pid' });
   await new Promise((r) => setTimeout(r, 200));

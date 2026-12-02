@@ -1,4 +1,5 @@
 import spawn from 'cross-spawn';
+import { spawn as directSpawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import type { Writable } from 'node:stream';
 import treeKill from 'tree-kill';
@@ -26,6 +27,8 @@ export interface RunOptions {
   group?: string;
   /** Сервер: шелл мог выйти, оставив приложение в фоне, — пока оно держит вывод, процесс считается живым. */
   waitForOutput?: boolean;
+  /** Максимум байт отдельно на stdin, stdout и stderr; включает строгую UTF-8 декодировку. */
+  maxBytes?: number;
 }
 
 export interface RunResult {
@@ -39,6 +42,9 @@ export interface RunResult {
   killed: boolean;
   durationMs: number;
   spawnError?: string;
+  limitExceeded?: 'stdin' | 'stdout' | 'stderr';
+  encodingError?: boolean;
+  callbackError?: boolean;
 }
 
 const MAX_BUFFER = 4 * 1024 * 1024;
@@ -174,6 +180,40 @@ function append(buf: string, chunk: string): string {
 
 export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunResult> {
   const started = Date.now();
+  const inputBytes = opts.input == null ? 0 : Buffer.byteLength(opts.input, 'utf8');
+  if (opts.maxBytes != null && (!Number.isSafeInteger(opts.maxBytes) || opts.maxBytes < 0 || inputBytes > opts.maxBytes))
+    return Promise.resolve({
+      code: null,
+      signal: null,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      killed: false,
+      durationMs: 0,
+      limitExceeded: 'stdin',
+    });
+  if (opts.maxBytes != null && opts.shell)
+    return Promise.resolve({
+      code: null,
+      signal: null,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      killed: false,
+      durationMs: 0,
+      spawnError: 'shell is disabled for bounded processes',
+    });
+  if (opts.maxBytes != null && opts.onStdin)
+    return Promise.resolve({
+      code: null,
+      signal: null,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      killed: false,
+      durationMs: 0,
+      spawnError: 'streaming stdin is disabled for bounded processes',
+    });
   return new Promise((resolve) => {
     let child: ChildProcess;
     const superviseServer = process.platform !== 'win32' && opts.shell && opts.waitForOutput;
@@ -185,6 +225,9 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
           detached: true,
           stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
         });
+      } else if (opts.maxBytes != null) {
+        // Bounded adapter calls must never pass through cross-spawn or a shell wrapper.
+        child = directSpawn(cmd, args, { ...spawnOptions, shell: false });
       } else {
         child = opts.shell ? spawn(cmd, { ...spawnOptions, shell: true }) : spawn(cmd, args, spawnOptions);
       }
@@ -241,6 +284,13 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
     let timedOut = false;
     let idle = false;
     let spawnError: string | undefined;
+    let limitExceeded: 'stdin' | 'stdout' | 'stderr' | undefined;
+    let encodingError = false;
+    let callbackError = false;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutDecoder = opts.maxBytes != null ? new TextDecoder('utf-8', { fatal: true }) : null;
+    const stderrDecoder = opts.maxBytes != null ? new TextDecoder('utf-8', { fatal: true }) : null;
     let idleTimer: NodeJS.Timeout | null = null;
     let idlePaused = 0;
     const touch = () => {
@@ -256,26 +306,72 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
     };
     touch();
 
-    child.stdout?.setEncoding('utf8');
-    child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
+    if (opts.maxBytes == null) {
+      child.stdout?.setEncoding('utf8');
+      child.stderr?.setEncoding('utf8');
+    }
+    child.stdout?.on('data', (data: Buffer | string) => {
+      let chunk: string;
+      if (opts.maxBytes != null) {
+        const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        stdoutBytes += bytes.byteLength;
+        if (stdoutBytes > opts.maxBytes) {
+          limitExceeded = 'stdout';
+          void killTree(child);
+          return;
+        }
+        try {
+          chunk = stdoutDecoder!.decode(bytes, { stream: true });
+        } catch {
+          encodingError = true;
+          void killTree(child);
+          return;
+        }
+      } else chunk = String(data);
       stdout = append(stdout, chunk);
       touch();
-      opts.onStdout?.(chunk);
-      if (opts.onStdoutLine) {
-        pending += chunk;
-        let idx: number;
-        while ((idx = pending.indexOf('\n')) >= 0) {
-          const line = pending.slice(0, idx).replace(/\r$/, '');
-          pending = pending.slice(idx + 1);
-          if (line) opts.onStdoutLine(line);
+      try {
+        opts.onStdout?.(chunk);
+        if (opts.onStdoutLine) {
+          pending += chunk;
+          let idx: number;
+          while ((idx = pending.indexOf('\n')) >= 0) {
+            const line = pending.slice(0, idx).replace(/\r$/, '');
+            pending = pending.slice(idx + 1);
+            if (line) opts.onStdoutLine(line);
+          }
         }
+      } catch {
+        callbackError = true;
+        void killTree(child);
       }
     });
-    child.stderr?.on('data', (chunk: string) => {
+    child.stderr?.on('data', (data: Buffer | string) => {
+      let chunk: string;
+      if (opts.maxBytes != null) {
+        const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        stderrBytes += bytes.byteLength;
+        if (stderrBytes > opts.maxBytes) {
+          limitExceeded = 'stderr';
+          void killTree(child);
+          return;
+        }
+        try {
+          chunk = stderrDecoder!.decode(bytes, { stream: true });
+        } catch {
+          encodingError = true;
+          void killTree(child);
+          return;
+        }
+      } else chunk = String(data);
       stderr = append(stderr, chunk);
       touch();
-      opts.onStderr?.(chunk);
+      try {
+        opts.onStderr?.(chunk);
+      } catch {
+        callbackError = true;
+        void killTree(child);
+      }
     });
 
     child.stdin?.on('error', () => {
@@ -306,6 +402,14 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
     });
 
     child.on('close', (code, signal) => {
+      if (opts.maxBytes != null) {
+        try {
+          stdoutDecoder!.decode();
+          stderrDecoder!.decode();
+        } catch {
+          encodingError = true;
+        }
+      }
       if (timer) clearTimeout(timer);
       if (idleTimer) clearTimeout(idleTimer);
       if (graceTimer) clearTimeout(graceTimer);
@@ -313,7 +417,13 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
       set?.delete(child);
       if (set && !set.size) live.delete(group);
       if (pid != null) track(() => tracker?.remove(group, pid));
-      if (pending && opts.onStdoutLine) opts.onStdoutLine(pending);
+      if (pending && opts.onStdoutLine) {
+        try {
+          opts.onStdoutLine(pending);
+        } catch {
+          callbackError = true;
+        }
+      }
       resolve({
         code,
         signal,
@@ -324,6 +434,9 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
         killed: killedByUs.has(child) && !timedOut,
         durationMs: Date.now() - started,
         spawnError,
+        limitExceeded,
+        encodingError: encodingError || undefined,
+        callbackError: callbackError || undefined,
       });
     });
   });
