@@ -209,55 +209,117 @@ assertCurrentOperation(lease, session, operationRevision);
 - [ ] В `core/src/services/instructions.ts` захватить проверенную частную копию действия и ключ до `evaluate`. После анализа не вычислять ключ из исходного аргумента. В `core/src/instructions.test.ts` анализатор меняет `action.effect` через замыкание и свой вход. При разрешении исходного действия изменённое не может оказаться погашенным. Повтор с изменёнными аргументами проходит собственную проверку, в том числе после рестарта. Проверить отказ при изменении ревизии в анализаторе.
 - [ ] Запустить `node --import tsx --test core/src/memory.test.ts core/src/instructions.test.ts core/src/store.test.ts` и `npm run typecheck -w @purpleflow/core`. Сохранить результаты и передать новый SHA на независимые проверки.
 
-### Задача 3. Сессия, потомок и отзыв
+### Задача 3. Посредник сессий и предварительные проверки
 
-Создать `core/src/services/memorySession.ts` и `core/src/memorySession.test.ts`.
-Изменить `core/src/services/{memory,chat,projects,agents}.ts`, `core/src/model/{chat,memory}.ts`, `core/src/kernel.ts`, `core/src/harness.ts`.
-Вход — реестр, `Action` и проверенный адаптер P4. Выход — локальные функции посредника.
+Актуализация 03.12.2026 по `c2af132`, исходные Task 1 `90b22c` и Task 2 `1b0972`. Перед началом сверить базу и раздел Task 3 спецификации. Сохранить историю циклов. Изменения включить как часть Task 3. Допуск к работе с реальным агентом отсутствует.
+
+#### 3a. Область допуска в существующем реестре
+
+Изменить `core/src/services/memory.ts`, `core/src/model/memory.ts` и `core/src/memory.test.ts`. Новые методы внутреннего `MemoryRuntime` недоступны из CoreApi. `MemoryLease`, `MemoryDependency` и `MemoryPage` использовать из модели.
 
 ```ts
-type ChildInput = { order: string; selected: Ref[] };
-interface SessionBroker {
-  open(chat: string, attempt: string, snapshot: string): Promise<Lease>;
-  delegate(parent: Lease, input: ChildInput): Promise<Lease>;
-  dispatch(lease: Lease, action: Action): Promise<Gate>;
-  invalidate(source: string): Promise<void>;
+type Labels = { origin: MemoryDependency[]; requires: MemoryDependency[] };
+type ReadWindow = {
+  ownSaved: boolean;
+  connected: string[];
+  exact: MemoryRef[];
+};
+interface ScopedMemory extends MemoryRuntime {
+  openScoped(reader: string, attempt: string, window: ReadWindow, parent?: MemoryLease): MemoryLease;
+  readExact(lease: MemoryLease, refs: MemoryRef[]): MemoryItem[];
+  currentLabels(lease: MemoryLease): Labels;
+  recordDerivedRead(lease: MemoryLease, labels: Labels): void;
+  retire(lease: MemoryLease): void;
 }
 ```
 
-- [ ] Написать тест запрета позднего ответа. `receive` проверяет допуск после ожидания и применяет синхронную транзакцию.
+- [ ] Сначала записать парную регрессию. Использовать `trackedRegistry` и `tempDir` из `core/src/memory.test.ts`.
 
 ```ts
-test('отзыв между вызовом и ответом исключает запись', async () => {
-  let live = true;
-  const saved: string[] = [];
-  const done = receive(Promise.resolve('marker'), () => live, s => { saved.push(s); });
-  live = false;
-  await assert.rejects(done, /STALE/);
-  assert.deepEqual(saved, []);
+test('потомку доступна одна версия до закрытия родителя', t => {
+  const r = trackedRegistry({ dataDir: tempDir(t) });
+  const seed = r.openLease('A', 'seed');
+  const x = r.appendOwn(seed, 0, 'allowed');
+  r.appendOwn(seed, 1, 'private');
+  const a = r.openScoped('A', 'parent', { ownSaved: true, connected: [], exact: [] });
+  const child = r.openScoped('D', 'child', { ownSaved: false, connected: [], exact: [x] }, a);
+  assert.deepEqual(r.select(child, '').items.map(i => i.ref), [x]);
+  assert.deepEqual(r.select(child, 'private').items, []);
+  r.retire(a);
+  assert.throws(() => r.select(child, 'allowed'));
 });
 ```
 
-- [ ] Запустить `node --import tsx --test core/src/memorySession.test.ts`.
-- [ ] Применить проверку к завершению и каждому фрагменту потока. В `live` проверить состояние попытки, поколение, цепочку родителей и ссылки.
+- [ ] Запустить `node --import tsx --test core/src/memory.test.ts`. На базе нет `openScoped`. Добавить к внутреннему допуску частную копию окна и ссылку на родителя. В `select` и `readExact` использовать общую проверку и регистрацию страницы. `connected` перечисляет только источники этапа, для каждого действует текущий `Grant`. `exact` сужает выбор до конкретных объектов в дополнение к разрешённым целым источникам. Для корня он не заменяет грант на чужой чат. Собственные сообщения доступны только по точной ссылке из задания, через доверенный `readTranscript`.
+- [ ] Для ребёнка разрешить только `exact` из записей, проверить весь выбор до открытия. Учитывать сценарием разрешённую передачу, запреты ребёнка и каждое звено родительского допуска. Разделить прямую выдачу и проверку зависимостей. Не копировать `exposed` родителя. В `readExact` выдать всё в порядке задания или отказ без регистрации. Сравнивать полную версию. Недоступные источники вне окна не читать.
+- [ ] `currentLabels` возвращает проверенную копию `collectProvenance` после повторной проверки цепочки и всех раскрытий. `recordDerivedRead` принимает только метки из приватного хранилища ядра, перепроверяет зависимости и добавляет их в накопленное замыкание без права прямого чтения. Переиспользовать `resolveDependencyReadable`, блокировку допуска и последнюю локальную проверку после callback. `retire` идемпотентно отзывает ветвь без удаления истории. Запретить обход окна через `propose` и `recordRead`.
+- [ ] Проверить разрешённую выбранную историю и закрытую остальную, включая неразмеченные сообщения. Проверить внука, снятие гранта в callback, изменение окна через исходный массив, недоступный внешний ресурс и урок ребёнка без записи в родителя. Повторить тест. Коммит `feat: scope memory leases to selected inputs and live delegation`.
+
+#### 3b. Внутренний посредник
+
+Создать `core/src/services/memorySession.ts` и `core/src/memorySession.test.ts`. Использовать `InstructionAction`, `InstructionGate` и `InstructionService` из `core/src/services/instructions.ts`. Новые порты описывают требуемые операции. В производстве P4 связывает их со своим допуском и журналом запусков. Фиктивный положительный ответ в Kernel запрещён.
 
 ```ts
-async function receive<T>(reply: Promise<T>, live: () => boolean, commit: (value: T) => void) {
-  const value = await reply;
-  if (!live()) throw new Error('STALE');
-  commit(value);
+type Job = {
+  attempt: string; project: string; reader: string; snapshot: string; stage: string;
+  parentAttempt?: string; window: ReadWindow; orderLabels: Labels;
+};
+type SessionRef = { attempt: string; generation: string; runtimeId: string };
+type StopResult = { session: SessionRef; state: 'confirmed' | 'unknown' };
+interface StrictPort {
+  admit(job: Job): Promise<SessionRef>;
+  assertLive(session: SessionRef, action?: InstructionAction): void;
+  stop(session: SessionRef): Promise<StopResult>;
+}
+interface SessionBroker {
+  open(attempt: string): Promise<SessionRef>;
+  delegate(parent: SessionRef, attempt: string): Promise<SessionRef>;
+  search(session: SessionRef, query: string, cursor?: string): MemoryPage;
+  selected(session: SessionRef): MemoryItem[];
+  labels(session: SessionRef): Labels;
+  readDerived(session: SessionRef, labels: Labels): void;
+  authorize(session: SessionRef, action: InstructionAction): InstructionGate;
+  finishLesson(session: SessionRef, ordinal: number, text: string): MemoryRef;
+  invalidate(attempt: string): Promise<StopResult[]>;
 }
 ```
 
-- [ ] Привязать токен к каналу P4 в ядре. Проверить изоляцию и новую сессию до передачи контекста. Без адаптера вернуть `STRICT_UNAVAILABLE`. Зарегистрировать раскрываемые источники перед отправкой. Проверить инструкцию, доступ и лимиты также перед каждым инструментом и выдачей файла.
-- [ ] Развести пути `turn`, `historyBlock`, `compactChat`, `nameChat`, `chatToTask` и `learn`. Убрать неявные знания проекта. Для строгих сессий исключить все варианты resume и доступ к `readChatFile` владельца. Метки хранить с сообщением, отсутствие меток закрывает повторную передачу. В результате хода принимать `lessons: string[]` и сохранять через `appendOwn`.
-- [ ] При изменении политики фиксировать поколение в той же транзакции. `invalidate` останавливает затронутые процессы и ожидает подтверждения. Рестарт без подтверждённой очистки среды запрещает новый запуск. При удалении чата сначала аннулировать источник.
-- [ ] В тестовом адаптере записать фактические входы. Проверить маркеры родителя, выбранной и невыбранной записи, отзыв во время генерации и вложенное делегирование. Следующая попытка получает новый ID. Проверить запрет старой сводки и позднего эффекта, отсутствие маркеров в логах и публичном `run.json`.
-- [ ] Повторить тест и `node --import tsx --test core/src/chat.test.ts core/src/agents.test.ts core/src/services.test.ts`. Коммит `feat: bind strict sessions to revocable memory access`.
+- [ ] В `createSessionBroker(memory: ScopedMemory, instructions: InstructionService, loadJob: (attempt: string) => Job, port?: StrictPort): SessionBroker` проверить отрицательную ветвь без адаптера. При пустом порте `open` возвращает `STRICT_UNAVAILABLE` до выполнения `loadJob` и раскрытия данных. При тестовом порте проверять фактические аргументы каждого вызова.
+- [ ] `loadJob` получает сохранённое задание ядра. `getSnapshot` должен совпадать с попыткой, проектом задания и этапом. Поручение брать из снимка, проверить его происхождение по выбору ребёнка. До передачи зарегистрировать его метки через `recordDerivedRead`. `open` не принимает дочернюю попытку. `delegate` сверяет родителя, ID отдельного владельца и точные записи. Держать приватную связь канала с сессией и допуском. Поля `SessionRef` из недоверенного запроса не удостоверяют канал.
+- [ ] Зарегистрировать открывающуюся попытку до `await admit`. Этот вызов резервирует свежую среду без передачи текста. При потере полномочий либо отмене во время ожидания остановить полученную среду, ничего не выдавать. Контекст для P4 — выбранный этап и поручение из снимка, ссылки через `readExact`, дальнейшие страницы через `select`. Профили соседних этапов и полный многоэтапный снимок агенту не отправлять.
+- [ ] `authorize` проверяет соответствие задания и `assertLive`, вызывает `gate`, при `ready` погашает тот же приватный экземпляр через `consume`. Повторить локальные проверки допуска после всех callback. Исполнитель ядра до вызова создаёт частную неизменяемую копию действия. Только она поступает в `authorize` и затем однократно исполняется. При неопределённом исходе не повторять. `waiting/denied/unavailable` не запускают эффект. Снимок инструментов пересекается с действующим допуском P4.
+- [ ] На границе передачи и после любого ожидания повторять проверку активного поколения и меток. `finishLesson` использует `appendOwn`. `invalidate` синхронно закрывает ветвь до первой приостановки, включая ожидающие запуски, и проверяет подтверждение остановки каждого `SessionRef`. Поздний ответ, неверный ID, исключение и таймаут не открывают повтор.
+- [ ] В тестовом порте попарно проверить успешное открытие и отзыв во время открытия, выдачу и отзыв во время ответа, совпавшее подтверждение и подтверждение другой сессии. Проверить отказ изменённого действия и активность независимого этапа. Запустить `node --import tsx --test core/src/memorySession.test.ts core/src/memory.test.ts core/src/instructions.test.ts`. Коммит `feat: bind session admission and revocation to kernel attempts`.
+
+#### 3c. Kernel и пути PurpleFlow
+
+Изменить `core/src/kernel.ts`, `core/src/model/chat.ts`, `core/src/services/chat.ts` и `core/src/chat.test.ts`. Проверить границы `core/src/services/{agents,projects}.ts`, `core/src/stages/{plan,finish}.ts`, `core/src/harness.ts`, `core/src/orchestrator.ts`. Для P4 изменения в этих точках выполнять только на согласованной интеграционной базе.
+
+- [ ] Kernel лениво открывает единственную пару сервисов в `opts.dataDir`. Закрывать частично открытые реестры при ошибке и оба при завершении ядра. При отсутствии анализатора `gate` недоступен. Порт подключения и строгого запуска по умолчанию не установлен. Не добавлять в IPC выдачу допуска, `loadJob`, `readDerived` или методы агентного канала.
+- [ ] Удалить `knowledgeOf` из автоматического `systemPrompt` чата. В `ChatFile` хранить отдельное состояние строгого маршрута, в `ChatMessage` — происхождение и версию. После использования защищённых данных запретить возврат к прежнему маршруту в том же чате. Старые записи с отсутствующими метками видны владельцу. Новый чат того же проекта не получает профиль, уроки или подключения.
+- [ ] Проверить до любых побочных действий входы из таблицы. Пока соответствующий строгий путь не подключён, завершать его с `STRICT_UNAVAILABLE`. Сохранить отдельно обычные функции PurpleFlow. Не обозначать их изолированными.
+
+| Место на базе | Строгий маршрут и парная проверка |
+| --- | --- |
+| `sendChat/drive/turn`, `historyBlock` | Проверка до сохранения вложений и запуска, затем перед каждым элементом очереди. Допустить текущий запрос и выбранные сообщения через `selected`. Выключить resume, скрытую историю, вставку дизайна и каталоги. После отзыва очередь не стартует |
+| `compactChat`, `nameChat`, `chatToTask` | Исключить старый CLI compact и вызовы `service` над сырыми сообщениями. Сводка, название и задача используют ту же разрешённую выборку. До готовности оставить нейтральное название. Не переносить все вложения в `NextPartDraft` |
+| `knowledgeBlock`, `ensureProfile`, `learn` | Прежний маршрут проектов обслуживает прежние прогоны. Строгая попытка не читает связанный репозиторий и не пишет в `ProjectKnowledge`. Уроки автоматически сохраняются через `finishLesson` по номеру в попытке |
+| `listChatFiles/readChatFile`, предпросмотр, экспорт | Интерфейс владельца не доступен каналу агента. Для P4 использовать только проверенный ID частного артефакта. До раскрытия проверить его версию и права. Закрыть прямые пути, включая каталог данных и резервные копии |
+| `stopChat/deleteChat/updateChat` и смена разрешения | Произвести отзыв до продолжения очереди. `killGroup` не подтверждает остановку строгого запуска. Удаление блокирует последующие выдачи даже при сбое очистки |
+
+- [ ] В `core/src/chat.test.ts` использовать искусственные маркеры профиля, предыдущего сообщения и вложения. Проверить отсутствие профиля в обычном новом чате и ноль вызовов старого исполнителя для всех неподдержанных строгих путей. Убедиться, что прежний просмотр истории владельцем работает.
+- [ ] Запустить `node --import tsx --test core/src/memorySession.test.ts core/src/memory.test.ts core/src/instructions.test.ts core/src/store.test.ts core/src/chat.test.ts core/src/agents.test.ts core/src/services.test.ts core/src/harness.test.ts`, `npm run typecheck -w @purpleflow/core` и `npm run check`. Коммит `feat: prevent implicit project context and legacy strict-session fallback`.
+
+#### 3d. Отдельная интеграция после приёмки P4
+
+- [ ] Привязать `StrictPort` к принятому профилю и реальному владельцу процессов. `selected` использует `readExact`, `search` использует `select`, `labels` использует `currentLabels`, `readDerived` использует `recordDerivedRead`. Передавать DTO через существующий сборщик входа P4. Не открывать дополнительные подключения.
+- [ ] Для каждого произведённого файла сохранить `{ artifactId, version, hash, attempt, labels }` в частном хранилище до публикации ссылки. Сверять хеш открытых байтов и действующие полномочия, вызывать `readDerived` до выдачи. Проверить файл с разрешёнными метками, файл после отзыва и подмену байтов. Исключить обход через имя, поиск, сводку, соседнюю среду и уведомление.
+- [ ] До старта сохранять `SessionRef` в журнале P4, сверять завершение с владельцем всей среды и дочерних процессов. При рестарте незавершённую запись разрешать только после проверки фактической остановки. Проверить поздний поток, неподтверждённую остановку и успешный новый запуск без старого контекста. Функцию смены прав владельца связать с `setGrant` и синхронным отзывом окон до ответа GUI.
+- [ ] Зафиксировать SHA строгого профиля, адаптера и интеграционной сборки. Проверить в реальной среде разрешённое и запрещённое действие, выбранный и закрытый источник, отзыв во время работы, затем приёмку GUI Task 5 с Terra. До этого результаты 3a–3c подтверждают только локальные контракты. Проверки с реальными внешними источниками требуют отдельного допуска.
 
 #### Порт данных для Task 2 и P4
 
-В `core/src/model/memory.ts` расширить тип элементов `origin/requires` до `MemoryDependency`, сохранив `Ref` для чатовых объектов и `Grant`. В `services/memory.ts` использовать существующие транзакции, учёт выдач и проверку замыкания. Миграция сохраняет все прежние ссылки. Старый читатель схемы должен отклонять неизвестные виды.
+На базе Task 2 следующие типы уже введены. Сохранить в `core/src/model/memory.ts` расширение типа элементов `origin/requires` до `MemoryDependency`, используя `Ref` для чатовых объектов и `Grant`. В `services/memory.ts` использовать существующие транзакции, учёт выдач и проверку замыкания. Миграция сохраняет все прежние ссылки. Старый читатель схемы должен отклонять неизвестные виды.
 
 ```ts
 type ExternalRef = {
@@ -276,7 +338,7 @@ interface ExternalExposure {
 ```
 
 - [ ] `Kernel` связывает `ExternalPolicy` с действующей политикой подключения/инструмента и областью задания. ID непрозрачны, без секретов. При отсутствии актуального удостоверенного решения вернуть отказ. Запросить обновление у адаптера вне транзакции, перед выдачей сверить поколение. Не применять к внешним ссылкам исключение для своего чата.
-- [ ] `dispatch` проверяет правила Task 2 до действия. Посредник P4 проверяет право до запроса, получает ссылку с хешем фактического результата от доверенного адаптера, вызывает `recordRead` до выдачи каждого результата. Метод сверяет права, версию и снимки. Ошибка подавляет выдачу. Агент и IPC владельца не задают метки. Изменить обработку `requires` в сообщениях, предложениях и публикациях, включая проверку исходной политики при чтении и переносе.
+- [ ] `authorize` проверяет правила Task 2 до действия. Посредник P4 проверяет право до запроса, получает ссылку с хешем фактического результата от доверенного адаптера, вызывает `recordRead` до выдачи каждого результата. Метод сверяет права, версию и снимки. Ошибка подавляет выдачу. Агент и IPC владельца не задают метки. Изменить обработку `requires` в сообщениях, предложениях и публикациях, включая проверку исходной политики при чтении и переносе.
 - [ ] В `core/src/memorySession.test.ts` использовать синтетический ресурс X и доступный, но непрочитанный Y. После чтения X урок требует X, не требует Y. Право на чат без X не открывает урок, при праве на X урок доступен. Проверить отзыв между запросом и ответом, смену аккаунта, отсутствие адаптера и обратный порядок завершения двух чтений. Без разрешения на перенос X кандидат остаётся приватным.
 
 ### Задача 4. Публикация через независимого куратора
