@@ -14,6 +14,8 @@ extraResources:
     to: NOTICE
   - from: ../core/prompts
     to: prompts
+  - from: ../core/src/isolated/worker.py
+    to: isolated/worker.py
   # Диктовка: whisper-cli из scripts/build-whisper.mjs (macOS — универсальный, Windows и Linux — x64).
   - from: whisper-bin/${os}
     to: whisper
