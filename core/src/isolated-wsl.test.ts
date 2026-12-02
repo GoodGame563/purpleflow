@@ -473,3 +473,117 @@ print('12 post-collect ownership anomalies retained without reads or deletion')
   const workerBytes = readFileSync(workerPath);
   assert.match(wslPython(fixture, [], workerBytes, 90_000), /12 post-collect ownership anomalies retained/);
 });
+
+test('one finalizer checks read-only bytes on every outcome and retains mismatches', () => {
+  const fixture = String.raw`
+import base64, hashlib, io, json, os, struct, sys, tempfile
+source = sys.stdin.buffer.read()
+worker = {'__name__': 'isolated_worker_fixture'}
+exec(compile(source,'worker.py','exec'),worker)
+real_workspace = worker['JobWorkspace']; real_collect = worker['collect_process']
+real_terminate = worker['ProcessSupervisor'].terminate
+real_verify_init = worker['verify_namespace_init']
+real_unlink, real_rmdir = os.unlink, os.rmdir
+active=[]; state={}; removals=[]
+class Workspace(real_workspace):
+    def __init__(self): super().__init__(); active.append(self)
+worker['JobWorkspace']=Workspace
+def mutate(ws):
+    path=os.path.join(ws.project,'check.sh')
+    before=os.stat(path,follow_symlinks=False)
+    oldfd=os.open(path,os.O_RDONLY); state.setdefault('held',[]).append(oldfd)
+    os.chmod(path,0o600)
+    fd=os.open(path,os.O_WRONLY)
+    os.fchmod(fd,0o600)
+    changed=b'echo xx\n'
+    assert len(changed)==before.st_size
+    assert os.pwrite(fd,changed,0)==len(changed)
+    os.fchmod(fd,0o400)
+    after=os.fstat(fd); os.close(fd)
+    assert (before.st_dev,before.st_ino,before.st_size,before.st_mode)==(after.st_dev,after.st_ino,after.st_size,after.st_mode)
+    state['mutated']=True; state['watch']=True; state['bytes']=changed
+def terminate(self,*args,**kwargs):
+    stopped=real_terminate(self,*args,**kwargs)
+    if stopped and state.get('phase') in ('cancel','not-ready-timeout','not-ready-error') and state.get('changed') and not state.get('mutated'):
+        mutate(active[-1])
+    return stopped
+def collect(*args,**kwargs):
+    if state['phase']=='cancel': worker['INTERRUPTED']=True
+    result=real_collect(*args,**kwargs)
+    if state.get('changed') and state['phase'] in ('normal','nonzero','timeout-after-collect'):
+        mutate(active[-1])
+    return result
+def verify_init(*args,**kwargs):
+    if state['phase']=='not-ready-error': raise RuntimeError('synthetic pre-ready failure')
+    return real_verify_init(*args,**kwargs)
+def unlink(path,*args,**kwargs):
+    if state.get('watch'): removals.append(('unlink',str(path)))
+    return real_unlink(path,*args,**kwargs)
+def rmdir(path,*args,**kwargs):
+    if state.get('watch'): removals.append(('rmdir',str(path)))
+    return real_rmdir(path,*args,**kwargs)
+worker['ProcessSupervisor'].terminate=terminate
+worker['collect_process']=collect
+worker['verify_namespace_init']=verify_init
+os.unlink,os.rmdir=unlink,rmdir
+class Stream:
+    def __init__(self,data=b''): self.buffer=io.BytesIO(data)
+original_stdin,original_stdout,original_argv=worker['sys'].stdin,worker['sys'].stdout,worker['sys'].argv
+digest=hashlib.sha256(source).hexdigest()
+results=[]
+try:
+  with tempfile.TemporaryDirectory(prefix='luna-ro-finalizer-') as private:
+    tempfile.tempdir=private
+    phases=(('normal','syntax',5000,b'echo ok\n','exit:0'),
+      ('nonzero','syntax',5000,b'if then\n','exit:2'),
+      ('timeout-after-collect','timeout-probe',1200,b'echo ok\n','timeout'),
+      ('not-ready-timeout','syntax',1,b'echo ok\n','timeout'),
+      ('cancel','syntax',5000,b'echo ok\n','InterruptedError: isolated job interrupted'),
+      ('not-ready-error','syntax',5000,b'echo ok\n','RuntimeError: synthetic pre-ready failure'))
+    for phase,mode,timeout,content,expected_outcome in phases:
+      for changed in (False,True):
+        state.clear(); state.update(phase=phase,changed=changed,watch=False,mutated=False); removals.clear(); active.clear()
+        worker['INTERRUPTED']=False
+        worker['sys'].argv=['worker.py',digest]
+        entry={'repoId':'main','path':'check.sh','sha256':hashlib.sha256(content).hexdigest(),'bytes':base64.b64encode(content).decode()}
+        policy={'version':1,'executionId':'ro-fixture','epoch':'1','model':'gpt-6-luna','effort':'high','access':'read-only','roots':[{'repoId':'main','sha':'a'*40,'access':'read-only'}],'skills':[],'tools':[],'memory':[],'instructions':[]}
+        job={'mode':mode,'policy':policy,'program':{'id':worker['PROGRAM_ID'],'digest':worker['PROGRAM_SHA256']},'files':[entry],'timeoutMs':timeout}
+        payload=json.dumps(job,separators=(',',':')).encode()
+        worker['sys'].stdin=Stream(struct.pack('>I',len(payload))+payload)
+        output=Stream(); worker['sys'].stdout=output
+        code=worker['main']()
+        assert code==0
+        raw=output.buffer.getvalue(); length=struct.unpack('>I',raw[:4])[0]
+        response=json.loads(raw[4:4+length])
+        ws=active[-1]
+        if changed:
+            assert response.get('manualReview') is True, (phase,response)
+            assert response.get('originalOutcome')==expected_outcome, (phase,response)
+            assert 'exitCode' not in response and 'files' not in response, response
+            assert response.get('workspace')==ws.path
+            assert os.path.isdir(ws.path) and state.get('mutated')
+            assert open(os.path.join(ws.project,'check.sh'),'rb').read()==state['bytes']
+            assert removals==[], (phase,removals)
+        else:
+            assert response.get('manualReview') is not True, (phase,response)
+            assert not os.path.exists(ws.path), (phase,ws.path)
+            if phase=='normal': assert response['exitCode']==0 and len(response['files'])==1
+            elif phase=='nonzero': assert response['exitCode']==2 and len(response['files'])==1
+            elif phase in ('timeout-after-collect','not-ready-timeout'): assert response['exitCode']==124 and response['files']==[]
+            else: assert 'error' in response and 'exitCode' not in response
+        for fd in state.get('held',[]): os.close(fd)
+        state.pop('held',None)
+        results.append((phase,changed))
+    tempfile.tempdir=None
+finally:
+  worker['sys'].stdin,worker['sys'].stdout,worker['sys'].argv=original_stdin,original_stdout,original_argv
+  worker['ProcessSupervisor'].terminate=real_terminate
+  worker['collect_process']=real_collect
+  worker['verify_namespace_init']=real_verify_init
+  os.unlink,os.rmdir=real_unlink,real_rmdir
+assert len(results)==12
+print('12 outcomes × preserved/mutated RO-byte controls passed')
+`;
+  const workerBytes = readFileSync(workerPath);
+  assert.match(wslPython(fixture, [], workerBytes, 90_000), /12 outcomes × preserved\/mutated RO-byte controls passed/);
+});

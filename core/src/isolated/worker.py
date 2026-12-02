@@ -384,11 +384,14 @@ def safe_write(workspace, entry: dict, access: str) -> None:
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=parent_fd)
     try:
         workspace.register(relative, "file", os.fstat(fd))
+        if access == "read-only":
+            workspace.expected_readonly[relative] = (len(entry["bytes"]), entry["sha256"])
         view = memoryview(entry["bytes"])
         while view:
             count = os.write(fd, view)
             if count <= 0: fail("input write failed")
             view = view[count:]
+        workspace.expected_modes[relative] = 0o400 if access == "read-only" else 0o600
         os.fchmod(fd, 0o400 if access == "read-only" else 0o600)
     finally:
         os.close(fd)
@@ -669,6 +672,8 @@ def create_manifest(workspace: str, payload: bytes, owner=None) -> tuple[int, tu
             if written <= 0:
                 fail("manifest write failed")
             view = view[written:]
+        if owner is not None:
+            owner.expected_modes["manifest.json"] = 0o400
         os.fchmod(fd, 0o400)
         os.fsync(fd)
         os.lseek(fd, 0, os.SEEK_SET)
@@ -711,6 +716,9 @@ class JobWorkspace:
         self.project = os.path.join(self.path, "project")
         self.scratch = os.path.join(self.path, "scratch")
         self.owned = {}
+        self.expected_modes = {}
+        self.expected_readonly = {}
+        self.cleanup_outcome = "cleanup"
         os.mkdir(self.project, 0o700)
         self.register("project", "dir")
         os.mkdir(self.scratch, 0o700)
@@ -732,6 +740,7 @@ class JobWorkspace:
         if not expected or info.st_uid != os.getuid() or (kind == "file" and info.st_nlink != 1):
             fail("unsafe object created in job workspace")
         self.owned[relative] = (kind, _identity(info))
+        self.expected_modes[relative] = stat.S_IMODE(info.st_mode)
         if kind == "dir" and relative not in self.dirfds:
             parent_fd, name = self.open_parent(relative)
             try:
@@ -765,7 +774,9 @@ class JobWorkspace:
             for name, (kind, identity) in expected.items():
                 path = os.path.join(directory_path, name)
                 info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                if _identity(info) != identity or info.st_uid != os.getuid(): anomaly("workspace object identity changed")
+                if (_identity(info) != identity or info.st_uid != os.getuid()
+                        or stat.S_IMODE(info.st_mode) != self.expected_modes.get(relative + "/" + name if relative else name)):
+                    anomaly("workspace object metadata changed")
                 if kind == "dir":
                     if not stat.S_ISDIR(info.st_mode): anomaly("workspace directory replaced")
                     child = os.open(name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory)
@@ -821,25 +832,89 @@ class JobWorkspace:
     def freeze(self) -> None:
         self.frozen = frozenset(self.owned)
 
-    def verify_scratch(self) -> None:
-        self.verify_tree("scratch verification")
+    def verify_scratch(self, outcome: str) -> None:
+        self.verify_tree(outcome)
         for relative, (kind, identity) in self.owned.items():
             if not relative.startswith("scratch/") or kind != "file":
                 continue
             fd = os.open(os.path.join(self.path, relative), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             try:
                 if _identity(os.fstat(fd)) != identity:
-                    raise OwnershipAnomaly("scratch canary identity changed", "scratch verification", self.path)
+                    raise OwnershipAnomaly("scratch canary identity changed", outcome, self.path)
                 if os.read(fd, 128) != b"OUTSIDE-CANARY-MUST-STAY-UNCHANGED":
-                    fail("external canary changed")
+                    raise OwnershipAnomaly("external canary bytes changed", outcome, self.path)
             finally:
                 os.close(fd)
 
+    def verify_readonly(self, outcome: str, keep_bytes: bool) -> dict[str, bytes]:
+        owned = {path for path, (kind, _identity_value) in self.owned.items() if kind == "file" and path.startswith("project/")}
+        if owned != set(self.expected_readonly):
+            raise OwnershipAnomaly("read-only ownership metadata is incomplete", outcome, self.path)
+        verified = {}
+        total = 0
+        for relative, (expected_size, expected_digest) in sorted(self.expected_readonly.items()):
+            kind, identity = self.owned[relative]
+            parent_fd, name = self.open_parent(relative)
+            try:
+                fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+            except OSError as error:
+                os.close(parent_fd)
+                raise OwnershipAnomaly("read-only file could not be opened", outcome, self.path) from error
+            try:
+                opened = os.fstat(fd)
+                if (_identity(opened) != identity or opened.st_nlink != 1
+                        or stat.S_IMODE(opened.st_mode) != self.expected_modes[relative]):
+                    raise OwnershipAnomaly("read-only file metadata changed", outcome, self.path)
+                digest, size, chunks = hashlib.sha256(), 0, []
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk: break
+                    size += len(chunk)
+                    total += len(chunk)
+                    if size > expected_size or total > MAX_TOTAL_BYTES:
+                        raise OwnershipAnomaly("read-only file size exceeded expected bytes", outcome, self.path)
+                    digest.update(chunk)
+                    if keep_bytes: chunks.append(chunk)
+                after = os.fstat(fd)
+                if (_identity(after) != identity or after.st_size != expected_size
+                        or stat.S_IMODE(after.st_mode) != self.expected_modes[relative]
+                        or after.st_nlink != 1 or size != expected_size or digest.hexdigest() != expected_digest):
+                    raise OwnershipAnomaly("read-only file bytes changed", outcome, self.path)
+                if keep_bytes:
+                    verified[relative[len("project/"):]] = b"".join(chunks)
+            finally:
+                os.close(fd)
+                os.close(parent_fd)
+        return verified
+
+    def finalize(self, outcome: str, access: str, mode: str, export: bool) -> list[dict]:
+        try:
+            self.verify_tree(outcome)
+            verified_readonly = self.verify_readonly(outcome, export) if access == "read-only" else {}
+            if mode == "diagnostics": self.verify_scratch(outcome)
+            files = []
+            if export:
+                if access == "read-only":
+                    for relative, content in sorted(verified_readonly.items()):
+                        files.append({"repoId": "main", "path": relative,
+                                      "sha256": hashlib.sha256(content).hexdigest(),
+                                      "bytes": base64.b64encode(content).decode("ascii")})
+                else:
+                    files = output_files(self)
+            self.cleanup_outcome = outcome
+            self.cleanup()
+            return files
+        except OwnershipAnomaly:
+            raise
+        except BaseException as error:
+            raise OwnershipAnomaly("finalization failed: " + type(error).__name__ + ": " + str(error), outcome, self.path) from error
+
     def cleanup(self) -> None:
-        self.verify_tree("cleanup")
+        outcome = self.cleanup_outcome
+        self.verify_tree(outcome)
         ordered = sorted(self.owned, key=lambda value: (value.count("/"), value), reverse=True)
         for relative in ordered:
-            self.verify_tree("cleanup")
+            self.verify_tree(outcome)
             kind, identity = self.owned[relative]
             parent_fd, name = self.open_parent(relative)
             try:
@@ -849,10 +924,10 @@ class JobWorkspace:
                 else: os.unlink(name, dir_fd=parent_fd)
             finally: os.close(parent_fd)
             del self.owned[relative]
-        self.verify_tree("cleanup")
+        self.verify_tree(outcome)
         root = os.stat(self.root_name, dir_fd=self.temp_fd, follow_symlinks=False)
         if _identity(root) != (self.root_identity[0], self.root_identity[1], self.root_identity[2], stat.S_IFDIR):
-            raise OwnershipAnomaly("workspace root changed before deletion", "cleanup", self.path)
+            raise OwnershipAnomaly("workspace root changed before deletion", outcome, self.path)
         os.rmdir(self.root_name, dir_fd=self.temp_fd)
         if self.manifest_fd is not None:
             os.close(self.manifest_fd)
@@ -984,134 +1059,109 @@ def run_bwrap(mode: str, access: str, entries: list[dict], timeout_ms: int, bwra
     proc = None
     namespace_init = None
     launched = False
+    stopped = True
+    primary_error = None
     outcome = "setup"
+    status = None
+    stdout = stderr = b""
     try:
-        for entry in entries:
-            safe_write(workspace, entry, access)
-        if mode == "diagnostics":
-            if access == "project-only": workspace.create_policy_canary()
-            external_secret, neighbor_secret = workspace.create_canaries()
-            manifest["argv"] = diagnostic_command(access, external_secret, neighbor_secret)
-        manifest["seccompSha256"] = None
-        filter_fd = make_filter()
-        filter_hash = hashlib.sha256(os.read(filter_fd, 1024 * 1024)).hexdigest()
-        os.lseek(filter_fd, 0, os.SEEK_SET)
-        manifest["seccompSha256"] = filter_hash
-        raw_manifest = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii")
-        workspace.create_manifest(raw_manifest)
-        if "manifest.json" not in workspace.owned:
-            fail("manifest ownership registration missing")
-        workspace.freeze()
-        set_child_subreaper()
-        verify_socket_denied(filter_fd)
+        try:
+            for entry in entries:
+                safe_write(workspace, entry, access)
+            if mode == "diagnostics":
+                if access == "project-only": workspace.create_policy_canary()
+                external_secret, neighbor_secret = workspace.create_canaries()
+                manifest["argv"] = diagnostic_command(access, external_secret, neighbor_secret)
+            manifest["seccompSha256"] = None
+            filter_fd = make_filter()
+            filter_hash = hashlib.sha256(os.read(filter_fd, 1024 * 1024)).hexdigest()
+            os.lseek(filter_fd, 0, os.SEEK_SET)
+            manifest["seccompSha256"] = filter_hash
+            raw_manifest = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii")
+            workspace.create_manifest(raw_manifest)
+            if "manifest.json" not in workspace.owned:
+                fail("manifest ownership registration missing")
+            workspace.freeze()
+            set_child_subreaper()
+            verify_socket_denied(filter_fd)
 
-        info_read, info_write = os.pipe()
-        block_read, block_write = os.pipe()
-        paths = ("/lib64", "/lib", "/lib/x86_64-linux-gnu", "/bin", "/work", "/work/main", "/tmp")
-        argv = [
-            bwrap,
-            "--info-fd", str(info_write),
-            "--block-fd", str(block_read),
-            "--seccomp", str(filter_fd),
-            "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
-            "--new-session", "--die-with-parent", "--clearenv", "--tmpfs", "/",
-        ]
-        for target in paths:
-            argv.extend(["--dir", target])
-        for path in RUNTIME_FILES:
-            resolved = os.path.realpath(path)
-            argv.extend(["--ro-bind", resolved, path])
-        argv.extend(["--dev", "/dev", "--size", "16777216", "--tmpfs", "/tmp"])
-        argv.extend(["--" + ("ro-bind" if access == "read-only" else "bind"), workspace.project, "/work/main"])
-        argv.extend(["--remount-ro", "/", "--chdir", "/work/main", "--setenv", "PATH", "/bin", "--setenv", "LANG", "C", "--setenv", "LC_ALL", "C"])
-        if mode == "syntax":
-            argv.extend(["--", "/bin/dash", "-n", "/work/main/check.sh"])
-        elif mode == "diagnostics":
-            argv.extend(["--", *manifest["argv"]])
-        else:
-            argv.extend(["--", "/bin/dash", "-c", "while :; do :; done"])
-        started = time.monotonic()
-        proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            close_fds=True,
-            pass_fds=(filter_fd, info_write, block_read),
-            start_new_session=True,
-            preexec_fn=set_limits,
-        )
-        launched = True
-        direct = supervisor.register_spawned(proc)
-        os.close(info_write)
-        info_write = -1
-        os.close(block_read)
-        block_read = -1
-        _info, namespace_init = read_bwrap_info(info_read, supervisor, direct, started + timeout_ms / 1000)
-        if INTERRUPTED:
-            raise InterruptedError("isolated job interrupted before namespace release")
-        if time.monotonic() >= started + timeout_ms / 1000:
-            raise JobTimeout("namespace initialization deadline exceeded")
-        verify_namespace_init(namespace_init, direct, _info["pid-namespace"])
-        if os.write(block_write, b"\x01") != 1:
-            fail("bubblewrap namespace release failed")
-        os.close(block_write)
-        block_write = -1
-        stdout, stderr, status = collect_process(
-            proc,
-            timeout_ms / 1000,
-            started,
-            supervisor,
-            namespace_init,
-        )
-        outcome = "timeout" if status == 124 else "exit:" + str(status)
-        if status == 124:
-            output = []
-        else:
-            workspace.verify_tree("completed")
-            output = output_files(workspace)
-            if access == "read-only":
-                original = {entry["path"]: entry["sha256"] for entry in entries}
-                current = {entry["path"]: entry["sha256"] for entry in output}
-                if current != original:
-                    fail("read-only project changed")
-        if mode == "diagnostics":
-            workspace.verify_scratch()
-        try:
-            workspace.cleanup()
-        except OwnershipAnomaly as anomaly:
-            anomaly.original_outcome = outcome
-            anomaly.args = (str(anomaly).replace("[outcome=cleanup;", "[outcome=" + outcome + ";"),)
-            raise
-        return {"exitCode": status, "stdout": stdout.decode("utf-8", "replace"), "stderr": stderr.decode("utf-8", "replace"), "files": output}
-    except JobTimeout:
-        if launched and not supervisor.terminate():
-            fail_closed_hold()
-        try:
-            workspace.verify_tree("timeout")
-            workspace.cleanup()
-        except OwnershipAnomaly as anomaly:
-            raise anomaly
-        return {"exitCode": 124, "stdout": "", "stderr": "", "files": []}
-    except BaseException as error:
-        if launched:
+            info_read, info_write = os.pipe()
+            block_read, block_write = os.pipe()
+            paths = ("/lib64", "/lib", "/lib/x86_64-linux-gnu", "/bin", "/work", "/work/main", "/tmp")
+            argv = [
+                bwrap,
+                "--info-fd", str(info_write),
+                "--block-fd", str(block_read),
+                "--seccomp", str(filter_fd),
+                "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL",
+                "--new-session", "--die-with-parent", "--clearenv", "--tmpfs", "/",
+            ]
+            for target in paths:
+                argv.extend(["--dir", target])
+            for path in RUNTIME_FILES:
+                resolved = os.path.realpath(path)
+                argv.extend(["--ro-bind", resolved, path])
+            argv.extend(["--dev", "/dev", "--size", "16777216", "--tmpfs", "/tmp"])
+            argv.extend(["--" + ("ro-bind" if access == "read-only" else "bind"), workspace.project, "/work/main"])
+            argv.extend(["--remount-ro", "/", "--chdir", "/work/main", "--setenv", "PATH", "/bin", "--setenv", "LANG", "C", "--setenv", "LC_ALL", "C"])
+            if mode == "syntax":
+                argv.extend(["--", "/bin/dash", "-n", "/work/main/check.sh"])
+            elif mode == "diagnostics":
+                argv.extend(["--", *manifest["argv"]])
+            else:
+                argv.extend(["--", "/bin/dash", "-c", "while :; do :; done"])
+            started = time.monotonic()
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                close_fds=True,
+                pass_fds=(filter_fd, info_write, block_read),
+                start_new_session=True,
+                preexec_fn=set_limits,
+            )
+            launched = True
+            stopped = False
+            direct = supervisor.register_spawned(proc)
+            os.close(info_write)
+            info_write = -1
+            os.close(block_read)
+            block_read = -1
+            _info, namespace_init = read_bwrap_info(info_read, supervisor, direct, started + timeout_ms / 1000)
+            if INTERRUPTED:
+                raise InterruptedError("isolated job interrupted before namespace release")
+            if time.monotonic() >= started + timeout_ms / 1000:
+                raise JobTimeout("namespace initialization deadline exceeded")
+            verify_namespace_init(namespace_init, direct, _info["pid-namespace"])
+            if os.write(block_write, b"\x01") != 1:
+                fail("bubblewrap namespace release failed")
+            os.close(block_write)
+            block_write = -1
+            stdout, stderr, status = collect_process(proc, timeout_ms / 1000, started, supervisor, namespace_init)
+            stopped = True
+            outcome = "timeout" if status == 124 else "exit:" + str(status)
+        except JobTimeout:
+            outcome = "timeout"
+            status = 124
+        except BaseException as error:
+            primary_error = error
+            outcome = type(error).__name__ + ": " + str(error)
+
+        if launched and not stopped:
             try:
                 stopped = supervisor.terminate()
             except BaseException:
                 stopped = False
-            if not stopped:
-                fail_closed_hold()
-        if isinstance(error, OwnershipAnomaly):
-            error.original_outcome = outcome
-            raise error
-        try:
-            workspace.verify_tree(type(error).__name__)
-            workspace.cleanup()
-        except OwnershipAnomaly as anomaly:
-            anomaly.original_outcome = type(error).__name__ + ": " + str(error)
-            anomaly.args = (str(anomaly) + "; original=" + repr(error),)
-            raise anomaly
-        raise error
+        if not stopped:
+            fail_closed_hold()
+
+        export = primary_error is None and status != 124
+        files = workspace.finalize(outcome, access, mode, export)
+        if primary_error is not None:
+            raise primary_error
+        return {"exitCode": status, "stdout": stdout.decode("utf-8", "replace"),
+                "stderr": stderr.decode("utf-8", "replace"), "files": files}
     finally:
         for descriptor in (info_read, info_write, block_read, block_write):
             if descriptor >= 0:

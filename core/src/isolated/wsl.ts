@@ -20,7 +20,7 @@ export const DASH_SYNTAX_REF: Ref = Object.freeze({
 const MAX_FRAME = 24 * 1024 * 1024;
 const MAX_WORKER = 1024 * 1024;
 const BWRAP_SHA256 = 'e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71';
-const WORKER_SHA256 = 'abc73d147f507a2db60d3f6756687464fe6da8ae043e90c21d0ca61558f2b067';
+const WORKER_SHA256 = '740ef7e6151a3d19a7531a7e4c34387adb8334f99440f3766eda5c78df903962';
 const BOOTSTRAP_SCRIPT = String.raw`
 import hashlib, json, os, shutil, stat, subprocess, tempfile
 
