@@ -106,7 +106,7 @@ export class Kernel {
     }
     const memory = createMemoryRegistry({
       dataDir: this.opts.dataDir,
-      readTranscript: (source) => readChatTranscript(this, source),
+      readTranscript: (source, ids) => readChatTranscript(this, source, ids),
     });
     try {
       const instructions = createInstructionService({ dataDir: this.opts.dataDir });

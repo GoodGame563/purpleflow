@@ -73,11 +73,20 @@ const liveOf = (k: Kernel) => {
 /** Чаты, которым сейчас придумывается название. */
 const titlingNow = new Set<string>();
 
-function read(k: Kernel, id: string): ChatFile | null {
+function readRaw(k: Kernel, id: string): ChatFile | null {
   const cur = liveOf(k).get(id);
   if (cur) return cur;
   try {
-    const chat = JSON.parse(fs.readFileSync(chatFile(k, id), 'utf8')) as ChatFile;
+    return JSON.parse(fs.readFileSync(chatFile(k, id), 'utf8')) as ChatFile;
+  } catch {
+    return null;
+  }
+}
+
+function read(k: Kernel, id: string): ChatFile | null {
+  const chat = readRaw(k, id);
+  if (!chat) return null;
+  try {
     // Ответ, который писался при закрытии приложения, уже не допишется.
     if (!k.chatBusy.has(id)) for (const m of chat.messages) if (m.pending) Object.assign(m, { pending: false, stopped: true });
     // Название придумывалось, когда приложение закрыли, — заглушка не должна висеть вечно.
@@ -114,10 +123,19 @@ function assertCurrentSupportedMemoryRoute(k: Kernel, chat: ChatFile): void {
 
 /** Trusted registry callback: legacy and incomplete messages are intentionally not transferable. */
 export function readChatTranscript(k: Kernel, source: string, ids?: readonly string[]): MemoryTranscriptMessage[] {
-  const chat = must(k, source);
   if (ids && (ids.length > 10_000 || new Set(ids).size !== ids.length)) throw new Error('Invalid exact transcript selection');
   const selectedIds = ids ? new Set(ids) : undefined;
-  const messages = chat.messages.filter((message) => (!selectedIds || selectedIds.has(message.id)) && !message.pending && !message.queued);
+  const chat = readRaw(k, source);
+  if (!chat) throw new Error('Чат не найден');
+  if (!Array.isArray(chat.messages)) throw new Error('Legacy chat history has no verified provenance');
+  // Filter exact IDs before inspecting or normalizing neighboring legacy/pending messages.
+  const candidates = selectedIds
+    ? chat.messages.filter((message) => message && typeof message === 'object' && selectedIds.has(message.id))
+    : chat.messages;
+  const messages = candidates.filter((message) => {
+    if (!message || typeof message !== 'object') throw new Error('Legacy chat history has no verified provenance');
+    return !message.pending && !message.queued;
+  });
   return messages.map((message) => {
     if (!message.memoryLabels || !Array.isArray(message.memoryLabels.origin) || !Array.isArray(message.memoryLabels.requires)) {
       throw new Error('Legacy chat history has no verified provenance');

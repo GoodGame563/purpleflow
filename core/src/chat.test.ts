@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Orchestrator } from './orchestrator.js';
@@ -947,6 +948,17 @@ test('readChatTranscript filters exact IDs before requiring provenance from mess
         memoryLabels: { origin: [], requires: [] },
       },
       { id: 'unselected-legacy', role: 'assistant', at: new Date().toISOString(), text: 'legacy unlabelled transcript' },
+      { id: 'selected-malformed', role: 'assistant', at: new Date().toISOString(), text: 'selected malformed marker' },
+      null as unknown as ChatFile['messages'][number],
+      { id: 'unselected-pending', role: 'assistant', at: new Date().toISOString(), text: 'pending', pending: true },
+      {
+        id: 'selected-pending',
+        role: 'assistant',
+        at: new Date().toISOString(),
+        text: 'selected pending marker',
+        pending: true,
+        memoryLabels: { origin: [], requires: [] },
+      },
     ];
     fs.writeFileSync(chatPath, JSON.stringify(persisted));
 
@@ -956,6 +968,51 @@ test('readChatTranscript filters exact IDs before requiring provenance from mess
     );
     assert.throws(() => readChatTranscript(core.kernel, chat.id), /no verified provenance/);
     assert.throws(() => readChatTranscript(core.kernel, chat.id, ['selected-message', 'selected-message']), /Invalid exact transcript/);
+
+    const memory = core.kernel.getMemoryServices().memory;
+    memory.setGrant(memory.revision, 'reader', chat.id, { mode: 'transcript' });
+    const ref = {
+      kind: 'message' as const,
+      source: chat.id,
+      id: 'selected-message',
+      version: 1,
+      hash: createHash('sha256').update('selected transcript marker', 'utf8').digest('hex'),
+    };
+    const lease = memory.openScoped('reader', 'kernel-transcript-selection', {
+      ownSaved: false,
+      connected: [chat.id],
+      exact: [ref],
+    });
+    assert.deepEqual(
+      memory.readExact(lease, [ref]).map((item) => item.text),
+      ['selected transcript marker'],
+    );
+    memory.retire(lease);
+    const malformedRef = {
+      ...ref,
+      id: 'selected-malformed',
+      hash: createHash('sha256').update('selected malformed marker', 'utf8').digest('hex'),
+    };
+    const malformedLease = memory.openScoped('reader', 'kernel-transcript-malformed', {
+      ownSaved: false,
+      connected: [chat.id],
+      exact: [malformedRef],
+    });
+    assert.throws(() => memory.readExact(malformedLease, [malformedRef]), /no verified provenance/);
+    memory.retire(malformedLease);
+    const pendingRef = {
+      ...ref,
+      id: 'selected-pending',
+      hash: createHash('sha256').update('selected pending marker', 'utf8').digest('hex'),
+    };
+    const pendingLease = memory.openScoped('reader', 'kernel-transcript-pending', {
+      ownSaved: false,
+      connected: [chat.id],
+      exact: [pendingRef],
+    });
+    assert.throws(() => memory.readExact(pendingLease, [pendingRef]), /unavailable/);
+    memory.retire(pendingLease);
+    core.kernel.closeMemoryServices();
   } finally {
     fs.rmSync(project, { recursive: true, force: true });
   }
