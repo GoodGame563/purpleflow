@@ -62,6 +62,12 @@ function graph(ids: string[], edges: HarnessEdge[] = []): HarnessGraph {
   return { version: 2, name: 'Проверки', stages, edges };
 }
 
+function programStage(id: string, script: string) {
+  const stage = program(script).stages[0];
+  if (stage.kind !== 'program') throw new Error('Program expected');
+  return { ...stage, id, title: id, role: 'checks' as const };
+}
+
 async function trustedStart(service: HarnessService, project: string, request: string, workflow: HarnessWorkflow) {
   await service.saveWorkflow(project, workflow);
   return service.start(project, request, workflow);
@@ -223,7 +229,7 @@ test('Harness validates a finite graph return and rejects invalid topology or st
     profile: profileStage.profile,
   };
   assert.throws(() => validateHarnessWorkflow(forbidden), /Graph stages/);
-  await assert.rejects(service.start(project, 'Graph is not yet runnable', g), /not available yet/);
+  await assert.rejects(service.start(project, 'Unsaved graph is not trusted', g), /not trusted/);
 });
 
 test('Harness graph grants bind commands, arguments, permissions, timeouts and routes', () => {
@@ -367,6 +373,109 @@ test('Harness rejects retry of persisted v2 failures before changing cycle or at
     await assert.rejects(service.retry(id), /Harness graph retry is not available yet/);
     assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), run);
   }
+});
+
+test('Harness graph reserves independent peers before launching and joins them once', async (t) => {
+  const { service, project } = fixture(t);
+  const g = graph(
+    ['left', 'right', 'join'],
+    [
+      { from: 'left', to: 'join', on: 'pass' },
+      { from: 'right', to: 'join', on: 'pass' },
+    ],
+  );
+  const peer = (own: string, other: string) =>
+    `const f=require('fs');f.writeFileSync('.harness/${own}','');const wait=()=>f.existsSync('.harness/${other}')?undefined:setTimeout(wait,10);wait()`;
+  g.stages[0] = programStage('left', peer('left', 'right'));
+  g.stages[1] = programStage('right', peer('right', 'left'));
+  g.stages[2] = programStage('join', "require('fs').appendFileSync('.harness/join','x')");
+  const run = await trustedStart(service, project, 'Meet at the graph join', g);
+  assert.equal(run.status, 'passed');
+  assert.equal(fs.readFileSync(path.join(project, '.harness', 'join'), 'utf8'), 'x');
+  assert.deepEqual(
+    run.attempts[0].stages.map((result) => result.status),
+    ['passed', 'passed', 'passed'],
+  );
+});
+
+test('Harness graph counts self-returns once across the run and stops at N', async (t) => {
+  const { service, project } = fixture(t);
+  const g = graph(['check'], [{ from: 'check', to: 'check', on: 'fail', maxReturns: 1 }]);
+  g.stages[0] = programStage(
+    'check',
+    "const f=require('fs');const p='.harness/count';const n=f.existsSync(p)?Number(f.readFileSync(p,'utf8'))+1:1;f.writeFileSync(p,String(n));process.exit(1)",
+  );
+  const run = await trustedStart(service, project, 'Exhaust one return', g);
+  const rows = run.attempts[0].stages;
+  assert.equal(run.status, 'failed');
+  assert.equal(run.stop, 'failed');
+  assert.equal(fs.readFileSync(path.join(project, '.harness', 'count'), 'utf8'), '2');
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].returned, true);
+  assert.match(rows[1].message!, /предел возвратов 1 исчерпан/i);
+  assert.notEqual(rows[0].executionId, rows[1].executionId);
+});
+
+test('Harness graph failure stops new work but waits for a live sibling', async (t) => {
+  const { service, project } = fixture(t);
+  const g = graph(['fail', 'slow', 'after'], [{ from: 'slow', to: 'after', on: 'pass' }]);
+  g.stages[0] = programStage('fail', 'process.exit(9)');
+  g.stages[1] = programStage('slow', "setTimeout(()=>require('fs').writeFileSync('.harness/slow-done','x'),500)");
+  g.stages[2] = programStage('after', "require('fs').writeFileSync('.harness/after','x')");
+  const run = await trustedStart(service, project, 'Stop issuing after first failure', g);
+  assert.equal(run.status, 'failed');
+  assert.ok(fs.existsSync(path.join(project, '.harness', 'slow-done')));
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'after')), false);
+  assert.equal(run.attempts[0].stages.find((result) => result.stageId === 'after')?.status, 'skipped');
+});
+
+test('Harness graph does not launch a reserved program if the initial save fails', async (t) => {
+  const { service, project } = fixture(t);
+  const g = graph(['check']);
+  g.stages[0] = programStage('check', "require('fs').writeFileSync('.harness/launched','x')");
+  await service.saveWorkflow(project, g);
+  Object.defineProperty(service, 'save', {
+    value: () => {
+      throw new Error('injected storage failure');
+    },
+  });
+  await assert.rejects(service.start(project, 'Save before launch', g), /injected storage failure/);
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'launched')), false);
+});
+
+test('Harness graph blocks changed project content after a program exits successfully', async (t) => {
+  const { service, project } = fixture(t);
+  const g = graph(['mutate', 'after'], [{ from: 'mutate', to: 'after', on: 'pass' }]);
+  g.stages[0] = programStage('mutate', "require('fs').writeFileSync('source.txt','changed')");
+  g.stages[1] = programStage('after', "require('fs').writeFileSync('.harness/after','x')");
+  const run = await trustedStart(service, project, 'Do not continue after a dirty SHA', g);
+  assert.equal(run.status, 'blocked');
+  assert.equal(run.stop, 'blocked');
+  assert.equal(run.attempts[0].stages[0].status, 'blocked');
+  assert.equal(run.attempts[0].stages[1].status, 'skipped');
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'after')), false);
+});
+
+test('Harness graph blocks later work if its saved trust grant changes during execution', async (t) => {
+  const { service, project } = fixture(t);
+  const g = graph(['wait', 'next'], [{ from: 'wait', to: 'next', on: 'pass' }]);
+  g.stages[0] = programStage('wait', "setTimeout(()=>require('fs').writeFileSync('.harness/finished','x'),350)");
+  g.stages[1] = programStage('next', "require('fs').writeFileSync('.harness/next','x')");
+  await service.saveWorkflow(project, g);
+  const run = await service.begin(project, 'Recheck route grant before next stage', g);
+  assert.equal(run.status, 'running');
+  const changed = structuredClone(g);
+  changed.edges = [];
+  await service.saveWorkflow(project, changed);
+  const result = await service.get(run.id);
+  let final = result;
+  while (final?.status === 'running') {
+    await delay(25);
+    final = await service.get(run.id);
+  }
+  assert.equal(final?.status, 'blocked');
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'finished')), true);
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'next')), false);
 });
 
 test('Harness blocks unsupported isolation and codex strict capabilities without invoking any model', async (t) => {
