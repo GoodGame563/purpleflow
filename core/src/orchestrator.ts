@@ -8,6 +8,8 @@ import * as engine from './engine.js';
 import { decide } from './gates.js';
 import { detectTools, which } from './env.js';
 import { Git } from './git.js';
+import { ProjectMembersService } from './services/project-members.js';
+import { SnapshotsService } from './services/snapshots.js';
 import { Kernel } from './kernel.js';
 import { HarnessService } from './harness.js';
 import type { HarnessEvidence, HarnessWorkflow } from './model/harness.js';
@@ -38,12 +40,15 @@ import type {
   CoreCommand,
   ManagerMessage,
   ProjectConfigInput,
+  NewProject,
+  ProjectAccess,
   DetectedProject,
   ProjectKnowledge,
   ProjectLesson,
   StorageItem,
   ToolName,
 } from './types.js';
+import type { Pins, Grants } from './model/snapshot.js';
 
 /** .gitignore нового проекта: без зависимостей, сборки и секретов в первом коммите. */
 const DEFAULT_GITIGNORE = `node_modules/
@@ -304,6 +309,46 @@ export class Orchestrator implements CoreApi {
     if (nestedRepos(dir).length) throw new Error('В папке есть другие репозитории — соберите проект из них, а не делайте общий');
     await git.initRepo(dir, DEFAULT_GITIGNORE);
     return this.detectProject(dir);
+  }
+  private projectMembersService() {
+    const { env, getSettings, dataDir } = this.kernel.opts;
+    return new ProjectMembersService(dataDir, getSettings().toolPaths.git || which('git', env) || 'git', env);
+  }
+  async createProject(input: NewProject) {
+    return this.projectMembersService().createProject(input);
+  }
+  async attachProject(root: string) {
+    return this.projectMembersService().attachProject(root);
+  }
+  async changeMembers(projectId: string, version: number, roots: string[]) {
+    return this.projectMembersService().changeMembers(projectId, version, roots);
+  }
+  async getMembers(projectId: string) {
+    return this.projectMembersService().getMembers(projectId);
+  }
+  async listProjectMembers() {
+    return this.projectMembersService().listProjectMembers();
+  }
+  async getProjectAccess(projectId: string) {
+    return this.projectMembersService().getProjectAccess(projectId);
+  }
+  async saveProjectAccess(projectId: string, memberVersion: number, stages: ProjectAccess['stages']) {
+    return this.projectMembersService().saveProjectAccess(projectId, memberVersion, stages);
+  }
+  private snapshotsService() {
+    const { env, getSettings, dataDir } = this.kernel.opts;
+    const git = new Git(getSettings().toolPaths.git || which('git', env) || 'git', env);
+    const members = new ProjectMembersService(dataDir, getSettings().toolPaths.git || which('git', env) || 'git', env);
+    return new SnapshotsService(dataDir, git, members);
+  }
+  pinProject(projectId: string, refs: Record<string, string>) {
+    return this.snapshotsService().pin(projectId, refs);
+  }
+  allocateProject(projectId: string, executionId: string, pins: Pins, grants: Grants) {
+    return this.snapshotsService().allocate(projectId, executionId, pins, grants);
+  }
+  sealProject(projectId: string, executionId: string, bases: Pins) {
+    return this.snapshotsService().seal(projectId, executionId, bases);
   }
   async checkCommands(dir: string, cmds: Record<string, string>): Promise<Record<string, CommandIssue[]>> {
     return Object.fromEntries(Object.entries(cmds).map(([key, cmd]) => [key, cmd.trim() ? checkCommand(dir, cmd) : []]));

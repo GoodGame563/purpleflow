@@ -1,0 +1,240 @@
+import type { ProjectAccess, ProjectMembers, ProjectAccessLevel } from '@purpleflow/core';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { Button } from '../../components/ui';
+import { bridge, cleanErr } from '../../lib/api';
+
+const STAGES = [
+  ['planner', 'Подготовка'],
+  ['executor', 'Исполнитель'],
+  ['checks', 'Проверки'],
+  ['reviewer', 'Ревью'],
+  ['visual', 'Визуальная приёмка'],
+  ['auditor', 'Аудит'],
+] as const;
+const LEVELS: ProjectAccessLevel[] = ['none', 'read', 'write'];
+const LEVEL_LABEL: Record<ProjectAccessLevel, string> = { none: 'Нет доступа', read: 'Чтение', write: 'Запись' };
+
+export function ProjectRegistryPanel({ repo }: { repo: string }) {
+  const [projects, setProjects] = useState<ProjectMembers[]>([]);
+  const [selected, setSelected] = useState('');
+  const [access, setAccess] = useState<ProjectAccess | null>(null);
+  const [name, setName] = useState('');
+  const [direction, setDirection] = useState('code');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const current = useMemo(() => projects.find((p) => p.projectId === selected) ?? null, [projects, selected]);
+
+  const refresh = useCallback(async () => {
+    const list = await bridge.core.listProjectMembers();
+    setProjects(list);
+    if (selected && !list.some((p) => p.projectId === selected)) setSelected('');
+  }, [selected]);
+  useEffect(() => {
+    void refresh().catch((e) => setError(cleanErr(e)));
+  }, [refresh]);
+  useEffect(() => {
+    if (!selected) {
+      setAccess(null);
+      return;
+    }
+    void bridge.core
+      .getProjectAccess(selected)
+      .then(setAccess)
+      .catch((e) => setError(cleanErr(e)));
+  }, [selected]);
+
+  const run = async (fn: () => Promise<unknown>, message: string) => {
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await fn();
+      await refresh();
+      setNotice(message);
+    } catch (e) {
+      setError(cleanErr(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const createChild = async () => {
+    if (!name.trim()) {
+      setError('Укажите имя папки проекта');
+      return;
+    }
+    const parent = await bridge.pickFolder('Выберите родительскую папку');
+    if (!parent) return;
+    await run(async () => {
+      const created = await bridge.core.createProject({ parent, name: name.trim(), direction });
+      setSelected(created.projectId);
+    }, 'Дочерний Git-проект создан и зарегистрирован.');
+    setName('');
+  };
+  const attachRepo = async () => {
+    await run(
+      async () => setSelected((await bridge.core.attachProject(repo)).projectId),
+      'Репозиторий подключён как отдельный проект Harness.',
+    );
+  };
+  const addMember = async () => {
+    if (!current) {
+      setError('Сначала выберите проект в реестре');
+      return;
+    }
+    const root = await bridge.pickFolder('Выберите корень Git-репозитория');
+    if (!root) return;
+    await run(async () => {
+      const updated = await bridge.core.changeMembers(current.projectId, current.version, [...current.members.map((m) => m.root), root]);
+      setProjects((all) => all.map((p) => (p.projectId === updated.projectId ? updated : p)));
+    }, 'Участник добавлен. Его права по умолчанию отсутствуют.');
+  };
+  const removeMember = async (memberRoot: string) => {
+    if (!current) return;
+    await run(
+      () =>
+        bridge.core.changeMembers(
+          current.projectId,
+          current.version,
+          current.members.filter((m) => m.root !== memberRoot).map((m) => m.root),
+        ),
+      'Состав проекта обновлён; доступ удалённого участника отозван.',
+    );
+  };
+  const setLevel = (stage: string, repoId: string, level: ProjectAccessLevel) => {
+    setAccess((a) => {
+      if (!a) return a;
+      const stages = { ...a.stages, [stage]: { ...(a.stages[stage] ?? {}) } };
+      if (level === 'none') delete stages[stage][repoId];
+      else stages[stage][repoId] = level;
+      return { ...a, stages };
+    });
+  };
+  const saveAccess = async () => {
+    if (!access || !current) return;
+    await run(
+      async () => setAccess(await bridge.core.saveProjectAccess(current.projectId, current.version, access.stages)),
+      'Права этапов сохранены.',
+    );
+  };
+
+  return (
+    <section className="panel overview-card project-registry">
+      <h3>Проекты Harness</h3>
+      <p className="muted">Реестр хранится в данных владельца. Старые настройки соседних репозиториев не выдают доступ.</p>
+      <div className="project-registry-actions">
+        <label>
+          Создать дочернюю папку
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Имя папки" />
+          <select value={direction} onChange={(e) => setDirection(e.target.value)} aria-label="Направление проекта">
+            <option value="code">Код</option>
+            <option value="jobs">Поиск работы</option>
+            <option value="investments">Инвестиции</option>
+          </select>
+          <Button disabled={busy || !name.trim()} onClick={() => void createChild()}>
+            Создать
+          </Button>
+        </label>
+        <div>
+          <strong>Подключить репозиторий</strong>
+          <p className="muted">Текущая папка станет отдельным зарегистрированным проектом.</p>
+          <Button disabled={busy} onClick={() => void attachRepo()}>
+            Подключить текущую папку
+          </Button>
+        </div>
+        <div>
+          <strong>Добавить участника</strong>
+          <p className="muted">Выберите проект ниже, затем укажите ещё один Git-репозиторий.</p>
+          <Button disabled={busy || !current} onClick={() => void addMember()}>
+            Добавить репозиторий
+          </Button>
+        </div>
+      </div>
+      {projects.length > 0 && (
+        <label className="project-registry-select">
+          Зарегистрированный проект
+          <select value={selected} onChange={(e) => setSelected(e.target.value)}>
+            <option value="">Выберите проект…</option>
+            {projects.map((p) => (
+              <option key={p.projectId} value={p.projectId}>
+                {p.members.map((m) => m.root.split(/[\\/]/).filter(Boolean).at(-1)).join(' + ')}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {current && (
+        <>
+          <div className="project-registry-members">
+            <strong>Участники и физические корни</strong>
+            {current.members.map((m) => (
+              <div key={m.repoId} className="project-registry-member">
+                <code>{m.root}</code>
+                <span className="muted">repo {m.repoId.slice(0, 8)}</span>
+                {current.members.length > 1 && (
+                  <button className="link" onClick={() => void removeMember(m.root)}>
+                    Удалить участника
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+          {access && (
+            <div className="project-access-wrap">
+              <strong>Права по этапам</strong>
+              <div className="project-access-table" role="table" aria-label="Права участников проекта по этапам">
+                <div
+                  className="project-access-row is-head"
+                  role="row"
+                  style={{ gridTemplateColumns: `minmax(130px, 1.2fr) repeat(${current.members.length}, minmax(110px, 1fr))` }}
+                >
+                  <span>Этап</span>
+                  {current.members.map((m) => (
+                    <span key={m.repoId}>{m.root.split(/[\\/]/).filter(Boolean).at(-1)}</span>
+                  ))}
+                </div>
+                {STAGES.map(([stage, label]) => (
+                  <div
+                    className="project-access-row"
+                    role="row"
+                    key={stage}
+                    style={{ gridTemplateColumns: `minmax(130px, 1.2fr) repeat(${current.members.length}, minmax(110px, 1fr))` }}
+                  >
+                    <span>{label}</span>
+                    {current.members.map((m) => (
+                      <select
+                        key={m.repoId}
+                        aria-label={`${label}, ${m.root}`}
+                        value={access.stages[stage]?.[m.repoId] ?? 'none'}
+                        onChange={(e) => setLevel(stage, m.repoId, e.target.value as ProjectAccessLevel)}
+                      >
+                        {LEVELS.map((x) => (
+                          <option key={x} value={x}>
+                            {LEVEL_LABEL[x]}
+                          </option>
+                        ))}
+                      </select>
+                    ))}
+                  </div>
+                ))}
+              </div>
+              <Button disabled={busy} onClick={() => void saveAccess()}>
+                Сохранить права
+              </Button>
+            </div>
+          )}
+        </>
+      )}
+      {error && (
+        <p className="actionbar-error" role="alert">
+          {error}
+        </p>
+      )}
+      {notice && (
+        <p className="muted" role="status">
+          {notice}
+        </p>
+      )}
+    </section>
+  );
+}

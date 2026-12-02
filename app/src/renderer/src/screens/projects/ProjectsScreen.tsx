@@ -73,6 +73,7 @@ export function ProjectsScreen() {
                     ) : (
                       !p.configured && <span className="tag is-wait">Не настроен</span>
                     )}
+                    {p.harnessProjectId && <span className="tag">Harness · участников: {p.registeredMembers}</span>}
                     <span>{p.runs ? `${p.runs} ${plural(p.runs, 'прогон', 'прогона', 'прогонов')}` : 'Прогонов не было'}</span>
                     {p.lastRunAt && <span>последний {when(p.lastRunAt)}</span>}
                   </span>

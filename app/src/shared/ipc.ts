@@ -182,6 +182,16 @@ export type CoreMethod = keyof CoreApi;
  * ошибка компиляции; preload строит из него window.purpleflow.core, core-host — проверку входящих вызовов.
  */
 export const CORE_METHODS: Record<CoreMethod, true> = {
+  createProject: true,
+  attachProject: true,
+  changeMembers: true,
+  getMembers: true,
+  listProjectMembers: true,
+  getProjectAccess: true,
+  saveProjectAccess: true,
+  pinProject: true,
+  allocateProject: true,
+  sealProject: true,
   getHarnessWorkflow: true,
   saveHarnessWorkflow: true,
   startHarnessRun: true,

@@ -181,6 +181,27 @@ export class Git {
     return (await this.git(dir, ['rev-parse', 'HEAD'])).trim();
   }
 
+  /** Absolute shared Git directory, used to identify a repository across its worktrees. */
+  async commonDir(dir: string): Promise<string> {
+    return path.resolve(dir, (await this.git(dir, ['rev-parse', '--git-common-dir'])).trim());
+  }
+
+  /** Detached worktree at an exact commit; does not create or move a branch. */
+  async addDetachedWorktree(repo: string, worktreePath: string, base: string): Promise<void> {
+    fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+    await this.git(repo, ['worktree', 'add', '--detach', worktreePath, base], 120_000);
+  }
+
+  async isAncestor(repo: string, base: string, candidate: string): Promise<boolean> {
+    return (
+      (await run(this.bin, ['merge-base', '--is-ancestor', base, candidate], { cwd: repo, env: this.env, timeoutMs: 20_000 })).code === 0
+    );
+  }
+
+  async cleanWorktree(dir: string): Promise<boolean> {
+    return !(await this.git(dir, ['status', '--porcelain', '--untracked-files=all'])).trim();
+  }
+
   /**
    * Новая worktree на ветке purpleflow/<id> от HEAD пользователя.
    * Рабочая копия пользователя не меняется: ни checkout, ни stash.

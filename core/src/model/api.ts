@@ -31,7 +31,11 @@ import type {
   ProjectListItem,
   ProjectOverview,
   ProjectStats,
+  NewProject,
+  ProjectMembers,
+  ProjectAccess,
 } from './project.js';
+import type { Pins, Grants, SnapshotLease } from './snapshot.js';
 import type { CoreCommand } from './protocol.js';
 import type { DiffFile, ManagerMessage, ModeSuggestion, PreviewState, RunFile, RunSummary } from './run.js';
 import type {
@@ -53,6 +57,16 @@ export interface ChangeDocs {
 }
 
 export interface CoreApi {
+  createProject(input: NewProject): Promise<ProjectMembers>;
+  attachProject(root: string): Promise<ProjectMembers>;
+  changeMembers(projectId: string, version: number, roots: string[]): Promise<ProjectMembers>;
+  getMembers(projectId: string): Promise<ProjectMembers>;
+  listProjectMembers(): Promise<ProjectMembers[]>;
+  getProjectAccess(projectId: string): Promise<ProjectAccess>;
+  saveProjectAccess(projectId: string, memberVersion: number, stages: ProjectAccess['stages']): Promise<ProjectAccess>;
+  pinProject(projectId: string, refs: Record<string, string>): Promise<Pins>;
+  allocateProject(projectId: string, executionId: string, pins: Pins, grants: Grants): Promise<SnapshotLease[]>;
+  sealProject(projectId: string, executionId: string, bases: Pins): Promise<Pins>;
   getHarnessWorkflow(projectPath: string): Promise<HarnessWorkflow>;
   saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow): Promise<HarnessWorkflow>;
   startHarnessRun(projectPath: string, request: string, workflow?: HarnessWorkflow): Promise<HarnessRun>;

@@ -3,6 +3,30 @@
 import type { ForgeRef } from './pr.js';
 import type { RunMode, StageId, Workspace } from './run.js';
 
+/** Подключённый участник проекта; identity привязывает разрешения к физическому checkout и Git history. */
+export interface ProjectMember {
+  repoId: string;
+  root: string;
+  commonDir: string;
+  identity: string;
+}
+export interface ProjectMembers {
+  projectId: string;
+  version: number;
+  members: ProjectMember[];
+}
+export interface NewProject {
+  parent: string;
+  name: string;
+  direction: string;
+}
+export type ProjectAccessLevel = 'none' | 'read' | 'write';
+export interface ProjectAccess {
+  projectId: string;
+  memberVersion: number;
+  stages: Record<string, Record<string, ProjectAccessLevel>>;
+}
+
 export interface ProjectCommands {
   testCommand: string;
   setupCommand: string;
@@ -118,6 +142,9 @@ export type ProjectConfigInput = Omit<ProjectConfig, 'updatedAt' | 'multiRepo' |
 /** Проект в списке «Проекты». */
 export interface ProjectListItem {
   path: string;
+  /** Registered owner-managed Harness project, when this root is an explicit member. */
+  harnessProjectId?: string;
+  registeredMembers?: number;
   /** Проект из нескольких репозиториев: его верхняя папка (path — основной репозиторий). */
   root?: string;
   /** Есть сохранённые команды проекта. */

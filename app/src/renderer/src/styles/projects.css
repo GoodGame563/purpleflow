@@ -386,6 +386,77 @@
   gap: var(--s-4);
   padding: var(--s-6);
 }
+.project-registry {
+  margin-top: var(--gap);
+}
+.project-registry > p {
+  margin: 0;
+}
+.project-registry-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: var(--s-4);
+}
+.project-registry-actions > label,
+.project-registry-actions > div {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s-2);
+  padding: var(--s-4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+.project-registry-actions input,
+.project-registry-actions select,
+.project-registry-select select,
+.project-access-row select {
+  max-width: 100%;
+  min-width: 0;
+}
+.project-registry-select {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  max-width: 520px;
+}
+.project-registry-members,
+.project-access-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+.project-registry-member {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  min-width: 0;
+}
+.project-registry-member code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.project-registry-member .link {
+  margin-left: auto;
+}
+.project-access-wrap {
+  overflow-x: auto;
+}
+.project-access-table {
+  display: grid;
+  min-width: 560px;
+}
+.project-access-row {
+  display: grid;
+  align-items: center;
+  gap: var(--s-2);
+  padding: var(--s-2) 0;
+  border-bottom: 1px solid var(--line);
+}
+.project-access-row.is-head {
+  font-size: var(--fs-12);
+  color: var(--text-4);
+}
 .overview-card h3,
 .overview-runs h3,
 .stats h3 {
