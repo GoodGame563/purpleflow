@@ -10,6 +10,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runWindowsOwned } from './windows-owner.js';
 import { createLocalOwnerPort } from './windows-receipts.js';
+import { killGroup, liveCount, run } from './proc.js';
 
 const scratch = new Set<string>();
 const fixtures = new Set<ChildProcess>();
@@ -73,6 +74,7 @@ const protocolFixtureSource = [
   '    string id=(string)request["requestId"];',
   '    byte[] inputFrame=ReadFrame(); if(inputFrame[0]!=2) return 5;',
   '    string mode=File.ReadAllText(Path.ChangeExtension(Assembly.GetExecutingAssembly().Location,".mode"));',
+  '    if(mode=="stopNoDone") { File.WriteAllText(Path.ChangeExtension(Assembly.GetExecutingAssembly().Location,".started"),"1"); byte[] stop=ReadFrame(); return stop[0]==3?0:8; }',
   '    string done="{\\"requestId\\":\\""+id+"\\",\\"localStop\\":\\"verified\\",\\"code\\":0,\\"exitCode\\":0}";',
   '    if(mode=="outputcap") { Send(5,Encoding.UTF8.GetBytes("ab")); Send(5,Encoding.UTF8.GetBytes("cd")); }',
   '    if(mode=="outputcapstderr") { Send(6,Encoding.UTF8.GetBytes("ab")); Send(6,Encoding.UTF8.GetBytes("cd")); }',
@@ -161,16 +163,25 @@ test(
     assert.equal(port.lookup(prepared.target.ref), 'verified');
     assert.equal(port.lookup({ ...prepared.target.ref, ownerId: randomUUID() }), 'unverified');
     assert.equal(result.stdout.toString('utf8'), 'ok');
-    const invalidReceiptArgs = spawnSync(helperPath, ['--receipt-v1', 'relative-SECRET-path', profileId, prepared.target.ref.ownerId], {
-      cwd,
-      env: { SystemRoot: process.env.SystemRoot },
-      windowsHide: true,
-      encoding: 'buffer',
-      maxBuffer: 8192,
+    for (const invalidRoot of ['relative-SECRET-path', '\\Users\\radio\\relative', 'C:relative', '\\\\server\\share', '\\\\?\\C:\\device']) {
+      const invalidReceiptArgs = spawnSync(helperPath, ['--receipt-v1', invalidRoot, profileId, prepared.target.ref.ownerId], {
+        cwd,
+        env: { SystemRoot: process.env.SystemRoot },
+        windowsHide: true,
+        encoding: 'buffer',
+        maxBuffer: 8192,
+      });
+      assert.equal(invalidReceiptArgs.status, 2, `invalid root rejected: ${invalidRoot}`);
+      assert.equal(invalidReceiptArgs.stdout[0], 7, 'invalid receipt args fail before READY');
+      assert.equal(invalidReceiptArgs.stdout.includes(Buffer.from('SECRET')), false, 'invalid arguments are never echoed');
+    }
+    const unicodeRoot = join(cwd, 'receipt ü with spaces');
+    mkdirSync(unicodeRoot, { recursive: true });
+    const qualifiedReceiptArgs = spawnSync(helperPath, ['--receipt-v1', unicodeRoot, profileId, prepared.target.ref.ownerId], {
+      cwd, env: { SystemRoot: process.env.SystemRoot }, windowsHide: true, encoding: 'buffer', maxBuffer: 8192,
     });
-    assert.equal(invalidReceiptArgs.status, 2);
-    assert.equal(invalidReceiptArgs.stdout[0], 7, 'invalid receipt args fail before READY');
-    assert.equal(invalidReceiptArgs.stdout.includes(Buffer.from('SECRET')), false, 'invalid arguments are never echoed');
+    assert.equal(qualifiedReceiptArgs.status, 2);
+    assert.equal(qualifiedReceiptArgs.stdout[0], 4, 'fully qualified Unicode root reaches READY');
     const conflicted = port.prepare();
     writeFileSync(join(conflicted.target.root, `${conflicted.target.ref.attemptId}.json`), '{}');
     let callbackCalled = false;
@@ -206,6 +217,45 @@ test(
     );
     assert.equal(existsSync(neverStarted), false);
     assert.equal(port.lookup(rejected.target.ref), 'unverified');
+    const finalAppearsInGate = port.prepare();
+    const gateFinal = join(finalAppearsInGate.target.root, `${finalAppearsInGate.target.ref.attemptId}.json`);
+    await assert.rejects(runWindowsOwned({
+      executable: nodePath(), cwd,
+      argv: ['-e', `require("fs").writeFileSync(${JSON.stringify(neverStarted)}, "started")`],
+      timeoutMs: 5000, maxBytes: 1024,
+      owned: { ...finalAppearsInGate, beforeSpawn: () => writeFileSync(gateFinal, '{}') },
+    }), (error: Error) => error.message === 'OWNER_UNAVAILABLE');
+    assert.equal(existsSync(neverStarted), false, 'a receipt created in the gate prevents START');
+    const rootChanges = port.prepare();
+    const alternateRoot = join(cwd, 'alternate-receipts');
+    mkdirSync(alternateRoot);
+    const mutableTarget = { root: rootChanges.target.root, ref: { ...rootChanges.target.ref } };
+    await assert.rejects(runWindowsOwned({
+      executable: nodePath(), cwd,
+      argv: ['-e', `require("fs").writeFileSync(${JSON.stringify(neverStarted)}, "started")`],
+      timeoutMs: 5000, maxBytes: 1024,
+      owned: { binary: rootChanges.binary, target: mutableTarget, beforeSpawn: () => { mutableTarget.root = alternateRoot; } },
+    }), (error: Error) => error.message === 'OWNER_UNAVAILABLE');
+    assert.equal(existsSync(neverStarted), false, 'changing the target root in the gate prevents START');
+    const cwdChanges = port.prepare();
+    const cwdBinding = { value: cwd };
+    const cwdOptions = {
+      get cwd() { return cwdBinding.value; },
+      executable: nodePath(), argv: ['-e', `require("fs").writeFileSync(${JSON.stringify(neverStarted)}, "started")`],
+      timeoutMs: 5000, maxBytes: 1024,
+      owned: { ...cwdChanges, beforeSpawn: () => { cwdBinding.value = alternateRoot; } },
+    };
+    await assert.rejects(runWindowsOwned(cwdOptions), (error: Error) => error.message === 'OWNER_BAD_OPTIONS');
+    assert.equal(existsSync(neverStarted), false, 'changing cwd in the gate prevents START');
+    const gitAppears = port.prepare();
+    await assert.rejects(runWindowsOwned({
+      executable: nodePath(), cwd,
+      argv: ['-e', `require("fs").writeFileSync(${JSON.stringify(neverStarted)}, "started")`],
+      timeoutMs: 5000, maxBytes: 1024,
+      owned: { ...gitAppears, beforeSpawn: () => writeFileSync(join(profileDir, '.git'), 'synthetic') },
+    }), (error: Error) => error.message === 'OWNER_BAD_OPTIONS');
+    assert.equal(existsSync(neverStarted), false, 'a Git ancestor introduced in the gate prevents START');
+    await rm(join(profileDir, '.git'));
     const changedTrust = port.prepare();
     const changedBinary = { ...changedTrust.binary };
     await assert.rejects(
@@ -321,6 +371,65 @@ test(
     assert.equal(child.data, input);
   },
 );
+
+test('receipt-v1 reports the first overflowing output channel', { skip: process.platform !== 'win32', timeout: 15_000 }, async () => {
+  const cwd = await fixtureDir();
+  const profileDir = await fixtureDir();
+  const helperPath = resolve(fileURLToPath(new URL('../..', import.meta.url)), 'app/native-bin/win32-x64/ProcessOwner.exe');
+  const binary = { exe: helperPath, sha256: createHash('sha256').update(readFileSync(helperPath)).digest('hex') };
+  const port = createLocalOwnerPort(profileDir, 'c61c81c2-a731-48a3-890a-6f22ed3501cc', binary);
+  for (const channel of ['stdout', 'stderr'] as const) {
+    const prepared = port.prepare();
+    const result = await runWindowsOwned({
+      executable: nodePath(), cwd,
+      argv: ['-e', `process.${channel}.write('12345');setInterval(()=>{},1000)`],
+      timeoutMs: 5000, maxBytes: 4,
+      owned: { ...prepared, beforeSpawn() {} },
+    });
+    assert.equal(result.stopReason, 'LIMIT');
+    assert.equal(result.limitStream, channel);
+    assert.equal(result[channel].length, 4);
+    assert.equal(port.lookup(prepared.target.ref), 'verified');
+  }
+  const simultaneous = port.prepare();
+  const result = await runWindowsOwned({
+    executable: nodePath(), cwd,
+    argv: ['-e', "process.stdout.write('12345');process.stderr.write('67890');setInterval(()=>{},1000)"],
+    timeoutMs: 5000, maxBytes: 4, owned: { ...simultaneous, beforeSpawn() {} },
+  });
+  assert.equal(result.stopReason, 'LIMIT');
+  assert.ok(result.limitStream === 'stdout' || result.limitStream === 'stderr');
+  assert.ok(result.stdout.length <= 4 && result.stderr.length <= 4);
+  assert.equal(port.lookup(simultaneous.target.ref), 'verified');
+});
+
+test('killGroup does not report killed without a verified terminal STOP receipt', { skip: process.platform !== 'win32', timeout: 15_000 }, async () => {
+  const cwd = await fixtureDir();
+  const dataDir = await fixtureDir();
+  const fakeHelper = compileCSharp(cwd, 'StopWithoutDone', protocolFixtureSource);
+  writeFileSync(fakeHelper.replace(/\.exe$/i, '.mode'), 'stopNoDone');
+  const marker = fakeHelper.replace(/\.exe$/i, '.started');
+  const owner = createLocalOwnerPort(dataDir, 'c61c81c2-a731-48a3-890a-6f22ed3501cc', {
+    exe: fakeHelper,
+    sha256: createHash('sha256').update(readFileSync(fakeHelper)).digest('hex'),
+  });
+  const prepared = owner.prepare();
+  const group = `owned-no-done-${process.pid}-${Date.now()}`;
+  const pending = run(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {
+    cwd, env: { SystemRoot: process.env.SystemRoot }, maxBytes: 1024, mode: 'adapter',
+    owned: { ...prepared, beforeSpawn() {} }, timeoutMs: 5000, group,
+  });
+  const deadline = Date.now() + 5000;
+  while (!existsSync(marker) && Date.now() < deadline) await delay(10);
+  assert.ok(existsSync(marker), 'fault helper received START and INPUT before group STOP');
+  await killGroup(group);
+  const result = await pending;
+  assert.equal(result.killed, false);
+  assert.equal(result.localStop, 'unverified');
+  assert.equal(result.spawnError, 'OWNER_ABORT_UNVERIFIED');
+  assert.equal(owner.lookup(prepared.target.ref), 'unverified');
+  assert.equal(liveCount(group), 0);
+});
 
 test(
   'wrapper rejects malformed DONE, trailing frames, helper exit mismatch, and over-cap output',
@@ -534,6 +643,7 @@ test(
       });
       assertStopped(result, 'LIMIT');
       assert.equal(result.stdout.length, 4096, 'native owner should publish only bytes within the per-channel limit');
+      assert.equal(result.limitStream, undefined, 'standalone v1 DONE schema remains unchanged');
     });
 
     await t.test('STOP', async () => {

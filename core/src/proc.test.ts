@@ -165,6 +165,32 @@ test(
     const env = { SystemRoot: process.env.SystemRoot };
     const legacy = await run(process.execPath, ['-e', 'process.stdout.write("legacy")'], { cwd, env, maxBytes: 32, timeoutMs: 5000 });
     assert.equal(legacy.stdout, 'legacy', 'maxBytes alone keeps the existing launch path');
+    for (const channel of ['stdout', 'stderr'] as const) {
+      const observed: string[] = [];
+      const split = await run(process.execPath, ['-e', `process.${channel}.write(Buffer.from([0xe2]));setTimeout(()=>process.${channel}.write(Buffer.from([0x82,0xac])),60)`], {
+        cwd, env, maxBytes: 32, mode: 'adapter', timeoutMs: 5000,
+        owned: { ...owner.prepare(), beforeSpawn() {} },
+        ...(channel === 'stdout' ? { onStdout: (text) => observed.push(text) } : { onStderr: (text) => observed.push(text) }),
+      });
+      assert.equal(split[channel], '€');
+      assert.equal(observed.join(''), '€');
+    }
+    const invalidUtf8Callbacks: string[] = [];
+    const invalidUtf8 = await run(process.execPath, ['-e', 'process.stdout.write(Buffer.from([0xff]));setInterval(()=>{},1000)'], {
+      cwd, env, maxBytes: 32, mode: 'adapter', timeoutMs: 5000,
+      owned: { ...owner.prepare(), beforeSpawn() {} }, onStdout: (text) => invalidUtf8Callbacks.push(text),
+    });
+    assert.equal(invalidUtf8.encodingError, true);
+    assert.equal(invalidUtf8.localStop, 'verified');
+    assert.equal(invalidUtf8Callbacks.join('').includes('�'), false);
+    const partialAtLimit = await run(process.execPath, ['-e', 'process.stdout.write(Buffer.from([65,66,67,0xe2,0x82]));setInterval(()=>{},1000)'], {
+      cwd, env, maxBytes: 4, mode: 'adapter', timeoutMs: 5000,
+      owned: { ...owner.prepare(), beforeSpawn() {} },
+    });
+    assert.equal(partialAtLimit.stopReason, 'LIMIT');
+    assert.equal(partialAtLimit.limitExceeded, 'stdout');
+    assert.equal(partialAtLimit.encodingError, undefined, 'incomplete UTF-8 tail does not replace the primary LIMIT result');
+    assert.equal(partialAtLimit.stdout, 'ABC');
     const missingMode = await run(process.execPath, ['-e', 'process.exit(0)'], {
       cwd,
       env,
@@ -192,7 +218,8 @@ test(
     assert.equal(invalidLimit.spawnError, 'OWNER_UNAVAILABLE');
 
     const group = 'owned-proc-group';
-    const resultPromise = run(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    const startedMarker = path.join(os.tmpdir(), `owned-start-${process.pid}-${Date.now()}`);
+    const resultPromise = run(process.execPath, ['-e', `require('node:fs').writeFileSync(${JSON.stringify(startedMarker)}, 'ready');setInterval(() => {}, 1000)`], {
       cwd,
       env,
       input: '',
@@ -205,10 +232,13 @@ test(
     const until = Date.now() + 5000;
     while (liveCount(group) === 0 && Date.now() < until) await new Promise((resolveWait) => setTimeout(resolveWait, 10));
     assert.equal(liveCount(group), 1, 'helper is registered before READY wait');
+    while (!fs.existsSync(startedMarker) && Date.now() < until) await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+    assert.equal(fs.existsSync(startedMarker), true, 'group stop is issued after the owned target starts');
     await killGroup(group);
     const result = await resultPromise;
+    fs.rmSync(startedMarker, { force: true });
     assert.equal(result.localStop, 'verified');
-    assert.equal(result.killed, true);
+    assert.equal(result.killed, true, JSON.stringify(result));
     assert.equal(liveCount(group), 0);
   },
 );

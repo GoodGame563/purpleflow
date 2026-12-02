@@ -253,6 +253,8 @@ namespace PurpleFlow.ProcessOwner
         static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = MAX_FRAME };
         static int stdoutBytes;
         static int stderrBytes;
+        static readonly object LimitLock = new object();
+        static string limitStream;
         static volatile bool limitReached;
         static volatile bool stopRequested;
         static string stopReason;
@@ -277,8 +279,9 @@ namespace PurpleFlow.ProcessOwner
                 if (args.Length != 0)
                 {
                     if (args.Length != 4 || args[0] != "--receipt-v1") throw new InvalidDataException("BAD_RECEIPT_ARGS");
+                    if (!IsFullyQualifiedLocalPath(args[1])) throw new InvalidDataException("BAD_RECEIPT_ARGS");
                     receiptRoot = Path.GetFullPath(args[1]); profileId = args[2]; ownerId = args[3];
-                    if (!Path.IsPathRooted(args[1]) || !Directory.Exists(receiptRoot) ||
+                    if (!Directory.Exists(receiptRoot) ||
                         (File.GetAttributes(receiptRoot) & FileAttributes.ReparsePoint) != 0 ||
                         !IsUuid(profileId) || !IsUuid(ownerId)) throw new InvalidDataException("BAD_RECEIPT_ARGS");
                 }
@@ -355,7 +358,18 @@ namespace PurpleFlow.ProcessOwner
         {
             try
             {
-                var bytes = new UTF8Encoding(false, true).GetBytes(Json.Serialize(done));
+                string json;
+                if (receiptRoot != null)
+                {
+                    var fields = new Dictionary<string, object> {
+                        { "requestId", done.requestId }, { "code", done.code }, { "exitCode", done.exitCode },
+                        { "localStop", done.localStop }, { "stopReason", done.stopReason }, { "errorCode", done.errorCode }
+                    };
+                    if (done.stopReason == "LIMIT") fields.Add("limitStream", limitStream);
+                    json = Json.Serialize(fields);
+                }
+                else json = Json.Serialize(done);
+                var bytes = new UTF8Encoding(false, true).GetBytes(json);
                 if (bytes.Length > 4096) bytes = new UTF8Encoding(false, true).GetBytes(Json.Serialize(new DoneMessage { requestId = null, localStop = "unverified", errorCode = "OWNER_INTERNAL" }));
                 Send(DONE, bytes);
             }
@@ -450,6 +464,7 @@ namespace PurpleFlow.ProcessOwner
             IntPtr attributeList = IntPtr.Zero; UIntPtr attrSize = UIntPtr.Zero; IntPtr jobList = IntPtr.Zero; IntPtr handleList = IntPtr.Zero;
             SafeKernelHandle process = null, thread = null;
             bool attrsInitialized = false; bool started = false; bool verified = false; bool parentExited = false; int? exitCode = null;
+            bool stopApplied = false;
             var elapsed = Stopwatch.StartNew();
             try
             {
@@ -504,6 +519,7 @@ namespace PurpleFlow.ProcessOwner
                 if (limitReached && stopReason == null) stopReason = "LIMIT";
                 if (stopRequested && Active(job) > 0)
                 {
+                    stopApplied = stopReason == "STOP";
                     if (!Native.TerminateJobObject(job, 0xE0000001)) throw Native.Win32("TERMINATE_JOB_FAILED");
                 }
                 var cleanup = Stopwatch.StartNew();
@@ -523,6 +539,7 @@ namespace PurpleFlow.ProcessOwner
                 if (!Task.WaitAll(new[] { stdoutTask, stderrTask }, drainRemaining)) throw new InvalidOperationException("OUTPUT_DRAIN_TIMEOUT");
                 if (stopReason == null && limitReached) stopReason = "LIMIT";
                 if (stopReason == null && elapsed.ElapsedMilliseconds >= request.timeoutMs) stopReason = "TIMEOUT";
+                if (stopReason == "STOP" && !stopApplied) stopReason = null;
                 SendDone(new DoneMessage { requestId = request.requestId, exitCode = exitCode, code = stopReason == null ? exitCode : null, localStop = verified ? "verified" : "unverified", stopReason = stopReason });
             }
             catch
@@ -585,7 +602,13 @@ namespace PurpleFlow.ProcessOwner
                 {
                     int allowed = Math.Max(0, maxBytes - (next - n));
                     if (allowed > 0) Send(kind, buffer.Take(allowed).ToArray());
-                    limitReached = true; stopRequested = true; stopReason = "LIMIT";
+                    lock (LimitLock)
+                    {
+                        if (!limitReached) limitStream = kind == STDOUT ? "stdout" : "stderr";
+                        limitReached = true;
+                        stopRequested = true;
+                        if (stopReason == null) stopReason = "LIMIT";
+                    }
                     continue;
                 }
                 Send(kind, buffer.Take(n).ToArray());

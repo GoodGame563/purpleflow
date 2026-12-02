@@ -51,6 +51,7 @@ export interface RunResult {
   encodingError?: boolean;
   callbackError?: boolean;
   localStop?: 'verified' | 'unverified';
+  stopReason?: 'TIMEOUT' | 'LIMIT' | 'STOP' | 'EOF' | 'CONTROL_ERROR';
 }
 
 const MAX_BUFFER = 4 * 1024 * 1024;
@@ -122,6 +123,7 @@ export async function killPid(pid: number, recordedAt?: number): Promise<void> {
 /** Все живые дочерние процессы по группам — чтобы «Стоп» убивал деревья целиком. */
 const live = new Map<string, Set<ChildProcess>>();
 const killedByUs = new WeakSet<ChildProcess>();
+const ownedGroupStopRequested = new WeakSet<ChildProcess>();
 const serverControls = new WeakMap<ChildProcess, Writable>();
 const ownedAbort = new WeakMap<ChildProcess, AbortController>();
 const ownedCompletion = new WeakMap<ChildProcess, Promise<unknown>>();
@@ -134,7 +136,7 @@ function closeOutput(child: ChildProcess) {
 function killTree(child: ChildProcess): Promise<void> {
   const abort = ownedAbort.get(child);
   if (abort) {
-    killedByUs.add(child);
+    ownedGroupStopRequested.add(child);
     abort.abort();
     return (ownedCompletion.get(child) ?? Promise.resolve()).then(
       () => undefined,
@@ -246,6 +248,28 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
       });
     const controller = new AbortController();
     let helper: ChildProcess | undefined;
+    const decoders = {
+      stdout: new TextDecoder('utf-8', { fatal: true }),
+      stderr: new TextDecoder('utf-8', { fatal: true }),
+    };
+    let stdoutText = '';
+    let stderrText = '';
+    let encodingError = false;
+    let tailCallbackError = false;
+    const decode = (channel: 'stdout' | 'stderr', bytes: Buffer) => {
+      if (encodingError) return;
+      let chunk: string;
+      try { chunk = decoders[channel].decode(bytes, { stream: true }); }
+      catch { encodingError = true; controller.abort(); return; }
+      if (!chunk) return;
+      if (channel === 'stdout') {
+        stdoutText = append(stdoutText, chunk);
+        opts.onStdout?.(chunk);
+      } else {
+        stderrText = append(stderrText, chunk);
+        opts.onStderr?.(chunk);
+      }
+    };
     const result = runWindowsOwned({
       executable: cmd,
       cwd: opts.cwd,
@@ -256,8 +280,8 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
       maxBytes,
       owned: opts.owned,
       signal: controller.signal,
-      onStdout: (b) => opts.onStdout?.(b.toString('utf8')),
-      onStderr: (b) => opts.onStderr?.(b.toString('utf8')),
+      onStdout: (b) => decode('stdout', b),
+      onStderr: (b) => decode('stderr', b),
       onHelper: (child) => {
         helper = child;
         const group = opts.group ?? '_default';
@@ -273,19 +297,35 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
         const set = live.get(group);
         if (helper) set?.delete(helper);
         if (set && !set.size) live.delete(group);
-        const stdout = r.stdout.toString('utf8');
-        const stderr = r.stderr.toString('utf8');
+        if (!encodingError && r.stopReason === undefined) {
+          for (const channel of ['stdout', 'stderr'] as const) {
+            let tail: string;
+            try {
+              tail = decoders[channel].decode();
+            } catch { encodingError = true; continue; }
+            if (!tail) continue;
+            if (channel === 'stdout') stdoutText = append(stdoutText, tail);
+            else stderrText = append(stderrText, tail);
+            try {
+              if (channel === 'stdout') opts.onStdout?.(tail);
+              else opts.onStderr?.(tail);
+            } catch { tailCallbackError = true; }
+          }
+        }
         return {
           code: r.code,
           signal: null,
-          stdout,
-          stderr,
+          stdout: stdoutText,
+          stderr: stderrText,
           timedOut: r.stopReason === 'TIMEOUT',
-          killed: killedByUs.has(helper!),
+          killed: !!helper && ownedGroupStopRequested.has(helper) && r.stopReason === 'STOP' && r.localStop === 'verified' && r.exitCode === -536870911,
           durationMs: Date.now() - started,
           ...(r.errorCode ? { spawnError: r.errorCode } : {}),
-          ...(r.stopReason === 'LIMIT' ? { limitExceeded: 'stdout' as const } : {}),
+          ...(r.stopReason === 'LIMIT' && r.limitStream ? { limitExceeded: r.limitStream } : {}),
           ...(r.localStop ? { localStop: r.localStop } : {}),
+          ...(r.stopReason ? { stopReason: r.stopReason } : {}),
+          ...(encodingError ? { encodingError: true } : {}),
+          ...(tailCallbackError ? { callbackError: true } : {}),
         };
       },
       (error) => {
