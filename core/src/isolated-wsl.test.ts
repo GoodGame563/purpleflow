@@ -41,11 +41,11 @@ function job(access: Policy['access'], script: string): Job {
 
 const workerPath = fileURLToPath(new URL('./isolated/worker.py', import.meta.url));
 
-function wslPython(script: string, args: string[] = [], input?: Buffer): string {
+function wslPython(script: string, args: string[] = [], input?: Buffer, timeout = 10_000): string {
   return execFileSync('wsl.exe', ['--distribution', 'Ubuntu', '--cd', '/', '--exec', '/usr/bin/python3', '-I', '-c', script, ...args], {
     encoding: 'utf8',
     input,
-    timeout: 10_000,
+    timeout,
     windowsHide: true,
   });
 }
@@ -374,4 +374,102 @@ test('rejects unregistered program and changed input before WSL dispatch', async
   const corrupt = job('read-only', 'echo ok\n');
   corrupt.files[0]!.bytes = Buffer.from('changed');
   await assert.rejects(runIsolatedProgram(corrupt, new AbortController().signal), /digest mismatch/);
+});
+
+test('unknown post-collect entries block all owned-workspace cleanup', () => {
+  const fixture = String.raw`
+import hashlib, os, sys
+source = sys.stdin.buffer.read()
+worker = {'__name__': 'isolated_worker_fixture'}
+exec(compile(source, 'worker.py', 'exec'), worker)
+base_workspace = worker['JobWorkspace']
+active = []
+class TrackingWorkspace(base_workspace):
+    def __init__(self):
+        super().__init__(); active.append(self)
+    def freeze(self):
+        path = os.path.join(self.scratch, 'owned-canary')
+        fd = os.open(path, os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600)
+        try:
+            os.write(fd, b'owned')
+            self.register('scratch/owned-canary', 'file', os.fstat(fd))
+        finally: os.close(fd)
+        super().freeze()
+worker['JobWorkspace'] = TrackingWorkspace
+real_collect = worker['collect_process']
+real_open, real_unlink, real_rmdir = os.open, os.unlink, os.rmdir
+for mode in ('syntax', 'timeout-probe'):
+  for target in ('project', 'scratch'):
+    for kind in ('file', 'empty-dir', 'same-bytes-replacement'):
+      held = []
+      injection = {}
+      def collect(*args, **kwargs):
+        result = real_collect(*args, **kwargs)
+        ws = active[-1]
+        relative = ('check.sh' if target == 'project' else 'owned-canary')
+        path = os.path.join(ws.project if target == 'project' else ws.scratch, relative)
+        if kind == 'file':
+            rogue = os.path.join(ws.project if target == 'project' else ws.scratch, 'unknown-file')
+            fd = real_open(rogue, os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600); os.write(fd,b'unknown-marker'); os.close(fd)
+            injection.update(path=rogue, kind='file')
+        elif kind == 'empty-dir':
+            rogue = os.path.join(ws.project if target == 'project' else ws.scratch, 'unknown-empty-dir')
+            os.mkdir(rogue,0o700); injection.update(path=rogue, kind='dir')
+        else:
+            fd = real_open(path, os.O_RDONLY); held.append(fd)
+            data = os.read(fd, 4096)
+            os.unlink(path)
+            replacement = real_open(path, os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600)
+            os.write(replacement,data); os.close(replacement)
+            injection.update(path=path, kind='replacement')
+        post['watch'] = True
+        return result
+      worker['collect_process'] = collect
+      content = b'echo isolated\n'
+      entry = {'repoId':'main','path':'check.sh','sha256':hashlib.sha256(content).hexdigest(),'bytes':content}
+      bwrap = worker['bwrap_runtime']()
+      manifest = worker['runtime_manifest']('a'*64,bwrap,[entry],mode,'read-only')
+      post = {'watch':False,'opens':0,'unlinks':0,'rmdirs':0}
+      def tracked_open(path, *args, **kwargs):
+          if post['watch'] and os.fspath(path) == injection.get('path'): post['opens'] += 1
+          return real_open(path,*args,**kwargs)
+      def tracked_unlink(path, *args, **kwargs):
+          if post['watch'] and str(path).startswith(active[-1].path): post['unlinks'] += 1
+          return real_unlink(path,*args,**kwargs)
+      def tracked_rmdir(path, *args, **kwargs):
+          if post['watch'] and str(path).startswith(active[-1].path): post['rmdirs'] += 1
+          return real_rmdir(path,*args,**kwargs)
+      os.open, os.unlink, os.rmdir = tracked_open, tracked_unlink, tracked_rmdir
+      try:
+          try:
+              worker['run_bwrap'](mode,'read-only',[entry],1000 if mode=='timeout-probe' else 5000,bwrap,manifest)
+              raise AssertionError('unexpected post-collect entry was accepted')
+          except worker['OwnershipAnomaly'] as anomaly:
+              assert anomaly.original_outcome in ('timeout','exit:0'), anomaly.original_outcome
+              ws = active[-1]
+              assert os.path.isdir(ws.path)
+              assert os.path.lexists(injection['path'])
+              try: ws.verify_tree('manual-review-probe')
+              except worker['OwnershipAnomaly']: pass
+              else: raise AssertionError('ownership anomaly did not remain visible')
+              assert (post['opens'],post['unlinks'],post['rmdirs']) == (0,0,0), post
+              post['watch'] = False
+              # Remove only this fixture's registered objects and its known injection.
+              if injection['kind'] == 'dir': real_rmdir(injection['path'])
+              else: real_unlink(injection['path'])
+              for fd in held: os.close(fd)
+              for relative,(owned_kind,identity) in sorted(ws.owned.items(),key=lambda item:item[0].count('/'),reverse=True):
+                  path = os.path.join(ws.path,relative)
+                  if not os.path.lexists(path): continue
+                  if owned_kind == 'dir': real_rmdir(path)
+                  else: real_unlink(path)
+              os.rmdir(ws.path)
+      finally:
+          os.open, os.unlink, os.rmdir = real_open, real_unlink, real_rmdir
+      worker['collect_process'] = real_collect
+      active.clear()
+print('12 post-collect ownership anomalies retained without reads or deletion')
+`;
+  const workerBytes = readFileSync(workerPath);
+  assert.match(wslPython(fixture, [], workerBytes, 90_000), /12 post-collect ownership anomalies retained/);
 });

@@ -354,69 +354,73 @@ def verify_socket_denied(filter_fd: int) -> None:
         fail("seccomp socket denial probe failed")
 
 
-def safe_write(root: str, entry: dict, access: str) -> None:
-    current = root
-    for part in entry["path"].split("/")[:-1]:
-        current = os.path.join(current, part)
+class OwnershipAnomaly(RuntimeError):
+    def __init__(self, reason: str, original_outcome: str, workspace: str):
+        super().__init__(reason + " [outcome=" + original_outcome + "; workspace=" + workspace + "]")
+        self.original_outcome, self.workspace = original_outcome, workspace
+
+
+def _identity(info) -> tuple[int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_uid, stat.S_IFMT(info.st_mode)
+
+
+def safe_write(workspace, entry: dict, access: str) -> None:
+    current = "project"
+    parts = entry["path"].split("/")
+    for part in parts[:-1]:
+        child = current + "/" + part
         try:
-            os.mkdir(current, 0o700)
+            parent_fd, name = workspace.open_parent(child)
+            try: os.mkdir(name, 0o700, dir_fd=parent_fd)
+            finally: os.close(parent_fd)
         except FileExistsError:
-            info = os.lstat(current)
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-                fail("unsafe input directory")
-    target = os.path.join(root, entry["path"])
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(target, flags, 0o600)
+            if child not in workspace.owned or workspace.owned[child][0] != "dir":
+                fail("input directory collision")
+        else:
+            workspace.register(child, "dir")
+        current = child
+    relative = current + "/" + parts[-1]
+    parent_fd, name = workspace.open_parent(relative)
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=parent_fd)
     try:
-        with os.fdopen(fd, "wb", closefd=False) as out:
-            out.write(entry["bytes"])
-            out.flush()
+        workspace.register(relative, "file", os.fstat(fd))
+        view = memoryview(entry["bytes"])
+        while view:
+            count = os.write(fd, view)
+            if count <= 0: fail("input write failed")
+            view = view[count:]
         os.fchmod(fd, 0o400 if access == "read-only" else 0o600)
     finally:
         os.close(fd)
+        os.close(parent_fd)
 
 
-def output_files(root: str) -> list[dict]:
-    result = []
-    total = 0
-    for parent, directories, filenames in os.walk(root, topdown=True, followlinks=False):
-        directories.sort()
-        filenames.sort()
-        for name in list(directories):
-            info = os.lstat(os.path.join(parent, name))
-            if not stat.S_ISDIR(info.st_mode) or info.st_nlink < 2:
-                fail("invalid output directory")
-        for name in filenames:
-            path = os.path.join(parent, name)
-            info = os.lstat(path)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
-                fail("invalid output entry")
-            relative = os.path.relpath(path, root).replace(os.sep, "/")
-            valid_path(relative)
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            try:
-                opened = os.fstat(fd)
-                if (opened.st_dev, opened.st_ino, opened.st_nlink) != (info.st_dev, info.st_ino, 1):
-                    fail("output changed during validation")
-                chunks = []
-                size = 0
-                while True:
-                    chunk = os.read(fd, 65536)
-                    if not chunk:
-                        break
-                    size += len(chunk)
-                    if size > MAX_FILE_BYTES:
-                        fail("output file exceeds limit")
-                    chunks.append(chunk)
-            finally:
-                os.close(fd)
-            total += size
-            if total > MAX_TOTAL_BYTES:
-                fail("job output exceeds limit")
+def output_files(workspace) -> list[dict]:
+    workspace.verify_tree("output")
+    result, total = [], 0
+    for relative, (kind, identity) in sorted(workspace.owned.items()):
+        if kind != "file" or not relative.startswith("project/"): continue
+        virtual = relative[len("project/"):]
+        valid_path(virtual)
+        fd = os.open(os.path.join(workspace.path, relative), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            opened = os.fstat(fd)
+            if _identity(opened) != identity or opened.st_nlink != 1:
+                raise OwnershipAnomaly("owned file changed before export", "output", workspace.path)
+            chunks, size = [], 0
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk: break
+                size += len(chunk)
+                if size > MAX_FILE_BYTES: fail("output file exceeds limit")
+                chunks.append(chunk)
             content = b"".join(chunks)
-            result.append({"repoId": "main", "path": relative, "sha256": hashlib.sha256(content).hexdigest(), "bytes": base64.b64encode(content).decode("ascii")})
-            if len(result) > MAX_FILES:
-                fail("too many output files")
+        finally:
+            os.close(fd)
+        total += len(content)
+        if total > MAX_TOTAL_BYTES: fail("job output exceeds limit")
+        result.append({"repoId": "main", "path": virtual, "sha256": hashlib.sha256(content).hexdigest(), "bytes": base64.b64encode(content).decode("ascii")})
+    if len(result) > MAX_FILES: fail("too many output files")
     return result
 
 
@@ -645,10 +649,12 @@ class JobTimeout(Exception):
     pass
 
 
-def create_manifest(workspace: str, payload: bytes) -> tuple[int, tuple[int, int, int], str]:
+def create_manifest(workspace: str, payload: bytes, owner=None) -> tuple[int, tuple[int, int, int], str]:
     path = os.path.join(workspace, "manifest.json")
     flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
+    if owner is not None:
+        owner.register("manifest.json", "file", os.fstat(fd))
     try:
         opened = os.fstat(fd)
         current = os.lstat(path)
@@ -690,82 +696,99 @@ def record_identity(path: str) -> tuple[int, int, int]:
     return info.st_dev, info.st_ino, info.st_uid
 
 
-def inventory_tree(fd: int, expected: dict | None = None) -> dict:
-    result = {}
-    names = sorted(os.listdir(fd))
-    if expected is not None and set(names) != set(expected):
-        fail("unknown workspace entry prevents cleanup")
-    for name in names:
-        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        identity = (info.st_dev, info.st_ino, info.st_uid)
-        if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink >= 2:
-            child_fd = os.open(name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=fd)
-            try:
-                opened = os.fstat(child_fd)
-                if (opened.st_dev, opened.st_ino, opened.st_uid) != identity:
-                    fail("workspace directory identity changed")
-                result[name] = ("dir", identity, inventory_tree(child_fd))
-            finally:
-                os.close(child_fd)
-        elif stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1:
-            result[name] = ("file", identity, None)
-        else:
-            fail("unknown workspace object prevents cleanup")
-    return result
-
-
-def remove_inventory(fd: int, inventory: dict) -> None:
-    if set(os.listdir(fd)) != set(inventory):
-        fail("workspace changed before cleanup")
-    for name, (kind, identity, children) in inventory.items():
-        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if (info.st_dev, info.st_ino, info.st_uid) != identity:
-            fail("workspace entry identity changed before cleanup")
-        if kind == "dir":
-            child_fd = os.open(name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=fd)
-            try:
-                opened = os.fstat(child_fd)
-                if (opened.st_dev, opened.st_ino, opened.st_uid) != identity:
-                    fail("workspace directory identity changed before cleanup")
-                remove_inventory(child_fd, children)
-            finally:
-                os.close(child_fd)
-            after = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if (after.st_dev, after.st_ino, after.st_uid) != identity:
-                fail("workspace directory replaced during cleanup")
-            os.rmdir(name, dir_fd=fd)
-        else:
-            after = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if (after.st_dev, after.st_ino, after.st_uid) != identity:
-                fail("workspace file replaced during cleanup")
-            os.unlink(name, dir_fd=fd)
-
-
 class JobWorkspace:
     def __init__(self):
         self.path = tempfile.mkdtemp(prefix="harness-wsl-job-")
+        self.frozen = None
         os.chmod(self.path, 0o700)
         self.root_identity = record_identity(self.path)
+        self.root_name = os.path.basename(self.path)
+        self.temp_fd = os.open(tempfile.gettempdir(), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        self.root_fd = os.open(self.root_name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=self.temp_fd)
+        if _identity(os.fstat(self.root_fd)) != (self.root_identity[0], self.root_identity[1], self.root_identity[2], stat.S_IFDIR):
+            fail("workspace root changed during setup")
+        self.dirfds = {"": self.root_fd}
         self.project = os.path.join(self.path, "project")
         self.scratch = os.path.join(self.path, "scratch")
+        self.owned = {}
         os.mkdir(self.project, 0o700)
+        self.register("project", "dir")
         os.mkdir(self.scratch, 0o700)
+        self.register("scratch", "dir")
         self.project_identity = record_identity(self.project)
         self.scratch_identity = record_identity(self.scratch)
+        self.dirfds["project"] = os.open("project", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=self.root_fd)
+        self.dirfds["scratch"] = os.open("scratch", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=self.root_fd)
         self.manifest_fd = None
         self.manifest_identity = None
-        self.scratch_children = {}
+
+    def register(self, relative: str, kind: str, info=None) -> None:
+        if self.frozen is not None and relative not in self.frozen:
+            fail("workspace ownership registry is frozen: " + relative)
+        if relative in self.owned:
+            fail("duplicate ownership registration")
+        info = info or os.lstat(os.path.join(self.path, relative))
+        expected = stat.S_ISDIR(info.st_mode) if kind == "dir" else stat.S_ISREG(info.st_mode)
+        if not expected or info.st_uid != os.getuid() or (kind == "file" and info.st_nlink != 1):
+            fail("unsafe object created in job workspace")
+        self.owned[relative] = (kind, _identity(info))
+        if kind == "dir" and relative not in self.dirfds:
+            parent_fd, name = self.open_parent(relative)
+            try:
+                self.dirfds[relative] = os.open(name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+                if _identity(os.fstat(self.dirfds[relative])) != _identity(info):
+                    fail("new directory identity changed before pinning")
+            finally: os.close(parent_fd)
+
+    def open_parent(self, relative: str) -> tuple[int, str]:
+        parent, separator, name = relative.rpartition("/")
+        if not separator:
+            parent, name = "", relative
+        if parent not in self.dirfds:
+            raise OwnershipAnomaly("parent directory is not pinned", "setup", self.path)
+        return os.dup(self.dirfds[parent]), name
+
+    def verify_tree(self, outcome: str) -> None:
+        def anomaly(reason):
+            raise OwnershipAnomaly(reason, outcome, self.path)
+        root = os.stat(self.root_name, dir_fd=self.temp_fd, follow_symlinks=False)
+        if _identity(root) != (self.root_identity[0], self.root_identity[1], self.root_identity[2], stat.S_IFDIR):
+            anomaly("workspace root identity changed")
+        children = {}
+        for relative, item in self.owned.items():
+            parent, _, name = relative.rpartition("/")
+            children.setdefault(parent, {})[name] = item
+        def walk(directory, relative, directory_path):
+            expected = children.get(relative, {})
+            names = set(os.listdir(directory))
+            if names != set(expected): anomaly("unknown or missing workspace entry in " + (relative or ".") + ": actual=" + repr(sorted(names)) + " expected=" + repr(sorted(expected)))
+            for name, (kind, identity) in expected.items():
+                path = os.path.join(directory_path, name)
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                if _identity(info) != identity or info.st_uid != os.getuid(): anomaly("workspace object identity changed")
+                if kind == "dir":
+                    if not stat.S_ISDIR(info.st_mode): anomaly("workspace directory replaced")
+                    child = os.open(name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory)
+                    try:
+                        if _identity(os.fstat(child)) != identity: anomaly("workspace directory fd identity changed")
+                        walk(child, relative + "/" + name if relative else name, path)
+                    finally: os.close(child)
+                elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    anomaly("workspace file replaced")
+        if _identity(os.fstat(self.root_fd)) != (self.root_identity[0], self.root_identity[1], self.root_identity[2], stat.S_IFDIR): anomaly("workspace root fd changed")
+        walk(self.root_fd, "", self.path)
 
     def create_manifest(self, payload: bytes) -> str:
-        self.manifest_fd, self.manifest_identity, digest = create_manifest(self.path, payload)
+        self.manifest_fd, self.manifest_identity, digest = create_manifest(self.path, payload, self)
         return digest
 
     def create_canaries(self) -> tuple[str, str]:
         paths = []
         for name in ("external-canary", "neighbor"):
             directory = os.path.join(self.scratch, name)
+            relative_dir = "scratch/" + name
             os.mkdir(directory, 0o700)
-            directory_identity = record_identity(directory)
+            self.register(relative_dir, "dir")
             secret = os.path.join(directory, "secret")
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(secret, flags, 0o600)
@@ -780,86 +803,63 @@ class JobWorkspace:
                         fail("canary write failed")
                     content = content[written:]
                 os.fsync(fd)
+                self.register(relative_dir + "/secret", "file", identity)
                 current = os.lstat(secret)
                 if (current.st_dev, current.st_ino, current.st_uid) != (identity.st_dev, identity.st_ino, identity.st_uid):
                     fail("canary path identity changed")
             finally:
                 os.close(fd)
-            self.scratch_children[name] = directory_identity
-            self.scratch_children[name + "/secret"] = (identity.st_dev, identity.st_ino, identity.st_uid)
             paths.append(secret)
         return paths[0], paths[1]
 
+    def create_policy_canary(self) -> None:
+        path = os.path.join(self.project, "policy-canary")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try: self.register("project/policy-canary", "file", os.fstat(fd))
+        finally: os.close(fd)
+
+    def freeze(self) -> None:
+        self.frozen = frozenset(self.owned)
+
     def verify_scratch(self) -> None:
-        names = sorted(os.listdir(self.scratch))
-        if names != sorted(name for name in self.scratch_children if "/" not in name):
-            fail("unknown scratch entry prevents cleanup")
-        for name, identity in self.scratch_children.items():
-            path = os.path.join(self.scratch, *name.split("/"))
-            info = os.lstat(path)
-            if (info.st_dev, info.st_ino, info.st_uid) != identity:
-                fail("scratch object identity changed")
-            if name.endswith("/secret"):
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    fail("unsafe external canary object")
-                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                try:
-                    opened = os.fstat(fd)
-                    if (opened.st_dev, opened.st_ino, opened.st_uid) != identity:
-                        fail("canary open identity mismatch")
-                    if os.read(fd, 128) != b"OUTSIDE-CANARY-MUST-STAY-UNCHANGED":
-                        fail("external canary changed")
-                finally:
-                    os.close(fd)
-            elif name in ("external-canary", "neighbor"):
-                directory_fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-                try:
-                    if sorted(os.listdir(directory_fd)) != ["secret"]:
-                        fail("unknown external canary entry prevents cleanup")
-                finally:
-                    os.close(directory_fd)
+        self.verify_tree("scratch verification")
+        for relative, (kind, identity) in self.owned.items():
+            if not relative.startswith("scratch/") or kind != "file":
+                continue
+            fd = os.open(os.path.join(self.path, relative), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                if _identity(os.fstat(fd)) != identity:
+                    raise OwnershipAnomaly("scratch canary identity changed", "scratch verification", self.path)
+                if os.read(fd, 128) != b"OUTSIDE-CANARY-MUST-STAY-UNCHANGED":
+                    fail("external canary changed")
+            finally:
+                os.close(fd)
 
     def cleanup(self) -> None:
-        if self.manifest_fd is None or self.manifest_identity is None:
-            fail("workspace ownership is incomplete; scratch retained")
-        opened = os.fstat(self.manifest_fd)
-        if (opened.st_dev, opened.st_ino, opened.st_uid) != self.manifest_identity:
-            fail("manifest fd identity changed")
-        self.verify_scratch()
-        parent_directory = os.open(tempfile.gettempdir(), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        root_name = os.path.basename(self.path)
-        root = os.open(root_name, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_directory)
-        try:
-            opened = os.fstat(root)
-            if (opened.st_dev, opened.st_ino, opened.st_uid) != self.root_identity:
-                fail("workspace root identity changed before cleanup")
-            for name, identity in (("project", self.project_identity), ("scratch", self.scratch_identity), ("manifest.json", self.manifest_identity)):
-                current = os.stat(name, dir_fd=root, follow_symlinks=False)
-                if (current.st_dev, current.st_ino, current.st_uid) != identity:
-                    fail("workspace child identity changed before cleanup")
-            scratch_fd = os.open("scratch", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0), dir_fd=root)
+        self.verify_tree("cleanup")
+        ordered = sorted(self.owned, key=lambda value: (value.count("/"), value), reverse=True)
+        for relative in ordered:
+            self.verify_tree("cleanup")
+            kind, identity = self.owned[relative]
+            parent_fd, name = self.open_parent(relative)
             try:
-                if sorted(os.listdir(scratch_fd)) != sorted(name for name in self.scratch_children if "/" not in name):
-                    fail("scratch directory changed before cleanup")
-            finally:
-                os.close(scratch_fd)
-            inventory = inventory_tree(root, {"project": None, "scratch": None, "manifest.json": None})
-            if inventory["project"][1] != self.project_identity or inventory["scratch"][1] != self.scratch_identity:
-                fail("workspace directory identity changed during inventory")
-            if inventory["manifest.json"][1] != self.manifest_identity:
-                fail("manifest inventory identity changed")
-            remove_inventory(root, inventory)
-        finally:
-            os.close(root)
-        try:
-            current = os.stat(root_name, dir_fd=parent_directory, follow_symlinks=False)
-            if (current.st_dev, current.st_ino, current.st_uid) != self.root_identity:
-                fail("workspace root replaced during cleanup")
-            os.rmdir(root_name, dir_fd=parent_directory)
-        finally:
-            os.close(parent_directory)
-        os.close(self.manifest_fd)
-        self.manifest_fd = None
+                info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if _identity(info) != identity: raise OwnershipAnomaly("object changed before deletion", "cleanup", self.path)
+                if kind == "dir": os.rmdir(name, dir_fd=parent_fd)
+                else: os.unlink(name, dir_fd=parent_fd)
+            finally: os.close(parent_fd)
+            del self.owned[relative]
+        self.verify_tree("cleanup")
+        root = os.stat(self.root_name, dir_fd=self.temp_fd, follow_symlinks=False)
+        if _identity(root) != (self.root_identity[0], self.root_identity[1], self.root_identity[2], stat.S_IFDIR):
+            raise OwnershipAnomaly("workspace root changed before deletion", "cleanup", self.path)
+        os.rmdir(self.root_name, dir_fd=self.temp_fd)
+        if self.manifest_fd is not None:
+            os.close(self.manifest_fd)
+            self.manifest_fd = None
+        for descriptor in set(self.dirfds.values()): os.close(descriptor)
+        self.dirfds.clear()
+        os.close(self.temp_fd)
 
 
 def read_bwrap_info(fd: int, supervisor: ProcessSupervisor, bwrap_child: OwnedProcess, deadline: float) -> tuple[dict, OwnedProcess]:
@@ -984,10 +984,12 @@ def run_bwrap(mode: str, access: str, entries: list[dict], timeout_ms: int, bwra
     proc = None
     namespace_init = None
     launched = False
+    outcome = "setup"
     try:
         for entry in entries:
-            safe_write(workspace.project, entry, access)
+            safe_write(workspace, entry, access)
         if mode == "diagnostics":
+            if access == "project-only": workspace.create_policy_canary()
             external_secret, neighbor_secret = workspace.create_canaries()
             manifest["argv"] = diagnostic_command(access, external_secret, neighbor_secret)
         manifest["seccompSha256"] = None
@@ -997,6 +999,9 @@ def run_bwrap(mode: str, access: str, entries: list[dict], timeout_ms: int, bwra
         manifest["seccompSha256"] = filter_hash
         raw_manifest = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("ascii")
         workspace.create_manifest(raw_manifest)
+        if "manifest.json" not in workspace.owned:
+            fail("manifest ownership registration missing")
+        workspace.freeze()
         set_child_subreaper()
         verify_socket_denied(filter_fd)
 
@@ -1059,10 +1064,12 @@ def run_bwrap(mode: str, access: str, entries: list[dict], timeout_ms: int, bwra
             supervisor,
             namespace_init,
         )
+        outcome = "timeout" if status == 124 else "exit:" + str(status)
         if status == 124:
             output = []
         else:
-            output = output_files(workspace.project)
+            workspace.verify_tree("completed")
+            output = output_files(workspace)
             if access == "read-only":
                 original = {entry["path"]: entry["sha256"] for entry in entries}
                 current = {entry["path"]: entry["sha256"] for entry in output}
@@ -1070,13 +1077,21 @@ def run_bwrap(mode: str, access: str, entries: list[dict], timeout_ms: int, bwra
                     fail("read-only project changed")
         if mode == "diagnostics":
             workspace.verify_scratch()
-        workspace.cleanup()
+        try:
+            workspace.cleanup()
+        except OwnershipAnomaly as anomaly:
+            anomaly.original_outcome = outcome
+            anomaly.args = (str(anomaly).replace("[outcome=cleanup;", "[outcome=" + outcome + ";"),)
+            raise
         return {"exitCode": status, "stdout": stdout.decode("utf-8", "replace"), "stderr": stderr.decode("utf-8", "replace"), "files": output}
     except JobTimeout:
         if launched and not supervisor.terminate():
             fail_closed_hold()
-        if workspace.manifest_fd is not None:
+        try:
+            workspace.verify_tree("timeout")
             workspace.cleanup()
+        except OwnershipAnomaly as anomaly:
+            raise anomaly
         return {"exitCode": 124, "stdout": "", "stderr": "", "files": []}
     except BaseException as error:
         if launched:
@@ -1086,14 +1101,16 @@ def run_bwrap(mode: str, access: str, entries: list[dict], timeout_ms: int, bwra
                 stopped = False
             if not stopped:
                 fail_closed_hold()
-        if workspace.manifest_fd is not None:
-            try:
-                output_files(workspace.project)
-                if mode == "diagnostics":
-                    workspace.verify_scratch()
-                workspace.cleanup()
-            except BaseException:
-                pass
+        if isinstance(error, OwnershipAnomaly):
+            error.original_outcome = outcome
+            raise error
+        try:
+            workspace.verify_tree(type(error).__name__)
+            workspace.cleanup()
+        except OwnershipAnomaly as anomaly:
+            anomaly.original_outcome = type(error).__name__ + ": " + str(error)
+            anomaly.args = (str(anomaly) + "; original=" + repr(error),)
+            raise anomaly
         raise error
     finally:
         for descriptor in (info_read, info_write, block_read, block_write):
@@ -1133,7 +1150,11 @@ def main() -> int:
         manifest = runtime_manifest(worker_digest, bwrap, files, mode, access)
         response = run_bwrap(mode, access, files, timeout_ms, bwrap, manifest)
     except BaseException as error:
-        response = {"error": type(error).__name__ + ": " + str(error)}
+        if isinstance(error, OwnershipAnomaly):
+            response = {"error": type(error).__name__ + ": " + str(error), "manualReview": True,
+                        "originalOutcome": error.original_outcome, "workspace": error.workspace}
+        else:
+            response = {"error": type(error).__name__ + ": " + str(error)}
     try:
         sys.stdout.buffer.write(frame(response or {"error": "empty result"}))
         sys.stdout.buffer.flush()

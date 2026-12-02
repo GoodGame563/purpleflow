@@ -20,7 +20,7 @@ export const DASH_SYNTAX_REF: Ref = Object.freeze({
 const MAX_FRAME = 24 * 1024 * 1024;
 const MAX_WORKER = 1024 * 1024;
 const BWRAP_SHA256 = 'e318903862396f96de3df57264e0158682b952fd3fb53ac23d876413e7b30f71';
-const WORKER_SHA256 = '0c83bad3b1055b7c6c0afa1d938a6e9580f9c44e2d212ee7c329780972abf382';
+const WORKER_SHA256 = 'abc73d147f507a2db60d3f6756687464fe6da8ae043e90c21d0ca61558f2b067';
 const BOOTSTRAP_SCRIPT = String.raw`
 import hashlib, json, os, shutil, stat, subprocess, tempfile
 
@@ -535,6 +535,11 @@ async function run(mode: 'syntax' | 'diagnostics' | 'timeout-probe', job: Job, s
   const length = result.stdout.readUInt32BE(0);
   if (length > MAX_FRAME || result.stdout.length !== length + 4) throw new Error('invalid isolated WSL response frame');
   const response = JSON.parse(result.stdout.subarray(4).toString('utf8')) as Record<string, unknown>;
+  if (response.manualReview === true) {
+    throw new Error(
+      `isolated WSL requires manual workspace review (${String(response.originalOutcome)}): ${String(response.workspace)}: ${String(response.error)}`,
+    );
+  }
   if ('error' in response) throw new Error(`isolated WSL worker rejected job: ${String(response.error)}`);
   if (
     typeof response.exitCode !== 'number' ||
@@ -576,6 +581,11 @@ export async function runIsolatedWslDiagnostics(policy: Policy, signal: AbortSig
   const length = result.stdout.length >= 4 ? result.stdout.readUInt32BE(0) : -1;
   if (length < 0 || result.stdout.length !== length + 4 || length > MAX_FRAME) throw new Error('invalid isolated WSL diagnostic result');
   const response = JSON.parse(result.stdout.subarray(4).toString('utf8')) as Record<string, unknown>;
+  if (response.manualReview === true) {
+    throw new Error(
+      `isolated WSL requires manual workspace review (${String(response.originalOutcome)}): ${String(response.workspace)}: ${String(response.error)}`,
+    );
+  }
   if (response.error) throw new Error(`isolated WSL diagnostic rejected: ${String(response.error)}`);
   if (response.exitCode !== 0 || response.stdout !== 'isolated' || response.stderr !== '')
     throw new Error(`WSL namespace canary failed: ${JSON.stringify(response)}`);
@@ -607,6 +617,11 @@ export async function runIsolatedWslTimeoutProbe(policy: Policy, signal: AbortSi
   const length = result.stdout.length >= 4 ? result.stdout.readUInt32BE(0) : -1;
   if (length < 0 || result.stdout.length !== length + 4 || length > MAX_FRAME) throw new Error('invalid isolated WSL timeout result');
   const response = JSON.parse(result.stdout.subarray(4).toString('utf8')) as Record<string, unknown>;
+  if (response.manualReview === true) {
+    throw new Error(
+      `isolated WSL requires manual workspace review (${String(response.originalOutcome)}): ${String(response.workspace)}: ${String(response.error)}`,
+    );
+  }
   if (response.error) throw new Error(`isolated WSL timeout probe rejected: ${String(response.error)}`);
   if (
     typeof response.exitCode !== 'number' ||
