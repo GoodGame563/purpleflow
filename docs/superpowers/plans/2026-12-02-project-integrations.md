@@ -93,10 +93,14 @@ assert.deepEqual(files.trim().split(/\r?\n/).sort(), ['.gitignore','.harness/pro
 type Pins = Readonly<Record<string,string>>
 type Grants = Readonly<Record<string,'read'|'write'>>
 type Lease = { executionId:string; repoId:string; path:string; branch:string|null; base:string }
+type Binding = {
+  projectId:string; runId:string; stageId:string; executionId:string
+  memberVersion:number; accessVersion:number; pins:Pins; grants:Grants
+}
 interface Snapshots {
-  pin(projectId:string, refs:Record<string,string>):Promise<Pins>
-  allocate(projectId:string, executionId:string, pins:Pins, grants:Grants):Promise<Lease[]>
-  seal(projectId:string, executionId:string, bases:Pins):Promise<Pins>
+  pin(runId:string, refs:Record<string,string>):Promise<Pins>
+  allocate(executionId:string):Promise<Lease[]>
+  seal(executionId:string):Promise<Pins>
 }
 ```
 
@@ -120,6 +124,17 @@ return createHash('sha256').update(JSON.stringify(entries)).digest('hex')
 - [ ] Выделить переиспользуемое создание одной worktree из addRepoWorktrees. Использовать имя ветки по уникальному executionId для записи, detached для чтения. Сохранить аренду до создания. Для seal загрузить аренды из журнала, проверить ancestry, чистоту, запрет изменения read, дополнить неизменёнными SHA.
 - [ ] Применить права до repoSlots, relatedBlock, diff и выдачи файлов. GUI показывает зарегистрированные корни и явные права. Два агента одновременно получают разные пути, третий участник без прав отсутствует. Прервать после первой аренды, восстановить без повторного создания и удаления чужих файлов.
 - [ ] `C core/src/snapshots.test.ts core/src/workspace.test.ts core/src/git.test.ts` и `E multirepo.spec.ts`. Inspect, `git commit -m "feat(projects): lease scoped worktrees for pinned members"`.
+
+#### Исправление задач 1–2 после ревью d9677e9, цикл 2/6
+
+Snapshots — внутренний интерфейс ядра. В задаче 3 планировщик создаёт Binding по принятому графу. В локальных тестах задач 1–2 эту роль выполняет доверенная фикстура. В публичных методах убрать прямые pinProject, allocateProject и sealProject без проверенного контекста. Идентификатор сам по себе не удостоверяет вызывающего.
+
+- [ ] В `core/src/services/project-members.ts` и `core/src/model/project.ts` ввести отдельную версию прав. В `core/src/services/snapshots.ts` проверять по реестру без Git-чтений полномочия координатора на pin и этапа на каждую аренду. Проверку актуальности версии сериализовать с изменением доступа. Перед обходом repoSlots, relatedBlock и diff фильтровать участников, включая основной. Для отсутствующих прав, read вместо write и отозванного допуска проверить ноль операций с недоступными каталогами.
+- [ ] В `core/src/model/snapshot.ts` закрепить Binding и идентичность участников в журнале исполнения. При регистрации повторного executionId сравнивать все поля и отсортированные пары обеих карт. В `core/src/snapshots.test.ts` проверить добавление B/write, удаление A, замену B на вымышленный SHA, смену этапа и версии после рестарта. Все изменения отклоняются. Идентичный повтор возвращает те же проверенные аренды. Seal берёт полный набор только из журнала.
+- [ ] Перед seal проверить актуальные версии, принадлежность worktree и её физическую идентичность, commonDir и точный symbolic-ref HEAD. Проверить отказ после переключения write в detached, read на ветку либо write на другой ref при неизменном SHA. Ошибку чтения ref отличать от detached. Сохранить проверки ancestry, чистоты и отсутствия изменений read.
+- [ ] В `core/src/services/project-members.ts` под одной блокировкой применять общую проверку root, commonDir и вложения для attachProject и changeMembers. В `core/src/project-members.test.ts` проверить вложение в обе стороны между двумя проектами и неизменность реестра при отказе.
+- [ ] Там же создать проект с отдельным пустым шаблоном и каталогом хуков. Сначала получить реальную идентичность автора, для init/add/commit исключить сторонние настройки и влияющие на цель Git-переменные. Сверить идентичность каталога до каждого изменения. Подставить через временный config и окружение шаблон с безвредным маркером. Проверить отсутствие маркера и ровно два файла первого коммита.
+- [ ] Выполнить C и E задач 1–2, Inspect и отдельные коммиты исправлений. Sol воспроизвёл пустой cfg.testCommand в `app/e2e/multirepo.spec.ts` на базе `4c3fee4`. Указать этот исход отдельно, не ослаблять утверждение теста и не записывать его в пройденные.
 
 ### Task 3. Исполняемый граф разработки
 
