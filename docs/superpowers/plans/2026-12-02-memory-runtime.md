@@ -192,6 +192,23 @@ function strongest(group: Rule[]): Rule[] {
 - [ ] Тестировать сохранение совместимого ключа, выключение документа, изменение шаблона, молчание и перезапуск, отказ, повтор ответа и смену аргументов. Счётчик спорного эффекта остаётся 0, независимого равен 1, после согласия спорный равен 1 даже при повторной доставке.
 - [ ] Повторить модульный тест и `node --import tsx --test core/src/harness.test.ts`. Коммит `feat: snapshot stage instructions and gate conflicting actions`.
 
+#### Исправления Task 2 после ревью `5c7cd24`, цикл 2 из 6
+
+Основание — запись оркестратора по итоговому сообщению Sol. Принятая Task 1 (`90b22c`, цикл 6) остаётся без изменения статуса. В Task 2 проверить модульные контракты инструкций и порта внешних данных. Доступность инструментов в реальном исполнителе и обязательные ограничения ядра проверяет P4. Нового обязательного поля выбора документов не требуется.
+
+- [ ] В `core/src/services/memory.ts` применять `validateDependency` к обеим коллекциям `transcriptFor` после копирования. В `core/src/memory.test.ts` дать A доступ к переписке B с внешним X в обоих множествах. С разрешением на X сообщение выдаётся, урок наследует X. При отзыве сообщение и урок скрыты.
+- [ ] В `select` и методах записи перенести финальную локальную проверку за все внешние вызовы. Контрольная последовательность для одного контекста ниже. При двух контекстах обе внешние проверки предшествуют локальной.
+
+```ts
+assertExternalRevision(externalContext, policyRevision);
+assertCurrentOperation(lease, session, operationRevision);
+```
+
+- [ ] Из последнего `externalPolicy.revision` изменить A ← B на `deny`, вернув прежнюю строку поколения. Ожидать отказ до выдачи B, без нового снимка. Проверить закрытие допуска и повторный вход `recordRead` через тот же callback.
+- [ ] До первого callback скопировать входные ссылки и зависимости. В `allowed` и `revision` выдавать отдельные копии контекста на каждый вызов. При проверке X изменить в callback читателя A на B, попытку и ресурс. Для следующего Y, разрешённого только B, ожидаются исходная пара A/попытка и отказ без регистрации. Проверить также изменение массива входных зависимостей через замыкание.
+- [ ] В `core/src/services/instructions.ts` захватить проверенную частную копию действия и ключ до `evaluate`. После анализа не вычислять ключ из исходного аргумента. В `core/src/instructions.test.ts` анализатор меняет `action.effect` через замыкание и свой вход. При разрешении исходного действия изменённое не может оказаться погашенным. Повтор с изменёнными аргументами проходит собственную проверку, в том числе после рестарта. Проверить отказ при изменении ревизии в анализаторе.
+- [ ] Запустить `node --import tsx --test core/src/memory.test.ts core/src/instructions.test.ts core/src/store.test.ts` и `npm run typecheck -w @purpleflow/core`. Сохранить результаты и передать новый SHA на независимые проверки.
+
 ### Задача 3. Сессия, потомок и отзыв
 
 Создать `core/src/services/memorySession.ts` и `core/src/memorySession.test.ts`.
@@ -240,19 +257,21 @@ async function receive<T>(reply: Promise<T>, live: () => boolean, commit: (value
 
 #### Порт данных для Task 2 и P4
 
-В `core/src/model/memory.ts` расширить тип элементов `origin/requires` до `Dependency`, сохранив `Ref` для чатовых объектов и `Grant`. В `services/memory.ts` использовать существующие транзакции, учёт выдач и проверку замыкания. Миграция сохраняет все прежние ссылки. Старый читатель схемы должен отклонять неизвестные виды.
+В `core/src/model/memory.ts` расширить тип элементов `origin/requires` до `MemoryDependency`, сохранив `Ref` для чатовых объектов и `Grant`. В `services/memory.ts` использовать существующие транзакции, учёт выдач и проверку замыкания. Миграция сохраняет все прежние ссылки. Старый читатель схемы должен отклонять неизвестные виды.
 
 ```ts
 type ExternalRef = {
   kind: 'external'; source: string; account: string; resource: string;
   version: string; hash: string;
 };
-type Dependency = Ref | ExternalRef;
+type MemoryDependency = Ref | ExternalRef;
+type ExternalAccessContext = { reader: string; attempt: string };
 interface ExternalPolicy {
-  allowed(lease: Lease, ref: ExternalRef, purpose: 'read' | 'publish'): boolean;
+  revision(context: ExternalAccessContext): string;
+  allowed(context: ExternalAccessContext, ref: ExternalRef, purpose: 'read' | 'publish', recipient?: string): boolean;
 }
 interface ExternalExposure {
-  recordRead(lease: Lease, ref: ExternalRef, requires: Dependency[]): void;
+  recordRead(lease: Lease, ref: ExternalRef, requires?: MemoryDependency[]): void;
 }
 ```
 
