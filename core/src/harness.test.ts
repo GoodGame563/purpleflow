@@ -11,8 +11,8 @@ import { Orchestrator } from './orchestrator.js';
 import { killGroup } from './proc.js';
 import type { CoreSettings } from './types.js';
 import { HarnessService, defaultHarnessWorkflow, validateHarnessWorkflow } from './harness.js';
-import type { HarnessEdge, HarnessEvidence, HarnessGraph, HarnessRun, HarnessWorkflow } from './model/harness.js';
-import { compileGraph } from './harness-graph.js';
+import type { HarnessEdge, HarnessEvidence, HarnessGraph, HarnessRun, HarnessStageResult, HarnessWorkflow } from './model/harness.js';
+import { compileGraph, frontier, returnPath } from './harness-graph.js';
 
 const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
 const tsxCli = createRequire(import.meta.url).resolve('tsx/cli');
@@ -224,6 +224,84 @@ test('Harness validates a finite graph return and rejects invalid topology or st
   };
   assert.throws(() => validateHarnessWorkflow(forbidden), /Graph stages/);
   await assert.rejects(service.start(project, 'Graph is not yet runnable', g), /not available yet/);
+});
+
+test('Harness graph frontier joins branches, propagates skips, and counts bounded returns across cycles', () => {
+  const g = graph(
+    ['a', 'b', 'c', 'd'],
+    [
+      { from: 'a', to: 'b', on: 'pass' },
+      { from: 'a', to: 'c', on: 'fail' },
+      { from: 'b', to: 'd', on: 'pass' },
+      { from: 'c', to: 'd', on: 'pass' },
+    ],
+  );
+  const rows: HarnessStageResult[] = g.stages.map((s) => ({ stageId: s.id, status: 'pending', tools: [], artifacts: [] }));
+  rows[0].status = 'passed';
+  assert.deepEqual(frontier(g, rows), { ready: ['b'], skipped: ['c'] });
+  assert.equal(rows[2].status, 'pending', 'frontier does not mutate supplied state');
+  rows[1].status = 'failed';
+  rows[2].status = 'skipped';
+  assert.deepEqual(frontier(g, rows), { ready: [], skipped: ['d'] }, 'skips cascade through an unselected join');
+  rows[1].status = 'passed';
+  assert.deepEqual(frontier(g, rows), { ready: ['d'], skipped: [] }, 'a later terminal pass makes the join ready');
+
+  const failureBranch = graph(
+    ['gate', 'success', 'failure'],
+    [
+      { from: 'gate', to: 'success', on: 'pass' },
+      { from: 'gate', to: 'failure', on: 'fail' },
+    ],
+  );
+  const failedRows: HarnessStageResult[] = failureBranch.stages.map((s) => ({
+    stageId: s.id,
+    status: 'pending',
+    tools: [],
+    artifacts: [],
+  }));
+  failedRows[0].status = 'failed';
+  assert.deepEqual(frontier(failureBranch, failedRows), { ready: ['failure'], skipped: ['success'] });
+
+  const parallel = graph(
+    ['root', 'left', 'right', 'join'],
+    [
+      { from: 'root', to: 'left', on: 'pass' },
+      { from: 'root', to: 'right', on: 'pass' },
+      { from: 'left', to: 'join', on: 'pass' },
+      { from: 'right', to: 'join', on: 'pass' },
+    ],
+  );
+  const peers: HarnessStageResult[] = parallel.stages.map((s) => ({ stageId: s.id, status: 'pending', tools: [], artifacts: [] }));
+  peers[0].status = 'passed';
+  assert.deepEqual(frontier(parallel, peers), { ready: ['left', 'right'], skipped: [] });
+  peers[1].status = 'passed';
+  peers[2].status = 'passed';
+  assert.deepEqual(frontier(parallel, peers), { ready: ['join'], skipped: [] });
+
+  const loop = graph(
+    ['a', 'b'],
+    [
+      { from: 'a', to: 'b', on: 'pass' },
+      { from: 'b', to: 'a', on: 'fail', maxReturns: 2 },
+    ],
+  );
+  assert.deepEqual(returnPath(loop, [], 'b'), ['a', 'b']);
+  const firstReturn: HarnessStageResult = { stageId: 'b', status: 'failed', returned: true, tools: [], artifacts: [] };
+  assert.deepEqual(returnPath(loop, [{ cycle: 1, stages: [firstReturn] }], 'b'), ['a', 'b']);
+  assert.deepEqual(
+    returnPath(
+      loop,
+      [
+        { cycle: 1, stages: [firstReturn] },
+        { cycle: 2, stages: [{ ...firstReturn, returned: false }] },
+        { cycle: 3, stages: [firstReturn] },
+      ],
+      'b',
+    ),
+    [],
+  );
+  const self = graph(['only'], [{ from: 'only', to: 'only', on: 'fail', maxReturns: 1 }]);
+  assert.deepEqual(returnPath(self, [], 'only'), ['only']);
 });
 
 test('Harness blocks unsupported isolation and codex strict capabilities without invoking any model', async (t) => {

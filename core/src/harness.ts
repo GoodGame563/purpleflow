@@ -222,6 +222,15 @@ export class HarnessService {
     if (run.id !== id || !Array.isArray(run.attempts) || !Number.isSafeInteger(run.cycle) || run.cycle < 1 || run.cycle > 6)
       throw new Error('Invalid persisted Harness run');
     validateHarnessWorkflow(run.workflow);
+    if (
+      run.workflow.version === 2 &&
+      run.attempts.some(
+        (attempt) =>
+          !Array.isArray(attempt.stages) ||
+          attempt.stages.some((stage) => !stage || typeof stage.executionId !== 'string' || !stage.executionId),
+      )
+    )
+      throw new Error('Invalid persisted graph execution ID');
     return run;
   }
 

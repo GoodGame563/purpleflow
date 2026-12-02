@@ -40,11 +40,16 @@ export interface HarnessEvidence {
   verdict: 'pass' | 'fail';
   summary: string;
   artifacts: string[];
+  executionId?: string;
 }
 
 export interface HarnessStageResult {
   stageId: string;
-  status: 'pending' | 'running' | 'waiting' | 'passed' | 'failed' | 'blocked';
+  status: 'pending' | 'running' | 'waiting' | 'passed' | 'failed' | 'blocked' | 'skipped';
+  executionId?: string;
+  ownerPid?: number;
+  returned?: boolean;
+  unknown?: boolean;
   startedAt?: string;
   finishedAt?: string;
   message?: string;
@@ -66,6 +71,7 @@ export interface HarnessRun {
   workflow: HarnessWorkflow;
   cycle: number;
   status: 'running' | 'waiting' | 'passed' | 'failed' | 'blocked' | 'interrupted';
+  stop?: 'failed' | 'blocked' | 'interrupted';
   attempts: { cycle: number; stages: HarnessStageResult[] }[];
   createdAt: string;
   updatedAt: string;
