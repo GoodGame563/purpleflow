@@ -87,7 +87,10 @@ export class SnapshotsService {
     try {
       const x = JSON.parse(fs.readFileSync(this.file, 'utf8')) as LeaseFile;
       if (x.version !== 4 || !Array.isArray(x.entries)) throw new Error();
+      const executionIds = new Set<string>();
       for (const e of x.entries) {
+        if (executionIds.has(e.binding.executionId)) throw new Error();
+        executionIds.add(e.binding.executionId);
         const b = normalizedBinding(e.binding);
         if (!exact(b, e.binding) || !Array.isArray(e.leases) || !['preparing', 'active', 'sealed'].includes(e.state)) throw new Error();
         if (e.state === 'sealed') {
@@ -169,34 +172,30 @@ export class SnapshotsService {
         if (!ceiling || ceiling === 'none' || (mode === 'write' && ceiling !== 'write'))
           throw new Error(`Право этапа не разрешает ${mode} для ${id}`);
       }
-      const alreadyBound = await this.locked(() => {
-        const prior = this.read().entries.find(
-          (x) => x.binding.projectId === binding.projectId && x.binding.executionId === binding.executionId,
-        );
-        if (!prior) return false;
-        if (!exact(prior.binding, binding)) throw new Error('executionId уже связан с другой стадией, базой или политикой');
-        return true;
-      });
-      if (alreadyBound) return;
-      // The trusted coordinator validates every owner pin before any stage projection is issued.
-      for (const member of project.members) {
-        this.members.verifyMember(member);
-        const expected = binding.pins[member.repoId];
-        let actual: string;
-        try {
-          actual = await this.git.revParse(member.root, expected);
-        } catch (e) {
-          throw new Error(`Закреплённый commit OID не подтверждён для ${member.repoId}`, { cause: e });
-        }
-        if (actual.toLowerCase() !== expected) throw new Error(`Закреплённый commit OID не подтверждён для ${member.repoId}`);
-      }
       await this.locked(async () => {
+        const existing = this.read().entries.find((x) => x.binding.executionId === binding.executionId);
+        if (existing) {
+          if (existing.binding.projectId !== binding.projectId) throw new Error('executionId уже занят другим проектом');
+          if (!exact(existing.binding, binding)) throw new Error('executionId уже связан с другой стадией, базой или политикой');
+          return;
+        }
+        // The global journal lock keeps concurrent projects from passing this check before either inserts.
+        for (const member of project.members) {
+          this.members.verifyMember(member);
+          const expected = binding.pins[member.repoId];
+          let actual: string;
+          try {
+            actual = await this.git.revParse(member.root, expected);
+          } catch (e) {
+            throw new Error(`Закреплённый commit OID не подтверждён для ${member.repoId}`, { cause: e });
+          }
+          if (actual.toLowerCase() !== expected) throw new Error(`Закреплённый commit OID не подтверждён для ${member.repoId}`);
+        }
         const journal = this.read();
-        const prior = journal.entries.find(
-          (x) => x.binding.projectId === binding.projectId && x.binding.executionId === binding.executionId,
-        );
-        if (prior) {
-          if (!exact(prior.binding, binding)) throw new Error('executionId уже связан с другой стадией, базой или политикой');
+        const collision = journal.entries.find((x) => x.binding.executionId === binding.executionId);
+        if (collision) {
+          if (collision.binding.projectId !== binding.projectId) throw new Error('executionId уже занят другим проектом');
+          if (!exact(collision.binding, binding)) throw new Error('executionId уже связан с другой стадией, базой или политикой');
           return;
         }
         journal.entries.push({ binding, leases: [], state: 'preparing' });
