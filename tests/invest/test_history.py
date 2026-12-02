@@ -34,6 +34,9 @@ class NormalizeTests(unittest.TestCase):
         replayed = dict(source, events=list(reversed(source["events"])) + source["events"])
         self.assertEqual(canonical(normalized), canonical(normalize(replayed)))
         self.assertEqual(len(normalize(replayed)["events"]), len(source["events"]))
+        duplicated_boundary = deepcopy(source)
+        duplicated_boundary["a"]["cash"].append(deepcopy(duplicated_boundary["a"]["cash"][0]))
+        self.assertEqual(len(normalize(duplicated_boundary)["a"]["cash"]), 1)
 
     def test_correction_chain_selects_only_proven_leaf(self):
         source = load_partial()
@@ -72,6 +75,16 @@ class NormalizeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unselected account"):
             normalize(source)
 
+    def test_external_cash_flow_signs_are_validated(self):
+        source = load_partial()
+        source["events"][0]["cash"] = "-1000"
+        with self.assertRaisesRegex(ValueError, "fund cash"):
+            normalize(source)
+        source = load_partial()
+        source["events"][-1]["cash"] = "201"
+        with self.assertRaisesRegex(ValueError, "withdraw cash"):
+            normalize(source)
+
     def test_unmatched_transfers_and_ambiguous_orders_are_issues(self):
         source = load_partial()
         event = deepcopy(source["events"][0])
@@ -91,6 +104,18 @@ class NormalizeTests(unittest.TestCase):
         source = load_partial()
         source["a"]["at"], source["b"]["at"] = source["b"]["at"], source["a"]["at"]
         with self.assertRaisesRegex(ValueError, "must not follow"):
+            normalize(source)
+
+    def test_boundary_rows_require_their_valuation_fields(self):
+        source = load_partial()
+        del source["b"]["marks"][0]["currency"]
+        with self.assertRaisesRegex(ValueError, "missing required fields"):
+            normalize(source)
+
+    def test_unknown_event_category_is_never_silently_discarded(self):
+        source = load_partial()
+        source["events"].append({**source["events"][0], "ref": {**source["events"][0]["ref"], "id":"unknown", "digest":"u"}, "sequence":"10", "kind":"mystery"})
+        with self.assertRaisesRegex(ValueError, "unknown event kind"):
             normalize(source)
 
 

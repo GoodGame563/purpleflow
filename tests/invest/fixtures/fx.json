@@ -1,0 +1,277 @@
+{
+  "schema": 1,
+  "normalizer": "history-1",
+  "env": "sandbox",
+  "accounts": [
+    "acct-fx"
+  ],
+  "a": {
+    "at": "2025-12-31T21:00:00Z",
+    "cash": [
+      {
+        "ref": {
+          "id": "fx-a-cash",
+          "source": "fixture",
+          "effective": "2025-12-31T21:00:00Z",
+          "received": "2026-01-01T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-fx",
+        "currency": "USD",
+        "amount": "0"
+      }
+    ],
+    "positions": [],
+    "marks": [
+      {
+        "ref": {
+          "id": "fx-a-mark",
+          "source": "fixture",
+          "effective": "2025-12-31T21:00:00Z",
+          "received": "2026-01-01T00:00:00Z",
+          "digest": "1"
+        },
+        "uid": "usd-share",
+        "currency": "USD",
+        "price": "6"
+      }
+    ],
+    "bankNav": [
+      {
+        "ref": {
+          "id": "fx-a-nav",
+          "source": "fixture",
+          "effective": "2025-12-31T21:00:00Z",
+          "received": "2026-01-01T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-fx",
+        "currency": "RUB",
+        "amount": "0"
+      }
+    ]
+  },
+  "b": {
+    "at": "2026-01-04T20:00:00Z",
+    "cash": [
+      {
+        "ref": {
+          "id": "fx-b-cash",
+          "source": "fixture",
+          "effective": "2026-01-04T20:00:00Z",
+          "received": "2026-01-02T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-fx",
+        "currency": "USD",
+        "amount": "2"
+      }
+    ],
+    "positions": [
+      {
+        "ref": {
+          "id": "fx-b-pos",
+          "source": "fixture",
+          "effective": "2026-01-04T20:00:00Z",
+          "received": "2026-01-02T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-fx",
+        "uid": "usd-share",
+        "quantity": "1"
+      }
+    ],
+    "marks": [
+      {
+        "ref": {
+          "id": "fx-b-mark",
+          "source": "fixture",
+          "effective": "2026-01-04T20:00:00Z",
+          "received": "2026-01-02T00:00:00Z",
+          "digest": "1"
+        },
+        "uid": "usd-share",
+        "currency": "USD",
+        "price": "7"
+      }
+    ],
+    "bankNav": [
+      {
+        "ref": {
+          "id": "fx-b-nav",
+          "source": "fixture",
+          "effective": "2026-01-04T20:00:00Z",
+          "received": "2026-01-02T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-fx",
+        "currency": "RUB",
+        "amount": "900"
+      }
+    ]
+  },
+  "events": [
+    {
+      "ref": {
+        "id": "fx-fund",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-01T01:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-fx",
+      "sequence": "1",
+      "currency": "USD",
+      "kind": "fund",
+      "cash": "10"
+    },
+    {
+      "ref": {
+        "id": "fx-buy",
+        "source": "fixture",
+        "effective": "2026-01-02T00:00:00Z",
+        "received": "2026-01-01T02:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-fx",
+      "sequence": "2",
+      "currency": "USD",
+      "kind": "fill",
+      "cash": "-6",
+      "uid": "usd-share",
+      "quantity": "1",
+      "price": "6"
+    },
+    {
+      "ref": {
+        "id": "fx-withdraw",
+        "source": "fixture",
+        "effective": "2026-01-03T00:00:00Z",
+        "received": "2026-01-01T03:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-fx",
+      "sequence": "3",
+      "currency": "USD",
+      "kind": "withdraw",
+      "cash": "-2"
+    }
+  ],
+  "rates": [
+    {
+      "ref": {
+        "id": "rate-2026-01-01",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-01T00:00:00Z",
+        "digest": "1"
+      },
+      "date": "2026-01-01",
+      "currency": "USD",
+      "nominal": "1",
+      "value": "80"
+    },
+    {
+      "ref": {
+        "id": "rate-2026-01-02",
+        "source": "fixture",
+        "effective": "2026-01-02T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "date": "2026-01-02",
+      "currency": "USD",
+      "nominal": "1",
+      "value": "85"
+    },
+    {
+      "ref": {
+        "id": "rate-2026-01-03",
+        "source": "fixture",
+        "effective": "2026-01-03T00:00:00Z",
+        "received": "2026-01-03T00:00:00Z",
+        "digest": "1"
+      },
+      "date": "2026-01-03",
+      "currency": "USD",
+      "nominal": "1",
+      "value": "90"
+    },
+    {
+      "ref": {
+        "id": "rate-2026-01-04",
+        "source": "fixture",
+        "effective": "2026-01-04T00:00:00Z",
+        "received": "2026-01-04T00:00:00Z",
+        "digest": "1"
+      },
+      "date": "2026-01-04",
+      "currency": "USD",
+      "nominal": "1",
+      "value": "100"
+    }
+  ],
+  "coverage": [
+    {
+      "ref": {
+        "id": "cov-acct-fx-events",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-01T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-fx",
+      "stream": "events",
+      "from": "2025-12-31T21:00:00Z",
+      "to": "2026-01-04T20:00:00Z",
+      "complete": true,
+      "opened": "2025-12-31T21:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-fx-cash",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-01T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-fx",
+      "stream": "cash",
+      "from": "2025-12-31T21:00:00Z",
+      "to": "2026-01-04T20:00:00Z",
+      "complete": true,
+      "opened": "2025-12-31T21:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-fx-positions",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-01T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-fx",
+      "stream": "positions",
+      "from": "2025-12-31T21:00:00Z",
+      "to": "2026-01-04T20:00:00Z",
+      "complete": true,
+      "opened": "2025-12-31T21:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-fx-marks",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-01T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-fx",
+      "stream": "marks",
+      "from": "2025-12-31T21:00:00Z",
+      "to": "2026-01-04T20:00:00Z",
+      "complete": true,
+      "opened": "2025-12-31T21:00:00Z"
+    }
+  ],
+  "issues": []
+}

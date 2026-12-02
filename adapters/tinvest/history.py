@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -86,10 +86,11 @@ def _validate_decimal_fields(item: dict, fields: tuple[str, ...]) -> None:
 
 def _unique_versions(items: list[dict], label: str, issues: list[str]) -> list[dict]:
     """Deduplicate page overlap and apply only unambiguous digest correction chains."""
-    by_id: dict[str, dict[str, dict]] = {}
+    by_id: dict[tuple[str, str, str], dict[str, dict]] = {}
     for item in items:
         ref = item["ref"]
-        bucket = by_id.setdefault(ref["id"], {})
+        scope = (item.get("account", ""), ref["source"], ref["id"])
+        bucket = by_id.setdefault(scope, {})
         digest = ref["digest"]
         encoded = canonical(item)
         if digest in bucket:
@@ -99,7 +100,8 @@ def _unique_versions(items: list[dict], label: str, issues: list[str]) -> list[d
         bucket[digest] = item
 
     result: list[dict] = []
-    for ref_id, versions in sorted(by_id.items()):
+    for (account, source, ref_id), versions in sorted(by_id.items()):
+        display_id = "/".join(part for part in (account, source, ref_id) if part)
         if len(versions) == 1:
             result.extend(versions.values())
             continue
@@ -127,7 +129,7 @@ def _unique_versions(items: list[dict], label: str, issues: list[str]) -> list[d
         if valid:
             result.append(versions[leaves[0]])
         else:
-            issues.append(f"unresolved correction chain for {label} ref {ref_id}")
+            issues.append(f"unresolved correction chain for {label} ref {display_id}")
             result.extend(versions[digest] for digest in sorted(versions))
     return result
 
@@ -151,9 +153,17 @@ def _normalize_boundary(boundary: dict, accounts: set[str], label: str, issues: 
         if not isinstance(rows, list):
             raise ValueError(f"{label}.{name} must be a list")
         normalized = []
+        required_fields = {
+            "cash": {"account", "currency", "amount"},
+            "positions": {"account", "uid", "quantity"},
+            "marks": {"uid", "currency", "price"},
+            "bankNav": {"account", "currency", "amount"},
+        }[name]
         for raw in rows:
             if not isinstance(raw, dict):
                 raise ValueError(f"{label}.{name} rows must be objects")
+            if not required_fields.issubset(raw):
+                raise ValueError(f"{label}.{name} row is missing required fields")
             row = dict(raw)
             row["ref"] = _ref(row.get("ref"))
             if name != "marks":
@@ -167,6 +177,14 @@ def _normalize_boundary(boundary: dict, accounts: set[str], label: str, issues: 
                 if field in row and (not isinstance(row[field], str) or not row[field]):
                     raise ValueError(f"{label}.{name}.{field} must be non-empty")
             normalized.append(row)
+        normalized = _unique_versions(normalized, f"{label}.{name}", issues)
+        if name == "marks":
+            by_uid: dict[str, set[tuple[str, str]]] = {}
+            for row in normalized:
+                by_uid.setdefault(row.get("uid", ""), set()).add((row.get("currency", ""), row.get("price", "")))
+            for uid, values in by_uid.items():
+                if len(values) > 1:
+                    issues.append(f"conflicting boundary marks for {uid} at {label}")
         row_keys = {
             "cash": lambda x: (x.get("account", ""), x.get("currency", ""), x["ref"]["id"]),
             "positions": lambda x: (x.get("account", ""), x.get("uid", ""), x["ref"]["id"]),
@@ -237,8 +255,10 @@ def normalize(snapshot: dict) -> dict:
                 raise ValueError("fill quantity and price must be non-zero")
             if cash != -(qty * price):
                 raise ValueError("fill cash must equal negative signed quantity times price")
-            if qty < 0 and event.get("shortConfirmed") is not True:
-                issues.append(f"unconfirmed short fill {event['ref']['id']}")
+        if event["kind"] == "fund" and dec(event["cash"]) < 0:
+            raise ValueError("fund cash must be non-negative")
+        if event["kind"] == "withdraw" and dec(event["cash"]) > 0:
+            raise ValueError("withdraw cash must be non-positive")
         if event["kind"] in ("fee", "tax") and dec(event["cash"]) > 0 and not event.get("link"):
             issues.append(f"positive {event['kind']} must be a linked refund {event['ref']['id']}")
         _instant(event["ref"]["effective"], "event.effective")
@@ -263,11 +283,21 @@ def normalize(snapshot: dict) -> dict:
         if len(rows) != 2:
             issues.append(f"unmatched {kind} pair {link}")
             continue
+        if _instant(rows[0]["ref"]["effective"], "event.effective") != _instant(rows[1]["ref"]["effective"], "event.effective"):
+            issues.append(f"mismatched effective times in {kind} pair {link}")
         if kind == "transfer" and (rows[0]["currency"] != rows[1]["currency"] or dec(rows[0]["cash"]) + dec(rows[1]["cash"]) != 0):
             issues.append(f"unbalanced transfer pair {link}")
+        if kind == "transfer" and rows[0]["account"] == rows[1]["account"]:
+            issues.append(f"transfer pair must cross accounts {link}")
+        if kind == "fx" and rows[0]["currency"] == rows[1]["currency"]:
+            issues.append(f"FX pair must use distinct currencies {link}")
+        if kind == "fx" and dec(rows[0]["cash"]) * dec(rows[1]["cash"]) >= 0:
+            issues.append(f"FX pair must have opposite cash directions {link}")
         if kind == "securityTransfer":
             if rows[0].get("uid") != rows[1].get("uid") or dec(rows[0].get("quantity", "0")) + dec(rows[1].get("quantity", "0")) != 0:
                 issues.append(f"unbalanced security transfer pair {link}")
+            if rows[0]["account"] == rows[1]["account"]:
+                issues.append(f"security transfer pair must cross accounts {link}")
     normalized_events.sort(key=_event_key)
 
     rates = snapshot.get("rates", [])
@@ -279,7 +309,13 @@ def normalize(snapshot: dict) -> dict:
         rate["ref"] = _ref(rate.get("ref"))
         if not isinstance(rate.get("currency"), str) or not rate["currency"]:
             raise ValueError("rate currency is required")
-        _instant(rate.get("date"), "rate.date")
+        rate_date = rate.get("date")
+        if not isinstance(rate_date, str):
+            raise ValueError("rate.date must be an ISO date")
+        try:
+            date.fromisoformat(rate_date[:10]) if len(rate_date) == 10 else _instant(rate_date, "rate.date")
+        except ValueError as exc:
+            raise ValueError("rate.date must be an ISO date or timestamp") from exc
         nominal, value = dec(rate.get("nominal")), dec(rate.get("value"))
         if nominal <= 0 or value <= 0:
             raise ValueError("rate nominal and value must be positive")
@@ -305,8 +341,32 @@ def normalize(snapshot: dict) -> dict:
     normalized_coverage = _unique_versions(normalized_coverage, "coverage", issues)
     normalized_coverage.sort(key=lambda r: (r["account"], r["stream"], r["from"], r["to"], r["ref"]["id"]))
 
+    initial_lots = snapshot.get("initialLots", [])
+    if not isinstance(initial_lots, list):
+        raise ValueError("initialLots must be a list")
+    normalized_lots = []
+    for raw in initial_lots:
+        if not isinstance(raw, dict):
+            raise ValueError("initial lots must be objects")
+        lot = dict(raw)
+        lot["ref"] = _ref(lot.get("ref"))
+        if lot.get("account") not in account_set or not isinstance(lot.get("uid"), str) or not lot["uid"]:
+            raise ValueError("initial lot requires a selected account and UID")
+        quantity, unit_rub = dec(lot.get("quantity")), dec(lot.get("unitRub"))
+        if quantity == 0 or unit_rub < 0:
+            raise ValueError("initial lot quantity must be non-zero and basis non-negative")
+        if quantity < 0 and lot.get("shortConfirmed") is not True:
+            issues.append(f"unconfirmed initial short lot {lot['ref']['id']}")
+        _instant(lot.get("acquired"), "initialLot.acquired")
+        if "currency" in lot and (not isinstance(lot["currency"], str) or not lot["currency"]):
+            raise ValueError("initial lot currency must be non-empty")
+        normalized_lots.append(lot)
+    normalized_lots = _unique_versions(normalized_lots, "initial lot", issues)
+    normalized_lots.sort(key=lambda r: (r["account"], r["uid"], r["acquired"], r["ref"]["id"]))
+
     result["events"] = normalized_events
     result["rates"] = normalized_rates
     result["coverage"] = normalized_coverage
+    result["initialLots"] = normalized_lots
     result["issues"] = sorted(set(issues))
     return result
