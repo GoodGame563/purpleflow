@@ -117,6 +117,7 @@ function leaseReentryFixture(t: TestContext) {
 function waitLine(child: ChildProcess): Promise<string> {
   return new Promise((resolve, reject) => {
     let buffer = '';
+    let stderr = '';
     const onData = (chunk: Buffer) => {
       buffer += chunk.toString('utf8');
       const newline = buffer.indexOf('\n');
@@ -124,9 +125,12 @@ function waitLine(child: ChildProcess): Promise<string> {
       child.stdout?.off('data', onData);
       resolve(buffer.slice(0, newline).trim());
     };
+    child.stderr?.on('data', (chunk) => {
+      stderr += chunk.toString('utf8');
+    });
     child.stdout?.on('data', onData);
     child.once('error', reject);
-    child.once('close', (code) => reject(new Error(`Lock child exited before status: ${code}; ${buffer}`)));
+    child.once('close', (code) => reject(new Error(`Lock child exited before status: ${code}; stdout: ${buffer}; stderr: ${stderr}`)));
   });
 }
 
@@ -665,8 +669,7 @@ test('transcript callback без provenance блокируется', (t) => {
 
 test('writer ownership is exclusive across processes and released after process death', async (t) => {
   const dir = tempDir(t);
-  const entry = path.resolve('core/src/services/memory.ts').replaceAll('\\', '/');
-  const url = `file:///${entry}`;
+  const url = new URL('./services/memory.ts', import.meta.url).href;
   const runner = (body: string) =>
     spawn(
       process.execPath,
