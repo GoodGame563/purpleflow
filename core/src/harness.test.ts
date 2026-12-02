@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Orchestrator } from './orchestrator.js';
@@ -494,6 +494,84 @@ test('Harness marks every lost graph owner unknown and never retries interrupted
   assert.equal(partial?.attempts[0].stages[2].status, 'skipped');
 });
 
+test('Harness rejects a graph receipt after detecting a lost peer owner', async (t) => {
+  const { service, project, data, git } = fixture(t);
+  const workflow = graph(['receipt', 'lost', 'effect'], [{ from: 'receipt', to: 'effect', on: 'pass' }]);
+  workflow.stages[0] = externalStage('receipt');
+  workflow.stages[1] = programStage('lost', 'process.exit(0)');
+  workflow.stages[2] = programStage('effect', "require('fs').writeFileSync('.harness/effect','x')");
+  await service.saveWorkflow(project, workflow);
+  const exited = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+  assert.equal(exited.status, 0);
+  const deadPid = exited.pid;
+  assert.ok(deadPid);
+  const id = 'receipt-after-lost-peer';
+  const run: HarnessRun = {
+    id,
+    projectPath: project,
+    request: 'Do not continue after a lost owner',
+    workflow,
+    cycle: 1,
+    status: 'running',
+    ownerPid: deadPid,
+    attempts: [
+      {
+        cycle: 1,
+        stages: [
+          { stageId: 'receipt', executionId: 'receipt-1', status: 'waiting', tools: [], artifacts: [] },
+          { stageId: 'lost', executionId: 'lost-1', status: 'running', ownerPid: deadPid, tools: [], artifacts: [] },
+          { stageId: 'effect', executionId: 'effect-1', status: 'pending', tools: [], artifacts: [] },
+        ],
+      },
+    ],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    baseSha: git('rev-parse', 'HEAD'),
+  };
+  const file = path.join(data, 'harness', 'runs', `${id}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(run, null, 2) + '\n');
+  const evidence = receipt(run, 'session', run.baseSha!);
+  evidence.executionId = 'receipt-1';
+  await assert.rejects(service.evidence(id, 'receipt', evidence), /stale|unexpected/i);
+  const persisted = JSON.parse(fs.readFileSync(file, 'utf8')) as HarnessRun;
+  assert.equal(persisted.status, 'interrupted');
+  assert.equal(persisted.attempts[0].stages[1].unknown, true);
+  assert.equal(persisted.attempts[0].stages[2].status, 'skipped');
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'effect')), false);
+});
+
+test('Harness inspection persists an interrupted unknown after graph storage recovers', async (t) => {
+  const { service, project } = fixture(t);
+  const workflow = graph(['check']);
+  workflow.stages[0] = programStage('check', "setTimeout(()=>{console.log('started');process.exit(0)},120)");
+  await service.saveWorkflow(project, workflow);
+  const saveDescriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(service), 'save');
+  assert.equal(typeof saveDescriptor?.value, 'function');
+  const realSave = saveDescriptor!.value.bind(service) as (run: HarnessRun) => void;
+  let failWrites = false;
+  let failures = 0;
+  Object.defineProperty(service, 'save', {
+    value: (run: HarnessRun) => {
+      if (failWrites) {
+        failures++;
+        throw new Error('injected disk unavailable after launch');
+      }
+      realSave(run);
+    },
+  });
+  const initial = await service.begin(project, 'Persist uncertainty after storage recovery', workflow);
+  failWrites = true;
+  await delay(700);
+  assert.ok(failures >= 1);
+  failWrites = false;
+  const recovered = await service.get(initial.id);
+  assert.equal(recovered?.status, 'interrupted');
+  assert.equal(recovered?.stop, 'interrupted');
+  assert.equal(recovered?.attempts[0].stages[0].status, 'blocked');
+  assert.equal(recovered?.attempts[0].stages[0].unknown, true);
+});
+
 test('Harness graph receipts require the current execution ID after return and service restart', async (t) => {
   const { service, project, data, git } = fixture(t);
   const g = graph(['checks'], [{ from: 'checks', to: 'checks', on: 'fail', maxReturns: 1 }]);
@@ -567,6 +645,43 @@ test('Harness return limits remain spent after a failed cycle is retried', async
   assert.equal(run.attempts[1].stages.length, 1);
   assert.equal(run.attempts[1].stages[0].returned, undefined);
   assert.match(run.attempts[1].stages[0].message!, /предел возвратов 1 исчерпан/i);
+});
+
+test('Harness rejects persisted return usage over budget across cycles before effects', async (t) => {
+  const { service, project, data, git } = fixture(t);
+  const workflow = graph(['gate', 'effect'], [{ from: 'gate', to: 'gate', on: 'fail', maxReturns: 1 }]);
+  workflow.stages[0] = externalStage('gate');
+  workflow.stages[1] = programStage('effect', "require('fs').writeFileSync('.harness/over-budget','x')");
+  await service.saveWorkflow(project, workflow);
+  let nextId = 0;
+  const row = (stageId: string, status: HarnessStageResult['status'], extra: Partial<HarnessStageResult> = {}) => ({
+    stageId,
+    status,
+    executionId: `over-budget-${nextId++}`,
+    tools: [],
+    artifacts: [],
+    ...extra,
+  });
+  const run: HarnessRun = {
+    id: 'corrupt-global-return-budget',
+    projectPath: project,
+    request: 'Reject impossible whole-run return usage',
+    workflow,
+    cycle: 2,
+    status: 'waiting',
+    attempts: [
+      { cycle: 1, stages: [row('gate', 'failed', { returned: true }), row('effect', 'skipped'), row('gate', 'failed')] },
+      { cycle: 2, stages: [row('gate', 'failed', { returned: true }), row('effect', 'pending'), row('gate', 'waiting')] },
+    ],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+    baseSha: git('rev-parse', 'HEAD'),
+  };
+  const file = path.join(data, 'harness', 'runs', `${run.id}.json`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(run, null, 2) + '\n');
+  await assert.rejects(service.get(run.id), /whole-run bound/i);
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'over-budget')), false);
 });
 
 test('Harness CLI applies different and duplicate graph receipts safely across processes', async (t) => {
@@ -1012,6 +1127,37 @@ test('Harness trust binds the host command while allowing one-off agent instruct
   assert.equal((await service.start(project, 'Trusted unchanged program', workflow)).status, 'waiting');
   workflow.stages.push({ ...workflow.stages[1], id: 'duplicate-command' });
   await assert.rejects(service.start(project, 'Repeated command needs an additional grant', workflow), /not trusted/);
+});
+
+test('Harness rechecks v1 trust before retry and before spawning after a receipt', async (t) => {
+  const { service, project, git } = fixture(t);
+  const profile = defaultHarnessWorkflow().stages[0];
+  const originalProgram = program("require('fs').writeFileSync('.harness/untrusted-effect','x')").stages[0];
+  const workflow: HarnessWorkflow = { version: 1, name: 'Recheck v1 grant', stages: [profile, originalProgram] };
+  await service.saveWorkflow(project, workflow);
+  const waiting = await service.start(project, 'Recheck v1 trust after receipt', workflow);
+  assert.equal(waiting.status, 'waiting');
+  const revoked = structuredClone(workflow);
+  const revokedStage = revoked.stages[1];
+  if (revokedStage.kind !== 'program') throw new Error('Program expected');
+  revokedStage.args = ['-e', 'process.exit(0)'];
+  await service.saveWorkflow(project, revoked);
+  const evidence = receipt(waiting, 'review-session', git('rev-parse', 'HEAD'));
+  const afterReceipt = await service.evidence(waiting.id, profile.id, evidence);
+  assert.equal(afterReceipt.status, 'blocked');
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'untrusted-effect')), false);
+
+  const failedWorkflow = program('process.exit(1)');
+  await service.saveWorkflow(project, failedWorkflow);
+  const failed = await service.start(project, 'Recheck v1 trust before retry', failedWorkflow);
+  assert.equal(failed.status, 'failed');
+  const newlyTrusted = program('process.exit(0)');
+  await service.saveWorkflow(project, newlyTrusted);
+  await assert.rejects(service.retry(failed.id), /not trusted/i);
+  const unchanged = await service.get(failed.id);
+  assert.equal(unchanged?.cycle, 1);
+  assert.equal(unchanged?.attempts.length, 1);
+  assert.equal(unchanged?.status, 'failed');
 });
 
 test('Harness interrupted receipt transition stays retryable and never replays a pending program', async (t) => {

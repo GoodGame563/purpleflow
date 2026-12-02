@@ -250,6 +250,7 @@ export class HarnessService {
     const expected = run.workflow.stages.map((stage) => stage.id);
     const known = new Set(expected);
     const executionIds = new Set<string>();
+    const wholeRunReturnCounts = new Map<string, number>();
     for (const attempt of run.attempts) {
       if (!Array.isArray(attempt.stages) || attempt.stages.length < expected.length) throw new Error('Invalid persisted graph attempt');
       for (let index = 0; index < expected.length; index++) {
@@ -275,6 +276,7 @@ export class HarnessService {
         if (result.returned) {
           if (result.status !== 'failed' || !loops.has(result.stageId)) throw new Error('Invalid persisted graph return marker');
           returnedCounts.set(result.stageId, (returnedCounts.get(result.stageId) ?? 0) + 1);
+          wholeRunReturnCounts.set(result.stageId, (wholeRunReturnCounts.get(result.stageId) ?? 0) + 1);
         }
         if (result.status === 'running' && (!Number.isSafeInteger(result.ownerPid) || !result.ownerPid))
           throw new Error('Running graph stage has no owner PID');
@@ -293,6 +295,13 @@ export class HarnessService {
       }
       if (appended.some((result) => !loops.has(result.stageId) && ![...loops.values()].some((pathIds) => pathIds.includes(result.stageId))))
         throw new Error('Persisted graph contains an unrelated appended stage');
+    }
+    for (const source of loops.keys()) {
+      const edge = run.workflow.edges.find((item) => item.from === source && Object.hasOwn(item, 'maxReturns'));
+      if (!edge || !Object.hasOwn(edge, 'maxReturns') || typeof edge.maxReturns !== 'number')
+        throw new Error('Persisted graph return edge is missing its bound');
+      if ((wholeRunReturnCounts.get(source) ?? 0) > edge.maxReturns)
+        throw new Error('Persisted graph return count exceeds its whole-run bound');
     }
     if (run.stop !== undefined && !['failed', 'blocked', 'interrupted'].includes(run.stop))
       throw new Error('Invalid persisted graph stop reason');
@@ -462,17 +471,20 @@ export class HarnessService {
   private async inspectGraph(run: HarnessRun): Promise<HarnessRun> {
     let changed = false;
     const rows = this.stages(run);
-    for (const result of rows) {
-      if (result.status !== 'running') continue;
-      if (result.ownerPid && alive(result.ownerPid)) continue;
-      result.status = 'blocked';
-      result.unknown = true;
-      result.message = 'Владелец выполнения потерян; исход неизвестен. Автоматический повтор запрещён.';
-      result.finishedAt = now();
-      delete result.ownerPid;
-      this.stopGraph(run, 'interrupted', result.message);
+    const fault = this.graphFaults.get(run.id);
+    if (fault) {
+      for (const result of rows) {
+        if (result.status !== 'running') continue;
+        result.status = 'blocked';
+        result.unknown = true;
+        result.message = `Неизвестный исход после ошибки сохранения: ${fault}`;
+        result.finishedAt = now();
+        delete result.ownerPid;
+      }
+      this.stopGraph(run, 'interrupted', fault);
       changed = true;
     }
+    if (this.stopForLostGraphOwners(run)) changed = true;
     const running = rows.filter((result) => result.status === 'running');
     if (run.status === 'running' && !running.length && !run.stop) {
       this.stopGraph(run, 'interrupted', 'Прогон был запущен, но живых владельцев выполнения нет');
@@ -504,7 +516,10 @@ export class HarnessService {
         changed = true;
       }
     }
-    if (changed) this.save(run);
+    if (changed) {
+      this.save(run);
+      if (fault) this.graphFaults.delete(run.id);
+    }
     return run;
   }
 
@@ -679,12 +694,29 @@ export class HarnessService {
     }
   }
 
+  private stopForLostGraphOwners(run: HarnessRun): boolean {
+    if (run.workflow.version !== 2) return false;
+    let lost = false;
+    for (const result of this.stages(run)) {
+      if (result.status !== 'running' || (result.ownerPid && alive(result.ownerPid))) continue;
+      result.status = 'blocked';
+      result.unknown = true;
+      result.message = 'Владелец выполнения потерян; исход неизвестен. Автоматический повтор запрещён.';
+      result.finishedAt = now();
+      delete result.ownerPid;
+      lost = true;
+    }
+    if (lost) this.stopGraph(run, 'interrupted', 'At least one graph program owner was lost; outcomes require manual verification');
+    return lost;
+  }
+
   private async advanceGraph(run: HarnessRun): Promise<GraphProgramTask[]> {
     if (run.workflow.version !== 2) throw new Error('Graph transition requires workflow version 2');
     const graph = run.workflow;
     const currentRows = this.stages(run);
     const launches: GraphProgramTask[] = [];
 
+    this.stopForLostGraphOwners(run);
     const fault = this.graphFaults.get(run.id);
     if (fault) this.stopGraph(run, 'interrupted', fault);
 
@@ -803,12 +835,15 @@ export class HarnessService {
     const { run, launches } = await this.queuedGraph(id, () =>
       this.locked(id, async () => {
         let run = this.load(id);
+        let fresh = false;
         if (!run) {
           if (!initial) throw new Error('Harness run not found');
           run = initial;
+          fresh = true;
         }
         if (run.workflow.version !== 2) throw new Error('Graph transition requires workflow version 2');
         this.validateGraphRun(run);
+        if (!fresh) await this.inspectGraph(run);
         await change(run);
         const launches = await this.advanceGraph(run);
         this.save(run);
@@ -968,6 +1003,7 @@ export class HarnessService {
         this.save(run);
       };
       try {
+        this.checkProgramTrust(run.projectPath, run.workflow);
         const output = await this.executeProgram(stage, run.projectPath, run.id, emit);
         result.durationMs = output.durationMs;
         result.exitCode = output.code;
@@ -1117,6 +1153,7 @@ export class HarnessService {
       await this.inspect(run);
       if (!['failed', 'blocked', 'interrupted'].includes(run.status)) throw new Error('Only failed, blocked or interrupted runs can retry');
       if (run.cycle >= 6) throw new Error('Six cycles exhausted; user decision required');
+      this.checkProgramTrust(run.projectPath, run.workflow);
       const rev = await this.revision(run.projectPath);
       if (!rev.clean) throw new Error('Project must have a clean committed revision before retry');
       run.cycle++;
