@@ -122,12 +122,16 @@ test('return allowance applies to each node in its contiguous pass segment', () 
   assert.deepEqual(
     [...graphRunBounds(source)],
     [
-      ['first', 9],
-      ['middle', 9],
-      ['last', 9],
-      ['outside', 6],
+      ['first', '9'],
+      ['middle', '9'],
+      ['last', '9'],
+      ['outside', '6'],
     ],
   );
+  source.edges = [{ from: 'first', to: 'first', on: 'fail', maxReturns: Number.MAX_SAFE_INTEGER }];
+  assert.equal(graphRunBounds(source).get('first'), '9007199254740997');
+  source.edges = [{ from: 'first', to: 'first', on: 'fail', maxReturns: 1.5 }];
+  assert.equal(graphRunBounds(source).get('first'), '6');
 });
 
 test('millisecond timeout round trips without binary floating point loss', () => {

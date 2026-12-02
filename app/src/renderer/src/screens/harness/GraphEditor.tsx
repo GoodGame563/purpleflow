@@ -163,7 +163,7 @@ export function GraphEditor({
                   <span className="harness-graph-node-index mono">{order.indexOf(id) >= 0 ? order.indexOf(id) + 1 : '·'}</span>
                   <span>
                     <strong>{labels.get(id) ?? id}</strong>
-                    <small>До {bounds.get(id) ?? 6} запусков за прогон</small>
+                    <small>До {bounds.get(id) ?? '6'} запусков за прогон</small>
                     <small className="mono">{id}</small>
                   </span>
                 </button>
@@ -188,7 +188,7 @@ export function GraphEditor({
         {draft.edges?.length ? (
           <ol className="harness-edge-list" aria-label="Связи графа">
             {draft.edges.map((edge, index) => (
-              <li key={`${index}:${edge.from}:${edge.to}`}>{edgeFields(edge, index)}</li>
+              <li key={index}>{edgeFields(edge, index)}</li>
             ))}
           </ol>
         ) : (

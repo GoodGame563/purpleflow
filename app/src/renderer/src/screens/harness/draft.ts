@@ -211,11 +211,12 @@ export function graphLayers(draft: WorkflowDraft, preferredOrder?: string[]): st
 }
 
 /** Maximum launches per node for one run, including the graph-wide return allowance. */
-export function graphRunBounds(draft: WorkflowDraft): Map<string, number> {
-  const bounds = new Map(draft.stages.map((stage) => [stage.id, 6]));
+export function graphRunBounds(draft: WorkflowDraft): Map<string, string> {
+  const bounds = new Map(draft.stages.map((stage) => [stage.id, '6']));
   if (!draft.edges) return bounds;
   for (const edge of draft.edges) {
-    if (!('maxReturns' in edge) || typeof edge.maxReturns !== 'number') continue;
+    if (!('maxReturns' in edge) || typeof edge.maxReturns !== 'number' || !Number.isSafeInteger(edge.maxReturns) || edge.maxReturns <= 0)
+      continue;
     const path = [edge.from];
     let current = edge.from;
     for (let count = 0; count <= draft.stages.length && current !== edge.to; count++) {
@@ -226,7 +227,10 @@ export function graphRunBounds(draft: WorkflowDraft): Map<string, number> {
       current = previous[0].from;
       path.push(current);
     }
-    if (current === edge.to) for (const id of path) bounds.set(id, 6 + edge.maxReturns);
+    if (current === edge.to) {
+      const maxRuns = String(6n + BigInt(edge.maxReturns));
+      for (const id of path) bounds.set(id, maxRuns);
+    }
   }
   return bounds;
 }

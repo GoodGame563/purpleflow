@@ -370,6 +370,19 @@
   flex-wrap: wrap;
   gap: 8px;
 }
+.harness-graph-warning {
+  display: grid;
+  gap: 8px;
+  padding: 12px 16px;
+  border-left: 2px solid var(--wait);
+  background: var(--bg-2);
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  line-height: 1.6;
+}
+.harness-graph-warning p {
+  margin: 0;
+}
 .harness-graph-panel {
   --graph-gap: 16px;
   display: grid;

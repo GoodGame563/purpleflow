@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { HarnessEvidence, HarnessRun, ProjectListItem } from '@purpleflow/core';
+import type { HarnessEdge, HarnessEvidence, HarnessRun, ProjectListItem } from '@purpleflow/core';
 import { ArrowDown, ArrowUp, FolderOpen, Plus, Play, Save, Trash2, Workflow } from 'lucide-react';
 import { Button, Empty, Field, Input, TextArea, Topbar } from '../../components/ui';
 import { Select } from '../../components/Dropdown';
@@ -165,7 +165,11 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
         (stage) => stage.role !== 'checks' || stage.kind === 'agent' || (stage.kind === 'program' && stage.isolation !== 'trusted-host'),
       )
     : [];
-  const runBounds = draft ? graphRunBounds(draft) : new Map<string, number>();
+  const runBounds = draft ? graphRunBounds(draft) : new Map<string, string>();
+  const returnEdges =
+    draft?.edges?.filter(
+      (edge): edge is Extract<HarnessEdge, { maxReturns: number }> => 'maxReturns' in edge && typeof edge.maxReturns === 'number',
+    ) ?? [];
 
   useEffect(() => {
     setPreview(null);
@@ -407,6 +411,27 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                         </Button>
                       )}
                     </div>
+                    {draft.edges !== undefined && (
+                      <aside className="harness-graph-warning" role="note" aria-label="Предупреждения об эффектах графа">
+                        <p>
+                          Параллельные ветви могут менять проект одновременно: эффекты команд могут пересекаться. Проверьте возможные
+                          конфликты до разрешения команд
+                        </p>
+                        {returnEdges.length ? (
+                          <div>
+                            {returnEdges.map((edge) => (
+                              <p key={`${edge.from}:${edge.to}`}>
+                                После известного отказа на «{draft.stages.find((stage) => stage.id === edge.from)?.title ?? edge.from}»
+                                участок будет повторён автоматически: до {edge.maxReturns} возвратов за весь прогон, не более{' '}
+                                {runBounds.get(edge.from) ?? '6'} запусков для каждого его узла. Повтор может повторить побочные эффекты
+                              </p>
+                            ))}
+                          </div>
+                        ) : (
+                          <p>В этом графе автоматических повторов после отказа нет</p>
+                        )}
+                      </aside>
+                    )}
                     <Field label="Название сценария">
                       <Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
                     </Field>
@@ -469,7 +494,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                               />
                               <Button title="Удалить этап" aria-label="Удалить этап" icon={<Trash2 size={15} />} onClick={deleteStage} />
                             </div>
-                            <StageEditor stage={selected} onChange={updateStage} />
+                            <StageEditor stage={selected} graph={draft.edges !== undefined} onChange={updateStage} />
                           </>
                         ) : (
                           <p className="harness-note">Добавьте этап, чтобы настроить его исполнение</p>
