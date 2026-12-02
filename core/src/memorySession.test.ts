@@ -1,0 +1,302 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { createInstructionService, type InstructionAction, type InstructionSnapshotRequest } from './services/instructions.js';
+import { createMemoryRegistry, type MemoryRef } from './services/memory.js';
+import { createSessionBroker, type Job, type SessionRef, type StopResult, type StrictPort } from './services/memorySession.js';
+
+const contexts = new Set<{ close(): void }>();
+
+function fixture(
+  t: TestContext,
+  options: { analyze?: Parameters<typeof createInstructionService>[0]['analyze']; analysisUnavailable?: boolean } = {},
+) {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-memory-session-'));
+  const memory = createMemoryRegistry({ dataDir });
+  const instructions = createInstructionService({
+    dataDir,
+    ...(!options.analysisUnavailable ? { analyze: options.analyze ?? (() => ({ status: 'checked' as const, conflicts: [] })) } : {}),
+  });
+  contexts.add(memory);
+  contexts.add(instructions);
+  t.after(() => {
+    memory.close();
+    instructions.close();
+    contexts.delete(memory);
+    contexts.delete(instructions);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+  return { dataDir, memory, instructions };
+}
+
+function addSnapshot(instructions: ReturnType<typeof createInstructionService>, attempt = 'attempt-1') {
+  return instructions.createSnapshot(instructions.revision, {
+    attempt,
+    project: 'project-1',
+    order: 'Synthetic owner request',
+    plan: 'write then verify',
+    stages: [{ id: 'write', enabled: [], disabled: [], extra: '', tools: ['file.write'], skills: [] }],
+  } satisfies InstructionSnapshotRequest);
+}
+
+function ref(source: string, id: string, text: string): MemoryRef {
+  return { source, kind: 'entry', id, version: 1, hash: crypto.createHash('sha256').update(text).digest('hex') };
+}
+
+function testPort(
+  options: {
+    onAdmit?: (job: Job) => Promise<void> | void;
+    onAssert?: (session: SessionRef, action?: InstructionAction) => void;
+    stop?: (session: SessionRef) => Promise<StopResult> | StopResult;
+  } = {},
+): StrictPort {
+  let generation = 0;
+  return {
+    async admit(job) {
+      await options.onAdmit?.(structuredClone(job));
+      generation++;
+      return { attempt: job.attempt, generation: `gen-${generation}`, runtimeId: `runtime-${generation}` };
+    },
+    assertLive(session, action) {
+      options.onAssert?.(structuredClone(session), action ? structuredClone(action) : undefined);
+    },
+    async stop(session) {
+      return (await options.stop?.(structuredClone(session))) ?? { session: structuredClone(session), state: 'confirmed' };
+    },
+  };
+}
+
+function job(snapshot: string, attempt = 'attempt-1', overrides: Partial<Job> = {}): Job {
+  return {
+    attempt,
+    project: 'project-1',
+    reader: 'A',
+    snapshot,
+    stage: 'write',
+    window: { ownSaved: true, connected: [], exact: [] },
+    orderLabels: { origin: [], requires: [] },
+    ...overrides,
+  };
+}
+
+test('missing trusted P4 port fails before loading the saved job', async (t) => {
+  const { instructions, memory } = fixture(t);
+  const snapshot = addSnapshot(instructions);
+  let loads = 0;
+  const broker = createSessionBroker(memory, instructions, () => {
+    loads++;
+    return job(snapshot.id);
+  });
+  await assert.rejects(broker.open('attempt-1'), /STRICT_UNAVAILABLE/);
+  assert.equal(loads, 0);
+});
+
+test('broker binds session to saved job and uses exact memory refs and instruction gate', async (t) => {
+  const { instructions, memory } = fixture(t);
+  const snapshot = addSnapshot(instructions);
+  const seed = memory.openLease('B', 'seed');
+  const allowed = memory.appendOwn(seed, 0, 'selected canary');
+  memory.appendOwn(seed, 1, 'closed canary');
+  memory.setGrant(memory.revision, 'A', 'B', { mode: 'saved' });
+  const saved = job(snapshot.id, 'attempt-1', { window: { ownSaved: true, connected: [], exact: [allowed] } });
+  let admitted: Job | undefined;
+  const port = testPort({
+    onAdmit: (value) => {
+      admitted = value;
+    },
+  });
+  const broker = createSessionBroker(memory, instructions, () => structuredClone(saved), port);
+  const session = await broker.open('attempt-1');
+  assert.equal(admitted?.attempt, 'attempt-1');
+  assert.deepEqual(
+    broker.search(session, 'canary').items.map((item) => item.ref),
+    [allowed],
+  );
+  assert.deepEqual(
+    broker.selected(session).map((item) => item.ref),
+    [allowed],
+  );
+  assert.equal(broker.search(session, 'closed canary').items.length, 0);
+  const labels = broker.labels(session);
+  assert.deepEqual(labels.requires, [allowed]);
+  broker.readDerived(session, labels);
+  assert.throws(() => broker.readDerived(session, { ...labels, requires: [] }), /not issued/);
+
+  const action: InstructionAction = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write',
+    actionId: 'write-file',
+    scope: 'report',
+    effect: { filename: 'report.md' },
+  };
+  assert.deepEqual(broker.authorize(session, action), { state: 'ready' });
+  assert.deepEqual(broker.authorize(session, action), { state: 'denied', reason: 'action-already-consumed' });
+  const forged = { ...session, runtimeId: 'agent-chosen-runtime' };
+  assert.throws(() => broker.search(forged, ''), /invalid, revoked, or stale/);
+  const lesson = broker.finishLesson(session, 0, 'synthetic derived lesson');
+  assert.equal(memory.select(memory.openLease('A', 'owner'), 'synthetic derived lesson').items[0]?.ref.id, lesson.id);
+  const stops = await broker.invalidate('attempt-1');
+  assert.deepEqual(
+    stops.map((result) => result.state),
+    ['confirmed'],
+  );
+  assert.throws(() => broker.search(session, 'selected'), /invalid, revoked, or stale/);
+});
+
+test('saved instruction snapshot mismatch is rejected before strict admission', async (t) => {
+  const { instructions, memory } = fixture(t);
+  const snapshot = addSnapshot(instructions, 'some-other-attempt');
+  let admitted = false;
+  const broker = createSessionBroker(
+    memory,
+    instructions,
+    () => job(snapshot.id, 'attempt-1'),
+    testPort({
+      onAdmit: () => {
+        admitted = true;
+      },
+    }),
+  );
+  await assert.rejects(broker.open('attempt-1'), /does not match/);
+  assert.equal(admitted, false);
+});
+
+test('unavailable instruction analysis blocks authorization even with a test session port', async (t) => {
+  const { instructions, memory } = fixture(t, { analysisUnavailable: true });
+  const snapshot = addSnapshot(instructions);
+  const broker = createSessionBroker(memory, instructions, () => job(snapshot.id), testPort());
+  const session = await broker.open('attempt-1');
+  const action: InstructionAction = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write',
+    actionId: 'write-file',
+    scope: 'report',
+    effect: { filename: 'report.md' },
+  };
+  assert.equal(broker.authorize(session, action).state, 'unavailable');
+});
+
+test('mismatched stop confirmation keeps the attempt unavailable for retry', async (t) => {
+  const { instructions, memory } = fixture(t);
+  const snapshot = addSnapshot(instructions);
+  const port = testPort({ stop: (session) => ({ session: { ...session, runtimeId: 'other-runtime' }, state: 'confirmed' }) });
+  const broker = createSessionBroker(memory, instructions, () => job(snapshot.id), port);
+  const session = await broker.open('attempt-1');
+  assert.deepEqual(await broker.invalidate('attempt-1'), [{ session, state: 'unknown' }]);
+  await assert.rejects(broker.open('attempt-1'), /already has a session/);
+  assert.throws(() => broker.selected(session), /invalid, revoked, or stale/);
+});
+
+test('revoking a parent while admission waits cancels the exact returned session before activation', async (t) => {
+  const { instructions, memory } = fixture(t);
+  const snapshot = addSnapshot(instructions);
+  let releaseAdmission!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    releaseAdmission = resolve;
+  });
+  const stopped: SessionRef[] = [];
+  const port = testPort({
+    onAdmit: () => waiting,
+    stop: (session) => {
+      stopped.push(session);
+      return { session, state: 'confirmed' };
+    },
+  });
+  const broker = createSessionBroker(memory, instructions, () => job(snapshot.id), port);
+  const opening = broker.open('attempt-1');
+  const revoked = broker.invalidate('attempt-1');
+  releaseAdmission();
+  await assert.rejects(opening, /revoked while waiting/);
+  assert.deepEqual(
+    (await revoked).map((result) => result.state),
+    [],
+  );
+  assert.equal(stopped.length, 1);
+  assert.equal(stopped[0]?.attempt, 'attempt-1');
+});
+
+test('revocation inside live validation prevents search from returning data, independent session remains usable', async (t) => {
+  const { instructions, memory } = fixture(t);
+  const firstSnapshot = addSnapshot(instructions, 'attempt-1');
+  const secondSnapshot = addSnapshot(instructions, 'attempt-2');
+  const seed = memory.openLease('B', 'seed');
+  memory.appendOwn(seed, 0, 'revocation canary');
+  memory.setGrant(memory.revision, 'A', 'B', { mode: 'saved' });
+  let broker!: ReturnType<typeof createSessionBroker>;
+  let revoke = false;
+  let stopCompletion: Promise<StopResult[]> | undefined;
+  const port = testPort({
+    onAssert: (session) => {
+      if (revoke && session.attempt === 'attempt-1') {
+        revoke = false;
+        stopCompletion = broker.invalidate('attempt-1');
+      }
+    },
+  });
+  broker = createSessionBroker(
+    memory,
+    instructions,
+    (attempt) =>
+      job(attempt === 'attempt-1' ? firstSnapshot.id : secondSnapshot.id, attempt, {
+        window: { ownSaved: false, connected: ['B'], exact: [] },
+      }),
+    port,
+  );
+  const first = await broker.open('attempt-1');
+  const second = await broker.open('attempt-2');
+  revoke = true;
+  assert.throws(() => broker.search(first, 'canary'), /revoked/);
+  assert.equal((await stopCompletion)?.[0]?.state, 'confirmed');
+  assert.equal(broker.search(second, 'canary').items.length, 1);
+});
+
+test('child delegation carries only selected refs and invalidation stops the whole branch', async (t) => {
+  const { instructions, memory } = fixture(t);
+  const parentSnapshot = addSnapshot(instructions, 'parent-attempt');
+  const childSnapshot = addSnapshot(instructions, 'child-attempt');
+  const seed = memory.openLease('B', 'seed');
+  const exact = memory.appendOwn(seed, 0, 'one selected child marker');
+  memory.appendOwn(seed, 1, 'unselected child marker');
+  memory.setGrant(memory.revision, 'A', 'B', { mode: 'saved' });
+  const stopped: SessionRef[] = [];
+  const port = testPort({
+    stop: (session) => {
+      stopped.push(session);
+      return { session, state: 'confirmed' };
+    },
+  });
+  const broker = createSessionBroker(
+    memory,
+    instructions,
+    (attempt) =>
+      attempt === 'parent-attempt'
+        ? job(parentSnapshot.id, attempt, { window: { ownSaved: false, connected: ['B'], exact: [] } })
+        : job(childSnapshot.id, attempt, {
+            reader: 'D',
+            parentAttempt: 'parent-attempt',
+            window: { ownSaved: false, connected: [], exact: [exact] },
+          }),
+    port,
+  );
+  const parent = await broker.open('parent-attempt');
+  const child = await broker.delegate(parent, 'child-attempt');
+  assert.deepEqual(
+    broker.search(child, 'child marker').items.map((item) => item.ref),
+    [exact],
+  );
+  assert.deepEqual(
+    broker.selected(child).map((item) => item.ref),
+    [exact],
+  );
+  assert.deepEqual(
+    (await broker.invalidate('parent-attempt')).map((result) => result.state),
+    ['confirmed', 'confirmed'],
+  );
+  assert.deepEqual(stopped.map((session) => session.attempt).sort(), ['child-attempt', 'parent-attempt']);
+  assert.throws(() => broker.selected(child), /invalid, revoked, or stale/);
+});
