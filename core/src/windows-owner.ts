@@ -263,13 +263,30 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
         if (callbackFailed) continue;
         const chunks = kind === STDOUT ? stdoutChunks : stderrChunks;
         const callback = kind === STDOUT ? options.onStdout : options.onStderr;
+        let callbackResult: void | Promise<void>;
         try {
-          await callback?.(payload);
-          chunks.push(payload);
+          callbackResult = callback?.(payload);
         } catch {
           callbackFailed = true;
           stop();
+          continue;
         }
+        let thenable = false;
+        try {
+          thenable =
+            callbackResult !== null &&
+            (typeof callbackResult === 'object' || typeof callbackResult === 'function') &&
+            typeof (callbackResult as PromiseLike<void>).then === 'function';
+        } catch {
+          thenable = true;
+        }
+        if (thenable) {
+          void Promise.resolve(callbackResult).catch(() => undefined);
+          callbackFailed = true;
+          stop();
+          continue;
+        }
+        chunks.push(payload);
         continue;
       }
       if (kind !== DONE) throw ownerFailure('OWNER_BAD_FRAME');
@@ -281,7 +298,7 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
       if (done.stopReason != null && !STOP_REASONS.has(done.stopReason)) throw ownerFailure('OWNER_BAD_DONE_STATE');
       const errorCode = callbackFailed
         ? 'OWNER_CALLBACK_FAILED'
-        : done.errorCode === undefined
+        : done.errorCode == null
           ? undefined
           : SAFE_HELPER_ERRORS.has(done.errorCode)
             ? done.errorCode

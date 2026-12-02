@@ -344,7 +344,73 @@ test('helper spawn errors and event callback rejections are contained and redact
   assert.equal(result.stopReason, 'STOP');
   assert.equal(result.errorCode, 'OWNER_CALLBACK_FAILED');
   assert.equal(result.stdout.length, 0);
+
+  const callbackStarted = Date.now();
+  const neverSettling = await runWindowsOwned({
+    executable: nodePath(),
+    cwd,
+    argv: ['-e', "process.stdout.write('never-resolved callback');setInterval(()=>{},1000)"],
+    timeoutMs: 5000,
+    onStdout: () => new Promise<void>(() => {}),
+  });
+  assert.ok(Date.now() - callbackStarted < 2500, 'thenable callback should be rejected without awaiting it');
+  assert.equal(neverSettling.localStop, 'verified');
+  assert.equal(neverSettling.stopReason, 'STOP');
+  assert.equal(neverSettling.errorCode, 'OWNER_CALLBACK_FAILED');
 });
+
+test(
+  'host death closes control and the helper kills its owned process',
+  { skip: process.platform !== 'win32', timeout: 15_000 },
+  async () => {
+    const cwd = await fixtureDir();
+    const marker = join(cwd, 'owned-process.pid');
+    const hostScript = join(cwd, 'host.mjs');
+    const ownerUrl = new URL('./windows-owner.ts', import.meta.url).href;
+    const childCode = `require('fs').writeFileSync(${JSON.stringify(marker)}, String(process.pid));setInterval(()=>{},1000)`;
+    writeFileSync(
+      hostScript,
+      `import { runWindowsOwned } from ${JSON.stringify(ownerUrl)};\nawait runWindowsOwned({ executable: ${JSON.stringify(nodePath())}, cwd: ${JSON.stringify(cwd)}, argv: ['-e', ${JSON.stringify(childCode)}], timeoutMs: 20000 });\n`,
+      'utf8',
+    );
+
+    const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+    const host = spawn(nodePath(), ['--import', 'tsx', hostScript], { cwd: repositoryRoot, windowsHide: true, stdio: 'ignore' });
+    fixtures.add(host);
+    let ownedPid: number | undefined;
+    const readyDeadline = Date.now() + 5000;
+    while (Date.now() < readyDeadline && ownedPid === undefined) {
+      if (existsSync(marker)) {
+        const parsed = Number(readFileSync(marker, 'utf8'));
+        if (Number.isInteger(parsed) && parsed > 0) ownedPid = parsed;
+      }
+      if (host.exitCode !== null) break;
+      await delay(20);
+    }
+    assert.ok(ownedPid, 'owned process did not start');
+
+    const hostExited = new Promise<void>((resolveExit) => host.once('exit', () => resolveExit()));
+    const killedHost = spawnSync('taskkill.exe', ['/PID', String(host.pid), '/F'], { windowsHide: true, encoding: 'utf8' });
+    assert.equal(killedHost.status, 0, killedHost.stderr || killedHost.stdout);
+    await Promise.race([hostExited, delay(2000)]);
+    assert.ok(host.exitCode !== null || host.signalCode !== null, 'host process did not exit');
+
+    const cleanupDeadline = Date.now() + 5000;
+    let ownedAlive = true;
+    while (Date.now() < cleanupDeadline) {
+      try {
+        process.kill(ownedPid, 0);
+        ownedAlive = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') ownedAlive = false;
+        else throw error;
+      }
+      if (!ownedAlive) break;
+      await delay(50);
+    }
+    assert.equal(ownedAlive, false, `owned PID ${ownedPid} survived host death`);
+  },
+);
 
 test('READY, outer deadline, and abort bound a silent helper', { skip: process.platform !== 'win32', timeout: 15_000 }, async () => {
   const cwd = await fixtureDir();
@@ -358,14 +424,23 @@ test('READY, outer deadline, and abort bound a silent helper', { skip: process.p
   const afterReady = compileCSharp(cwd, 'SilentAfterReady', afterReadySource);
 
   const abort = new AbortController();
+  const earlyTarget = join(cwd, 'early-target-started');
   const abortTimer = setTimeout(() => abort.abort(), 50);
   const abortStarted = Date.now();
   try {
     await assert.rejects(
-      runWindowsOwned({ executable: nodePath(), cwd, argv: [], timeoutMs: 100, helperPath: beforeReady, signal: abort.signal }),
+      runWindowsOwned({
+        executable: nodePath(),
+        cwd,
+        argv: ['-e', `require('fs').writeFileSync(${JSON.stringify(earlyTarget)}, 'started')`],
+        timeoutMs: 100,
+        helperPath: beforeReady,
+        signal: abort.signal,
+      }),
       (error: Error) => error.message === 'OWNER_ABORTED',
     );
     assert.ok(Date.now() - abortStarted < 1000);
+    assert.equal(existsSync(earlyTarget), false, 'target started before START was accepted');
   } finally {
     clearTimeout(abortTimer);
   }
