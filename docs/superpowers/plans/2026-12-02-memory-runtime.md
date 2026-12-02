@@ -271,15 +271,16 @@ interface StrictPort {
   assertLive(session: SessionRef, action?: InstructionAction): void;
   stop(session: SessionRef): Promise<StopResult>;
 }
+type SessionHandle = Readonly<SessionRef>;
 interface SessionBroker {
-  open(attempt: string): Promise<SessionRef>;
-  delegate(parent: SessionRef, attempt: string): Promise<SessionRef>;
-  search(session: SessionRef, query: string, cursor?: string): MemoryPage;
-  selected(session: SessionRef): MemoryItem[];
-  labels(session: SessionRef): Labels;
-  readDerived(session: SessionRef, labels: Labels): void;
-  authorize(session: SessionRef, action: InstructionAction): InstructionGate;
-  finishLesson(session: SessionRef, ordinal: number, text: string): MemoryRef;
+  open(attempt: string): Promise<SessionHandle>;
+  delegate(parent: SessionHandle, attempt: string): Promise<SessionHandle>;
+  search(session: SessionHandle, query: string, cursor?: string): MemoryPage;
+  selected(session: SessionHandle): MemoryItem[];
+  labels(session: SessionHandle): Labels;
+  readDerived(session: SessionHandle, labels: Labels): void;
+  authorize(session: SessionHandle, action: InstructionAction): InstructionGate;
+  finishLesson(session: SessionHandle, ordinal: number, text: string): MemoryRef;
   invalidate(attempt: string): Promise<StopResult[]>;
 }
 ```
@@ -309,6 +310,38 @@ interface SessionBroker {
 
 - [ ] В `core/src/chat.test.ts` использовать искусственные маркеры профиля, предыдущего сообщения и вложения. Проверить отсутствие профиля в обычном новом чате и ноль вызовов старого исполнителя для всех неподдержанных строгих путей. Убедиться, что прежний просмотр истории владельцем работает.
 - [ ] Запустить `node --import tsx --test core/src/memorySession.test.ts core/src/memory.test.ts core/src/instructions.test.ts core/src/store.test.ts core/src/chat.test.ts core/src/agents.test.ts core/src/services.test.ts core/src/harness.test.ts`, `npm run typecheck -w @purpleflow/core` и `npm run check`. Коммит `feat: prevent implicit project context and legacy strict-session fallback`.
+
+#### Task 3a–3c, исправления по независимому ревью `1f83d9a`
+
+Цикл 2 из 6. Положительные штатные проверки Sol и сборка не закрывают четыре отрицательных примера. Включить их в репозиторий на синтетических данных. Task 1 принята на цикле 6, Task 2 на цикле 2. Шаг 3d, реальные артефакты и GUI остаются открытыми.
+
+- [ ] В `core/src/chat.test.ts` проверить `chatToTask` с тестовым исполнителем. Обычный чат возвращает черновик. Тот же запрос в строгом чате с маркером и вложением даёт `STRICT_UNAVAILABLE`, ноль вызовов исполнителя, нет черновика и изменений на диске. Повторить для отложенного названия и очереди при изменении маршрута во время ожидания.
+- [ ] В `core/src/services/chat.ts` вызывать `assertSupportedMemoryRoute` перед подготовкой запроса, копированием вложений, изменением доступа и сохранением. Проверить `updateChat`, `sendChat`, `allowChatMcp`, `grantChatFullAccess`, `unqueueChat`, `drive/turn`, `compactChat`, `nameChat`, `chatToTask`, `stopChat`, `deleteChat` и запуск предпросмотра. Перед продолжением после ожидания читать актуальное состояние через `must(k, id)`. Обработчик ошибок и `finally` не должны записать старый объект поверх защищённого. Старое название не заменять поздним результатом. `getChat` владельца остаётся доступным.
+- [ ] В `core/src/memory.test.ts` создать две доступные записи. Из первого `externalPolicy.revision` поменять через замыкание исходный `refs[0]` с первой на вторую. Проверить первую запись в результате `readExact` и отсутствие второй в `currentLabels`. Отдельно очистить входные зависимости из callback `recordDerivedRead`. Они сохраняются в уроке, недоступные зависимости по-прежнему запрещают чтение.
+- [ ] В `core/src/services/memory.ts` до первого callback получить частные проверенные копии ссылок и меток. В `core/src/services/memorySession.ts` сделать то же для `readDerived` и `authorize` до `withSession`, который вызывает `assertLive`. При изменении прав в callback отказ до выдачи или записи. Для изменённого через замыкание эффекта не погашать разрешение.
+- [ ] В `core/src/services/memory.ts`, `core/src/kernel.ts` и `core/src/services/chat.ts` передавать ограничение по ID до обработки содержимого.
+
+```ts
+type TranscriptReader = (source: string, ids?: readonly string[]) => MemoryTranscriptMessage[];
+// Полный источник доступен только по явному разрешению на переписку.
+const wanted = ids === undefined ? undefined : new Set(ids);
+const messages = chat.messages.filter(m =>
+  (!wanted || wanted.has(m.id)) && !m.pending && !m.queued);
+```
+
+- [ ] `readChatTranscript(k, source, ids)` проверяет метки только у отобранных сообщений. `transcriptFor` повторяет фильтр до копирования результатов callback. Передать ему отдельную копию списка ID. Пустой список ничего не читает. Кеш различает полный запрос и подмножества. При разрешении одной транзитивной ссылки читать только её ID. Сохранить проверки дублей выбранного ID, версии, хеша и прав.
+- [ ] В тестах реестра и Kernel поместить рядом размеченное и старое сообщение. Выбор первого работает, выбор второго и дубли выбранного ID отклоняются. Проверить два разных подмножества одного источника, чужую переписку без гранта и отсутствие побочных меток в дочернем уроке.
+- [ ] В `core/src/services/memorySession.ts` заменить сопоставление полей в `bySession` частным индексом `WeakMap<SessionHandle, ActiveSession>` данного посредника. Создавать замороженный объект после успешного открытия. В `StrictPort` и журнале использовать отдельный `SessionRef`. Никакие копии handle порту и IPC не передавать. Перед callback проверять идентичность и текущее состояние записи. При отзыве удалять привязку до ожидания остановки.
+
+```ts
+// В тесте с успешно открытой сессией и её действующей политикой.
+assert.doesNotThrow(() => broker.search(handle, ''));
+assert.throws(() => broker.search({ ...handle }, ''), /invalid|channel|forged/i);
+```
+
+- [ ] В `core/src/memorySession.test.ts` проверить все методы, включая `delegate`, с копией, объектом другого посредника и старым объектом после повторного открытия. Вызовов порта и новых раскрытий быть не должно. Сохранить проверки выбранной памяти потомка, отмены во время открытия, неподтверждённой остановки и независимой сессии.
+- [ ] Выполнить целевые команды из 3c, штатный `npm run check` и `npm run build:core`. Записать коды, пропуски и отдельные результаты независимых примеров на новом SHA. Передать на ревью Sol и независимый аудит Astra.
+
 
 #### 3d. Отдельная интеграция после приёмки P4
 
