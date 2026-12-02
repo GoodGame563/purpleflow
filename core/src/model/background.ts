@@ -24,6 +24,68 @@ export type BackgroundSchedule = {
   timeZone: string;
 };
 
+export type ParticipationSource = { project: string; kind: 'adapter' | 'graph' | 'schedule'; id: string };
+
+export type ParticipationLink = {
+  runId: string;
+  cycle: number;
+  stageId: string;
+  executionId: string;
+  attempt: number;
+};
+
+export type ParticipationBlocker = {
+  link: ParticipationLink | null;
+  scheduleId: string | null;
+  reason: 'ask' | 'auth' | 'access' | 'evidence' | 'unknown' | 'conflict' | 'limit' | 'interrupted';
+  bindingDigest: string;
+  policyHash: string | null;
+  expiresAt: number | null;
+};
+
+export type ParticipationAnswer = 'allowOnce' | 'deny' | 'stop' | 'recheck';
+export type ParticipationRequestState = 'open' | 'applying' | 'uncertain' | 'resolved' | 'superseded' | 'expired';
+export type ParticipationRequestRef = { id: string; project: string; version: number; sourceSeq: number; bindingDigest: string };
+export type ParticipationDecisionRef = { requestId: string; decisionId: string; generation: string; version: number };
+export type ParticipationOutcome = 'applied' | 'notApplied' | 'unknown';
+export type ParticipationChannel = 'center' | 'windows' | 'telegram';
+
+export type ParticipationDecision = {
+  id: string;
+  ownerId: string;
+  answer: ParticipationAnswer;
+  createdAt: number;
+  outcome: ParticipationOutcome | null;
+};
+
+export type ParticipationDelivery = { channel: ParticipationChannel; state: 'queued' };
+
+export type NeedsParticipation = {
+  ref: ParticipationRequestRef;
+  source: ParticipationSource;
+  blocker: ParticipationBlocker;
+  state: ParticipationRequestState;
+  createdAt: number;
+  updatedAt: number;
+  decisions: ParticipationDecision[];
+  deliveries: ParticipationDelivery[];
+};
+
+/** Durable request and receipt storage only; implementations do not grant rights or run actions. */
+export interface ParticipationStore {
+  observe(source: ParticipationSource, seq: number, blocker: ParticipationBlocker | null, now: number): NeedsParticipation | null;
+  list(project: string, now: number): NeedsParticipation[];
+  reserve(
+    ref: ParticipationRequestRef,
+    ownerId: string,
+    currentPolicyHash: string | null,
+    answer: ParticipationAnswer,
+    now: number,
+  ): ParticipationDecisionRef;
+  settle(ref: ParticipationDecisionRef, outcome: ParticipationOutcome, now: number): void;
+  confirm(ref: ParticipationRequestRef, decisionId: string, outcome: Exclude<ParticipationOutcome, 'unknown'>, now: number): void;
+}
+
 export interface BackgroundJournal {
   addSchedule(schedule: BackgroundSchedule): void;
   updateSchedule(schedule: BackgroundSchedule): void;

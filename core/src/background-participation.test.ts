@@ -1,0 +1,348 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { afterEach, test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { SqliteBackgroundJournal } from './background/store.js';
+import { canonicalStreamKey } from './background/import.js';
+import type { ParticipationBlocker, ParticipationSource } from './model/background.js';
+
+const dirs: string[] = [];
+const journals: SqliteBackgroundJournal[] = [];
+
+function tempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-participation-'));
+  dirs.push(dir);
+  return dir;
+}
+
+function journal(dir = tempDir()): SqliteBackgroundJournal {
+  const value = new SqliteBackgroundJournal(dir);
+  journals.push(value);
+  return value;
+}
+
+function closeJournal(value: SqliteBackgroundJournal): void {
+  value.close();
+  const index = journals.indexOf(value);
+  if (index >= 0) journals.splice(index, 1);
+}
+
+function hash(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+const source: ParticipationSource = { project: 'fixture-project', kind: 'adapter', id: 'fixture-operation' };
+
+function blocker(overrides: Partial<ParticipationBlocker> = {}): ParticipationBlocker {
+  return {
+    link: { runId: 'run-1', cycle: 1, stageId: 'stage-1', executionId: 'execution-1', attempt: 1 },
+    scheduleId: null,
+    reason: 'ask',
+    bindingDigest: hash('action-1'),
+    policyHash: hash('policy-1'),
+    expiresAt: 100,
+    ...overrides,
+  };
+}
+
+function rawDb(value: SqliteBackgroundJournal): DatabaseSync {
+  return (value as unknown as { db: DatabaseSync }).db;
+}
+
+function removeOwnDirs(): void {
+  for (const dir of dirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 2, retryDelay: 50 });
+  }
+}
+
+afterEach(() => {
+  for (const value of journals.splice(0)) value.close();
+  removeOwnDirs();
+});
+
+test('observe is idempotent for a normalized source version and stores only fixed DTO fields', () => {
+  const j = journal();
+  assert.equal(Number(rawDb(j).prepare('PRAGMA user_version').get()?.user_version), 3);
+  const p = j.participation;
+  const first = p.observe(source, 7, blocker(), 10)!;
+  const repeated = p.observe({ ...source }, 7, blocker(), 11)!;
+  assert.equal(first.ref.id, repeated.ref.id);
+  assert.equal(repeated.state, 'open');
+  assert.deepEqual(repeated.deliveries, [
+    { channel: 'center', state: 'queued' },
+    { channel: 'windows', state: 'queued' },
+    { channel: 'telegram', state: 'queued' },
+  ]);
+  assert.deepEqual(Object.keys(repeated.blocker).sort(), ['bindingDigest', 'expiresAt', 'link', 'policyHash', 'reason', 'scheduleId']);
+  assert.deepEqual(Object.keys(repeated).sort(), [
+    'blocker',
+    'createdAt',
+    'decisions',
+    'deliveries',
+    'ref',
+    'source',
+    'state',
+    'updatedAt',
+  ]);
+  assert.equal('permission' in repeated, false);
+  assert.equal('granted' in repeated, false);
+  assert.equal(JSON.stringify(repeated).includes('secret'), false);
+  assert.equal(p.list(source.project, 12).length, 1);
+  assert.equal(p.list('other-project', 12).length, 0);
+});
+
+test('source sequence rejects rollback and same-sequence projection changes without mutation', () => {
+  const p = journal().participation;
+  const first = p.observe(source, 7, blocker(), 10)!;
+  assert.throws(() => p.observe(source, 6, blocker(), 11), /stale/i);
+  assert.throws(() => p.observe(source, 7, blocker({ bindingDigest: hash('changed-action') }), 11), /conflict/i);
+  assert.throws(() => p.observe({ ...source, extra: 'private' } as ParticipationSource, 8, blocker(), 11), /unknown fields/i);
+  assert.throws(() => p.observe(source, Number.MAX_SAFE_INTEGER + 1, blocker(), 11), /safe integer/i);
+  assert.throws(() => p.observe(source, 8, blocker(), Number.POSITIVE_INFINITY), /safe integer/i);
+  assert.throws(() => p.observe(source, 8, blocker({ policyHash: 'A'.repeat(64) }), 11), /lowercase SHA-256/i);
+  assert.equal(p.list(source.project, 12)[0].ref.id, first.ref.id);
+});
+
+test('clearing a blocker retains its source head, resolves an open request, and requires a newer sequence to reopen', () => {
+  const p = journal().participation;
+  const first = p.observe(source, 3, blocker(), 10)!;
+  assert.equal(p.observe(source, 4, null, 11), null);
+  assert.equal(p.list(source.project, 12)[0].state, 'resolved');
+  assert.throws(() => p.observe(source, 4, blocker(), 13), /conflict/i);
+  const reopened = p.observe(source, 5, blocker(), 14)!;
+  assert.notEqual(reopened.ref.id, first.ref.id);
+  assert.equal(reopened.ref.version, 1);
+  assert.equal(p.list(source.project, 15).length, 2);
+});
+
+test('reserve fences competing replies and validates owner, policy, answer, and action version', () => {
+  const j = journal();
+  const p = j.participation;
+  const request = p.observe(source, 1, blocker(), 10)!;
+  assert.throws(() => p.reserve(request.ref, 'local-owner', hash('different-policy'), 'allowOnce', 12), /policy/i);
+  const decision = p.reserve(request.ref, 'local-owner', hash('policy-1'), 'allowOnce', 12);
+  assert.equal(decision.requestId, request.ref.id);
+  assert.equal(decision.generation.length, 36);
+  assert.equal(decision.version, 2);
+  assert.throws(() => p.reserve(request.ref, 'local-owner', hash('policy-1'), 'deny', 13), /stale|not open/i);
+  assert.throws(() => p.reserve(request.ref, 'local-owner', hash('different-policy'), 'allowOnce', 13), /stale|not open/i);
+  assert.throws(() => p.reserve(request.ref, 'local-owner', null, 'allowOnce', 13), /stale|not open/i);
+  assert.throws(() => p.reserve(request.ref, 'local-owner', hash('policy-1'), 'allowOnce', 13), /stale|not open/i);
+  assert.equal(p.list(source.project, 14)[0].state, 'applying');
+  assert.equal(p.list(source.project, 14)[0].decisions[0].ownerId, 'local-owner');
+  assert.equal(p.list(source.project, 14)[0].decisions[0].answer, 'allowOnce');
+});
+
+test('only ask blockers with a verified current policy can reserve allowOnce', () => {
+  const p = journal().participation;
+  const notAsk = p.observe(source, 1, blocker({ reason: 'auth' }), 10)!;
+  assert.throws(() => p.reserve(notAsk.ref, 'local-owner', hash('policy-1'), 'allowOnce', 11), /cannot be approved/i);
+  const missingHash = p.observe(source, 2, blocker({ policyHash: null }), 12)!;
+  assert.throws(() => p.reserve(missingHash.ref, 'local-owner', null, 'allowOnce', 13), /cannot be approved|policy/i);
+});
+
+test('expiry is durable at the exact deadline and clock rollback cannot reopen it', () => {
+  const p = journal().participation;
+  const request = p.observe(source, 1, blocker({ expiresAt: 20 }), 10)!;
+  assert.throws(() => p.reserve(request.ref, 'local-owner', hash('policy-1'), 'deny', 20), /expired/i);
+  assert.equal(p.list(source.project, 19)[0].state, 'expired');
+  assert.equal(p.observe(source, 1, blocker({ expiresAt: 20 }), 15)?.state, 'expired');
+  assert.throws(() => p.reserve(request.ref, 'local-owner', hash('policy-1'), 'deny', 15), /expired|stale/i);
+});
+
+test('expiry does not infer a result for an answer already in flight', () => {
+  const p = journal().participation;
+  const request = p.observe(source, 1, blocker({ expiresAt: 20 }), 10)!;
+  const decision = p.reserve(request.ref, 'owner-a', hash('policy-1'), 'deny', 19);
+  p.settle(decision, 'unknown', 20);
+  const current = p.list(source.project, 21)[0];
+  assert.equal(current.state, 'uncertain');
+  assert.equal(current.decisions[0].outcome, 'unknown');
+  assert.throws(() => p.reserve(current.ref, 'owner-b', hash('policy-1'), 'deny', 22), /not open/i);
+});
+
+test('settle records decisions, returns confirmed notApplied to open, and keeps unknown uncertain', () => {
+  const p = journal().participation;
+  const request = p.observe(source, 1, blocker({ expiresAt: null }), 10)!;
+  const first = p.reserve(request.ref, 'owner-a', hash('policy-1'), 'recheck', 11);
+  p.settle(first, 'notApplied', 12);
+  let current = p.list(source.project, 13)[0];
+  assert.equal(current.state, 'open');
+  assert.equal(current.decisions[0].outcome, 'notApplied');
+
+  const second = p.reserve(current.ref, 'owner-b', hash('policy-1'), 'deny', 14);
+  p.settle(second, 'unknown', 15);
+  current = p.list(source.project, 16)[0];
+  assert.equal(current.state, 'uncertain');
+  assert.equal(current.decisions[1].outcome, 'unknown');
+  assert.throws(() => p.confirm(current.ref, first.decisionId, 'applied', 17), /stale|non-uncertain/i);
+  assert.throws(() => p.reserve(current.ref, 'owner-c', hash('policy-1'), 'deny', 17), /not open/i);
+  const uncertainRef = current.ref;
+  p.confirm(uncertainRef, second.decisionId, 'applied', 18);
+  assert.equal(p.list(source.project, 19)[0].state, 'resolved');
+  assert.throws(() => p.confirm(current.ref, second.decisionId, 'notApplied', 20), /stale|non-uncertain/i);
+});
+
+test('terminal observations replay the same immutable receipt and cannot duplicate a settlement', () => {
+  const p = journal().participation;
+  const originalBlocker = blocker({ expiresAt: null });
+  const request = p.observe(source, 1, originalBlocker, 10)!;
+  const decision = p.reserve(request.ref, 'owner-a', hash('policy-1'), 'deny', 11);
+  p.settle(decision, 'applied', 12);
+  assert.throws(() => p.settle(decision, 'applied', 13), /stale/i);
+  const replay = p.observe(source, 1, originalBlocker, 14)!;
+  assert.equal(replay.ref.id, request.ref.id);
+  assert.equal(replay.ref.bindingDigest, originalBlocker.bindingDigest);
+  assert.equal(replay.state, 'resolved');
+  assert.equal(replay.decisions.length, 1);
+  assert.equal(replay.decisions[0].outcome, 'applied');
+  assert.equal(replay.deliveries.length, 3);
+});
+
+test('a later source projection fences an applying answer and leaves its result unknown', () => {
+  const p = journal().participation;
+  const old = p.observe(source, 1, blocker(), 10)!;
+  const answer = p.reserve(old.ref, 'owner-a', hash('policy-1'), 'deny', 11);
+  const next = p.observe(source, 2, blocker({ bindingDigest: hash('action-2') }), 12)!;
+  assert.equal(next.ref.id === old.ref.id, false);
+  const [oldRequest, current] = p.list(source.project, 13);
+  assert.equal(oldRequest.state, 'superseded');
+  assert.equal(oldRequest.decisions[0].outcome, 'unknown');
+  assert.equal(current.state, 'open');
+  assert.throws(() => p.settle(answer, 'applied', 14), /stale/i);
+  assert.equal(p.list(source.project, 15)[1].ref.id, next.ref.id);
+});
+
+test('reopen fences old callbacks, records applying as uncertain, and allows evidence confirmation only once', () => {
+  const dir = tempDir();
+  const old = journal(dir);
+  const oldRef = old.participation.observe(source, 1, blocker({ expiresAt: null }), 10)!.ref;
+  const pending = old.participation.reserve(oldRef, 'owner-a', hash('policy-1'), 'recheck', 11);
+  closeJournal(old);
+
+  const recovered = journal(dir);
+  assert.throws(() => recovered.participation.settle(pending, 'applied', 12), /generation/i);
+  const uncertain = recovered.participation.list(source.project, 13)[0];
+  assert.equal(uncertain.state, 'uncertain');
+  assert.equal(uncertain.decisions[0].outcome, 'unknown');
+  assert.throws(() => recovered.participation.confirm(oldRef, pending.decisionId, 'notApplied', 14), /stale/i);
+  recovered.participation.confirm(uncertain.ref, pending.decisionId, 'notApplied', 14);
+  assert.equal(recovered.participation.list(source.project, 15)[0].state, 'open');
+  assert.throws(() => recovered.participation.confirm(oldRef, pending.decisionId, 'applied', 16), /stale|non-uncertain/i);
+});
+
+test('clearing an applying blocker records uncertainty instead of claiming the answer was applied', () => {
+  const p = journal().participation;
+  const request = p.observe(source, 1, blocker(), 10)!;
+  p.reserve(request.ref, 'owner-a', hash('policy-1'), 'deny', 11);
+  assert.equal(p.observe(source, 2, null, 12), null);
+  const [cleared] = p.list(source.project, 13);
+  assert.equal(cleared.state, 'uncertain');
+  assert.equal(cleared.decisions[0].outcome, 'unknown');
+});
+
+test('a rejected second delivery insert rolls back head, request, and first channel', () => {
+  const j = journal();
+  const db = rawDb(j);
+  db.exec(`CREATE TRIGGER reject_windows BEFORE INSERT ON participation_deliveries
+    WHEN NEW.channel='windows' BEGIN SELECT RAISE(ABORT,'injected channel failure'); END`);
+  assert.throws(() => j.participation.observe(source, 1, blocker(), 10), /injected channel failure/i);
+  assert.deepEqual(j.participation.list(source.project, 11), []);
+  db.exec('DROP TRIGGER reject_windows');
+  assert.equal(j.participation.observe(source, 1, blocker(), 12)!.state, 'open');
+});
+
+test('a failed decision write rolls back applying state and leaves the request reservable', () => {
+  const j = journal();
+  const request = j.participation.observe(source, 1, blocker(), 10)!;
+  const db = rawDb(j);
+  db.exec(`CREATE TRIGGER reject_decision BEFORE INSERT ON participation_decisions
+    BEGIN SELECT RAISE(ABORT,'injected decision failure'); END`);
+  assert.throws(() => j.participation.reserve(request.ref, 'owner-a', hash('policy-1'), 'deny', 11), /injected decision failure/i);
+  assert.equal(j.participation.list(source.project, 12)[0].state, 'open');
+  assert.equal(j.participation.list(source.project, 12)[0].decisions.length, 0);
+  db.exec('DROP TRIGGER reject_decision');
+  assert.equal(j.participation.reserve(request.ref, 'owner-a', hash('policy-1'), 'deny', 13).version, 2);
+});
+
+function createVersionOneDb(dir: string): void {
+  const db = new DatabaseSync(path.join(dir, 'background.sqlite'));
+  db.exec(`
+    CREATE TABLE streams (stream TEXT PRIMARY KEY, cursor TEXT, done INTEGER NOT NULL DEFAULT 0, generation TEXT NOT NULL);
+    CREATE TABLE import_passes (stream TEXT NOT NULL REFERENCES streams(stream), pass_id TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(stream,pass_id));
+    CREATE TABLE current_imports (stream TEXT PRIMARY KEY REFERENCES streams(stream), pass_id TEXT NOT NULL,
+      FOREIGN KEY(stream,pass_id) REFERENCES import_passes(stream,pass_id));
+    PRAGMA user_version=1;
+  `);
+  db.close();
+}
+
+test('schema 1 migrates to schema 3 and repeated reopen keeps all required tables', () => {
+  const dir = tempDir();
+  createVersionOneDb(dir);
+  const j = journal(dir);
+  const db = rawDb(j);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get()?.user_version), 3);
+  const tableNames = new Set(
+    (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((row) => row.name),
+  );
+  for (const table of ['participation_heads', 'participation_requests', 'participation_decisions', 'participation_deliveries']) {
+    assert.ok(tableNames.has(table));
+  }
+  closeJournal(j);
+  const reopened = journal(dir);
+  assert.equal(Number(rawDb(reopened).prepare('PRAGMA user_version').get()?.user_version), 3);
+});
+
+test('failed schema 2 to 3 migration rolls back version, tables, cursors, and active Task1 claim', () => {
+  const dir = tempDir();
+  const originalJournal = journal(dir);
+  originalJournal.addSchedule({ id: 'schedule-1', revision: 1, enabled: true, firstDue: 60_000, periodMs: 60_000, timeZone: 'UTC' });
+  const claim = originalJournal.claim('schedule-1', 60_000, 'timer')!;
+  const stream = canonicalStreamKey('fixture-project', 'provider', 'account', 'fixture');
+  const pass = originalJournal.beginImport(claim, stream);
+  originalJournal.page(claim, stream, pass.passId, null, { records: [], nextCursor: 'cursor-1', done: false });
+  closeJournal(originalJournal);
+
+  const db = new DatabaseSync(path.join(dir, 'background.sqlite'));
+  db.exec(
+    'DROP TABLE participation_deliveries; DROP TABLE participation_decisions; DROP TABLE participation_heads; DROP TABLE participation_requests; PRAGMA user_version=2;',
+  );
+  db.close();
+
+  const prototype = DatabaseSync.prototype;
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, 'exec')!;
+  const originalExec = descriptor.value as (this: DatabaseSync, sql: string) => void;
+  Object.defineProperty(prototype, 'exec', {
+    ...descriptor,
+    value: function (this: DatabaseSync, sql: string) {
+      const result = originalExec.call(this, sql);
+      if (sql.includes('CREATE TABLE IF NOT EXISTS participation_requests') && sql.includes('PRAGMA user_version=3')) {
+        throw new Error('injected post-migration failure');
+      }
+      return result;
+    },
+  });
+  try {
+    assert.throws(() => new SqliteBackgroundJournal(dir), /injected post-migration failure/);
+  } finally {
+    Object.defineProperty(prototype, 'exec', descriptor);
+  }
+
+  const verify = new DatabaseSync(path.join(dir, 'background.sqlite'), { readOnly: true });
+  assert.equal(Number(verify.prepare('PRAGMA user_version').get()?.user_version), 2);
+  const tables = new Set(
+    (verify.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((row) => row.name),
+  );
+  assert.equal(tables.has('participation_requests'), false);
+  assert.equal(Number(verify.prepare('SELECT count(*) AS count FROM claims WHERE run_id=?').get(claim.runId)?.count), 1);
+  assert.equal(verify.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor, 'cursor-1');
+  verify.close();
+
+  const recovered = journal(dir);
+  assert.equal(Number(rawDb(recovered).prepare('PRAGMA user_version').get()?.user_version), 3);
+  assert.throws(() => recovered.finish(claim.runId, 'passed'), /generation/i);
+});

@@ -2,12 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import type { BackgroundClaim, BackgroundJournal, BackgroundPage, BackgroundSchedule } from '../model/background.js';
+import type { BackgroundClaim, BackgroundJournal, BackgroundPage, BackgroundSchedule, ParticipationStore } from '../model/background.js';
+import { createParticipationStore } from './participation.js';
 import { dueSlot } from './schedule.js';
 import { validatePage } from './import.js';
 
 const MINUTE = 60_000;
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 function safeInteger(value: number, label: string): void {
   if (!Number.isSafeInteger(value)) throw new RangeError(`${label} must be a safe integer`);
@@ -58,6 +59,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
   private readonly owner: DatabaseSync;
   private readonly db: DatabaseSync;
   private readonly currentGeneration: string;
+  readonly participation: ParticipationStore;
   private closed = false;
 
   constructor(
@@ -83,7 +85,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       this.db.exec('PRAGMA synchronous=FULL');
       this.db.exec('PRAGMA busy_timeout=5000');
       const currentVersion = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
-      if (currentVersion !== 0 && currentVersion !== 1 && currentVersion !== SCHEMA_VERSION) {
+      if (currentVersion !== 0 && currentVersion !== 1 && currentVersion !== 2 && currentVersion !== SCHEMA_VERSION) {
         throw new Error(`Unsupported background journal schema ${currentVersion}`);
       }
       this.db.exec('BEGIN IMMEDIATE');
@@ -132,6 +134,39 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           PRIMARY KEY(stream, pass_id, previous_key),
           FOREIGN KEY(stream, pass_id) REFERENCES import_passes(stream, pass_id)
         );
+        CREATE TABLE IF NOT EXISTS participation_requests (
+          id TEXT PRIMARY KEY,
+          project TEXT NOT NULL, source_kind TEXT NOT NULL CHECK(source_kind IN ('adapter','graph','schedule')),
+          source_id TEXT NOT NULL, source_seq INTEGER NOT NULL CHECK(source_seq BETWEEN 0 AND 9007199254740991),
+          version INTEGER NOT NULL CHECK(version BETWEEN 1 AND 9007199254740991), binding_digest TEXT NOT NULL,
+          blocker_json TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state IN ('open','applying','uncertain','resolved','superseded','expired')),
+          created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),
+          updated_at INTEGER NOT NULL CHECK(updated_at BETWEEN 0 AND 9007199254740991),
+          UNIQUE(project,source_kind,source_id,source_seq)
+        );
+        CREATE TABLE IF NOT EXISTS participation_heads (
+          project TEXT NOT NULL, source_kind TEXT NOT NULL CHECK(source_kind IN ('adapter','graph','schedule')),
+          source_id TEXT NOT NULL, source_seq INTEGER NOT NULL CHECK(source_seq BETWEEN 0 AND 9007199254740991),
+          projection_hash TEXT NOT NULL, current_request_id TEXT,
+          PRIMARY KEY(project,source_kind,source_id),
+          FOREIGN KEY(current_request_id) REFERENCES participation_requests(id) DEFERRABLE INITIALLY DEFERRED
+        );
+        CREATE TABLE IF NOT EXISTS participation_decisions (
+          id TEXT PRIMARY KEY, request_id TEXT NOT NULL REFERENCES participation_requests(id), generation TEXT NOT NULL,
+          ref_version INTEGER NOT NULL CHECK(ref_version BETWEEN 1 AND 9007199254740991),
+          request_version INTEGER NOT NULL CHECK(request_version BETWEEN 2 AND 9007199254740991),
+          owner_id TEXT NOT NULL, answer TEXT NOT NULL CHECK(answer IN ('allowOnce','deny','stop','recheck')),
+          created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),
+          outcome TEXT CHECK(outcome IS NULL OR outcome IN ('applied','notApplied','unknown')),
+          UNIQUE(request_id,request_version)
+        );
+        CREATE TABLE IF NOT EXISTS participation_deliveries (
+          request_id TEXT NOT NULL REFERENCES participation_requests(id),
+          channel TEXT NOT NULL CHECK(channel IN ('center','windows','telegram')),
+          state TEXT NOT NULL CHECK(state='queued'),
+          PRIMARY KEY(request_id,channel)
+        );
         PRAGMA user_version=${SCHEMA_VERSION};
       `);
       if (currentVersion === 1) {
@@ -151,7 +186,17 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           .prepare("INSERT INTO metadata(key,value) VALUES('generation',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
           .run(this.currentGeneration);
         this.db.prepare('UPDATE streams SET generation=?').run(this.currentGeneration);
+        const now = Date.now();
+        this.db
+          .prepare("UPDATE participation_requests SET state='uncertain',version=version+1,updated_at=? WHERE state='applying'")
+          .run(now);
+        this.db
+          .prepare(
+            "UPDATE participation_decisions SET outcome='unknown' WHERE outcome IS NULL AND request_id IN (SELECT id FROM participation_requests WHERE state='uncertain')",
+          )
+          .run();
       });
+      this.participation = createParticipationStore(this.db, this.transaction.bind(this), this.assertCurrentGeneration.bind(this));
     } catch (error) {
       const cleanupErrors: unknown[] = [];
       if (openedDb) {
@@ -209,6 +254,13 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       }
       throw error;
     }
+  }
+
+  private assertCurrentGeneration(): string {
+    if (this.closed) throw new Error('Background journal is closed');
+    const stored = this.db.prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string } | undefined;
+    if (!stored || stored.value !== this.currentGeneration) throw new Error('Stale background journal generation');
+    return this.currentGeneration;
   }
 
   addSchedule(schedule: BackgroundSchedule): void {
