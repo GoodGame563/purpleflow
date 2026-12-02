@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from 'node:child_process';
 import fsNative from 'node:fs/promises';
 import path from 'node:path';
-import type { DirectoryMode, DirIdentity } from './windows-profile-authority.js';
+import type { DirectoryMode, DirIdentity, ProfileFileIdentity } from './windows-profile-authority.js';
 
 export type ProbeFileName = 'catalog.json' | 'config.toml';
 export type ProbePurpose = 'offline-codex-check';
@@ -12,6 +12,13 @@ export interface ProfileWriter {
   startProbe(effort: string): Promise<ChildProcessWithoutNullStreams>;
   dispose(): Promise<void>;
 }
+export type ProfileDirectoryRegistration = Readonly<{ path: string; identity: DirIdentity }>;
+export type StopResult = Readonly<{ verified: boolean; stopUnverified: boolean }>;
+export type RegisteredProfileWriter = ProfileWriter & {
+  profileRegistration(): ProfileDirectoryRegistration;
+  assertNoActiveChild(): void;
+  stopActiveChild(): Promise<StopResult>;
+};
 export type ProfileStat = Readonly<{ kind: 'file' | 'directory' | 'link'; device: string; fileId: string }>;
 export interface ProfileFileHandle {
   writeFile(text: string, encoding: 'utf8'): Promise<void>;
@@ -49,6 +56,10 @@ export type ProfileServices = Readonly<{
   expectedExeSha256: string;
   envSource: NodeJS.ProcessEnv;
   inspectDirectory: (directory: string, mode: DirectoryMode) => Promise<DirIdentity>;
+  createProfileFile: (file: string, bytes: Uint8Array) => Promise<ProfileFileIdentity>;
+  readProfileFile: (file: string, expected?: ProfileFileIdentity) => Promise<{ identity: ProfileFileIdentity; bytes: Uint8Array }>;
+  deleteProfileFile: (file: string, expected: ProfileFileIdentity) => Promise<void>;
+  stopTimeoutMs?: number;
 }>;
 type Registration = {
   id: string;
@@ -59,15 +70,27 @@ type Registration = {
   authorityIdentity: DirIdentity;
   nonce: string;
   markerText: string;
-  files: Map<ProbeFileName, string>;
+  markerFile: ProfileFileIdentity;
+  files: Map<ProbeFileName, { text: string; identity: ProfileFileIdentity }>;
   bundledModels?: Map<string, Record<string, unknown>>;
   state: 'ready' | 'failed' | 'disposed';
+  firstFailureCode?: string;
   cleanupPermitted: boolean;
   cleanupAttempted: boolean;
-  child?: ChildProcessWithoutNullStreams;
+  child?: SupervisedChild;
   childClosed: boolean;
+  stopUnverified: boolean;
   bundledStarted: boolean;
   probeStarted: boolean;
+};
+type SupervisedChild = {
+  process: ChildProcessWithoutNullStreams;
+  close: Promise<void>;
+  closeCode?: number | null;
+  closeSignal?: NodeJS.Signals | null;
+  closeObserved: boolean;
+  errorObserved: boolean;
+  stopUnverified: boolean;
 };
 const registrations = new Map<string, Registration>();
 const ALLOWED = new Set<ProbeFileName>(['catalog.json', 'config.toml']);
@@ -79,6 +102,7 @@ class ProfileError extends Error {
   readonly code: string;
   ownerId?: string;
   cleanupOnlyAllowed = false;
+  stopUnverified = false;
 
   constructor(code: string, detail?: string) {
     super(code + (detail ? ': ' + detail : ''));
@@ -88,6 +112,91 @@ class ProfileError extends Error {
 }
 class InputRefusal extends ProfileError {}
 const denied = (detail?: string) => new ProfileError('PROFILE_PATH_DENIED', detail);
+const SAFE_CODE = /^(?:PROFILE|CODEX)_[A-Z0-9_]+$/;
+
+function safeFailureCode(cause: unknown, fallback = 'PROFILE_OPERATION_FAILED'): string {
+  if (cause instanceof ProfileError && SAFE_CODE.test(cause.code)) return cause.code;
+  const message = cause instanceof Error ? cause.message : '';
+  const code = /^((?:PROFILE|CODEX)_[A-Z0-9_]+)(?:$|:)/.exec(message)?.[1];
+  return code && SAFE_CODE.test(code) ? code : fallback;
+}
+
+export function getSafeProfileFailureCode(error: unknown, fallback = 'PROFILE_OPERATION_FAILED'): string {
+  return safeFailureCode(error, fallback);
+}
+
+export function safeProfileFailure(code: string, stopUnverified = false): Error {
+  const error = new ProfileError(SAFE_CODE.test(code) ? code : 'PROFILE_OPERATION_FAILED');
+  error.stopUnverified = stopUnverified;
+  return error;
+}
+
+function registerChild(owner: Registration, child: ChildProcessWithoutNullStreams): SupervisedChild {
+  let resolveClosed!: () => void;
+  const record: SupervisedChild = {
+    process: child,
+    close: new Promise<void>((resolve) => (resolveClosed = resolve)),
+    closeObserved: false,
+    errorObserved: false,
+    stopUnverified: false,
+  };
+  const closed = (code: number | null = child.exitCode, signal: NodeJS.Signals | null = child.signalCode) => {
+    if (record.closeObserved) return;
+    record.closeCode = code;
+    record.closeSignal = signal;
+    record.closeObserved = true;
+    owner.childClosed = true;
+    resolveClosed();
+  };
+  child.once('close', closed);
+  child.once('error', () => {
+    record.errorObserved = true;
+  });
+  owner.child = record;
+  owner.childClosed = false;
+  const alreadyClosed =
+    (child.exitCode !== null || child.signalCode !== null) && child.stdin.destroyed && child.stdout.destroyed && child.stderr.destroyed;
+  if (alreadyClosed) closed(child.exitCode, child.signalCode);
+  return record;
+}
+
+async function waitForChildClose(owner: Registration, record: SupervisedChild, timeoutMs = 2000): Promise<boolean> {
+  if (record.closeObserved) return true;
+  const timeout = Math.max(1, Math.min(30000, timeoutMs));
+  let timer: NodeJS.Timeout | undefined;
+  const timedOut = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeout);
+  });
+  const closed = record.close.then(() => true as const);
+  const verified = await Promise.race([closed, timedOut]);
+  if (timer) clearTimeout(timer);
+  if (!verified) {
+    record.stopUnverified = true;
+    owner.stopUnverified = true;
+  }
+  return verified;
+}
+
+async function stopChild(owner: Registration, record: SupervisedChild, timeoutMs?: number): Promise<StopResult> {
+  if (record.closeObserved) return { verified: true, stopUnverified: record.stopUnverified };
+  if (record.stopUnverified) return { verified: false, stopUnverified: true };
+  try {
+    record.process.kill();
+  } catch {
+    // Close confirmation, not kill()'s return value, decides the result.
+  }
+  const verified = await waitForChildClose(owner, record, timeoutMs);
+  return { verified, stopUnverified: !verified || record.stopUnverified };
+}
+
+async function stopActiveChild(owner: Registration, timeoutMs?: number): Promise<StopResult> {
+  if (!owner.child) {
+    if (owner.childClosed) return { verified: true, stopUnverified: owner.stopUnverified };
+    owner.stopUnverified = true;
+    return { verified: false, stopUnverified: true };
+  }
+  return stopChild(owner, owner.child, timeoutMs);
+}
 
 function norm(p: ProfilePath, value: string): string {
   return p.resolve(value).replace(/[\\/]+$/, '') || p.parse(value).root;
@@ -144,6 +253,15 @@ export function nodeProfileServices(
     path: path.win32,
     spawn: spawn as ProfileSpawn,
     inspectDirectory: async () => {
+      throw new ProfileError('PROFILE_INSPECTOR_UNAVAILABLE');
+    },
+    createProfileFile: async () => {
+      throw new ProfileError('PROFILE_INSPECTOR_UNAVAILABLE');
+    },
+    readProfileFile: async () => {
+      throw new ProfileError('PROFILE_INSPECTOR_UNAVAILABLE');
+    },
+    deleteProfileFile: async () => {
       throw new ProfileError('PROFILE_INSPECTOR_UNAVAILABLE');
     },
   };
@@ -259,20 +377,41 @@ async function checkOwned(services: ProfileServices, owner: Registration, cleanu
     authority.fileId !== owner.authorityIdentity.fileId
   )
     throw new ProfileError('PROFILE_AUTHORITY_IDENTITY_CHANGED');
-  const marker = await services.fs.readFile(services.path.join(owner.path, MARKER)).catch(() => {
-    throw new ProfileError('PROFILE_MARKER_MISSING');
+  const expectedNames = [MARKER, ...owner.files.keys()].sort();
+  const actualNames = (await services.fs.readdir(owner.path)).sort();
+  if (!actualNames.includes(MARKER)) throw new ProfileError('PROFILE_MARKER_MISSING');
+  if (expectedNames.some((name) => !actualNames.includes(name))) throw new ProfileError('PROFILE_FILE_MISSING');
+  if (actualNames.length !== expectedNames.length || actualNames.some((name) => !expectedNames.includes(name)))
+    throw new ProfileError('PROFILE_CLEANUP_UNKNOWN_FILES');
+  const marker = await services.readProfileFile(services.path.join(owner.path, MARKER), owner.markerFile).catch((error) => {
+    const code = safeFailureCode(error);
+    throw new ProfileError(code === 'PROFILE_FILE_OPEN_FAILED' ? 'PROFILE_MARKER_MISSING' : code);
   });
-  if (marker !== owner.markerText) throw new ProfileError('PROFILE_MARKER_MISMATCH');
+  if (new TextDecoder('utf-8', { fatal: true }).decode(marker.bytes) !== owner.markerText)
+    throw new ProfileError('PROFILE_MARKER_MISMATCH');
+  for (const [name, registered] of owner.files) {
+    const checkedFile = await services.readProfileFile(services.path.join(owner.path, name), registered.identity).catch((error) => {
+      const code = safeFailureCode(error);
+      throw new ProfileError(code === 'PROFILE_FILE_OPEN_FAILED' ? 'PROFILE_FILE_MISSING' : code);
+    });
+    if (new TextDecoder('utf-8', { fatal: true }).decode(checkedFile.bytes) !== registered.text)
+      throw new ProfileError('PROFILE_FILE_CONTENT_CHANGED');
+  }
 }
 
-function fail(owner: Registration, cleanupOnlyAllowed = false): never {
-  const mayGrantCleanup = owner.state === 'ready' && cleanupOnlyAllowed;
+function fail(owner: Registration, cause: unknown, cleanupOnlyAllowed = false, stopUnverified = false): never {
+  if (owner.state !== 'ready') throw new ProfileError('PROFILE_FAILED');
+  const mayGrantCleanup = cleanupOnlyAllowed && !stopUnverified;
+  const code = safeFailureCode(cause);
   owner.state = 'failed';
+  owner.firstFailureCode = code;
   owner.cleanupPermitted = mayGrantCleanup;
   owner.cleanupAttempted = false;
-  const error = new ProfileError('PROFILE_FAIL_STOP');
+  owner.stopUnverified = stopUnverified;
+  const error = new ProfileError(code);
   error.ownerId = owner.id;
   error.cleanupOnlyAllowed = mayGrantCleanup;
+  error.stopUnverified = stopUnverified;
   throw error;
 }
 
@@ -378,7 +517,8 @@ function restrictedCatalog(text: string, effort: string, originals?: Map<string,
     return false;
   }
 }
-function capture(child: ChildProcessWithoutNullStreams, maxBytes: number): Promise<string> {
+function capture(record: SupervisedChild, maxBytes: number): Promise<string> {
+  const child = record.process;
   return new Promise((resolve, reject) => {
     let output = '';
     let bytes = 0;
@@ -386,7 +526,6 @@ function capture(child: ChildProcessWithoutNullStreams, maxBytes: number): Promi
     const overflow = () => {
       if (failed) return;
       failed = true;
-      child.kill();
       reject(new ProfileError('PROFILE_OUTPUT_LIMIT'));
     };
     child.stdout.on('data', (chunk: Buffer | string) => {
@@ -404,12 +543,18 @@ function capture(child: ChildProcessWithoutNullStreams, maxBytes: number): Promi
       failed = true;
       reject(error);
     });
-    child.once('close', (code) => (code === 0 ? resolve(output) : reject(new ProfileError('PROFILE_PROBE_FAILED', String(code)))));
+    const finish = () =>
+      record.closeCode === 0
+        ? resolve(output)
+        : reject(new ProfileError('PROFILE_PROBE_FAILED', String(record.closeCode ?? record.closeSignal ?? 'unknown')));
+    child.once('close', finish);
+    // registerChild may observe a process that closed synchronously before capture attached.
+    if (record.closeObserved) finish();
   });
 }
 
 /** Create a probe writer from a trusted Core layout service and injected OS adapters. */
-export async function createProbeProfile(exe: string, services: ProfileServices): Promise<ProfileWriter> {
+export async function createProbeProfile(exe: string, services: ProfileServices): Promise<RegisteredProfileWriter> {
   const { fs, path: p } = services;
   if (!p.isAbsolute(exe)) throw new ProfileError('CODEX_EXE_DENIED');
   const exeFile = await canonicalNoLinks(services, exe);
@@ -446,6 +591,13 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
     device: initial.info.device,
     fileId: initial.info.fileId,
   });
+  const markerPath = p.join(profilePath, MARKER);
+  let markerFile: ProfileFileIdentity;
+  try {
+    markerFile = await services.createProfileFile(markerPath, Buffer.from(markerText, 'utf8'));
+  } catch (error) {
+    throw new ProfileError(safeFailureCode(error, 'PROFILE_MARKER_CREATE_FAILED'));
+  }
   const owner: Registration = {
     id,
     purpose: 'offline-codex-check',
@@ -455,33 +607,20 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
     authorityIdentity,
     nonce,
     markerText,
+    markerFile,
     files: new Map(),
     state: 'ready',
     cleanupPermitted: false,
     cleanupAttempted: false,
     childClosed: true,
+    stopUnverified: false,
     bundledStarted: false,
     probeStarted: false,
   };
-  const markerPath = p.join(profilePath, MARKER);
-  try {
-    const handle = await fs.openNew(markerPath, 0o600);
-    try {
-      await handle.writeFile(markerText, 'utf8');
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    owner.state = 'failed';
-    throw new ProfileError('PROFILE_MARKER_CREATE_FAILED');
-  }
   registrations.set(id, owner);
   const env = childEnv(profilePath, services.envSource, p === path.win32);
-  const writer: ProfileWriter = {
+  const writer: RegisteredProfileWriter = {
     async bundled() {
-      let child: ChildProcessWithoutNullStreams | undefined;
-      let closed: Promise<void> | undefined;
       try {
         await checkOwned(services, owner);
         if (owner.files.size || owner.bundledStarted) throw new ProfileError('PROFILE_BUNDLED_ORDER');
@@ -492,23 +631,15 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
             .digest('hex') !== services.expectedExeSha256
         )
           throw new ProfileError('CODEX_EXE_DIGEST_MISMATCH');
-        child = services.spawn(exeFile.canonical, ['debug', 'models', '--bundled'], {
+        const child = services.spawn(exeFile.canonical, ['debug', 'models', '--bundled'], {
           cwd: profilePath,
           env: { ...env },
           shell: false,
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
         });
-        owner.child = child;
-        owner.childClosed = false;
-        closed = new Promise((resolve) =>
-          child!.once('close', () => {
-            owner.childClosed = true;
-            owner.child = undefined;
-            resolve();
-          }),
-        );
-        const output = await capture(child, MAX_CAPTURE);
+        const record = registerChild(owner, child);
+        const output = await capture(record, MAX_CAPTURE);
         const bundled = JSON.parse(output) as { models?: Record<string, unknown>[] };
         if (!Array.isArray(bundled.models) || bundled.models.length === 0) throw new ProfileError('PROFILE_CATALOG_INVALID');
         owner.bundledModels = new Map(
@@ -516,12 +647,9 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
         );
         await checkOwned(services, owner);
         return output;
-      } catch {
-        if (child && !owner.childClosed) {
-          child.kill();
-          await closed;
-        }
-        return fail(owner);
+      } catch (error) {
+        const stopped = await stopActiveChild(owner, services.stopTimeoutMs);
+        return fail(owner, error, false, stopped.stopUnverified);
       }
     },
     async writeNew(name, text) {
@@ -540,32 +668,24 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
         }
         if (name === 'config.toml' && !restrictedConfig(text)) throw new InputRefusal('PROFILE_CONFIG_DENIED');
         const target = p.join(profilePath, name);
-        const handle = await fs.openNew(target, 0o600);
-        try {
-          await handle.writeFile(text, 'utf8');
-          await handle.sync();
-        } finally {
-          await handle.close();
-        }
-        owner.files.set(name, text);
+        const identity = await services.createProfileFile(target, Buffer.from(text, 'utf8'));
+        owner.files.set(name, { text, identity });
         await checkOwned(services, owner);
       } catch (error) {
-        return fail(owner, error instanceof InputRefusal);
+        return fail(owner, error, error instanceof InputRefusal);
       }
     },
     async startProbe(effort) {
-      let child: ChildProcessWithoutNullStreams | undefined;
       try {
         await checkOwned(services, owner);
         if (!owner.childClosed || owner.probeStarted) throw new ProfileError('PROFILE_PROCESS_RUNNING');
-        const modelText = owner.files.get('catalog.json');
-        const configText = owner.files.get('config.toml');
+        if (owner.stopUnverified) throw new ProfileError('PROFILE_STOP_UNVERIFIED');
+        const modelText = owner.files.get('catalog.json')?.text;
+        const configText = owner.files.get('config.toml')?.text;
         if (!modelText || !configText || !restrictedCatalog(modelText, effort, owner.bundledModels) || !restrictedConfig(configText))
           throw new ProfileError('PROFILE_PROBE_CONFIG_DENIED');
         const catalogPath = p.join(profilePath, 'catalog.json');
         const configPath = p.join(profilePath, 'config.toml');
-        if ((await fs.readFile(catalogPath)) !== modelText || (await fs.readFile(configPath)) !== configText)
-          throw new ProfileError('PROFILE_FILE_CHANGED');
         const currentExe = await canonicalNoLinks(services, exeFile.canonical);
         if (
           !equal(p, currentExe.canonical, exeFile.canonical) ||
@@ -582,28 +702,20 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
           '-c',
           'model_reasoning_effort=' + JSON.stringify(effort),
         ];
-        child = services.spawn(exeFile.canonical, args, {
+        const child = services.spawn(exeFile.canonical, args, {
           cwd: profilePath,
           env: { ...env },
           shell: false,
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
         });
-        owner.child = child;
-        owner.childClosed = false;
+        registerChild(owner, child);
         owner.probeStarted = true;
-        child.once('close', () => {
-          owner.childClosed = true;
-          owner.child = undefined;
-        });
         await checkOwned(services, owner);
         return child;
-      } catch {
-        if (child && !owner.childClosed) {
-          child.kill();
-          await new Promise<void>((resolve) => child!.once('close', () => resolve()));
-        }
-        return fail(owner);
+      } catch (error) {
+        const stopped = await stopActiveChild(owner, services.stopTimeoutMs);
+        return fail(owner, error, false, stopped.stopUnverified);
       }
     },
     async dispose() {
@@ -615,29 +727,37 @@ export async function createProbeProfile(exe: string, services: ProfileServices)
         await checkOwned(services, owner, cleanupOnly);
         if (!owner.childClosed) throw new ProfileError('PROFILE_PROCESS_RUNNING');
         const names = await fs.readdir(profilePath);
-        const allowedNames = new Set([MARKER, ...owner.files.keys()]);
-        if (names.some((entry) => !allowedNames.has(entry)) || names.length !== allowedNames.size)
+        const allowedNames = [MARKER, ...owner.files.keys()].sort();
+        if (names.length !== allowedNames.length || names.some((entry, index) => entry !== allowedNames[index]))
           throw new ProfileError('PROFILE_CLEANUP_UNKNOWN_FILES');
-        for (const entry of names) {
-          const file = p.join(profilePath, entry);
-          const st = await fs.lstat(file);
-          const expected = entry === MARKER ? owner.markerText : owner.files.get(entry as ProbeFileName);
-          if (st.kind !== 'file' || expected === undefined || (await fs.readFile(file)) !== expected)
-            throw new ProfileError('PROFILE_CLEANUP_CONTENT_CHANGED');
-        }
         await checkOwned(services, owner, cleanupOnly);
         owner.state = 'failed';
         owner.cleanupPermitted = false;
-        for (const entry of names) await fs.unlink(p.join(profilePath, entry));
+        for (const entry of names) {
+          const registered = entry === MARKER ? owner.markerFile : owner.files.get(entry as ProbeFileName)?.identity;
+          if (!registered) throw new ProfileError('PROFILE_FILE_REGISTRATION_MISSING');
+          await services.deleteProfileFile(p.join(profilePath, entry), registered);
+        }
         await fs.rmdir(profilePath);
         owner.state = 'disposed';
         registrations.delete(owner.id);
       } catch (error) {
         owner.state = 'failed';
         owner.cleanupPermitted = false;
+        owner.firstFailureCode ??= safeFailureCode(error, 'PROFILE_MANUAL_CLEANUP_REQUIRED');
         if (error instanceof ProfileError) throw error;
-        throw new ProfileError('PROFILE_MANUAL_CLEANUP_REQUIRED');
+        throw new ProfileError(owner.firstFailureCode);
       }
+    },
+    profileRegistration() {
+      return Object.freeze({ path: profilePath, identity: authorityIdentity });
+    },
+    assertNoActiveChild() {
+      if (owner.stopUnverified) throw new ProfileError('PROFILE_STOP_UNVERIFIED');
+      if (!owner.childClosed) throw new ProfileError('PROFILE_PROCESS_RUNNING');
+    },
+    stopActiveChild() {
+      return stopActiveChild(owner, services.stopTimeoutMs);
     },
   };
   return writer;

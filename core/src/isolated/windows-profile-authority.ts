@@ -7,15 +7,27 @@ import { fileURLToPath } from 'node:url';
 export type DirectoryMode = 'ancestor' | 'private';
 export type DirIdentity = Readonly<{ sid: string; canonicalPath: string; volume: string; fileId: string }>;
 export type KnownProfileFolders = Readonly<{ sid: string; profile: string; localAppData: string }>;
+export type ProfileFileIdentity = Readonly<{
+  canonicalPath: string;
+  volume: string;
+  fileId: string;
+  size: number;
+  linkCount: number;
+  sha256: string;
+}>;
 export interface WindowsProfileInspector {
   known(): Promise<KnownProfileFolders>;
   check(directory: string, mode: DirectoryMode): Promise<DirIdentity>;
   createProbeRoot(nonce: string, parent: DirIdentity): Promise<DirIdentity>;
+  createFile(file: string, bytes: Uint8Array): Promise<ProfileFileIdentity>;
+  readFile(file: string, expected?: ProfileFileIdentity): Promise<{ identity: ProfileFileIdentity; bytes: Uint8Array }>;
+  deleteFile(file: string, identity: ProfileFileIdentity): Promise<void>;
 }
 
 const SID = /^S-1-(?:\d+-)+\d+$/;
 const HEX_ID = /^[A-Fa-f\d]{8,32}$/;
 const MAX_OUTPUT = 32768;
+const MAX_FILE_OUTPUT = 30 * 1024 * 1024;
 const EXECUTABLE = fileURLToPath(new URL('../../dist/native/profile-authority/ProfileAuthority.exe', import.meta.url));
 
 function decodeField(value: string): string {
@@ -39,7 +51,7 @@ async function createInspectorAt(
     .digest('hex');
   if (digest !== expectedSha256) throw new Error('PROFILE_INSPECTOR_DIGEST_MISMATCH');
 
-  const request = (line: string) =>
+  const request = (line: string, maxOutput = MAX_OUTPUT) =>
     new Promise<string[]>((resolve, reject) => {
       const child = spawn(executable, [], {
         shell: false,
@@ -63,7 +75,7 @@ async function createInspectorAt(
       child.stderr.setEncoding('ascii');
       child.stdout.on('data', (part: string) => {
         output += part;
-        if (Buffer.byteLength(output, 'ascii') > MAX_OUTPUT) {
+        if (Buffer.byteLength(output, 'ascii') > maxOutput) {
           tooLarge = true;
           child.kill();
         }
@@ -75,6 +87,7 @@ async function createInspectorAt(
       child.once('close', (code) => {
         if (tooLarge || code !== 0 || (!output.endsWith('\r\n') && !output.endsWith('\n'))) {
           const fixedCode = /^ERR\t([A-Z0-9_]{1,96})\r?\n?$/.exec(stderr)?.[1];
+          if (fixedCode?.startsWith('FILE_')) return finish(new Error('PROFILE_' + fixedCode));
           return finish(new Error('PROFILE_INSPECTOR_REJECTED' + (fixedCode ? ':' + fixedCode : '')));
         }
         const lines = output.trimEnd().split(/\r?\n/);
@@ -124,6 +137,97 @@ async function createInspectorAt(
       if (!sameIdentity(rechecked, created)) throw new Error('PROFILE_CREATED_IDENTITY_CHANGED');
       return created;
     },
+    async createFile(file, bytes) {
+      if (!path.win32.isAbsolute(file) || file.startsWith('\\\\') || bytes.byteLength > 20 * 1024 * 1024)
+        throw new Error('PROFILE_FILE_PATH_DENIED');
+      const requestLine = 'CREATEFILE1\t' + Buffer.from(file, 'utf8').toString('base64') + '\t' + Buffer.from(bytes).toString('base64');
+      const fields = await request(requestLine);
+      if (fields.length !== 7 || fields[0] !== 'FILE_CREATED1') throw new Error('PROFILE_FILE_PROTOCOL');
+      const canonicalPath = decodeField(fields[1]);
+      const size = Number(fields[4]);
+      const linkCount = Number(fields[5]);
+      if (
+        !sameWindowsPath(canonicalPath, file) ||
+        !/^[A-Fa-f\d]{8}$/.test(fields[2]) ||
+        !/^[A-Fa-f\d]{16}$/.test(fields[3]) ||
+        !Number.isSafeInteger(size) ||
+        size !== bytes.byteLength ||
+        linkCount !== 1 ||
+        !/^[a-f\d]{64}$/.test(fields[6])
+      )
+        throw new Error('PROFILE_FILE_PROTOCOL');
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      if (sha256 !== fields[6]) throw new Error('PROFILE_FILE_DIGEST_MISMATCH');
+      return Object.freeze({
+        canonicalPath,
+        volume: fields[2].toUpperCase(),
+        fileId: fields[3].toUpperCase(),
+        size,
+        linkCount,
+        sha256,
+      });
+    },
+    async readFile(file, expected) {
+      if (!path.win32.isAbsolute(file) || file.startsWith('\\\\')) throw new Error('PROFILE_FILE_PATH_DENIED');
+      const fieldsIn = ['READFILE1', Buffer.from(file, 'utf8').toString('base64')];
+      if (expected) fieldsIn.push(expected.volume, expected.fileId, String(expected.size), expected.sha256);
+      const fields = await request(fieldsIn.join('\t'), MAX_FILE_OUTPUT);
+      if (fields.length !== 8 || fields[0] !== 'FILE1') throw new Error('PROFILE_FILE_PROTOCOL');
+      const [canonicalPath] = [decodeField(fields[1])];
+      const size = Number(fields[4]);
+      const linkCount = Number(fields[5]);
+      if (
+        !path.win32.isAbsolute(canonicalPath) ||
+        canonicalPath.startsWith('\\\\') ||
+        !/^[A-Fa-f\d]{8}$/.test(fields[2]) ||
+        !/^[A-Fa-f\d]{16}$/.test(fields[3]) ||
+        !Number.isSafeInteger(size) ||
+        size < 0 ||
+        size > 20 * 1024 * 1024 ||
+        linkCount !== 1 ||
+        !/^[a-f\d]{64}$/.test(fields[6]) ||
+        !/^(?:[A-Za-z\d+/]{4})*(?:[A-Za-z\d+/]{2}==|[A-Za-z\d+/]{3}=)?$/.test(fields[7])
+      )
+        throw new Error('PROFILE_FILE_PROTOCOL');
+      const bytes = new Uint8Array(Buffer.from(fields[7], 'base64'));
+      if (bytes.byteLength !== size) throw new Error('PROFILE_FILE_PROTOCOL');
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      if (sha256 !== fields[6]) throw new Error('PROFILE_FILE_DIGEST_MISMATCH');
+      const identity = Object.freeze({
+        canonicalPath,
+        volume: fields[2].toUpperCase(),
+        fileId: fields[3].toUpperCase(),
+        size,
+        linkCount,
+        sha256,
+      });
+      if (expected && !sameFileIdentity(identity, expected)) throw new Error('PROFILE_FILE_IDENTITY_CHANGED');
+      return { identity, bytes };
+    },
+    async deleteFile(file, identity) {
+      if (
+        !path.win32.isAbsolute(file) ||
+        file.startsWith('\\\\') ||
+        !/^[A-F\d]{8}$/.test(identity.volume) ||
+        !/^[A-F\d]{16}$/.test(identity.fileId) ||
+        !Number.isSafeInteger(identity.size) ||
+        identity.size < 0 ||
+        identity.linkCount !== 1 ||
+        !/^[a-f\d]{64}$/.test(identity.sha256)
+      )
+        throw new Error('PROFILE_FILE_IDENTITY_INVALID');
+      const fields = await request(
+        [
+          'DELETEFILE1',
+          Buffer.from(file, 'utf8').toString('base64'),
+          identity.volume,
+          identity.fileId,
+          String(identity.size),
+          identity.sha256,
+        ].join('\t'),
+      );
+      if (fields.length !== 1 || fields[0] !== 'FILE_DELETED1') throw new Error('PROFILE_FILE_DELETE_FAILED');
+    },
   };
   return Object.freeze(inspector);
 }
@@ -142,6 +246,16 @@ function sameWindowsPath(a: string, b: string): boolean {
 }
 function sameIdentity(a: DirIdentity, b: DirIdentity): boolean {
   return a.sid === b.sid && sameWindowsPath(a.canonicalPath, b.canonicalPath) && a.volume === b.volume && a.fileId === b.fileId;
+}
+function sameFileIdentity(a: ProfileFileIdentity, b: ProfileFileIdentity): boolean {
+  return (
+    sameWindowsPath(a.canonicalPath, b.canonicalPath) &&
+    a.volume === b.volume &&
+    a.fileId === b.fileId &&
+    a.size === b.size &&
+    a.linkCount === b.linkCount &&
+    a.sha256 === b.sha256
+  );
 }
 
 /** Construct a read-only inspector from a Core-pinned resource digest; no executable path is caller-selected. */

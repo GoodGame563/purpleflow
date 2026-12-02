@@ -19,7 +19,7 @@ try {
   const oldDigest = createHash('sha256')
     .update(await readFile(output))
     .digest('hex');
-  if (previous.protocol !== 1 || previous.exe !== 'ProfileAuthority.exe' || previous.sha256 !== oldDigest) {
+  if ((previous.protocol !== 1 && previous.protocol !== 2) || previous.exe !== 'ProfileAuthority.exe' || previous.sha256 !== oldDigest) {
     throw new Error('PROFILE_AUTHORITY_EXISTING_OUTPUT_NOT_OWNED');
   }
 } catch (error) {
@@ -42,6 +42,6 @@ const sha256 = createHash('sha256')
   .digest('hex');
 await rename(tempOutput, output);
 const tempManifest = path.join(outputDir, 'manifest-' + randomUUID() + '.json');
-await writeFile(tempManifest, JSON.stringify({ protocol: 1, exe: 'ProfileAuthority.exe', sha256 }) + '\n', { flag: 'wx', mode: 0o600 });
+await writeFile(tempManifest, JSON.stringify({ protocol: 2, exe: 'ProfileAuthority.exe', sha256 }) + '\n', { flag: 'wx', mode: 0o600 });
 await rename(tempManifest, manifestPath);
 console.log('PROFILE_AUTHORITY_BUILT', sha256);

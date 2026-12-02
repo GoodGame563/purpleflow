@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rmdir, stat, unlink } from 'node:fs/promises';
+import { link, mkdtemp, readFile, readdir, rename, rmdir, stat, symlink, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -82,7 +82,7 @@ test('native read-only inspector verifies KnownFolders and denies unsafe synthet
   assert.equal(process.platform, 'win32');
   assert.equal(process.arch, 'x64');
   const manifest = JSON.parse(await readFile(path.join(authorityDir, 'manifest.json'), 'utf8')) as { protocol: number; sha256: string };
-  assert.equal(manifest.protocol, 1);
+  assert.equal(manifest.protocol, 2);
   const executable = path.join(authorityDir, 'ProfileAuthority.exe');
   assert.equal(
     createHash('sha256')
@@ -134,6 +134,67 @@ test('native read-only inspector verifies KnownFolders and denies unsafe synthet
   assert.equal(syntheticKnown.localAppData, syntheticParent);
   const parentIdentity = await syntheticInspector.check(syntheticParent, 'ancestor');
   await assert.rejects(syntheticInspector.check(syntheticParent, 'private'), /PRIVATE_GRANT_DENIED/);
+  await t.test('native file handles reject links and identity replacement before read or delete', async (t) => {
+    const token = randomBytes(8).toString('hex');
+    const sourcePath = path.join(positive, 'profile-file-source-' + token + '.txt');
+    const replacementPath = path.join(positive, 'profile-file-replacement-' + token + '.txt');
+    const symlinkPath = path.join(positive, 'profile-file-symlink-' + token + '.txt');
+    const hardlinkPath = path.join(positive, 'profile-file-hardlink-' + token + '.txt');
+    const bytes = Buffer.from('SYNTHETIC_OWNED_FILE_CANARY_' + token, 'utf8');
+    const identity = await syntheticInspector.createFile(sourcePath, bytes);
+    try {
+      const read = await syntheticInspector.readFile(sourcePath, identity);
+      assert.deepEqual(read.identity, identity);
+      assert.deepEqual(Buffer.from(read.bytes), bytes);
+      await assert.rejects(
+        syntheticInspector.deleteFile(sourcePath, { ...identity, fileId: '0000000000000000' }),
+        /PROFILE_FILE_IDENTITY_CHANGED/,
+      );
+      assert.deepEqual(Buffer.from((await syntheticInspector.readFile(sourcePath, identity)).bytes), bytes);
+
+      await link(sourcePath, hardlinkPath);
+      await assert.rejects(syntheticInspector.readFile(hardlinkPath), /PROFILE_FILE_TYPE_DENIED/);
+      await assert.rejects(syntheticInspector.deleteFile(sourcePath, identity), /PROFILE_FILE_TYPE_DENIED/);
+      assert.deepEqual(Buffer.from(await readFile(sourcePath)), bytes);
+      await unlink(hardlinkPath);
+
+      let symlinkCreated = false;
+      try {
+        await symlink(sourcePath, symlinkPath, 'file');
+        symlinkCreated = true;
+      } catch {
+        t.diagnostic('Windows file symlink creation unavailable; hardlink and native reparse checks ran.');
+      }
+      if (symlinkCreated) {
+        await assert.rejects(syntheticInspector.readFile(symlinkPath), /PROFILE_FILE_TYPE_DENIED/);
+        await assert.rejects(syntheticInspector.deleteFile(symlinkPath, identity), /PROFILE_FILE_TYPE_DENIED/);
+        assert.deepEqual(Buffer.from(await readFile(sourcePath)), bytes);
+        await unlink(symlinkPath);
+      }
+      await syntheticInspector.deleteFile(sourcePath, identity);
+      assert.ok(!(await readdir(positive)).includes(path.basename(sourcePath)));
+
+      const replaced = await syntheticInspector.createFile(sourcePath, bytes);
+      const replacement = await syntheticInspector.createFile(replacementPath, bytes);
+      assert.notEqual(replacement.fileId, replaced.fileId);
+      await unlink(sourcePath);
+      await rename(replacementPath, sourcePath);
+      await assert.rejects(syntheticInspector.readFile(sourcePath, replaced), /PROFILE_FILE_IDENTITY_CHANGED/);
+      assert.deepEqual(Buffer.from(await readFile(sourcePath)), bytes);
+      await unlink(sourcePath);
+    } finally {
+      const entries = await readdir(positive);
+      for (const candidate of [symlinkPath, hardlinkPath, replacementPath]) {
+        if (entries.includes(path.basename(candidate))) await unlink(candidate);
+      }
+      const remaining = await readdir(positive);
+      if (remaining.includes(path.basename(sourcePath))) {
+        const content = await readFile(sourcePath);
+        assert.deepEqual(content, bytes);
+        await unlink(sourcePath);
+      }
+    }
+  });
   const hashDacl = async () => {
     const response = await run(fixtureExe, ['HASH1', Buffer.from(syntheticParent, 'utf8').toString('base64')]);
     const [ok, kind, value] = response.split('\t');
@@ -186,6 +247,13 @@ test('native read-only inspector verifies KnownFolders and denies unsafe synthet
     'post-base-check-failure',
     'queued-alias',
     'content-refusal-cleanup',
+    'bundled-early-close',
+    'handoff-control',
+    'handoff-early-close',
+    'handoff-delayed-close',
+    'handoff-kill-false',
+    'handoff-kill-throws',
+    'handoff-unverified',
   ]) {
     await execFileAsync(process.execPath, [tsxCli, childScript, testAuthorityExe, syntheticParent, fakeCodexPath, mode], {
       cwd: coreDir,

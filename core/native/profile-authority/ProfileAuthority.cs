@@ -4,19 +4,24 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Security.Cryptography;
 using System.Text;
 
 internal static class ProfileAuthority
 {
     private const uint ReadControl = 0x00020000;
     private const uint FileReadAttributes = 0x00000080;
+    private const uint FileReadData = 0x00000001;
+    private const uint GenericWriteAccess = 0x40000000;
     private const uint ShareRead = 0x00000001;
     private const uint ShareWrite = 0x00000002;
     private const uint OpenExisting = 3;
+    private const uint CreateNew = 1;
     private const uint BackupSemantics = 0x02000000;
     private const uint OpenReparsePoint = 0x00200000;
     private const uint FileAttributeDirectory = 0x10;
     private const uint FileAttributeReparsePoint = 0x400;
+    private const uint FileAttributeNormal = 0x80;
     private const uint SeFileObject = 1;
     private const uint OwnerSecurityInformation = 1;
     private const uint DaclSecurityInformation = 4;
@@ -29,6 +34,8 @@ internal static class ProfileAuthority
     private const uint ObjectInherit = 1;
     private const uint ContainerInherit = 2;
     private const uint NoPropagateInherit = 4;
+    private const int FileDispositionInfo = 4;
+    private const uint MaxOwnedFileBytes = 20 * 1024 * 1024;
 
     private static readonly Guid ProfileFolder = new Guid("5E6C858F-0E22-4760-9AFE-EA3317B67173");
     private static readonly Guid LocalAppDataFolder = new Guid("F1B32785-6FBA-4FCF-9D55-7B8E7F157091");
@@ -54,6 +61,11 @@ internal static class ProfileAuthority
         public IntPtr SecurityDescriptor;
         [MarshalAs(UnmanagedType.Bool)] public bool InheritHandle;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileDispositionInfoValue
+    {
+        [MarshalAs(UnmanagedType.Bool)] public bool DeleteFile;
+    }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern int SHGetKnownFolderPath(ref Guid rfid, uint flags, IntPtr token, out IntPtr path);
@@ -66,7 +78,15 @@ internal static class ProfileAuthority
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetFinalPathNameByHandleW(IntPtr handle, StringBuilder path, uint length, uint flags);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetFileType(IntPtr handle);
+    private static extern uint GetFileType(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ReadFile(IntPtr handle, byte[] buffer, uint bytesToRead, out uint bytesRead, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool WriteFile(IntPtr handle, byte[] buffer, uint bytesToWrite, out uint bytesWritten, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FlushFileBuffers(IntPtr handle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(IntPtr handle, int informationClass, ref FileDispositionInfoValue information, uint size);
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr handle);
     [DllImport("advapi32.dll")]
@@ -252,12 +272,176 @@ internal static class ProfileAuthority
         return childResponse;
     }
 
+    private static ulong FileSize(ByHandleFileInformation info)
+    {
+        return ((ulong)info.FileSizeHigh << 32) | info.FileSizeLow;
+    }
+
+    private static string FileId(ByHandleFileInformation info)
+    {
+        return info.FileIndexHigh.ToString("X8") + info.FileIndexLow.ToString("X8");
+    }
+
+    private static bool ValidDigest(string value)
+    {
+        if (value == null || value.Length != 64) return false;
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+        }
+        return true;
+    }
+
+    private static IntPtr OpenOwnedFile(string inputPath, uint access, string expectedVolume, string expectedFileId,
+        ulong expectedSize, string expectedDigest, out ByHandleFileInformation info)
+    {
+        if (String.IsNullOrEmpty(inputPath) || !Path.IsPathRooted(inputPath) || inputPath.StartsWith("\\\\", StringComparison.Ordinal))
+            throw new InvalidOperationException("FILE_PATH_DENIED");
+        string full = Path.GetFullPath(inputPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string root = Path.GetPathRoot(full);
+        if (String.IsNullOrEmpty(root) || full.Length <= root.Length || full.Substring(root.Length).IndexOf(':') >= 0)
+            throw new InvalidOperationException("FILE_PATH_DENIED");
+        IntPtr handle = CreateFileW(full, access | FileReadAttributes, ShareRead, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
+        if (handle == new IntPtr(-1)) throw new InvalidOperationException("FILE_OPEN_FAILED");
+        try
+        {
+            if (GetFileType(handle) != 1 || !GetFileInformationByHandle(handle, out info) ||
+                (info.FileAttributes & (FileAttributeDirectory | FileAttributeReparsePoint)) != 0 || info.NumberOfLinks != 1)
+                throw new InvalidOperationException("FILE_TYPE_DENIED");
+            string final = FinalName(handle);
+            if (!String.Equals(full, final, StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException("FILE_PATH_CHANGED");
+            string volume = info.VolumeSerialNumber.ToString("X8");
+            string fileId = FileId(info);
+            ulong size = FileSize(info);
+            if (size > MaxOwnedFileBytes) throw new InvalidOperationException("FILE_SIZE_DENIED");
+            if (expectedVolume != null && (volume != expectedVolume || fileId != expectedFileId || size != expectedSize))
+                throw new InvalidOperationException("FILE_IDENTITY_CHANGED");
+            if (expectedDigest != null && !ValidDigest(expectedDigest))
+                throw new InvalidOperationException("FILE_DIGEST_INVALID");
+            return handle;
+        }
+        catch
+        {
+            CloseHandle(handle);
+            throw;
+        }
+    }
+
+    private static byte[] ReadOwnedBytes(IntPtr handle, ulong size)
+    {
+        byte[] bytes = new byte[(int)size];
+        int offset = 0;
+        while (offset < bytes.Length)
+        {
+            uint read;
+            uint chunk = (uint)Math.Min(1024 * 1024, bytes.Length - offset);
+            byte[] buffer = new byte[(int)chunk];
+            if (!ReadFile(handle, buffer, chunk, out read, IntPtr.Zero) || read == 0)
+                throw new InvalidOperationException("FILE_READ_FAILED");
+            Buffer.BlockCopy(buffer, 0, bytes, offset, (int)read);
+            offset += (int)read;
+        }
+        return bytes;
+    }
+
+    private static string ReadOwnedFile(string inputPath, string expectedVolume, string expectedFileId, ulong expectedSize, string expectedDigest)
+    {
+        ByHandleFileInformation info;
+        IntPtr handle = OpenOwnedFile(inputPath, FileReadData, expectedVolume, expectedFileId, expectedSize, expectedDigest, out info);
+        try
+        {
+            byte[] bytes = ReadOwnedBytes(handle, FileSize(info));
+            string digest;
+            using (var sha = SHA256.Create())
+            {
+                var hex = new StringBuilder();
+                foreach (byte value in sha.ComputeHash(bytes)) hex.Append(value.ToString("x2"));
+                digest = hex.ToString();
+            }
+            if (expectedDigest != null && !String.Equals(digest, expectedDigest, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("FILE_CONTENT_CHANGED");
+            return "FILE1\t" + B64(FinalName(handle)) + "\t" + info.VolumeSerialNumber.ToString("X8") + "\t" + FileId(info) + "\t" +
+                FileSize(info).ToString() + "\t" + info.NumberOfLinks.ToString() + "\t" + digest + "\t" + Convert.ToBase64String(bytes);
+        }
+        finally { CloseHandle(handle); }
+    }
+
+    private static string DeleteOwnedFile(string inputPath, string volume, string fileId, ulong size, string digest)
+    {
+        ByHandleFileInformation info;
+        IntPtr handle = OpenOwnedFile(inputPath, Delete | FileReadData, volume, fileId, size, digest, out info);
+        try
+        {
+            byte[] bytes = ReadOwnedBytes(handle, FileSize(info));
+            using (var sha = SHA256.Create())
+            {
+                var actual = new StringBuilder();
+                foreach (byte value in sha.ComputeHash(bytes)) actual.Append(value.ToString("x2"));
+                if (!String.Equals(actual.ToString(), digest, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("FILE_CONTENT_CHANGED");
+            }
+            var disposition = new FileDispositionInfoValue { DeleteFile = true };
+            if (!SetFileInformationByHandle(handle, FileDispositionInfo, ref disposition, (uint)Marshal.SizeOf(typeof(FileDispositionInfoValue))))
+                throw new InvalidOperationException("FILE_DELETE_FAILED");
+            return "FILE_DELETED1";
+        }
+        finally { CloseHandle(handle); }
+    }
+
+    private static string CreateOwnedFile(string current, string inputPath, byte[] bytes)
+    {
+        if (bytes.Length > MaxOwnedFileBytes) throw new InvalidOperationException("FILE_SIZE_DENIED");
+        if (String.IsNullOrEmpty(inputPath) || !Path.IsPathRooted(inputPath) || inputPath.StartsWith("\\\\", StringComparison.Ordinal))
+            throw new InvalidOperationException("FILE_PATH_DENIED");
+        string full = Path.GetFullPath(inputPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string root = Path.GetPathRoot(full);
+        if (String.IsNullOrEmpty(root) || full.Length <= root.Length || full.Substring(root.Length).IndexOf(':') >= 0)
+            throw new InvalidOperationException("FILE_PATH_DENIED");
+        string parent = Path.GetDirectoryName(full);
+        Check(current, "private", parent);
+        IntPtr handle = CreateFileW(full, GenericWriteAccess | FileReadData | FileReadAttributes, ShareRead, IntPtr.Zero,
+            CreateNew, OpenReparsePoint | FileAttributeNormal, IntPtr.Zero);
+        if (handle == new IntPtr(-1)) throw new InvalidOperationException("FILE_CREATE_FAILED");
+        try
+        {
+            int offset = 0;
+            while (offset < bytes.Length)
+            {
+                uint written;
+                uint chunk = (uint)Math.Min(1024 * 1024, bytes.Length - offset);
+                byte[] buffer = new byte[(int)chunk];
+                Buffer.BlockCopy(bytes, offset, buffer, 0, (int)chunk);
+                if (!WriteFile(handle, buffer, chunk, out written, IntPtr.Zero) || written != chunk)
+                    throw new InvalidOperationException("FILE_WRITE_FAILED");
+                offset += (int)written;
+            }
+            if (!FlushFileBuffers(handle)) throw new InvalidOperationException("FILE_FLUSH_FAILED");
+            ByHandleFileInformation info;
+            if (GetFileType(handle) != 1 || !GetFileInformationByHandle(handle, out info) ||
+                (info.FileAttributes & (FileAttributeDirectory | FileAttributeReparsePoint)) != 0 || info.NumberOfLinks != 1)
+                throw new InvalidOperationException("FILE_TYPE_DENIED");
+            if (!String.Equals(full, FinalName(handle), StringComparison.OrdinalIgnoreCase) || FileSize(info) != (ulong)bytes.Length)
+                throw new InvalidOperationException("FILE_IDENTITY_CHANGED");
+            string digest;
+            using (var sha = SHA256.Create())
+            {
+                var hex = new StringBuilder();
+                foreach (byte value in sha.ComputeHash(bytes)) hex.Append(value.ToString("x2"));
+                digest = hex.ToString();
+            }
+            return "FILE_CREATED1\t" + B64(full) + "\t" + info.VolumeSerialNumber.ToString("X8") + "\t" + FileId(info) + "\t" +
+                bytes.Length.ToString() + "\t" + info.NumberOfLinks.ToString() + "\t" + digest;
+        }
+        finally { CloseHandle(handle); }
+    }
+
     private static int Main()
     {
         try
         {
             string line = Console.ReadLine();
-            if (line == null || line.Length > 32768 || Console.ReadLine() != null) throw new InvalidOperationException("INVALID_REQUEST");
+            if (line == null || line.Length > 30 * 1024 * 1024 || Console.ReadLine() != null) throw new InvalidOperationException("INVALID_REQUEST");
             string[] fields = line.Split('\t');
             string current = WindowsIdentity.GetCurrent().User.Value;
             if (fields.Length == 1 && fields[0] == "KNOWN1")
@@ -273,6 +457,30 @@ internal static class ProfileAuthority
             if (fields.Length == 4 && fields[0] == "CREATEPROBE1")
             {
                 Console.WriteLine(CreateProbe(current, fields[1], fields[2], fields[3]));
+                return 0;
+            }
+            if ((fields.Length == 2 || fields.Length == 6) && fields[0] == "READFILE1")
+            {
+                string volume = null, fileId = null, digest = null;
+                ulong size = 0;
+                if (fields.Length == 6)
+                {
+                    volume = fields[2]; fileId = fields[3]; digest = fields[5];
+                    if (!UInt64.TryParse(fields[4], out size)) throw new InvalidOperationException("FILE_SIZE_INVALID");
+                }
+                Console.WriteLine(ReadOwnedFile(UnB64(fields[1]), volume, fileId, size, digest));
+                return 0;
+            }
+            if (fields.Length == 3 && fields[0] == "CREATEFILE1")
+            {
+                Console.WriteLine(CreateOwnedFile(current, UnB64(fields[1]), Convert.FromBase64String(fields[2])));
+                return 0;
+            }
+            if (fields.Length == 6 && fields[0] == "DELETEFILE1")
+            {
+                ulong size;
+                if (!UInt64.TryParse(fields[4], out size)) throw new InvalidOperationException("FILE_SIZE_INVALID");
+                Console.WriteLine(DeleteOwnedFile(UnB64(fields[1]), fields[2], fields[3], size, fields[5]));
                 return 0;
             }
             throw new InvalidOperationException("INVALID_REQUEST");

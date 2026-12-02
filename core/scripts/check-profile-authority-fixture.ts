@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createCoreProfileIssuerForTests, type CoreProfileBootstrap } from '../src/isolated/profile-authority.js';
-import { createWindowsProfileInspectorForTests } from '../src/isolated/windows-profile-authority.js';
+import { createWindowsProfileInspectorForTests, type ProfileFileIdentity } from '../src/isolated/windows-profile-authority.js';
 import type { ProfileSpawn } from '../src/isolated/profile-writer.js';
 
 class FixtureChild extends EventEmitter {
@@ -14,9 +14,22 @@ class FixtureChild extends EventEmitter {
   stdout = new PassThrough();
   stderr = new PassThrough();
   pid = 150;
+  exitCode: number | null = null;
+  signalCode: NodeJS.Signals | null = null;
+  killCount = 0;
+  killAction?: () => boolean;
   kill() {
+    this.killCount++;
+    if (this.killAction) return this.killAction();
     queueMicrotask(() => this.emit('close', 1, null));
     return true;
+  }
+  closeWith(code: number) {
+    this.exitCode = code;
+    this.stdin.destroy();
+    this.stdout.destroy();
+    this.stderr.destroy();
+    this.emit('close', code, null);
   }
 }
 
@@ -27,7 +40,75 @@ type Mode =
   | 'base-check-failure'
   | 'post-base-check-failure'
   | 'queued-alias'
-  | 'content-refusal-cleanup';
+  | 'content-refusal-cleanup'
+  | 'bundled-early-close'
+  | 'handoff-control'
+  | 'handoff-early-close'
+  | 'handoff-delayed-close'
+  | 'handoff-kill-false'
+  | 'handoff-kill-throws'
+  | 'handoff-unverified';
+
+const syntheticCatalog = JSON.stringify({
+  models: [
+    {
+      slug: 'gpt-6-luna',
+      supported_reasoning_levels: ['low', 'medium', 'high'],
+      shell_type: 'disabled',
+      apply_patch_tool_type: null,
+      tool_mode: null,
+      experimental_supported_tools: [],
+      multi_agent_version: null,
+      node_repl_disabled: true,
+    },
+  ],
+});
+const syntheticConfig = [
+  'model_provider="localp4"',
+  'tools.experimental_request_user_input.enabled=false',
+  'tools.update_plan.enabled=false',
+  'skills.include_instructions=false',
+  'skills.bundled.enabled=false',
+  'skills.config=[{name="fake",enabled=false}]',
+  'agents.enabled=false',
+  'web_search="disabled"',
+  'project_doc_max_bytes=0',
+  '[features]',
+  'skip_host_skill_discovery=true',
+  'code_mode=false',
+  'code_mode_only=false',
+  'incremental_tools=false',
+  'incremental_tools_legacy=false',
+  'incremental_tools_legacy_gcp=false',
+  'apps=false',
+  'api_key_model_discovery=false',
+  'browser_use=false',
+  'code_mode_host=false',
+  'computer_use=false',
+  'goals=false',
+  'hooks=false',
+  'image_generation=false',
+  'multi_agent=false',
+  'multi_agent_v2=false',
+  'plugins=false',
+  'remote_plugin=false',
+  'shell_snapshot=false',
+  'shell_tool=false',
+  'skill_mcp_dependency_install=false',
+  'skill_search=false',
+  'sleep_tool=false',
+  'tool_suggest=false',
+  'unified_exec=false',
+  'view_image=false',
+  'workspace_dependencies=false',
+  'memories=false',
+  'enable_request_compression=false',
+  '[model_providers.localp4]',
+  'name="p4"',
+  'base_url="http://127.0.0.1:41234/v1"',
+  'wire_api="responses"',
+  'supports_websockets=false',
+].join('\n');
 
 function parseArgs(): [string, string, string, Mode] {
   const [, , inspectorExe, syntheticLocalAppData, codexExe, mode] = process.argv;
@@ -43,6 +124,13 @@ function parseArgs(): [string, string, string, Mode] {
       'post-base-check-failure',
       'queued-alias',
       'content-refusal-cleanup',
+      'bundled-early-close',
+      'handoff-control',
+      'handoff-early-close',
+      'handoff-delayed-close',
+      'handoff-kill-false',
+      'handoff-kill-throws',
+      'handoff-unverified',
     ].includes(mode ?? '')
   ) {
     throw new Error('FIXTURE_ARGUMENTS_INVALID');
@@ -62,29 +150,61 @@ async function main() {
     codexCreated = true;
     const codexSha = createHash('sha256').update(codexBytes).digest('hex');
     const calls: Array<{ exe: string; args: string[]; env: NodeJS.ProcessEnv; shell: boolean }> = [];
+    let appServerChild: FixtureChild | undefined;
+    let resolveAppServerSpawn!: () => void;
+    const appServerSpawned = new Promise<void>((resolve) => (resolveAppServerSpawn = resolve));
+    let resolveKill!: () => void;
+    const killObserved = new Promise<void>((resolve) => (resolveKill = resolve));
     const spawnFake: ProfileSpawn = (exe, args, options) => {
       const child = new FixtureChild();
       calls.push({ exe, args: [...args], env: { ...options.env }, shell: options.shell === true });
-      if (args[0] !== 'debug' || args[1] !== 'models' || args[2] !== '--bundled') throw new Error('FIXTURE_CODEX_SPAWN_DENIED');
-      queueMicrotask(() => {
-        child.stdout.end(
-          JSON.stringify({
-            models: [
-              {
-                slug: 'gpt-6-luna',
-                supported_reasoning_levels: ['low', 'medium', 'high'],
-                shell_type: 'default',
-                apply_patch_tool_type: 'default',
-                tool_mode: 'default',
-                experimental_supported_tools: ['shell'],
-                multi_agent_version: 'fixture',
-                node_repl_disabled: false,
-              },
-            ],
-          }),
-        );
-        child.emit('close', 0, null);
-      });
+      if (args[0] === 'debug' && args[1] === 'models' && args[2] === '--bundled') {
+        if (mode === 'bundled-early-close') {
+          child.exitCode = 1;
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+          child.emit('close', 1, null);
+          return child as never;
+        }
+        queueMicrotask(() => {
+          child.stdout.end(
+            JSON.stringify({
+              models: [
+                {
+                  slug: 'gpt-6-luna',
+                  supported_reasoning_levels: ['low', 'medium', 'high'],
+                  shell_type: 'default',
+                  apply_patch_tool_type: 'default',
+                  tool_mode: 'default',
+                  experimental_supported_tools: ['shell'],
+                  multi_agent_version: 'fixture',
+                  node_repl_disabled: false,
+                },
+              ],
+            }),
+          );
+          child.closeWith(0);
+        });
+      } else if (args[0] === 'app-server' && mode.startsWith('handoff-')) {
+        appServerChild = child;
+        child.killAction = () => {
+          resolveKill();
+          if (mode === 'handoff-kill-throws') throw new Error('SYNTHETIC_KILL_REFUSED');
+          if (mode === 'handoff-kill-false') return false;
+          if (mode === 'handoff-unverified') return true;
+          return mode === 'handoff-control';
+        };
+        resolveAppServerSpawn();
+        if (mode === 'handoff-early-close') {
+          child.exitCode = 1;
+          child.stdin.destroy();
+          child.stdout.destroy();
+          child.stderr.destroy();
+        }
+      } else {
+        throw new Error('FIXTURE_CODEX_SPAWN_DENIED');
+      }
       return child as never;
     };
     const parentEnv = JSON.stringify(Object.entries(process.env).sort(([a], [b]) => a.localeCompare(b)));
@@ -102,6 +222,9 @@ async function main() {
       known: () => nativeInspector.known(),
       createProbeRoot: (nonce: string, parent: Awaited<ReturnType<typeof nativeInspector.check>>) =>
         nativeInspector.createProbeRoot(nonce, parent),
+      createFile: (target: string, bytes: Uint8Array) => nativeInspector.createFile(target, bytes),
+      readFile: (target: string, expected?: ProfileFileIdentity) => nativeInspector.readFile(target, expected),
+      deleteFile: (target: string, expected: ProfileFileIdentity) => nativeInspector.deleteFile(target, expected),
       async check(target: string, mode: 'private' | 'ancestor') {
         if (injectedRoot && path.win32.resolve(target).toLowerCase() === path.win32.resolve(injectedRoot).toLowerCase()) {
           if (failRootCheckNumber && ++rootCheckCount === failRootCheckNumber) throw new Error('PROFILE_BASE_NATIVE_CHECK_INJECTED');
@@ -138,6 +261,7 @@ async function main() {
         TMP: 'PARENT_TMP_SENTINEL',
         TEMP: 'PARENT_TEMP_SENTINEL',
       },
+      stopTimeoutMs: 100,
     });
     const before = await readdir(syntheticLocalAppData);
     const writer = await issuer.openProbeProfile();
@@ -150,27 +274,45 @@ async function main() {
     const rootIdentity = await nativeInspector.check(root, 'private');
     const alias = { ...writer };
     const baseMarkerPath = path.join(root, '.harness-profile-base-owner');
-    const baseMarkerText = await readFile(baseMarkerPath, 'utf8');
+    const baseMarkerFile = await nativeInspector.readFile(baseMarkerPath);
+    const baseMarkerText = Buffer.from(baseMarkerFile.bytes).toString('utf8');
+    const childName = (await readdir(root)).find((entry) => entry !== '.harness-profile-base-owner')!;
+    assert.match(childName, /^harness-probe-[A-Za-z0-9_-]+$/);
+    const childPath = path.join(root, childName);
+    const childIdentity = await nativeInspector.check(childPath, 'private');
+    const profileMarkerPath = path.join(childPath, '.harness-profile-owner');
+    const profileMarkerFile = await nativeInspector.readFile(profileMarkerPath);
+    const profileMarkerText = Buffer.from(profileMarkerFile.bytes).toString('utf8');
 
-    const manuallyDisposeEmptyBase = async () => {
+    const manuallyDisposeOwnedBase = async (
+      ownedFiles: Record<string, { identity: ProfileFileIdentity; bytes: Uint8Array }> = {},
+      rootMarkerIdentity = baseMarkerFile.identity,
+    ) => {
       assert.deepEqual(await nativeInspector.check(root, 'private'), rootIdentity);
       const entries = (await readdir(root)).sort();
-      assert.equal(entries.length, 2);
-      assert.ok(entries.includes('.harness-profile-base-owner'));
-      assert.equal(await readFile(baseMarkerPath, 'utf8'), baseMarkerText);
-      const childName = entries.find((entry) => entry !== '.harness-profile-base-owner')!;
-      assert.match(childName, /^harness-probe-[A-Za-z0-9_-]+$/);
-      const childPath = path.join(root, childName);
-      const childIdentity = await nativeInspector.check(childPath, 'private');
-      assert.deepEqual(await readdir(childPath), ['.harness-profile-owner']);
-      const profileMarker = path.join(childPath, '.harness-profile-owner');
-      const profileMarkerText = await readFile(profileMarker, 'utf8');
-      assert.ok(profileMarkerText.includes('offline-codex-check'));
+      assert.deepEqual(entries, ['.harness-profile-base-owner', childName].sort());
       assert.deepEqual(await nativeInspector.check(childPath, 'private'), childIdentity);
-      await unlink(profileMarker);
+      const baseChecked = await nativeInspector.readFile(baseMarkerPath, rootMarkerIdentity);
+      assert.equal(Buffer.from(baseChecked.bytes).toString('utf8'), baseMarkerText);
+      const profileEntries = (await readdir(childPath)).sort();
+      assert.deepEqual(profileEntries, ['.harness-profile-owner', ...Object.keys(ownedFiles)].sort());
+      const checkedMarker = await nativeInspector.readFile(profileMarkerPath, profileMarkerFile.identity);
+      assert.deepEqual(Buffer.from(checkedMarker.bytes), Buffer.from(profileMarkerFile.bytes));
+      assert.ok(profileMarkerText.includes('offline-codex-check'));
+      for (const [name, expected] of Object.entries(ownedFiles)) {
+        const checked = await nativeInspector.readFile(path.join(childPath, name), expected.identity);
+        assert.deepEqual(Buffer.from(checked.bytes), Buffer.from(expected.bytes));
+      }
+      assert.deepEqual(await nativeInspector.check(childPath, 'private'), childIdentity);
+      for (const [name, expected] of Object.entries(ownedFiles)) {
+        await nativeInspector.deleteFile(path.join(childPath, name), expected.identity);
+      }
+      await nativeInspector.deleteFile(profileMarkerPath, profileMarkerFile.identity);
       await rmdir(childPath);
       assert.deepEqual(await nativeInspector.check(root, 'private'), rootIdentity);
-      await unlink(baseMarkerPath);
+      const baseBeforeDelete = await nativeInspector.readFile(baseMarkerPath, rootMarkerIdentity);
+      assert.equal(Buffer.from(baseBeforeDelete.bytes).toString('utf8'), baseMarkerText);
+      await nativeInspector.deleteFile(baseMarkerPath, rootMarkerIdentity);
       await rmdir(root);
     };
 
@@ -180,6 +322,7 @@ async function main() {
       await unlink(markerPath);
       await assert.rejects(writer.bundled(), /PROFILE_MARKER_MISSING/);
       await writeFile(markerPath, marker, { flag: 'wx' });
+      const restoredMarker = await nativeInspector.readFile(markerPath);
       const before = await readdir(root);
       await assert.rejects(alias.bundled(), /PROFILE_FAILED/);
       await assert.rejects(alias.writeNew('catalog.json', '{}'), /PROFILE_FAILED/);
@@ -188,7 +331,20 @@ async function main() {
       assert.equal(calls.length, 0);
       assert.deepEqual(await readdir(root), before);
       assert.equal(marker, baseMarkerText);
-      await manuallyDisposeEmptyBase();
+      await manuallyDisposeOwnedBase({}, restoredMarker.identity);
+      return;
+    }
+
+    if (mode === 'bundled-early-close') {
+      await assert.rejects(writer.bundled(), /PROFILE_PROBE_FAILED/);
+      assert.equal(calls.length, 1, 'only synthetic bundled discovery ran');
+      const before = await readdir(root);
+      await assert.rejects(alias.bundled(), /PROFILE_FAILED/);
+      await assert.rejects(alias.writeNew('catalog.json', '{}'), /PROFILE_FAILED/);
+      await assert.rejects(alias.startProbe('high'), /PROFILE_FAILED/);
+      await assert.rejects(alias.dispose(), /PROFILE_FAILED/);
+      assert.deepEqual(await readdir(root), before);
+      await manuallyDisposeOwnedBase();
       return;
     }
 
@@ -217,13 +373,13 @@ async function main() {
       assert.equal(calls.length, mode === 'post-base-check-failure' ? 1 : 0);
       assert.deepEqual(await readdir(root), before);
       assert.equal(marker, baseMarkerText);
-      await manuallyDisposeEmptyBase();
+      await manuallyDisposeOwnedBase();
       return;
     }
 
     if (mode === 'content-refusal-cleanup') {
       assert.match(await writer.bundled(), /gpt-6-luna/);
-      await assert.rejects(writer.writeNew('catalog.json', '{"models":[]}'), /PROFILE_FAIL_STOP/);
+      await assert.rejects(writer.writeNew('catalog.json', '{"models":[]}'), /PROFILE_CATALOG_DENIED/);
       assert.equal(calls.length, 1, 'only synthetic bundled discovery ran');
       const beforeAliases = await readdir(root);
       await assert.rejects(alias.bundled(), /PROFILE_FAILED/);
@@ -232,6 +388,95 @@ async function main() {
       assert.deepEqual(await readdir(root), beforeAliases);
       assert.equal(calls.length, 1, 'failed aliases perform no more spawn');
       await writer.dispose();
+      assert.deepEqual(await readdir(syntheticLocalAppData), before);
+      return;
+    }
+
+    if (mode.startsWith('handoff-')) {
+      assert.match(await writer.bundled(), /gpt-6-luna/);
+      await writer.writeNew('catalog.json', syntheticCatalog);
+      await writer.writeNew('config.toml', syntheticConfig);
+      const catalogPath = path.join(childPath, 'catalog.json');
+      const configPath = path.join(childPath, 'config.toml');
+      const catalogFile = await nativeInspector.readFile(catalogPath);
+      const configFile = await nativeInspector.readFile(configPath);
+      assert.equal(Buffer.from(catalogFile.bytes).toString('utf8'), syntheticCatalog);
+      assert.equal(Buffer.from(configFile.bytes).toString('utf8'), syntheticConfig);
+      const ownedFiles = {
+        'catalog.json': { identity: catalogFile.identity, bytes: catalogFile.bytes },
+        'config.toml': { identity: configFile.identity, bytes: configFile.bytes },
+      };
+      const beforeRoot = await readdir(root);
+      const beforeChild = await readdir(childPath);
+      if (mode !== 'handoff-control') failRootCheckNumber = 2;
+
+      if (mode === 'handoff-control') {
+        const handed = await writer.startProbe('high');
+        assert.equal(handed, appServerChild);
+        assert.equal(appServerChild?.killCount, 0, 'successful handoff does not stop the child');
+        assert.equal(calls.length, 2);
+        appServerChild!.closeWith(0);
+        await writer.dispose();
+        assert.deepEqual(await readdir(syntheticLocalAppData), before);
+        return;
+      }
+
+      if (mode === 'handoff-early-close') {
+        await assert.rejects(writer.startProbe('high'), (error: Error & { stopUnverified?: boolean }) => {
+          assert.equal(error.message, 'PROFILE_BASE_NATIVE_CHECK_INJECTED');
+          assert.equal(error.stopUnverified, false);
+          return true;
+        });
+        assert.ok(appServerChild);
+        assert.equal(appServerChild.killCount, 0, 'already closed child was observed without a redundant kill');
+        await assert.rejects(alias.bundled(), /PROFILE_FAILED/);
+        await assert.rejects(writer.dispose(), /PROFILE_FAILED/);
+        assert.deepEqual(await readdir(root), beforeRoot);
+        assert.deepEqual(await readdir(childPath), beforeChild);
+        await manuallyDisposeOwnedBase(ownedFiles);
+        assert.deepEqual(await readdir(syntheticLocalAppData), before);
+        return;
+      }
+
+      let firstSettled = false;
+      let queuedSettled = false;
+      const first = writer.startProbe('high').finally(() => (firstSettled = true));
+      await appServerSpawned;
+      await killObserved;
+      assert.ok(appServerChild);
+      const queued = alias.bundled().finally(() => (queuedSettled = true));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(firstSettled, false, 'startProbe waits for a verified close');
+      assert.equal(queuedSettled, false, 'the issuer queue remains held while close is pending');
+      assert.deepEqual(await readdir(root), beforeRoot);
+      assert.deepEqual(await readdir(childPath), beforeChild);
+
+      if (mode === 'handoff-unverified') {
+        await assert.rejects(first, (error: Error & { stopUnverified?: boolean }) => {
+          assert.equal(error.message, 'PROFILE_BASE_NATIVE_CHECK_INJECTED');
+          assert.equal(error.stopUnverified, true);
+          return true;
+        });
+        await assert.rejects(queued, /PROFILE_FAILED/);
+        assert.equal(appServerChild!.killCount, 1);
+        assert.deepEqual(await readdir(root), beforeRoot);
+        assert.deepEqual(await readdir(childPath), beforeChild);
+        await assert.rejects(writer.dispose(), /PROFILE_FAILED/);
+        appServerChild!.closeWith(1);
+      } else {
+        appServerChild!.closeWith(1);
+        await assert.rejects(first, (error: Error & { stopUnverified?: boolean }) => {
+          assert.equal(error.message, 'PROFILE_BASE_NATIVE_CHECK_INJECTED');
+          assert.equal(error.stopUnverified, false);
+          return true;
+        });
+        await assert.rejects(queued, /PROFILE_FAILED/);
+        assert.equal(appServerChild!.killCount, 1);
+        assert.deepEqual(await readdir(root), beforeRoot);
+        assert.deepEqual(await readdir(childPath), beforeChild);
+        await assert.rejects(writer.dispose(), /PROFILE_FAILED/);
+      }
+      await manuallyDisposeOwnedBase(ownedFiles);
       assert.deepEqual(await readdir(syntheticLocalAppData), before);
       return;
     }
@@ -275,32 +520,26 @@ async function main() {
     if (mode === 'unknown-cleanup') {
       const unknownPath = path.join(root, 'unknown.txt');
       await writeFile(unknownPath, 'OWNED_FIXTURE_UNKNOWN_SENTINEL', { flag: 'wx' });
+      const unknownFile = await nativeInspector.readFile(unknownPath);
+      assert.equal(Buffer.from(unknownFile.bytes).toString('utf8'), 'OWNED_FIXTURE_UNKNOWN_SENTINEL');
       const beforeDispose = await readdir(root);
       await assert.rejects(writer.dispose(), /PROFILE_CLEANUP_UNKNOWN_FILES/);
       assert.deepEqual(await readdir(root), beforeDispose);
       assert.deepEqual(await nativeInspector.check(root, 'private'), rootIdentityPositive);
       const child = beforeDispose.find((entry) => entry.startsWith('harness-probe-'))!;
       const childPath = path.join(root, child);
-      const profileMarker = path.join(childPath, '.harness-profile-owner');
-      const profileMarkerText = await readFile(profileMarker, 'utf8');
       const catalogPath = path.join(childPath, 'catalog.json');
-      assert.equal(await readFile(catalogPath, 'utf8'), catalog);
-      await unlink(unknownPath);
+      const catalogFile = await nativeInspector.readFile(catalogPath);
+      assert.equal(Buffer.from(catalogFile.bytes).toString('utf8'), catalog);
+      await nativeInspector.deleteFile(unknownPath, unknownFile.identity);
       const beforeRetry = await readdir(root);
       await assert.rejects(writer.dispose(), /PROFILE_FAILED/);
       assert.deepEqual(await readdir(root), beforeRetry);
       assert.deepEqual(await nativeInspector.check(root, 'private'), rootIdentityPositive);
       const childIdentity = await nativeInspector.check(childPath, 'private');
       assert.deepEqual((await readdir(childPath)).sort(), ['.harness-profile-owner', 'catalog.json']);
-      assert.equal(await readFile(profileMarker, 'utf8'), profileMarkerText);
       assert.deepEqual(await nativeInspector.check(childPath, 'private'), childIdentity);
-      await unlink(catalogPath);
-      await unlink(profileMarker);
-      await rmdir(childPath);
-      assert.deepEqual(await nativeInspector.check(root, 'private'), rootIdentityPositive);
-      assert.equal(await readFile(baseMarkerPath, 'utf8'), baseMarkerText);
-      await unlink(baseMarkerPath);
-      await rmdir(root);
+      await manuallyDisposeOwnedBase({ 'catalog.json': { identity: catalogFile.identity, bytes: catalogFile.bytes } });
       return;
     }
     const parallelWriter = await issuer.openProbeProfile();

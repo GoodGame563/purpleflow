@@ -140,6 +140,11 @@ class MemoryFs implements ProfileFs {
   addFile(value: string, text: string) {
     this.entries.set(this.key(value), { kind: 'file', id: this.nextId++, text });
   }
+  addHardlink(value: string, source: string) {
+    const sourceEntry = this.entries.get(this.key(source));
+    if (!sourceEntry || sourceEntry.kind !== 'file') throw new Error('SOURCE_NOT_FILE');
+    this.entries.set(this.key(value), sourceEntry);
+  }
   async lstat(file: string): Promise<ProfileStat> {
     const e = this.entries.get(this.key(file));
     if (!e) throw new Error('ENOENT');
@@ -194,6 +199,7 @@ class MemoryFs implements ProfileFs {
     };
   }
   async readFile(file: string) {
+    this.readAttempts.push(file);
     const entry = this.entries.get(this.key(file));
     if (!entry || entry.kind !== 'file') throw new Error('ENOENT');
     return entry.text ?? '';
@@ -211,6 +217,7 @@ class MemoryFs implements ProfileFs {
     if (!entry || entry.kind !== 'file') throw new Error('ENOENT');
     return Buffer.from(entry.text!, 'base64');
   }
+  readonly readAttempts: string[] = [];
 }
 function layout(tempBase = 'C:\\Users\\radio\\AppData\\Local\\Harness\\tmp'): TrustedProfileLayout {
   return {
@@ -238,6 +245,8 @@ function fixture(tempBase?: string, configure?: (fs: MemoryFs) => void) {
   configure?.(fakeFs);
   const children: FakeChild[] = [];
   const calls: Array<{ exe: string; args: string[]; options: Record<string, unknown> }> = [];
+  const verifiedProfileReads: string[] = [];
+  let raceNextProfileRead: (() => void) | undefined;
   const base = nodeProfileServices(paths, exeDigest, {
     PATH: 'PARENT_PATH_SENTINEL',
     HOME: 'PARENT_HOME_SENTINEL',
@@ -269,8 +278,75 @@ function fixture(tempBase?: string, configure?: (fs: MemoryFs) => void) {
         fileId: info.fileId,
       };
     },
+    createProfileFile: async (file, bytes) => {
+      const handle = await fakeFs.openNew(file, 0o600);
+      try {
+        await handle.writeFile(Buffer.from(bytes).toString('utf8'), 'utf8');
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      const info = await fakeFs.lstat(file);
+      const text = await fakeFs.readFile(file);
+      return {
+        canonicalPath: p.resolve(file),
+        volume: info.device,
+        fileId: info.fileId,
+        size: Buffer.byteLength(text),
+        linkCount: 1,
+        sha256: createHash('sha256').update(text).digest('hex'),
+      };
+    },
+    readProfileFile: async (file, expected) => {
+      const info = await fakeFs.lstat(file);
+      if (info.kind !== 'file') throw new Error('PROFILE_FILE_TYPE_DENIED');
+      raceNextProfileRead?.();
+      raceNextProfileRead = undefined;
+      const currentEntry = fakeFs.entries.get(fakeFs.key(file));
+      if (!currentEntry || currentEntry.kind !== 'file' || String(currentEntry.id) !== info.fileId)
+        throw new Error('PROFILE_FILE_IDENTITY_CHANGED');
+      const matching = [...fakeFs.entries.values()].filter((entry) => entry.id === Number(info.fileId));
+      if (matching.length !== 1) throw new Error('PROFILE_FILE_LINK_DENIED');
+      const text = await fakeFs.readFile(file);
+      const identity = {
+        canonicalPath: p.resolve(file),
+        volume: info.device,
+        fileId: info.fileId,
+        size: Buffer.byteLength(text),
+        linkCount: matching.length,
+        sha256: createHash('sha256').update(text).digest('hex'),
+      };
+      if (
+        expected &&
+        (identity.canonicalPath.toLowerCase() !== expected.canonicalPath.toLowerCase() ||
+          identity.volume !== expected.volume ||
+          identity.fileId !== expected.fileId ||
+          identity.size !== expected.size ||
+          identity.linkCount !== expected.linkCount ||
+          identity.sha256 !== expected.sha256)
+      )
+        throw new Error('PROFILE_FILE_IDENTITY_CHANGED');
+      verifiedProfileReads.push(p.resolve(file));
+      return { identity, bytes: Buffer.from(text, 'utf8') };
+    },
+    deleteProfileFile: async (file, expected) => {
+      await services.readProfileFile(file, expected);
+      await fakeFs.unlink(file);
+    },
+    stopTimeoutMs: 25,
   };
-  return { paths, fakeFs, children, calls, services, envBefore: { ...process.env } };
+  return {
+    paths,
+    fakeFs,
+    children,
+    calls,
+    services,
+    verifiedProfileReads,
+    raceProfileRead(callback: () => void) {
+      raceNextProfileRead = callback;
+    },
+    envBefore: { ...process.env },
+  };
 }
 async function writer(f: ReturnType<typeof fixture>) {
   return createProbeProfile(exePath, f.services);
@@ -309,6 +385,62 @@ test('native directory authority denial occurs before profile creation or spawn'
   assert.equal(f.calls.length, 0);
 });
 
+test('checked profile reads reject marker substitution, symbolic links, hardlinks, and new file IDs', async () => {
+  const raced = fixture();
+  const racedWriter = await writer(raced);
+  const racedMarker = markerPath(raced);
+  const markerText = await raced.fakeFs.readFile(racedMarker);
+  const readAttemptsBeforeRace = [...raced.fakeFs.readAttempts];
+  raced.raceProfileRead(() => raced.fakeFs.addFile(racedMarker, markerText));
+  await assert.rejects(racedWriter.bundled(), /PROFILE_FILE_IDENTITY_CHANGED/);
+  assert.deepEqual(
+    raced.fakeFs.readAttempts.filter((file) => !readAttemptsBeforeRace.includes(file)),
+    [],
+    'bytes were not read after an lstat/open identity change',
+  );
+  assert.equal(raced.calls.length, 0);
+
+  const symbolic = fixture();
+  const symbolicWriter = await writer(symbolic);
+  await symbolicWriter.bundled();
+  await symbolicWriter.writeNew('catalog.json', modelText);
+  const symbolicCatalog = [...symbolic.fakeFs.entries.keys()].find((key) => key.endsWith('\\catalog.json'))!;
+  const symbolicReadAttempts = [...symbolic.fakeFs.readAttempts];
+  symbolic.fakeFs.addLink(symbolicCatalog, 'D:\\foreign\\target.txt');
+  await assert.rejects(symbolicWriter.startProbe('high'), /PROFILE_FILE_TYPE_DENIED/);
+  assert.deepEqual(
+    symbolic.fakeFs.readAttempts.filter((file) => !symbolicReadAttempts.includes(file)),
+    [],
+    'the symbolic-link target was not read',
+  );
+  assert.equal(symbolic.calls.length, 1, 'only synthetic bundled discovery ran');
+  assert.equal(
+    symbolic.fakeFs.mutations.some((entry) => entry.startsWith('unlink:') || entry.startsWith('rmdir:')),
+    false,
+  );
+
+  const hardlinked = fixture();
+  const hardlinkedWriter = await writer(hardlinked);
+  await hardlinkedWriter.bundled();
+  await hardlinkedWriter.writeNew('catalog.json', modelText);
+  await hardlinkedWriter.writeNew('config.toml', configText);
+  const configPath = [...hardlinked.fakeFs.entries.keys()].find((key) => key.endsWith('\\config.toml'))!;
+  const hardlinkAlias = path.win32.join(hardlinked.paths.tempBase, 'config-hardlink.txt');
+  hardlinked.fakeFs.addHardlink(hardlinkAlias, configPath);
+  const hardlinkReadAttempts = [...hardlinked.fakeFs.readAttempts];
+  await assert.rejects(hardlinkedWriter.startProbe('high'), /PROFILE_FILE_LINK_DENIED/);
+  assert.deepEqual(
+    hardlinked.fakeFs.readAttempts.filter((file) => !hardlinkReadAttempts.includes(file)),
+    [],
+    'hardlinked content was not read',
+  );
+  assert.equal(hardlinked.calls.length, 1, 'app-server was not spawned');
+  assert.equal(
+    hardlinked.fakeFs.mutations.some((entry) => entry.startsWith('unlink:') || entry.startsWith('rmdir:')),
+    false,
+  );
+});
+
 test('marker and independent registry bind a unique directory identity; copied marker is not ownership', async () => {
   const f = fixture();
   const w = await writer(f);
@@ -318,7 +450,7 @@ test('marker and independent registry bind a unique directory identity; copied m
   assert.match(marker, /offline-codex-check/);
   const old = f.fakeFs.entries.get(f.fakeFs.key(profile))!;
   f.fakeFs.entries.set(f.fakeFs.key(profile), { kind: 'directory', id: old.id + 1000 });
-  await assert.rejects(w.writeNew('catalog.json', modelText), /PROFILE_FAIL_STOP/);
+  await assert.rejects(w.writeNew('catalog.json', modelText), /PROFILE_IDENTITY_CHANGED/);
   assert.equal(f.fakeFs.mutations.filter((x) => x.startsWith('open-wx:')).length, 1, 'only owner marker was created');
   assert.equal(f.calls.length, 0);
 });
@@ -328,8 +460,8 @@ test('writes only new allowlisted files using exclusive create and fail-stops on
   const w = await writer(f);
   assert.match(await w.bundled(), /gpt-6-luna/);
   await w.writeNew('catalog.json', modelText);
-  await assert.rejects(w.writeNew('catalog.json', modelText), /PROFILE_FAIL_STOP/);
-  await assert.rejects(w.startProbe('high'), /PROFILE_FAIL_STOP/);
+  await assert.rejects(w.writeNew('catalog.json', modelText), /PROFILE_FILE_DENIED/);
+  await assert.rejects(w.startProbe('high'), /PROFILE_FAILED/);
   assert.equal(f.calls.length, 1, 'only bundled catalog discovery may spawn');
   assert.equal(f.fakeFs.mutations.filter((x) => x.includes('catalog.json')).length, 3);
 });
@@ -340,7 +472,7 @@ test('rejects catalog metadata drift and any config change before app-server can
   await catalogWriter.bundled();
   const changedCatalog = JSON.parse(modelText) as { models: Record<string, unknown>[] };
   changedCatalog.models[0].some_new_builtin = true;
-  await assert.rejects(catalogWriter.writeNew('catalog.json', JSON.stringify(changedCatalog)), /PROFILE_FAIL_STOP/);
+  await assert.rejects(catalogWriter.writeNew('catalog.json', JSON.stringify(changedCatalog)), /PROFILE_CATALOG_DENIED/);
   assert.equal(catalogFixture.calls.length, 1);
   assert.equal(
     [...catalogFixture.fakeFs.entries.keys()].some((key) => key.endsWith('\\catalog.json')),
@@ -353,9 +485,9 @@ test('rejects catalog metadata drift and any config change before app-server can
   await configWriter.writeNew('catalog.json', modelText);
   await assert.rejects(
     configWriter.writeNew('config.toml', configText.replace('shell_tool=false', 'shell_tool=true')),
-    /PROFILE_FAIL_STOP/,
+    /PROFILE_CONFIG_DENIED/,
   );
-  await assert.rejects(configWriter.startProbe('high'), /PROFILE_FAIL_STOP/);
+  await assert.rejects(configWriter.startProbe('high'), /PROFILE_FAILED/);
   assert.equal(configFixture.calls.length, 1);
   assert.equal(
     [...configFixture.fakeFs.entries.keys()].some((key) => key.endsWith('\\config.toml')),
@@ -369,7 +501,7 @@ test('rejects catalog metadata drift and any config change before app-server can
   await fileWriter.writeNew('config.toml', configText);
   const catalogKey = [...fileFixture.fakeFs.entries.keys()].find((key) => key.endsWith('\\catalog.json'))!;
   fileFixture.fakeFs.entries.get(catalogKey)!.text = '{}';
-  await assert.rejects(fileWriter.startProbe('high'), /PROFILE_FAIL_STOP/);
+  await assert.rejects(fileWriter.startProbe('high'), /PROFILE_FILE_IDENTITY_CHANGED/);
   assert.equal(fileFixture.calls.length, 1, 'changed catalog was rejected before app-server spawn');
 });
 
@@ -442,7 +574,7 @@ test('one verified cleanup is allowed after a request-content refusal; successfu
   const f = fixture();
   const w = await writer(f);
   await w.bundled();
-  await assert.rejects(w.writeNew('catalog.json', '{"models":[]}'), /PROFILE_FAIL_STOP/);
+  await assert.rejects(w.writeNew('catalog.json', '{"models":[]}'), /PROFILE_CATALOG_DENIED/);
   const root = markerPath(f).slice(0, -'\\.harness-profile-owner'.length);
   const beforeCleanup = [...f.fakeFs.mutations];
   assert.ok(f.fakeFs.entries.has(f.fakeFs.key(root + '\\.harness-profile-owner')));
@@ -510,8 +642,8 @@ test('mkdir, marker, second-file write and close failures stop before any CLI sp
     }
     await w.bundled();
     await w.writeNew('catalog.json', modelText);
-    await assert.rejects(w.writeNew('config.toml', configText), /PROFILE_FAIL_STOP/);
-    await assert.rejects(w.startProbe('high'), /PROFILE_FAIL_STOP/);
+    await assert.rejects(w.writeNew('config.toml', configText), /PROFILE_OPERATION_FAILED/);
+    await assert.rejects(w.startProbe('high'), /PROFILE_FAILED/);
     assert.equal(f.calls.length, 1, label + ': no app-server start');
   }
 });
