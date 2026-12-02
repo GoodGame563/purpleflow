@@ -19,7 +19,7 @@ import {
 import { KIND_OPTIONS, StageEditor } from './StageEditor';
 import { GraphEditor } from './GraphEditor';
 import { RunDetails, STATUS } from './RunDetails';
-import { HarnessOperations, type HarnessOperation } from './operations';
+import { HarnessOperations, type HarnessOperation, type HarnessRequest } from './operations';
 
 export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [project, setProject] = useState(initialProject ?? '');
@@ -32,6 +32,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [runId, setRunId] = useState('');
   const [run, setRun] = useState<HarnessRun | null>(null);
   const [selectionEpoch, setSelectionEpoch] = useState(0);
+  const [authorityRevision, setAuthorityRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -44,6 +45,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [preview, setPreview] = useState<{ key: string; order: string[]; error: string } | null>(null);
   const mounted = useRef(true);
   const operations = useRef(new HarnessOperations(initialProject ?? ''));
+  const redrawAuthority = () => setAuthorityRevision((revision) => revision + 1);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -96,17 +98,19 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   // History is refreshed after actions. Only the selected run is polled, without overlapping requests.
   useEffect(() => {
     let active = true;
-    const read = operations.current.issueRead();
+    const request = operations.current.issueRequest('list');
     setHistoryLoading(!!project);
     if (project)
       void bridge.core
         .listHarnessRuns(project)
         .then((items) => {
-          const merged = operations.current.mergeHistory(items, read);
+          const merged = operations.current.mergeHistory(items, request);
           if (active && merged) {
-            setRuns(merged);
-            const selected = merged.find((item) => item.id === runId);
-            if (selected?.quarantineReason) setRun((current) => (current?.id === selected.id ? selected : current));
+            setRuns(merged.runs);
+            const selectedRunId = operations.current.selectedRunId;
+            if (selectedRunId) setRun(operations.current.getRun(project, selectedRunId));
+            if (merged.refreshRunIds.includes(selectedRunId)) setSelectionEpoch(operations.current.retrySelection());
+            redrawAuthority();
             setHistoryError('');
           }
         })
@@ -121,7 +125,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     return () => {
       active = false;
     };
-  }, [project, historyReload, runId]);
+  }, [project, historyReload]);
 
   useEffect(() => {
     let active = true;
@@ -132,33 +136,38 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       return;
     }
     const poll = async () => {
+      const request = operations.current.issueRequest('get', runId);
       try {
-        const read = operations.current.issueRead(runId);
         const next = await bridge.core.getHarnessRun(runId);
         if (!active) return;
-        const quarantineWasKnown = operations.current.knownQuarantine(read.project, runId) !== null;
-        const reconciled = operations.current.reconcileSelectedRun(next, read);
-        if (!operations.current.isCurrentRead(read, true)) return;
-        const clearedKnownQuarantine = quarantineWasKnown && !!reconciled && !reconciled.quarantineReason;
-        setRun((current) => {
-          if (!reconciled) return reconciled;
-          if (reconciled.quarantineReason) return reconciled;
-          if (clearedKnownQuarantine) return reconciled;
-          return !current || current.id !== reconciled.id || reconciled.updatedAt >= current.updatedAt ? reconciled : current;
-        });
-        setPollError(next ? '' : 'Прогон не найден. Обновите историю');
-        if (reconciled)
-          setRuns(
-            (items) =>
-              items?.map((item) =>
-                item.id === reconciled.id &&
-                (reconciled.quarantineReason || clearedKnownQuarantine || reconciled.updatedAt >= item.updatedAt)
-                  ? operations.current.acceptActionRun(reconciled)
-                  : item,
-              ) ?? items,
-          );
+        if (!next) {
+          operations.current.failSelectionRead(request, 'Прогон не найден. Повторите проверку');
+          setPollError('Прогон не найден. Повторите проверку');
+          setRun(operations.current.getRun(project, runId));
+          redrawAuthority();
+        } else {
+          const merged = operations.current.mergeSnapshot(next, request);
+          if (!merged) {
+            if (operations.current.selectionStatus === 'error') setPollError('Проверка вернула другой прогон. Повторите проверку');
+            setRun(operations.current.getRun(project, runId));
+            redrawAuthority();
+          } else {
+            setRun(merged.run);
+            setRuns(operations.current.runsForProject(project));
+            setPollError(merged.conflict ? 'Состояние изменилось между ответами. Выполняется новая проверка' : '');
+            if (merged.conflict || (!merged.accepted && operations.current.selectionStatus === 'pending')) {
+              setSelectionEpoch(operations.current.retrySelection());
+            }
+            redrawAuthority();
+          }
+        }
       } catch (e) {
-        if (active) setPollError(cleanErr(e));
+        if (active) {
+          operations.current.failSelectionRead(request, cleanErr(e));
+          setPollError(cleanErr(e));
+          setRun(operations.current.getRun(project, runId));
+          redrawAuthority();
+        }
       }
       if (active) timer = setTimeout(() => void poll(), 2000);
     };
@@ -167,10 +176,13 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       active = false;
       if (timer) clearTimeout(timer);
     };
-  }, [runId, selectionEpoch]);
+  }, [project, runId, selectionEpoch]);
 
   const dirty = !!draft && JSON.stringify(draft) !== saved;
-  const quarantinedRunSelected = Boolean(run && run.id === runId && run.quarantineReason);
+  void authorityRevision;
+  const selectionStatus = operations.current.selectionStatus;
+  const selectionConfirmed = operations.current.isSelectionConfirmed(runId);
+  const quarantinedRunSelected = !!runId && (operations.current.isQuarantined(project, runId) || !!run?.quarantineReason);
   const draftKey = draft ? `${project}\u0000${JSON.stringify(draft)}` : '';
   const programs = draft?.stages.filter((stage) => stage.kind === 'program') ?? [];
   let validation = '';
@@ -222,12 +234,17 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const updateStage = (stage: StageDraft) => {
     if (draft) setDraft({ ...draft, stages: draft.stages.map((item) => (item.id === stage.id ? stage : item)) });
   };
+  const refreshSelection = () => {
+    setPollError('');
+    setSelectionEpoch(operations.current.retrySelection());
+    redrawAuthority();
+  };
   const chooseProject = (path: string) => {
     if (operations.current.busy) return;
     if (path === project) return;
     if (dirty && !window.confirm('В сценарии есть несохранённые изменения. Открыть другой проект и отбросить их?')) return;
     operations.current.selectProject(path);
-    setSelectionEpoch((n) => n + 1);
+    setSelectionEpoch(operations.current.selectedGeneration);
     setRunId('');
     setRun(null);
     setRuns(null);
@@ -235,6 +252,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     setPollError('');
     setRequest('');
     setProject(path);
+    redrawAuthority();
   };
   const pickProject = async () => {
     try {
@@ -278,14 +296,21 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     setDraft(next);
     setStageId(next.stages[0]?.id ?? '');
   };
-  const acceptRun = (next: HarnessRun, operation: HarnessOperation, requireRun = false) => {
+  const acceptRun = (next: HarnessRun, operation: HarnessOperation, request: HarnessRequest, selectNewRun = false, requireRun = false) => {
     if (!mounted.current || !operations.current.isCurrent(operation, requireRun) || (requireRun && next.id !== operation.runId)) return;
-    operations.current.selectRun(next.id);
-    setSelectionEpoch((n) => n + 1);
-    const accepted = operations.current.acceptActionRun(next);
-    setRun(accepted);
-    setRunId(next.id);
-    setRuns((items) => [accepted, ...(items ?? []).filter((item) => item.id !== next.id)]);
+    const merged = operations.current.mergeSnapshot(next, request);
+    if (!merged) return;
+    if (selectNewRun) {
+      setSelectionEpoch(operations.current.selectRun(next.id, true));
+      setRunId(next.id);
+    }
+    setRun(operations.current.getRun(operation.project, next.id) ?? merged.run);
+    setRuns(operations.current.runsForProject(operation.project));
+    if (merged.conflict) {
+      setPollError('Ответы расходятся. Выполняется новая проверка');
+      if (next.id === operations.current.selectedRunId) setSelectionEpoch(operations.current.retrySelection());
+    }
+    redrawAuthority();
   };
   const finishOperation = (operation: HarnessOperation) => {
     if (operations.current.finish(operation) && mounted.current) setBusy(false);
@@ -317,18 +342,30 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const start = () =>
     action(async (operation) => {
       if (!draft) return;
+      if (!operations.current.isCurrentSelection(operation) || !operations.current.canStart()) {
+        throw new Error('Сначала завершите проверку выбранного прогона');
+      }
+      const requestToken = operations.current.issueRequest('action');
+      if (!operations.current.isCurrentSelection(operation) || !operations.current.canStart()) {
+        throw new Error('Проверка выбранного прогона завершилась. Запустите действие ещё раз');
+      }
       const next = await bridge.core.startHarnessRun(operation.project, request.trim(), buildWorkflow(draft));
-      if (mounted.current && operations.current.isCurrent(operation)) {
-        acceptRun(next, operation);
+      if (mounted.current && operations.current.isCurrentSelection(operation)) {
+        acceptRun(next, operation, requestToken, true);
         setNotice('Прогон создан с текущими параметрами');
       }
     });
   const submit = async (id: string, evidence: HarnessEvidence) => {
+    if (!operations.current.canSubmitEvidence(id, evidence)) throw new Error('Сначала проверьте выбранный прогон и внешний executionId');
     const operation = operations.current.begin();
     setBusy(true);
     try {
+      if (!operations.current.isCurrent(operation, true) || !operations.current.canSubmitEvidence(id, evidence)) {
+        throw new Error('Выбор прогона изменился. Повторите проверку перед отправкой отчёта');
+      }
+      const request = operations.current.issueRequest('action', operation.runId);
       const next = await bridge.core.recordHarnessEvidence(operation.runId, id, evidence);
-      acceptRun(next, operation, true);
+      acceptRun(next, operation, request, false, true);
     } finally {
       finishOperation(operation);
     }
@@ -602,6 +639,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                         !!previewError ||
                         !!unsupportedGraphStages.length ||
                         !request.trim() ||
+                        !operations.current.canStart() ||
                         quarantinedRunSelected
                       }
                       onClick={() => void start()}
@@ -631,6 +669,16 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                   {pollError}
                 </p>
               )}
+              {runId && (selectionStatus === 'pending' || selectionStatus === 'error') && (
+                <div className="harness-note" role="status" aria-live="polite">
+                  <span>
+                    {selectionStatus === 'pending'
+                      ? 'Проверяется выбранный прогон. До ответа запуск, повтор и внешние отчёты приостановлены.'
+                      : `Проверка не подтверждена: ${pollError || 'повторите адресное чтение прогона'}`}
+                  </span>
+                  {selectionStatus === 'error' && <Button onClick={refreshSelection}>Повторить проверку</Button>}
+                </div>
+              )}
               {historyLoading && (
                 <p className="harness-note" role="status">
                   Загрузка истории…
@@ -651,9 +699,11 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                           disabled={busy}
                           onClick={() => {
                             operations.current.selectRun(item.id, true);
-                            setSelectionEpoch((n) => n + 1);
-                            setRun(operations.current.acceptActionRun(item));
+                            setSelectionEpoch(operations.current.selectedGeneration);
+                            setRun(operations.current.getRun(project, item.id) ?? item);
                             setRunId(item.id);
+                            setPollError('');
+                            redrawAuthority();
                           }}
                         >
                           <strong>{item.request}</strong>
@@ -675,11 +725,19 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                   <RunDetails
                     run={run}
                     busy={busy}
+                    selectionReady={selectionConfirmed}
                     submit={submit}
                     retry={() =>
                       void action(async (operation) => {
+                        if (!operations.current.isCurrent(operation, true) || !operations.current.canRetrySelectedRun(operation.runId)) {
+                          throw new Error('Сначала проверьте выбранный прогон перед повтором');
+                        }
+                        const requestToken = operations.current.issueRequest('action', operation.runId);
+                        if (!operations.current.isCurrent(operation, true) || !operations.current.canRetrySelectedRun(operation.runId)) {
+                          throw new Error('Выбор прогона изменился. Повторите проверку');
+                        }
                         const next = await bridge.core.retryHarnessRun(operation.runId);
-                        acceptRun(next, operation, true);
+                        acceptRun(next, operation, requestToken, false, true);
                       })
                     }
                   />

@@ -1,4 +1,4 @@
-import type { HarnessRun } from '@purpleflow/core';
+import type { HarnessEvidence, HarnessRun } from '@purpleflow/core';
 
 export interface HarnessOperation {
   readonly project: string;
@@ -7,22 +7,44 @@ export interface HarnessOperation {
   readonly selectionEpoch: number;
 }
 
-export interface HarnessRead {
+export interface HarnessRequest {
   readonly project: string;
   readonly runId: string;
   readonly projectEpoch: number;
   readonly selectionEpoch: number;
   readonly sequence: number;
+  readonly kind: 'list' | 'get' | 'action';
 }
 
-/** A pending IPC reply may only update the project and run that requested it. */
+interface SnapshotRecord {
+  run: HarnessRun;
+  sequence: number;
+}
+
+interface QuarantineRecord {
+  reason: string;
+  run: HarnessRun;
+  cutoff: number;
+}
+
+export interface SnapshotMerge {
+  run: HarnessRun;
+  accepted: boolean;
+  conflict: boolean;
+  selectionConfirmed: boolean;
+}
+
+/** Tracks IPC causality and selected-run authority for one renderer session. */
 export class HarnessOperations {
   private epoch = 0;
   private selectionEpoch = 0;
-  private readSequence = 0;
+  private requestSequence = 0;
   private runId = '';
+  private confirmedSelectionEpoch = -1;
+  private selectionError = '';
   private active: HarnessOperation | null = null;
-  private readonly quarantines = new Map<string, { run: HarnessRun; cutoff: number }>();
+  private readonly snapshots = new Map<string, SnapshotRecord>();
+  private readonly quarantines = new Map<string, QuarantineRecord>();
 
   constructor(private project: string) {}
 
@@ -30,84 +52,210 @@ export class HarnessOperations {
     return this.active !== null;
   }
 
+  get selectedRunId(): string {
+    return this.runId;
+  }
+
+  get selectedProject(): string {
+    return this.project;
+  }
+
+  get selectedGeneration(): number {
+    return this.selectionEpoch;
+  }
+
+  get selectionStatus(): 'none' | 'pending' | 'error' | 'quarantined' | 'confirmed' {
+    if (!this.runId) return 'none';
+    if (this.quarantines.has(this.key(this.project, this.runId))) return 'quarantined';
+    if (this.confirmedSelectionEpoch === this.selectionEpoch) return 'confirmed';
+    return this.selectionError ? 'error' : 'pending';
+  }
+
   selectProject(project: string): void {
     this.project = project;
     this.runId = '';
     this.epoch += 1;
     this.selectionEpoch += 1;
+    this.confirmedSelectionEpoch = -1;
+    this.selectionError = '';
   }
 
-  selectRun(runId: string, forceEpoch = false): void {
-    if (forceEpoch || runId !== this.runId) this.selectionEpoch += 1;
+  selectRun(runId: string, forceEpoch = false): number {
+    if (forceEpoch || runId !== this.runId) {
+      this.selectionEpoch += 1;
+      this.confirmedSelectionEpoch = -1;
+      this.selectionError = '';
+    }
     this.runId = runId;
+    return this.selectionEpoch;
   }
 
-  issueRead(runId = ''): HarnessRead {
-    this.readSequence += 1;
+  retrySelection(): number {
+    if (!this.runId) return this.selectionEpoch;
+    this.selectionEpoch += 1;
+    this.confirmedSelectionEpoch = -1;
+    this.selectionError = '';
+    return this.selectionEpoch;
+  }
+
+  issueRequest(kind: HarnessRequest['kind'], runId = ''): HarnessRequest {
+    this.requestSequence += 1;
     return Object.freeze({
       project: this.project,
       runId,
       projectEpoch: this.epoch,
       selectionEpoch: this.selectionEpoch,
-      sequence: this.readSequence,
+      sequence: this.requestSequence,
+      kind,
     });
   }
 
-  isCurrentRead(read: HarnessRead, requireSelectedRun = false): boolean {
+  isCurrentRequest(request: HarnessRequest, requireSelectedRun = false): boolean {
     return (
-      read.project === this.project &&
-      read.projectEpoch === this.epoch &&
-      (!requireSelectedRun || (read.runId === this.runId && read.selectionEpoch === this.selectionEpoch))
+      request.project === this.project &&
+      request.projectEpoch === this.epoch &&
+      (!requireSelectedRun || (request.runId === this.runId && request.selectionEpoch === this.selectionEpoch && request.runId !== ''))
     );
   }
 
-  /** Lists can add quarantine knowledge, but only a later selected get can reconcile it. */
-  mergeHistory(items: HarnessRun[], read: HarnessRead) {
-    if (!this.isCurrentRead(read)) return null;
-    return items.map((item) => this.rememberOrOverlay(item));
+  isSelectionConfirmed(runId = this.runId): boolean {
+    return (
+      !!runId &&
+      runId === this.runId &&
+      this.confirmedSelectionEpoch === this.selectionEpoch &&
+      !this.quarantines.has(this.key(this.project, runId))
+    );
   }
 
-  /** A selected get issued after the latest quarantine observation is the sole clearing authority. */
-  reconcileSelectedRun(run: HarnessRun | null, read: HarnessRead) {
-    if (!this.isCurrentRead(read, true)) return null;
-    const key = this.quarantineKey(read.project, run?.id ?? read.runId);
-    if (!run) return this.quarantines.get(key)?.run ?? null;
-    if (run.quarantineReason) {
-      this.rememberOrOverlay(run);
-      return this.quarantines.get(key)?.run ?? run;
+  canStart(): boolean {
+    return !this.runId || this.isSelectionConfirmed();
+  }
+
+  canOperateSelectedRun(runId = this.runId): boolean {
+    return this.isSelectionConfirmed(runId);
+  }
+
+  canSubmitEvidence(stageId: string, evidence: HarnessEvidence): boolean {
+    if (!this.canOperateSelectedRun()) return false;
+    const run = this.getRun(this.project, this.runId);
+    if (!run || run.stop || evidence.cycle !== run.cycle) return false;
+    if (run.status !== 'waiting' && !(run.workflow.version === 2 && run.status === 'running')) return false;
+    const stage = run.workflow.stages.find((item) => item.id === stageId);
+    if (!stage || stage.kind !== 'external') return false;
+    const attempt = run.attempts.find((item) => item.cycle === run.cycle);
+    const result = attempt?.stages.find((item) => item.stageId === stageId && item.status === 'waiting');
+    if (!result) return false;
+    return result.executionId ? evidence.executionId === result.executionId : !evidence.executionId;
+  }
+
+  canRetrySelectedRun(runId = this.runId): boolean {
+    if (!this.canOperateSelectedRun(runId)) return false;
+    const run = this.getRun(this.project, runId);
+    return Boolean(
+      run &&
+      (run.status === 'failed' || run.status === 'blocked' || (run.status === 'interrupted' && run.workflow.version !== 2)) &&
+      run.cycle < 6,
+    );
+  }
+
+  mergeSnapshot(run: HarnessRun, request: HarnessRequest): SnapshotMerge | null {
+    if (!this.isCurrentRequest(request)) return null;
+    if (request.runId && run.id !== request.runId) {
+      if (run.quarantineReason) this.observeQuarantine(this.key(request.project, run.id), run);
+      if (request.kind === 'get' && this.isCurrentRequest(request, true)) this.failSelectionRead(request, 'Проверка вернула другой прогон');
+      return null;
     }
-    const known = this.quarantines.get(key);
-    if (!known) return run;
-    if (read.sequence <= known.cutoff) return { ...run, quarantineReason: known.run.quarantineReason };
-    this.quarantines.delete(key);
-    return run;
-  }
 
-  /** Action replies are useful snapshots, but never clear a known quarantine. */
-  acceptActionRun(run: HarnessRun) {
-    return this.rememberOrOverlay(run);
-  }
-
-  knownQuarantine(project: string, runId: string) {
-    return this.quarantines.get(this.quarantineKey(project, runId))?.run ?? null;
-  }
-
-  private rememberOrOverlay(run: HarnessRun) {
-    const key = this.quarantineKey(this.project, run.id);
-    if (run.quarantineReason) {
-      this.quarantines.set(key, { run, cutoff: this.readSequence });
-      return run;
+    const key = this.key(request.project, run.id);
+    if (run.quarantineReason) this.observeQuarantine(key, run);
+    if (
+      (request.kind === 'get' && !this.isCurrentRequest(request, true)) ||
+      (request.kind === 'action' && request.runId && !this.isCurrentRequest(request, true))
+    ) {
+      return { run: this.getRun(request.project, run.id) ?? run, accepted: false, conflict: false, selectionConfirmed: false };
     }
+
+    const incomingTime = this.timestamp(run.updatedAt);
+    const previous = this.snapshots.get(key);
+    let accepted = !previous;
+    let conflict = false;
+    if (previous) {
+      const timeOrder = this.compareTime(incomingTime, this.timestamp(previous.run.updatedAt));
+      const sequenceOrder = Math.sign(request.sequence - previous.sequence);
+      conflict = (timeOrder < 0 && sequenceOrder > 0) || (timeOrder > 0 && sequenceOrder < 0);
+      if (!conflict) accepted = timeOrder > 0 || (timeOrder === 0 && sequenceOrder > 0);
+    }
+
+    if (conflict) {
+      if (this.isCurrentRequest(request, true)) this.revokeSelection('Нужно повторно сверить состояние прогона');
+    } else if (accepted) {
+      const { quarantineReason: _reason, ...ordinaryRun } = run;
+      this.snapshots.set(key, { run: ordinaryRun as HarnessRun, sequence: request.sequence });
+    }
+
     const known = this.quarantines.get(key);
-    return known ? { ...run, quarantineReason: known.run.quarantineReason } : run;
+    let selectionConfirmed = false;
+    const currentAddressedGet = request.kind === 'get' && this.isCurrentRequest(request, true) && request.runId === run.id;
+    if (!conflict && accepted && currentAddressedGet && !run.quarantineReason) {
+      if (known && request.sequence > known.cutoff) this.quarantines.delete(key);
+      if (!this.quarantines.has(key)) {
+        this.confirmedSelectionEpoch = this.selectionEpoch;
+        this.selectionError = '';
+        selectionConfirmed = true;
+      }
+    }
+
+    return {
+      run: this.getRun(request.project, run.id) ?? run,
+      accepted,
+      conflict,
+      selectionConfirmed,
+    };
   }
 
-  private quarantineKey(project: string, runId: string) {
-    return `${project}\u0000${runId}`;
+  mergeHistory(items: HarnessRun[], request: HarnessRequest): { runs: HarnessRun[]; refreshRunIds: string[] } | null {
+    if (request.kind !== 'list' || !this.isCurrentRequest(request)) return null;
+    const refreshRunIds = new Set<string>();
+    const listedIds = new Set<string>();
+    for (const item of items) {
+      listedIds.add(item.id);
+      const merged = this.mergeSnapshot(item, request);
+      if (merged?.conflict && item.id === this.runId) refreshRunIds.add(item.id);
+    }
+    const projectPrefix = `${request.project}\u0000`;
+    for (const key of this.snapshots.keys()) if (key.startsWith(projectPrefix)) listedIds.add(key.slice(projectPrefix.length));
+    const runs = [...listedIds]
+      .map((id) => this.getRun(request.project, id))
+      .filter((run): run is HarnessRun => run !== null)
+      .sort((a, b) => this.timestamp(b.createdAt) - this.timestamp(a.createdAt));
+    return { runs, refreshRunIds: [...refreshRunIds] };
   }
 
-  isSelectedRun(runId: string): boolean {
-    return this.runId === runId;
+  failSelectionRead(request: HarnessRequest, message: string): boolean {
+    if (!this.isCurrentRequest(request, true)) return false;
+    this.confirmedSelectionEpoch = -1;
+    this.selectionError = message;
+    return true;
+  }
+
+  runsForProject(project: string): HarnessRun[] {
+    const prefix = `${project}\u0000`;
+    return [...this.snapshots.keys()]
+      .filter((key) => key.startsWith(prefix))
+      .map((key) => this.getRun(project, key.slice(prefix.length)))
+      .filter((run): run is HarnessRun => run !== null)
+      .sort((a, b) => this.timestamp(b.createdAt) - this.timestamp(a.createdAt));
+  }
+
+  getRun(project: string, runId: string): HarnessRun | null {
+    const record = this.snapshots.get(this.key(project, runId));
+    if (!record) return this.quarantines.get(this.key(project, runId))?.run ?? null;
+    const quarantine = this.quarantines.get(this.key(project, runId));
+    return quarantine ? { ...record.run, quarantineReason: quarantine.reason } : record.run;
+  }
+
+  isQuarantined(project: string, runId: string): boolean {
+    return this.quarantines.has(this.key(project, runId));
   }
 
   begin(): HarnessOperation {
@@ -130,9 +278,36 @@ export class HarnessOperations {
     );
   }
 
+  isCurrentSelection(operation: HarnessOperation): boolean {
+    return this.isCurrent(operation) && operation.selectionEpoch === this.selectionEpoch;
+  }
+
   finish(operation: HarnessOperation): boolean {
     if (this.active !== operation) return false;
     this.active = null;
     return true;
+  }
+
+  private observeQuarantine(key: string, run: HarnessRun) {
+    this.quarantines.set(key, { reason: run.quarantineReason!, run, cutoff: this.requestSequence });
+    if (key === this.key(this.project, this.runId)) this.revokeSelection('Прогон в карантине');
+  }
+
+  private revokeSelection(message: string) {
+    this.confirmedSelectionEpoch = -1;
+    this.selectionError = message;
+  }
+
+  private key(project: string, runId: string) {
+    return `${project}\u0000${runId}`;
+  }
+
+  private timestamp(value: string) {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
+  private compareTime(left: number, right: number) {
+    return Math.sign(left - right);
   }
 }

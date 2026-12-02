@@ -96,6 +96,47 @@ async function submitEvidence(l: Launched, id: string, stageId: string, evidence
   );
 }
 
+type HeldCoreReply = { held: boolean; release: () => void };
+
+async function holdCoreReply(l: Launched, method: 'listHarnessRuns' | 'getHarnessRun', firstArg: string) {
+  await l.app.evaluate(
+    ({ ipcMain }, filter) => {
+      type IpcHandler = (event: unknown, name: string, args: unknown[]) => Promise<unknown>;
+      type Gate = HeldCoreReply & { holdNext: boolean };
+      const ipc = ipcMain as unknown as {
+        _invokeHandlers: Map<string, IpcHandler>;
+        removeHandler: (channel: string) => void;
+        handle: (channel: string, listener: IpcHandler) => void;
+      };
+      const original = ipc._invokeHandlers.get('core:call');
+      if (!original) throw new Error('Missing core:call IPC handler');
+      const gate: Gate = { held: false, holdNext: true, release: () => {} };
+      (globalThis as typeof globalThis & { __p2aCycle6Gate?: Gate }).__p2aCycle6Gate = gate;
+      ipc.removeHandler('core:call');
+      ipc.handle('core:call', async (event, name, args) => {
+        const reply = await original(event, name, args);
+        if (name !== filter.method || args[0] !== filter.firstArg || !gate.holdNext) return reply;
+        gate.holdNext = false;
+        gate.held = true;
+        return new Promise((resolve) => {
+          gate.release = () => resolve(reply);
+        });
+      });
+    },
+    { method, firstArg },
+  );
+}
+
+async function waitForHeldReply(l: Launched) {
+  await expect
+    .poll(() => l.app.evaluate(() => (globalThis as typeof globalThis & { __p2aCycle6Gate: HeldCoreReply }).__p2aCycle6Gate.held))
+    .toBe(true);
+}
+
+async function releaseHeldReply(l: Launched) {
+  await l.app.evaluate(() => (globalThis as typeof globalThis & { __p2aCycle6Gate: HeldCoreReply }).__p2aCycle6Gate.release());
+}
+
 test('Harness graph runtime: real Python chooses a branch, joins concurrent peers once, and skips the inactive branch', async () => {
   expect(fs.existsSync(python), `Python runtime must exist at ${python}`).toBe(true);
   const box = makeSandbox();
@@ -902,6 +943,217 @@ test('Harness P2a UI: late healthy list and poll replies keep quarantine until a
     await release();
     await expect(detail.getByRole('status', { name: 'Прогон в карантине' })).toBeVisible();
     await expect(start).toBeDisabled();
+    expect(fs.readFileSync(counter, 'utf8')).toBe('x');
+    expect(l.errors).toEqual([]);
+  } finally {
+    await quit(l);
+    box.cleanup();
+  }
+});
+
+test('Harness P2a UI: repeat selection revokes Start and project switch ignores a late quarantine read', async () => {
+  const box = makeSandbox();
+  const l = await launch(box, { HARNESS_TEST_PYTHON: python });
+  const fence = (id: string) => path.join(box.profile, 'data', 'harness', 'runs', `${id}.json.dirty`);
+  const runFile = (id: string) => path.join(box.profile, 'data', 'harness', 'runs', `${id}.json`);
+  const counter = path.join(box.root, 'pending-selection-count.txt');
+
+  try {
+    await openHarness(l.page);
+    const workflow = graph(
+      'Повторный выбор карантинного прогона',
+      [
+        program(
+          'count',
+          'Счётчик Python',
+          `import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text()+'x' if p.exists() else 'x')`,
+          [counter],
+        ),
+      ],
+      [],
+    );
+    const run = await startOnProject(l, box.repo, workflow, 'Проверить ожидание адресного чтения');
+    await waitForRun(l.page, run.id, (value) => value.status === 'passed', 'Python effect should complete once');
+    const jsonBefore = fs.readFileSync(runFile(run.id), 'utf8');
+    const refresh = l.page.getByRole('button', { name: 'Обновить', exact: true });
+    const choice = l.page.locator('.harness-run-choice').filter({ hasText: 'Проверить ожидание адресного чтения' });
+    await refresh.click();
+    await expect(l.page.getByText('Загрузка истории…', { exact: true })).toHaveCount(0);
+    await expect(choice).toContainText('Пройдено');
+    await choice.click();
+    await l.page.getByLabel('Задача для этого запуска').fill('Нельзя запускать до свежей проверки');
+    const start = l.page.getByRole('button', { name: 'Запустить', exact: true });
+    const detail = l.page.getByRole('region', { name: 'Детали прогона' });
+    await expect(detail.locator('.harness-status.is-passed').first()).toHaveText('Пройдено');
+    await expect(start).toBeEnabled();
+
+    await holdCoreReply(l, 'getHarnessRun', run.id);
+    fs.writeFileSync(fence(run.id), 'test fixture: pending selection quarantine\n');
+    await choice.click();
+    await waitForHeldReply(l);
+    await expect(l.page.getByRole('status')).toContainText('Проверяется выбранный прогон');
+    await expect(start).toBeDisabled();
+    await expect(detail.locator('.harness-status.is-passed').first()).toHaveText('Пройдено');
+    expect(fs.readFileSync(counter, 'utf8')).toBe('x');
+
+    const secondRepo = path.join(box.root, 'second-project');
+    fs.cpSync(box.repo, secondRepo, { recursive: true });
+    await l.app.evaluate(({ dialog }, project) => {
+      dialog.showOpenDialog = (async () => ({ canceled: false, filePaths: [project] })) as typeof dialog.showOpenDialog;
+    }, secondRepo);
+    await l.page.getByRole('button', { name: 'Открыть проект', exact: true }).click();
+    await expect(l.page.locator('.harness-meta.mono.harness-wrap').filter({ hasText: secondRepo })).toBeVisible();
+    await expect(l.page.getByText('Прогонов пока нет. Настройте этапы и запустите задачу')).toBeVisible();
+    await releaseHeldReply(l);
+    await expect(l.page.getByRole('region', { name: 'Детали прогона' })).toHaveCount(0);
+    await expect(l.page.locator('.harness-run-choice')).toHaveCount(0);
+    expect(fs.readFileSync(runFile(run.id), 'utf8')).toBe(jsonBefore);
+    const runs = await l.page.evaluate(
+      (project) => (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core.listHarnessRuns(project),
+      box.repo,
+    );
+    expect(runs.map((item) => item.id)).toEqual([run.id]);
+    expect(l.errors).toEqual([]);
+  } finally {
+    await quit(l);
+    box.cleanup();
+  }
+});
+
+test('Harness P2a UI: pending selection keeps waiting forms and failed retries disabled', async () => {
+  const box = makeSandbox();
+  const l = await launch(box, { HARNESS_TEST_PYTHON: python });
+  const fence = (id: string) => path.join(box.profile, 'data', 'harness', 'runs', `${id}.json.dirty`);
+  const runFile = (id: string) => path.join(box.profile, 'data', 'harness', 'runs', `${id}.json`);
+  const failureCount = path.join(box.root, 'selection-failure-count.txt');
+
+  try {
+    const waitingWorkflow = graph('Ожидание внешнего отчёта', [external('receipt', 'Подтверждение ревизии')], []);
+    let waitingRun = await startOnProject(l, box.repo, waitingWorkflow, 'Нужен внешний отчёт');
+    waitingRun = await waitForRun(l.page, waitingRun.id, (value) => value.status === 'waiting', 'External stage should wait');
+    const waitingJson = fs.readFileSync(runFile(waitingRun.id), 'utf8');
+
+    const failedWorkflow = graph(
+      'Известная ошибка команды',
+      [
+        program(
+          'failure',
+          'Команда возвращает ошибку',
+          `import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text()+'x' if p.exists() else 'x'); raise SystemExit(9)`,
+          [failureCount],
+        ),
+      ],
+      [],
+    );
+    let failedRun = await startOnProject(l, box.repo, failedWorkflow, 'Ошибка с сохранённым результатом');
+    failedRun = await waitForRun(l.page, failedRun.id, (value) => value.status === 'failed', 'Program should fail');
+    const failedJson = fs.readFileSync(runFile(failedRun.id), 'utf8');
+
+    await openHarness(l.page);
+    const refresh = l.page.getByRole('button', { name: 'Обновить', exact: true });
+    await refresh.click();
+    await expect(l.page.getByText('Загрузка истории…', { exact: true })).toHaveCount(0);
+    const waitingChoice = l.page.locator('.harness-run-choice').filter({ hasText: 'Нужен внешний отчёт' });
+    const failedChoice = l.page.locator('.harness-run-choice').filter({ hasText: 'Ошибка с сохранённым результатом' });
+    await waitingChoice.click();
+    const detail = l.page.getByRole('region', { name: 'Детали прогона' });
+    const evidence = detail.getByRole('region', { name: /Форма отчёта/ });
+    const evidenceInput = evidence.getByLabel('Отчёт · JSON');
+    const evidenceButton = evidence.getByRole('button', { name: 'Передать отчёт', exact: true });
+    const start = l.page.getByRole('button', { name: 'Запустить', exact: true });
+    await expect(evidenceInput).toBeEnabled();
+    await expect(evidenceButton).toBeEnabled();
+
+    await holdCoreReply(l, 'getHarnessRun', waitingRun.id);
+    fs.writeFileSync(fence(waitingRun.id), 'test fixture: pending waiting selection fence\n');
+    await waitingChoice.click();
+    await waitForHeldReply(l);
+    await expect(evidenceInput).toBeDisabled();
+    await expect(evidenceButton).toBeDisabled();
+    await expect(start).toBeDisabled();
+    await releaseHeldReply(l);
+    await expect(detail.getByRole('status', { name: 'Прогон в карантине' })).toBeVisible();
+    await expect(evidenceInput).toBeDisabled();
+    expect(fs.readFileSync(runFile(waitingRun.id), 'utf8')).toBe(waitingJson);
+
+    fs.rmSync(fence(waitingRun.id));
+    await waitingChoice.click();
+    await expect(evidenceInput).toBeEnabled();
+    await failedChoice.click();
+    await expect(detail.locator('.harness-status.is-failed').first()).toHaveText('Ошибка');
+    const retry = detail.getByRole('button', { name: 'Новый цикл', exact: true });
+    await expect(retry).toBeEnabled();
+
+    await holdCoreReply(l, 'getHarnessRun', failedRun.id);
+    fs.writeFileSync(fence(failedRun.id), 'test fixture: pending failed selection fence\n');
+    await failedChoice.click();
+    await waitForHeldReply(l);
+    await expect(retry).toBeDisabled();
+    await expect(start).toBeDisabled();
+    await releaseHeldReply(l);
+    await expect(detail.getByRole('status', { name: 'Прогон в карантине' })).toBeVisible();
+    await expect(retry).toBeDisabled();
+    expect(fs.readFileSync(runFile(failedRun.id), 'utf8')).toBe(failedJson);
+    expect(fs.readFileSync(failureCount, 'utf8')).toBe('x');
+    expect(l.errors).toEqual([]);
+  } finally {
+    await quit(l);
+    box.cleanup();
+  }
+});
+
+test('Harness P2a UI: delayed waiting history cannot roll back a passed action snapshot', async () => {
+  const box = makeSandbox();
+  const l = await launch(box, { HARNESS_TEST_PYTHON: python });
+  const counter = path.join(box.root, 'stale-history-effect-count.txt');
+
+  try {
+    const workflow = graph(
+      'Внешняя проверка перед командой',
+      [
+        external('receipt', 'Подтверждение ревизии'),
+        program(
+          'effect',
+          'Команда после отчёта',
+          `import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.write_text(p.read_text()+'x' if p.exists() else 'x')`,
+          [counter],
+        ),
+      ],
+      [{ from: 'receipt', to: 'effect', on: 'pass' }],
+    );
+    const run = await startOnProject(l, box.repo, workflow, 'Сверить старый ответ истории');
+    const waitingRun = await waitForRun(l.page, run.id, (value) => value.status === 'waiting', 'External stage should wait');
+    await openHarness(l.page);
+    const refresh = l.page.getByRole('button', { name: 'Обновить', exact: true });
+    await refresh.click();
+    await expect(l.page.getByText('Загрузка истории…', { exact: true })).toHaveCount(0);
+    const choice = l.page.locator('.harness-run-choice').filter({ hasText: 'Сверить старый ответ истории' });
+    await expect(choice).toContainText('Ждёт внешний отчёт');
+    await choice.click();
+    const detail = l.page.getByRole('region', { name: 'Детали прогона' });
+    const evidence = detail.getByRole('region', { name: /Форма отчёта/ });
+    const evidenceInput = evidence.getByLabel('Отчёт · JSON');
+    const evidenceButton = evidence.getByRole('button', { name: 'Передать отчёт', exact: true });
+    await expect(evidenceButton).toBeEnabled();
+
+    await holdCoreReply(l, 'listHarnessRuns', box.repo);
+    await refresh.click();
+    await waitForHeldReply(l);
+    const report = receipt(waitingRun, 'receipt', 'synthetic-ui-reviewer', waitingRun.baseSha!);
+    await evidenceInput.fill(JSON.stringify(report, null, 2));
+    await evidenceButton.click();
+    await expect(detail.locator('.harness-status.is-passed').first()).toHaveText('Пройдено');
+    await expect(choice).toContainText('Пройдено');
+    await expect(evidence).toHaveCount(0);
+    expect(fs.readFileSync(counter, 'utf8')).toBe('x');
+
+    await releaseHeldReply(l);
+    await expect(l.page.getByText('Загрузка истории…', { exact: true })).toHaveCount(0);
+    await expect(choice).toContainText('Пройдено');
+    await expect(detail.locator('.harness-status.is-passed').first()).toHaveText('Пройдено');
+    await choice.click();
+    await expect(detail.locator('.harness-status.is-passed').first()).toHaveText('Пройдено');
+    await expect(choice).toContainText('Пройдено');
     expect(fs.readFileSync(counter, 'utf8')).toBe('x');
     expect(l.errors).toEqual([]);
   } finally {

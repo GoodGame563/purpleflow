@@ -98,11 +98,13 @@ function EvidenceForm({
 export function RunDetails({
   run,
   busy,
+  selectionReady,
   retry,
   submit,
 }: {
   run: HarnessRun;
   busy: boolean;
+  selectionReady: boolean;
   retry: () => void;
   submit: (stageId: string, evidence: HarnessEvidence) => Promise<void>;
 }) {
@@ -171,7 +173,12 @@ export function RunDetails({
       )}
       {['failed', 'blocked', 'interrupted'].includes(run.status) && !(run.status === 'interrupted' && run.workflow.version === 2) && (
         <div className="harness-retry">
-          <Button icon={<RotateCcw size={15} />} disabled={run.cycle >= 6 || Boolean(run.quarantineReason)} busy={busy} onClick={retry}>
+          <Button
+            icon={<RotateCcw size={15} />}
+            disabled={!selectionReady || run.cycle >= 6 || Boolean(run.quarantineReason)}
+            busy={busy}
+            onClick={retry}
+          >
             Новый цикл
           </Button>
           <span className="harness-meta">
@@ -362,7 +369,7 @@ export function RunDetails({
                       stageTitle={stage.title}
                       executionId={result.executionId}
                       submit={submit}
-                      disabled={busy || Boolean(run.quarantineReason)}
+                      disabled={busy || !selectionReady || Boolean(run.quarantineReason)}
                       quarantined={Boolean(run.quarantineReason)}
                     />
                   )}
