@@ -271,6 +271,8 @@ assert.equal(g.effects(),1)
 
 ## Задача 4. Один сервис для desktop, графа, CLI и будущего расписания
 
+Для задач 4–5 применять [план интеграции от 03.12.2026](2026-12-03-adapter-integration.md). Он уточняет сигнатуры на фактических ревизиях и порядок допуска START под блокировкой графа.
+
 Изменить `core/src/kernel.ts`, `core/src/runtime.ts`, `core/src/orchestrator.ts`, `core/src/harness.ts`, `core/src/model/{api,protocol,harness,adapters}.ts`.
 Изменить `app/electron-builder.yml` (включить CLI в extraResources), `app/src/shared/ipc.ts`, `app/src/preload/index.ts`, `app/src/main/{index,core-host}.ts`.
 Создать `app/src/main/adapter-vault.ts`, `app/src/main/adapter-pipe.ts`, `app/resources/adapter-cli.cjs`, `core/src/adapter-entry.test.ts`, `app/src/main/adapter-access.test.ts`.
