@@ -11,7 +11,8 @@ import { Orchestrator } from './orchestrator.js';
 import { killGroup } from './proc.js';
 import type { CoreSettings } from './types.js';
 import { HarnessService, defaultHarnessWorkflow, validateHarnessWorkflow } from './harness.js';
-import type { HarnessEvidence, HarnessRun, HarnessWorkflow } from './model/harness.js';
+import type { HarnessEdge, HarnessEvidence, HarnessGraph, HarnessRun, HarnessWorkflow } from './model/harness.js';
+import { compileGraph } from './harness-graph.js';
 
 const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
 const tsxCli = createRequire(import.meta.url).resolve('tsx/cli');
@@ -50,6 +51,15 @@ function program(script: string): HarnessWorkflow {
       },
     ],
   };
+}
+
+function graph(ids: string[], edges: HarnessEdge[] = []): HarnessGraph {
+  const stages = ids.map((id) => {
+    const stage = program('process.exit(0)').stages[0];
+    if (stage.kind !== 'program') throw new Error('Program expected');
+    return { ...stage, id, role: 'checks' as const };
+  });
+  return { version: 2, name: 'Проверки', stages, edges };
 }
 
 async function trustedStart(service: HarnessService, project: string, request: string, workflow: HarnessWorkflow) {
@@ -109,6 +119,111 @@ test('Harness validation rejects malformed inputs and stronger-review violations
   await assert.rejects(service.get('../escape'), /Invalid run ID/);
   await assert.rejects(service.start(project, ''), /Invalid request/);
   await assert.rejects(service.start('.', 'invalid', program('')), /absolute/);
+});
+
+test('Harness validates a finite graph return and rejects invalid topology or stages', async (t) => {
+  const { service, project } = fixture(t);
+  const g = graph(
+    ['a', 'b'],
+    [
+      { from: 'a', to: 'b', on: 'pass' },
+      { from: 'b', to: 'a', on: 'fail', maxReturns: 1 },
+    ],
+  );
+  assert.deepEqual(validateHarnessWorkflow(g), g);
+  assert.deepEqual(compileGraph(g), { order: ['a', 'b'], loops: new Map([['b', ['a', 'b']]]) });
+  for (const maxReturns of [0, -1, 1.2, Infinity, '1', null]) {
+    const invalid = { ...g, edges: [g.edges[0], { ...g.edges[1], maxReturns }] };
+    assert.throws(() => validateHarnessWorkflow(invalid));
+  }
+  assert.throws(() => validateHarnessWorkflow({ ...g, edges: [g.edges[0], { from: 'b', to: 'a', on: 'fail' }] }));
+  assert.throws(() => validateHarnessWorkflow({ ...g, edges: [...g.edges, { from: 'a', to: 'b', on: 'pass' }] }), /Duplicate/);
+  assert.throws(() => validateHarnessWorkflow({ ...g, edges: [{ from: 'missing', to: 'b', on: 'pass' }] }), /edge/i);
+  assert.throws(() => validateHarnessWorkflow({ ...g, edges: [{ ...g.edges[0], extra: true }] }), /edge/i);
+  assert.doesNotThrow(() =>
+    validateHarnessWorkflow(
+      graph(
+        ['constructor', 'b'],
+        [
+          { from: 'constructor', to: 'b', on: 'pass' },
+          { from: 'b', to: 'constructor', on: 'fail', maxReturns: 1 },
+        ],
+      ),
+    ),
+  );
+  assert.throws(
+    () =>
+      validateHarnessWorkflow(
+        graph(
+          ['a', 'b', 'c', 'd'],
+          [
+            { from: 'a', to: 'b', on: 'pass' },
+            { from: 'b', to: 'c', on: 'pass' },
+            { from: 'c', to: 'd', on: 'pass' },
+            { from: 'c', to: 'a', on: 'fail', maxReturns: 1 },
+            { from: 'd', to: 'b', on: 'fail', maxReturns: 1 },
+          ],
+        ),
+      ),
+    /overlap/,
+  );
+  assert.throws(
+    () =>
+      validateHarnessWorkflow(
+        graph(
+          ['a', 'b', 'c', 'd'],
+          [
+            { from: 'a', to: 'b', on: 'pass' },
+            { from: 'b', to: 'c', on: 'pass' },
+            { from: 'b', to: 'd', on: 'pass' },
+            { from: 'c', to: 'a', on: 'fail', maxReturns: 1 },
+          ],
+        ),
+      ),
+    /branches at b/,
+  );
+  assert.throws(
+    () =>
+      validateHarnessWorkflow(
+        graph(
+          ['a', 'b', 'c', 'd'],
+          [
+            { from: 'a', to: 'b', on: 'pass' },
+            { from: 'b', to: 'c', on: 'pass' },
+            { from: 'd', to: 'c', on: 'fail' },
+            { from: 'c', to: 'a', on: 'fail', maxReturns: 1 },
+          ],
+        ),
+      ),
+    /multiple direct inputs/,
+  );
+  assert.throws(
+    () =>
+      validateHarnessWorkflow(
+        graph(
+          ['a', 'b', 'c', 'd'],
+          [
+            { from: 'a', to: 'b', on: 'pass' },
+            { from: 'b', to: 'c', on: 'pass' },
+            { from: 'b', to: 'd', on: 'fail' },
+            { from: 'c', to: 'a', on: 'fail', maxReturns: 1 },
+          ],
+        ),
+      ),
+    /alternate fail exit/,
+  );
+  const forbidden = graph(['agent']);
+  const profileStage = defaultHarnessWorkflow().stages[0];
+  if (profileStage.kind !== 'external') throw new Error('External profile expected');
+  forbidden.stages[0] = {
+    ...forbidden.stages[0],
+    kind: 'agent',
+    adapter: 'codex',
+    isolation: 'project-only',
+    profile: profileStage.profile,
+  };
+  assert.throws(() => validateHarnessWorkflow(forbidden), /Graph stages/);
+  await assert.rejects(service.start(project, 'Graph is not yet runnable', g), /not available yet/);
 });
 
 test('Harness blocks unsupported isolation and codex strict capabilities without invoking any model', async (t) => {
