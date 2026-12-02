@@ -1220,3 +1220,148 @@ test('missing external policy denies result recording before any exposure', (t) 
     false,
   );
 });
+
+test('scoped leases expose only selected and connected refs, and child access expires with its parent', (t) => {
+  const r = trackedRegistry({ dataDir: tempDir(t) });
+  const seed = r.openLease('B', 'seed');
+  const allowed = r.appendOwn(seed, 0, 'selected marker');
+  r.appendOwn(seed, 1, 'closed marker');
+  r.setGrant(r.revision, 'A', 'B', { mode: 'saved' });
+
+  const parentWindow = { ownSaved: false, connected: ['B'], exact: [] as Ref[] };
+  const parent = r.openScoped('A', 'parent', parentWindow);
+  parentWindow.connected.push('C');
+  const selected = r.readExact(parent, [allowed]);
+  assert.deepEqual(
+    selected.map((item) => item.ref),
+    [allowed],
+  );
+  assert.deepEqual(
+    r.select(parent, 'closed marker').items.map((item) => item.ref.id),
+    ['lesson:seed:1'],
+  );
+  r.setGrant(r.revision, 'D', 'B', { mode: 'saved' });
+  const child = r.openScoped('D', 'child', { ownSaved: false, connected: [], exact: [allowed] }, parent);
+  assert.deepEqual(
+    r.select(child, '').items.map((item) => item.ref),
+    [allowed],
+  );
+  assert.deepEqual(r.select(child, 'closed marker').items, []);
+  const childLesson = r.appendOwn(child, 0, 'child derived lesson');
+  const childOwner = r.openLease('D', 'owner');
+  assert.equal(r.select(childOwner, 'child derived lesson').items[0]?.ref.id, childLesson.id);
+  assert.deepEqual(r.select(parent, 'child derived lesson').items, []);
+  r.setGrant(r.revision, 'E', 'B', { mode: 'deny' });
+  assert.throws(
+    () => r.openScoped('E', 'denied-child', { ownSaved: false, connected: [], exact: [allowed] }, parent),
+    /parent access window/,
+  );
+  r.setGrant(r.revision, 'D', 'B', { mode: 'deny' });
+  assert.throws(() => r.select(child, 'selected marker'));
+  r.retire(parent);
+  r.retire(parent);
+  assert.throws(() => r.select(child, 'selected marker'));
+  assert.deepEqual(r.select(seed, 'closed marker').items.length, 1);
+});
+
+test('scoped readExact is all-or-nothing and scoped derivation retains labels without granting direct reads', (t) => {
+  const r = trackedRegistry({ dataDir: tempDir(t) });
+  const seed = r.openLease('A', 'seed');
+  const allowed = r.appendOwn(seed, 0, 'allowed marker');
+  const hidden = r.appendOwn(seed, 1, 'hidden marker');
+  const scoped = r.openScoped('A', 'strict', { ownSaved: false, connected: [], exact: [allowed] });
+  assert.throws(() => r.readExact(scoped, [allowed, hidden]), /unavailable/);
+  assert.deepEqual(r.currentLabels(scoped), { origin: [], requires: [] });
+  const copied = r.readExact(scoped, [allowed])[0]!;
+  copied.text = 'mutated return';
+  assert.equal(r.select(scoped, 'allowed marker').items[0]?.text, 'allowed marker');
+  const labels = r.currentLabels(scoped);
+  assert.deepEqual(labels.requires, [allowed]);
+  const forged = structuredClone(labels);
+  forged.requires = [];
+  assert.throws(() => r.recordDerivedRead(scoped, forged), /not issued/);
+  r.recordDerivedRead(scoped, labels);
+  const lesson = r.appendOwn(scoped, 0, 'derived marker');
+  const owner = r.openLease('A', 'owner');
+  assert.equal(r.select(owner, 'derived marker').items[0]?.ref.id, lesson.id);
+  assert.deepEqual(r.select(scoped, 'hidden marker').items, []);
+  assert.throws(() =>
+    r.recordRead(scoped, {
+      kind: 'external',
+      source: 'X',
+      account: 'acct',
+      resource: 'r',
+      version: 'v1',
+      hash: '0'.repeat(64),
+    }),
+  );
+  assert.throws(() => r.propose(scoped, allowed, 'proposal from strict window'));
+});
+
+test('scoped child refuses a required external dependency and does not inherit it from parent', (t) => {
+  const external = { kind: 'external' as const, source: 'X', account: 'acct', resource: 'r', version: 'v1', hash: '0'.repeat(64) };
+  const r = trackedRegistry({
+    dataDir: tempDir(t),
+    externalPolicy: { revision: () => '1', allowed: () => true },
+  });
+  const seed = r.openLease('A', 'seed');
+  const derived = r.appendOwn(seed, 0, 'requires external', { requires: [] });
+  // Persisted memory provenance may name an external dependency only after a trusted read.
+  r.recordRead(seed, external);
+  const dependent = r.appendOwn(seed, 1, 'dependent lesson');
+  r.setGrant(r.revision, 'B', 'A', { mode: 'saved' });
+  const parent = r.openScoped('B', 'parent', { ownSaved: false, connected: ['A'], exact: [] });
+  assert.ok(derived.id);
+  assert.throws(() => r.openScoped('C', 'child', { ownSaved: false, connected: [], exact: [dependent] }, parent), /parent access window/);
+});
+
+test('scoped owner history is available only through exact trusted selection', (t) => {
+  const historyText = ['owner history one', 'owner history two'];
+  const r = trackedRegistry({
+    dataDir: tempDir(t),
+    readTranscript: (source) => {
+      assert.equal(source, 'A');
+      return historyText.map((text, index) => ({ id: `m${index + 1}`, text, origin: [], requires: [] }));
+    },
+  });
+  const message: Ref = {
+    source: 'A',
+    kind: 'message',
+    id: 'm1',
+    version: 1,
+    hash: createHash('sha256').update(historyText[0]!).digest('hex'),
+  };
+  const scoped = r.openScoped('A', 'owner-history', { ownSaved: false, connected: [], exact: [message] });
+  assert.deepEqual(
+    r.select(scoped, 'owner history').items.map((item) => item.ref),
+    [message],
+  );
+  assert.deepEqual(
+    r.readExact(scoped, [message]).map((item) => item.text),
+    [historyText[0]],
+  );
+  assert.deepEqual(r.select(scoped, 'owner history two').items, []);
+});
+
+test('scoped transcript callback revocation aborts selection before registering a page', (t) => {
+  const dir = tempDir(t);
+  let revokeOnRead = false;
+  let r!: ReturnType<typeof createMemoryRegistry>;
+  r = trackedRegistry({
+    dataDir: dir,
+    readTranscript: (source) => {
+      assert.equal(source, 'B');
+      if (revokeOnRead) {
+        revokeOnRead = false;
+        r.setGrant(r.revision, 'A', 'B', { mode: 'deny' });
+      }
+      return [{ id: 'm1', text: 'scoped callback marker', origin: [], requires: [] }];
+    },
+  });
+  r.setGrant(r.revision, 'A', 'B', { mode: 'transcript' });
+  const scoped = r.openScoped('A', 'attempt', { ownSaved: false, connected: ['B'], exact: [] });
+  revokeOnRead = true;
+  assert.throws(() => r.select(scoped, 'marker'), /stale|lease/i);
+  const reopened = r.openScoped('A', 'attempt-2', { ownSaved: false, connected: ['B'], exact: [] });
+  assert.deepEqual(r.select(reopened, 'marker').items, []);
+});

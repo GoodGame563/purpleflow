@@ -10,9 +10,11 @@ import type {
   MemoryGrant,
   MemoryItem,
   MemoryLease,
+  MemoryLabels,
   MemoryPage,
   MemoryRef,
   MemoryRegistry,
+  ReadWindow,
   MemoryTranscriptMessage,
 } from '../model/memory.js';
 import { acquireMemoryWriterLock, type MemoryWriterLock } from './memoryLock.js';
@@ -35,6 +37,11 @@ export type { MemoryRef as Ref } from '../model/memory.js';
 export interface MemoryRuntime extends MemoryRegistry {
   /** Issuer-only API; the trusted caller binds the reader and attempt before handing out a lease. */
   openLease(reader: string, attempt: string): MemoryLease;
+  openScoped(reader: string, attempt: string, window: ReadWindow, parent?: MemoryLease): MemoryLease;
+  readExact(lease: MemoryLease, refs: MemoryRef[]): MemoryItem[];
+  currentLabels(lease: MemoryLease): MemoryLabels;
+  recordDerivedRead(lease: MemoryLease, labels: MemoryLabels): void;
+  retire(lease: MemoryLease): void;
 }
 
 interface Proposal {
@@ -59,6 +66,8 @@ interface State {
 interface LeaseState {
   reader: string;
   attempt: string;
+  window?: ReadWindow;
+  parentToken?: string;
   /** Items directly returned to the caller; nested dependencies are not exposed refs. */
   exposed: Map<string, MemoryItem>;
   /** Immutable-by-convention snapshots for direct items and their required closure. */
@@ -69,6 +78,8 @@ interface LeaseState {
   externalProvenance: Map<string, ExternalRef>;
   /** Required dependencies returned with each actually disclosed external object. */
   externalRequirements: Map<string, MemoryDependency[]>;
+  derivedLabels: MemoryLabels;
+  issuedLabels: Map<string, MemoryLabels>;
 }
 
 export interface MemoryRegistryOptions {
@@ -380,9 +391,10 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     }
     return [...current.values()];
   };
-  const transcriptFor = (reader: string, source: string, cache?: Map<string, MemoryItem[]>): MemoryItem[] => {
+  const transcriptFor = (reader: string, source: string, cache?: Map<string, MemoryItem[]>, allowOwnerHistory = false): MemoryItem[] => {
     const grant = grantFor(reader, source);
-    if (reader === source || grant?.mode !== 'transcript' || !options.readTranscript) return [];
+    if ((!allowOwnerHistory && reader === source) || (reader !== source && grant?.mode !== 'transcript') || !options.readTranscript)
+      return [];
     const cached = cache?.get(source);
     if (cached) return cached;
     const messageIds = new Set<string>();
@@ -470,6 +482,124 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     if (!found) throw new Error('Invalid or stale memory lease');
     return found;
   };
+  const leaseByToken = (token: string): LeaseState => {
+    const found = leases.get(token);
+    if (!found || closed) throw new Error('Invalid or stale memory lease');
+    return found;
+  };
+  const explicitlyDenied = (reader: string, source: string): boolean => reader !== source && grantFor(reader, source)?.mode === 'deny';
+  const windowAllows = (session: LeaseState, ref: MemoryRef): boolean => {
+    if (!session.window) return true;
+    return (
+      session.window.exact.some((candidate) => same(candidate, ref)) ||
+      (session.window.ownSaved && session.reader === ref.source && ref.kind === 'entry') ||
+      session.window.connected.includes(ref.source)
+    );
+  };
+  const resolveScoped = (
+    session: LeaseState,
+    ref: MemoryRef,
+    direct = true,
+    seen = new Set<string>(),
+    transcriptCache = new Map<string, MemoryItem[]>(),
+  ): MemoryItem | undefined => {
+    const key = refKey(ref);
+    if (seen.has(key) || seen.size >= 256 || (direct && !windowAllows(session, ref))) return undefined;
+    const nextSeen = new Set(seen);
+    nextSeen.add(key);
+    let item: MemoryItem | undefined;
+    if (session.parentToken) {
+      if (explicitlyDenied(session.reader, ref.source)) return undefined;
+      item = resolveScoped(leaseByToken(session.parentToken), ref, direct, seen, transcriptCache);
+    } else if (session.window && ref.kind === 'message' && ref.source === session.reader) {
+      item = transcriptFor(session.reader, ref.source, transcriptCache, true).find((candidate) => same(candidate.ref, ref));
+    } else {
+      item = resolveReadable(session.reader, session.attempt, ref, new Set(), transcriptCache);
+    }
+    if (!item) return undefined;
+    for (const required of item.requires) {
+      if (required.kind === 'external') {
+        // External privileges cannot be delegated through a memory lease.
+        if (session.parentToken || !resolveDependencyReadable({ reader: session.reader, attempt: session.attempt }, required))
+          return undefined;
+        continue;
+      }
+      if (!resolveScoped(session, required, false, nextSeen, transcriptCache)) return undefined;
+    }
+    return item;
+  };
+  const candidatesForLease = (session: LeaseState, transcriptCache = new Map<string, MemoryItem[]>()): MemoryItem[] => {
+    const candidates: MemoryItem[] = [];
+    if (!session.window) {
+      const sources = new Set(state.entries.map((entry) => entry.ref.source));
+      for (const row of state.grants) if (row.reader === session.reader) sources.add(row.source);
+      for (const source of sources) {
+        const grant = grantFor(session.reader, source);
+        if (!grant || grant.mode === 'deny') continue;
+        if (grant.mode === 'transcript') candidates.push(...transcriptFor(session.reader, source, transcriptCache));
+        else candidates.push(...currentEntriesFor(session.reader, source));
+      }
+    } else {
+      if (session.window.ownSaved) candidates.push(...currentEntriesFor(session.reader, session.reader));
+      for (const source of session.window.connected) {
+        const grant = grantFor(session.reader, source);
+        if (!grant || grant.mode === 'deny') continue;
+        if (grant?.mode === 'transcript') candidates.push(...transcriptFor(session.reader, source, transcriptCache));
+        else if (grant) candidates.push(...currentEntriesFor(session.reader, source));
+      }
+      for (const ref of session.window.exact) {
+        const item = resolveScoped(session, ref, true, new Set(), transcriptCache);
+        if (item) candidates.push(item);
+      }
+    }
+    return [...new Map(candidates.map((item) => [refKey(item.ref), item])).values()];
+  };
+  const prepareExposure = (session: LeaseState, selected: MemoryItem[], transcriptCache = new Map<string, MemoryItem[]>()) => {
+    const pendingSnapshots = new Map<string, MemoryItem>();
+    const pendingExternalSnapshots = new Map<string, ExternalRef>();
+    const recordClosure = (item: MemoryItem, pathSeen = new Set<string>()): void => {
+      const key = refKey(item.ref);
+      if (pathSeen.has(key)) throw new Error('STALE_PROVENANCE: cyclic disclosure closure');
+      pathSeen.add(key);
+      const prior = session.provenance.get(key) ?? pendingSnapshots.get(key);
+      if (prior && !sameItemSnapshot(prior, item)) throw new Error('STALE_PROVENANCE: metadata changed for an exact ref');
+      const snapshot = prior ?? clone(item);
+      pendingSnapshots.set(key, snapshot);
+      for (const required of snapshot.requires) {
+        if (required.kind === 'external') {
+          if (session.parentToken || !externalAllowed({ reader: session.reader, attempt: session.attempt }, required, 'read')) {
+            throw new Error('STALE_PROVENANCE: required external disclosure is not readable');
+          }
+          pendingExternalSnapshots.set(externalKey(required), clone(required));
+          continue;
+        }
+        const dependency = resolveScoped(session, required, false);
+        if (!dependency) throw new Error('STALE_PROVENANCE: required disclosure is no longer readable');
+        recordClosure(dependency, pathSeen);
+      }
+      pathSeen.delete(key);
+    };
+    for (const item of selected) {
+      const current = resolveScoped(session, item.ref, true, new Set(), transcriptCache);
+      if (!current) throw new Error('Memory selection access changed during callback');
+      if (!sameItemSnapshot(item, current)) throw new Error('STALE_PROVENANCE: metadata changed during scoped selection');
+      recordClosure(current);
+    }
+    return { pendingSnapshots, pendingExternalSnapshots, transcriptCache };
+  };
+  const commitExposure = (
+    session: LeaseState,
+    selected: MemoryItem[],
+    pendingSnapshots: Map<string, MemoryItem>,
+    pendingExternalSnapshots: Map<string, ExternalRef>,
+  ) => {
+    for (const [key, item] of pendingSnapshots) session.provenance.set(key, clone(item));
+    for (const [key, ref] of pendingExternalSnapshots) session.externalProvenance.set(key, clone(ref));
+    for (const item of selected) {
+      const key = refKey(item.ref);
+      if (!session.exposed.has(key)) session.exposed.set(key, clone(session.provenance.get(key)!));
+    }
+  };
   const beginLeaseOperation = (lease: MemoryLease) => {
     const session = leaseFor(lease);
     const token = lease.token;
@@ -484,6 +614,13 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
   const assertCurrentOperation = (lease: MemoryLease, session: LeaseState, expectedRev: number): void => {
     if (state.rev !== expectedRev) throw new Error('Memory operation became stale during callback');
     if (leaseFor(lease) !== session) throw new Error('Memory operation lease became stale during callback');
+    let current = session;
+    const seen = new Set<string>();
+    while (current.parentToken) {
+      if (seen.has(current.parentToken)) throw new Error('Memory delegation chain is invalid');
+      seen.add(current.parentToken);
+      current = leaseByToken(current.parentToken);
+    }
   };
   const transact = (expectedRev: number, mutate: (next: State) => void): number => {
     if (closed) throw new Error('Memory registry is closed');
@@ -538,8 +675,16 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     }
     for (const ref of lease.externalExposed.values()) addExternalLineage(ref);
     for (const ref of explicit) requires.set(refKey(ref), ref);
+    for (const dependency of lease.derivedLabels.origin) origin.set(dependencyKey(dependency), dependency);
+    for (const dependency of lease.derivedLabels.requires) requires.set(dependencyKey(dependency), dependency);
     return { origin: [...origin.values()], requires: [...requires.values()] };
   };
+  const emptyLabels = (): MemoryLabels => ({ origin: [], requires: [] });
+  const labelsKey = (labels: MemoryLabels) =>
+    JSON.stringify({
+      origin: [...new Set(labels.origin.map(dependencyKey))].sort(),
+      requires: [...new Set(labels.requires.map(dependencyKey))].sort(),
+    });
 
   return {
     get revision() {
@@ -557,8 +702,92 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         externalExposed: new Map(),
         externalProvenance: new Map(),
         externalRequirements: new Map(),
+        derivedLabels: emptyLabels(),
+        issuedLabels: new Map(),
       });
       return Object.freeze({ token });
+    },
+    openScoped(reader, attempt, window, parent) {
+      if (closed) throw new Error('Memory registry is closed');
+      if (!validId(reader) || !validId(attempt) || !window || typeof window !== 'object') throw new Error('Invalid scoped lease');
+      if (typeof window.ownSaved !== 'boolean' || !Array.isArray(window.connected) || !Array.isArray(window.exact))
+        throw new Error('Invalid scoped memory window');
+      if (window.connected.length > 10_000 || window.exact.length > 10_000) throw new Error('Scoped memory window is too large');
+      const copiedWindow: ReadWindow = {
+        ownSaved: window.ownSaved,
+        connected: [
+          ...new Set(
+            window.connected.map((source) => {
+              if (!validId(source)) throw new Error('Invalid connected memory source');
+              return source;
+            }),
+          ),
+        ],
+        exact: window.exact.map((ref) => {
+          validateRef(ref);
+          return clone(ref);
+        }),
+      };
+      if (new Set(copiedWindow.exact.map(refKey)).size !== copiedWindow.exact.length) throw new Error('Duplicate exact memory ref');
+      let parentSession: LeaseState | undefined;
+      let release = () => {};
+      let parentRevision = state.rev;
+      if (parent) {
+        if (copiedWindow.ownSaved || copiedWindow.connected.length) throw new Error('Child memory windows may contain exact refs only');
+        const operation = beginLeaseOperation(parent);
+        parentSession = operation.session;
+        release = operation.release;
+        parentRevision = state.rev;
+        try {
+          const childSession: LeaseState = {
+            reader,
+            attempt,
+            window: copiedWindow,
+            parentToken: parent.token,
+            exposed: new Map(),
+            provenance: new Map(),
+            externalExposed: new Map(),
+            externalProvenance: new Map(),
+            externalRequirements: new Map(),
+            derivedLabels: emptyLabels(),
+            issuedLabels: new Map(),
+          };
+          const transcriptCache = new Map<string, MemoryItem[]>();
+          for (const ref of copiedWindow.exact) {
+            if (
+              explicitlyDenied(reader, ref.source) ||
+              !resolveScoped(parentSession, ref, true, new Set(), transcriptCache) ||
+              !resolveScoped(childSession, ref, true, new Set(), transcriptCache)
+            ) {
+              throw new Error('Child memory ref is outside the parent access window');
+            }
+          }
+          assertCurrentOperation(parent, parentSession, parentRevision);
+        } catch (error) {
+          release();
+          throw error;
+        }
+      }
+      try {
+        if (state.rev !== parentRevision) throw new Error('Scoped memory window became stale');
+        const token = randomBytes(32).toString('base64url');
+        leases.set(token, {
+          reader,
+          attempt,
+          window: copiedWindow,
+          ...(parent ? { parentToken: parent.token } : {}),
+          exposed: new Map(),
+          provenance: new Map(),
+          externalExposed: new Map(),
+          externalProvenance: new Map(),
+          externalRequirements: new Map(),
+          derivedLabels: emptyLabels(),
+          issuedLabels: new Map(),
+        });
+        return Object.freeze({ token });
+      } finally {
+        release();
+      }
     },
     setGrant(rev, reader, source, grant) {
       if (!validId(reader) || !validId(source) || reader === source) throw new Error('Invalid reader/source pair');
@@ -600,24 +829,14 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
             throw new Error('Invalid or stale memory cursor');
           }
         }
-        const sources = new Set(state.entries.map((entry) => entry.ref.source));
         const transcriptCache = new Map<string, MemoryItem[]>();
         const transcriptOrder = new Map<string, number>();
-        for (const grant of state.grants) if (grant.reader === session.reader) sources.add(grant.source);
-        const candidates: MemoryItem[] = [];
-        for (const source of sources) {
-          const grant = grantFor(session.reader, source);
-          if (!grant || grant.mode === 'deny') continue;
-          // ACL filtering happens before search, counts, sorting, or pagination.
-          if (grant.mode === 'transcript') {
-            for (const [index, item] of transcriptFor(session.reader, source, transcriptCache).entries()) {
-              transcriptOrder.set(refKey(item.ref), index);
-              if (resolveReadable(session.reader, session.attempt, item.ref, new Set(), transcriptCache)) candidates.push(item);
-            }
-          } else {
-            for (const entry of currentEntriesFor(session.reader, source)) {
-              if (resolveReadable(session.reader, session.attempt, entry.ref, new Set(), transcriptCache)) candidates.push(entry);
-            }
+        const candidates = candidatesForLease(session, transcriptCache).filter(
+          (item) => !!resolveScoped(session, item.ref, true, new Set(), transcriptCache),
+        );
+        for (const source of new Set(candidates.filter((item) => item.ref.kind === 'message').map((item) => item.ref.source))) {
+          for (const [index, item] of transcriptFor(session.reader, source, transcriptCache).entries()) {
+            transcriptOrder.set(refKey(item.ref), index);
           }
         }
         const normalizedQuery = query.trim().toLocaleLowerCase();
@@ -635,32 +854,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
           });
         const pageSize = Math.max(1, Math.min(options.pageSize ?? PAGE_SIZE, PAGE_SIZE));
         const selected = filtered.slice(offset, offset + pageSize);
-        const pendingSnapshots = new Map<string, MemoryItem>();
-        const pendingExternalSnapshots = new Map<string, ExternalRef>();
-        const recordClosure = (item: MemoryItem, pathSeen = new Set<string>()): void => {
-          const key = refKey(item.ref);
-          if (pathSeen.has(key)) throw new Error('STALE_PROVENANCE: cyclic disclosure closure');
-          pathSeen.add(key);
-          const prior = session.provenance.get(key) ?? pendingSnapshots.get(key);
-          if (prior && !sameItemSnapshot(prior, item)) {
-            throw new Error('STALE_PROVENANCE: metadata changed for an exact ref');
-          }
-          const snapshot = prior ?? clone(item);
-          pendingSnapshots.set(key, snapshot);
-          for (const required of snapshot.requires) {
-            const dependency = resolveDependencyReadable(
-              { reader: session.reader, attempt: session.attempt },
-              required,
-              new Set(),
-              transcriptCache,
-            );
-            if (!dependency) throw new Error('STALE_PROVENANCE: required disclosure is no longer readable');
-            if (required.kind === 'external') pendingExternalSnapshots.set(externalKey(required), clone(required));
-            else recordClosure(dependency as MemoryItem, pathSeen);
-          }
-          pathSeen.delete(key);
-        };
-        for (const item of selected) recordClosure(item);
+        const { pendingSnapshots, pendingExternalSnapshots } = prepareExposure(session, selected, transcriptCache);
         const nextOffset = offset + selected.length;
         const next =
           nextOffset < filtered.length
@@ -670,23 +864,120 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
             : undefined;
         if (state.rev !== selectionRevision) throw new Error('Memory selection became stale during callback');
         if (leaseFor(lease) !== session) throw new Error('Memory lease became stale during callback');
-        for (const item of selected) {
-          if (!resolveReadable(session.reader, session.attempt, item.ref, new Set(), transcriptCache)) {
-            throw new Error('Memory selection access changed during callback');
-          }
-        }
         assertExternalRevision(externalContext, policyRevision);
         assertCurrentOperation(lease, session, selectionRevision);
-        for (const [key, item] of pendingSnapshots) session.provenance.set(key, clone(item));
-        for (const [key, ref] of pendingExternalSnapshots) session.externalProvenance.set(key, clone(ref));
-        for (const item of selected) {
-          const key = refKey(item.ref);
-          if (!session.exposed.has(key)) session.exposed.set(key, clone(session.provenance.get(key)!));
-        }
+        commitExposure(session, selected, pendingSnapshots, pendingExternalSnapshots);
         return { items: clone(selected), ...(next ? { next } : {}) };
       } finally {
         release();
       }
+    },
+    readExact(lease, refs) {
+      const { session, release } = beginLeaseOperation(lease);
+      try {
+        const operationRevision = state.rev;
+        const externalContext = { reader: session.reader, attempt: session.attempt };
+        const policyRevision = externalRevision(externalContext);
+        if (!Array.isArray(refs) || refs.length > 10_000) throw new Error('Invalid exact memory selection');
+        const selectedRefs = refs.map((ref) => {
+          validateRef(ref);
+          return clone(ref);
+        });
+        if (new Set(selectedRefs.map(refKey)).size !== selectedRefs.length) throw new Error('Duplicate exact memory ref');
+        const transcriptCache = new Map<string, MemoryItem[]>();
+        const selected = selectedRefs.map((ref) => resolveScoped(session, ref, true, new Set(), transcriptCache));
+        if (selected.some((item) => !item)) throw new Error('Exact memory selection is unavailable');
+        const items = selected as MemoryItem[];
+        const { pendingSnapshots, pendingExternalSnapshots } = prepareExposure(session, items, transcriptCache);
+        assertExternalRevision(externalContext, policyRevision);
+        assertCurrentOperation(lease, session, operationRevision);
+        commitExposure(session, items, pendingSnapshots, pendingExternalSnapshots);
+        return clone(items);
+      } finally {
+        release();
+      }
+    },
+    currentLabels(lease) {
+      const { session, release } = beginLeaseOperation(lease);
+      try {
+        const operationRevision = state.rev;
+        const context = { reader: session.reader, attempt: session.attempt };
+        const policyRevision = externalRevision(context);
+        for (const item of session.exposed.values()) {
+          if (!resolveScoped(session, item.ref, true)) throw new Error('Memory source access is no longer valid');
+        }
+        const labels = collectProvenance(session);
+        for (const dependency of labels.requires) {
+          if (dependency.kind === 'external') {
+            if (session.parentToken || !externalAllowed(context, dependency, 'read')) {
+              throw new Error('Memory provenance access is no longer valid');
+            }
+          } else if (!resolveScoped(session, dependency, false)) {
+            throw new Error('Memory provenance access is no longer valid');
+          }
+        }
+        assertExternalRevision(context, policyRevision);
+        assertCurrentOperation(lease, session, operationRevision);
+        const snapshot = clone(labels);
+        session.issuedLabels.set(labelsKey(snapshot), snapshot);
+        return snapshot;
+      } finally {
+        release();
+      }
+    },
+    recordDerivedRead(lease, labels) {
+      const { session, release } = beginLeaseOperation(lease);
+      try {
+        const operationRevision = state.rev;
+        const context = { reader: session.reader, attempt: session.attempt };
+        const policyRevision = externalRevision(context);
+        if (!labels || !Array.isArray(labels.origin) || !Array.isArray(labels.requires)) throw new Error('Invalid memory labels');
+        const copied: MemoryLabels = {
+          origin: labels.origin.map((dependency) => {
+            validateDependency(dependency);
+            return clone(dependency);
+          }),
+          requires: labels.requires.map((dependency) => {
+            validateDependency(dependency);
+            return clone(dependency);
+          }),
+        };
+        const trusted = session.issuedLabels.get(labelsKey(copied));
+        if (!trusted) throw new Error('Memory labels were not issued by this lease');
+        for (const dependency of trusted.requires) {
+          if (dependency.kind === 'external') {
+            if (session.parentToken || !externalAllowed(context, dependency, 'read')) {
+              throw new Error('Memory provenance access is no longer valid');
+            }
+          } else if (!resolveScoped(session, dependency, false)) {
+            throw new Error('Memory provenance access is no longer valid');
+          }
+        }
+        assertExternalRevision(context, policyRevision);
+        assertCurrentOperation(lease, session, operationRevision);
+        session.derivedLabels = {
+          origin: uniqueRefs([...session.derivedLabels.origin, ...trusted.origin]),
+          requires: uniqueRefs([...session.derivedLabels.requires, ...trusted.requires]),
+        };
+      } finally {
+        release();
+      }
+    },
+    retire(lease) {
+      const token = lease && typeof lease.token === 'string' ? lease.token : '';
+      if (!token || !leases.has(token)) return;
+      const remove = new Set([token]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const [candidate, session] of leases) {
+          if (session.parentToken && remove.has(session.parentToken) && !remove.has(candidate)) {
+            remove.add(candidate);
+            changed = true;
+          }
+        }
+      }
+      for (const candidate of remove) leases.delete(candidate);
     },
     appendOwn(lease, ordinal, text, provenance) {
       const { session, release } = beginLeaseOperation(lease);
@@ -711,12 +1002,16 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
         const lineage = collectProvenance(session, explicitRequires);
         const transcriptCache = new Map<string, MemoryItem[]>();
         for (const item of session.exposed.values()) {
-          if (!resolveReadable(session.reader, session.attempt, item.ref, new Set(), transcriptCache)) {
+          if (!resolveScoped(session, item.ref, true)) {
             throw new Error('Memory source access is no longer valid');
           }
         }
         for (const ref of lineage.requires) {
-          if (!resolveDependencyReadable({ reader: session.reader, attempt: session.attempt }, ref, new Set(), transcriptCache)) {
+          const readable =
+            ref.kind === 'external'
+              ? !session.parentToken && externalAllowed(externalContext, ref, 'read')
+              : !!resolveScoped(session, ref, false);
+          if (!readable) {
             throw new Error('Memory provenance access is no longer valid');
           }
         }
@@ -743,6 +1038,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     propose(lease, target, text) {
       const { session, release } = beginLeaseOperation(lease);
       try {
+        if (session.window) throw new Error('Proposals are unavailable from scoped memory leases');
         const operationRevision = state.rev;
         const externalContext = { reader: session.reader, attempt: session.attempt };
         validateRef(target);
@@ -792,6 +1088,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     decideProposal(lease, id, accept) {
       const { session, release } = beginLeaseOperation(lease);
       try {
+        if (session.window) throw new Error('Proposal decisions are unavailable from scoped memory leases');
         const operationRevision = state.rev;
         if (!validId(id) || typeof accept !== 'boolean') throw new Error('Invalid proposal decision');
         const proposal = state.proposals.find((candidate) => candidate.id === id);
@@ -903,6 +1200,7 @@ export function createMemoryRegistry(options: MemoryRegistryOptions): MemoryRunt
     recordRead(lease, ref, requires = []) {
       const { session, release } = beginLeaseOperation(lease);
       try {
+        if (session.window) throw new Error('External reads are unavailable from scoped memory leases');
         const operationRevision = state.rev;
         const externalContext = { reader: session.reader, attempt: session.attempt };
         validateExternalRef(ref);
