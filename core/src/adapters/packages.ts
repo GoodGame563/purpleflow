@@ -1,0 +1,186 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import type { AdapterManifest, AdapterPreview, Json } from '../model/adapters.js';
+import { canonical } from './schema.js';
+import { parseManifest } from './manifest.js';
+
+const MAX_FILE = 64 * 1024 * 1024;
+const hash = (bytes: Uint8Array) => crypto.createHash('sha256').update(bytes).digest('hex');
+const norm = (p: string) =>
+  path
+    .resolve(p)
+    .replace(/[\\/]+$/, '')
+    .toLowerCase();
+const fail = (code: string, p = ''): never => {
+  throw { code, path: p };
+};
+
+function ancestorGitRoot(dir: string): string | null {
+  let current = path.resolve(dir);
+  while (true) {
+    if (fs.existsSync(path.join(current, '.git'))) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+function inside(candidate: string, parent: string): boolean {
+  const rel = path.relative(norm(parent), norm(candidate));
+  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+function checkedPath(root: string, relative: string): string {
+  const parts = relative.split(/[\\/]/);
+  let current = root;
+  for (const part of parts) {
+    current = path.join(current, part);
+    let st: fs.Stats | null = null;
+    try {
+      st = fs.lstatSync(current);
+    } catch {
+      fail('PACKAGE_FILE', `/${relative}`);
+    }
+    if (st!.isSymbolicLink() || norm(fs.realpathSync(current)) !== norm(current)) fail('PACKAGE_PATH', `/${relative}`);
+  }
+  const rootReal = norm(fs.realpathSync(root));
+  if (!inside(current, rootReal)) fail('PACKAGE_PATH', `/${relative}`);
+  const st = fs.lstatSync(current);
+  if (!st.isFile() || st.nlink > 1) fail('PACKAGE_FILE', `/${relative}`);
+  return current;
+}
+function runtimeInfo(
+  runtime: AdapterManifest['runtime'],
+  runtimePath: string | null,
+  entryFile: string,
+): { path: string | null; bytes: Buffer | null } {
+  if (runtime === 'native') {
+    if (runtimePath !== null || !entryFile.toLowerCase().endsWith('.exe')) fail('RUNTIME', '/runtime');
+    return { path: null, bytes: null };
+  }
+  if (!runtimePath || !path.isAbsolute(runtimePath)) fail('RUNTIME', '/runtimePath');
+  const chosenPath = runtimePath as string;
+  let real = '';
+  let stat: fs.Stats | null = null;
+  try {
+    real = fs.realpathSync(chosenPath);
+    stat = fs.lstatSync(chosenPath);
+  } catch {
+    fail('RUNTIME', '/runtimePath');
+  }
+  if (stat!.isSymbolicLink() || norm(real) !== norm(chosenPath) || !stat!.isFile() || stat!.nlink > 1 || !/\.(?:exe)$/i.test(chosenPath))
+    fail('RUNTIME', '/runtimePath');
+  const expected = runtime === 'node' ? 'node.exe' : 'python.exe';
+  if (path.basename(chosenPath).toLowerCase() !== expected) fail('RUNTIME', '/runtimePath');
+  return { path: chosenPath, bytes: fs.readFileSync(chosenPath) };
+}
+
+function inspectAt(directory: string, runtimePath: string | null, dataDir: string): AdapterPreview {
+  const root = path.resolve(directory);
+  let rootReal: string;
+  try {
+    rootReal = fs.realpathSync(root);
+  } catch {
+    fail('PACKAGE_PATH');
+  }
+  if (norm(rootReal!) !== norm(root)) fail('PACKAGE_PATH');
+  const gitRoot = ancestorGitRoot(rootReal!);
+  if (gitRoot) fail('PACKAGE_IN_GIT');
+  let manifestBytes = Buffer.alloc(0);
+  try {
+    const p = checkedPath(root, 'adapter.json');
+    const st = fs.statSync(p);
+    if (st.size > 256 * 1024) fail('LIMIT', '/adapter.json');
+    manifestBytes = fs.readFileSync(p);
+  } catch (e) {
+    if ((e as { code?: string }).code) throw e;
+    fail('MANIFEST', '/adapter.json');
+  }
+  const manifest = parseManifest(manifestBytes);
+  const files: Array<{ path: string; sha256: string }> = [];
+  let total = manifestBytes.byteLength;
+  for (const relative of [...manifest.files].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    const p = checkedPath(root, relative);
+    const stBefore = fs.statSync(p);
+    total += stBefore.size;
+    if (total > MAX_FILE) fail('LIMIT', `/files/${relative}`);
+    const bytes = fs.readFileSync(p);
+    const stAfter = fs.statSync(p);
+    if (stBefore.size !== bytes.byteLength || stAfter.size !== bytes.byteLength || stBefore.mtimeMs !== stAfter.mtimeMs)
+      fail('PACKAGE_CHANGED', `/files/${relative}`);
+    files.push({ path: relative.replace(/\\/g, '/'), sha256: hash(bytes) });
+  }
+  const entry = files.find((f) => f.path === manifest.entry.replace(/\\/g, '/'));
+  if (!entry) fail('PACKAGE_FILE', '/entry');
+  const rt = runtimeInfo(manifest.runtime, runtimePath, manifest.entry);
+  const manifestHash = hash(manifestBytes);
+  const runtimeHash = rt.bytes ? hash(rt.bytes) : null;
+  const digestInput: Json = {
+    manifest: manifestHash,
+    runtime: rt.path ? { path: rt.path, sha256: runtimeHash } : null,
+    files: files.map((f) => [f.path, f.sha256]),
+  };
+  const digest = hash(Buffer.from(canonical(digestInput), 'utf8'));
+  return { manifest, directory: rootReal!, dataDir: path.resolve(dataDir), runtimePath: rt.path, fileHashes: files, runtimeHash, digest };
+}
+
+export async function inspect(
+  directory: string,
+  runtimePath: string | null,
+  dataDir = path.join(os.tmpdir(), 'purpleflow-adapters-data'),
+): Promise<AdapterPreview> {
+  return inspectAt(directory, runtimePath, dataDir);
+}
+
+/** Copy only pinned package files to a digest-named directory, rechecking the source and published bytes. */
+export async function install(preview: AdapterPreview): Promise<string> {
+  const fresh = inspectAt(preview.directory, preview.runtimePath, preview.dataDir);
+  if (fresh.digest !== preview.digest) fail('PACKAGE_CHANGED');
+  const targetRoot = path.join(preview.dataDir, 'adapters', 'packages');
+  const finalDir = path.join(targetRoot, preview.digest);
+  if (ancestorGitRoot(path.resolve(preview.dataDir))) fail('PACKAGE_DATA_IN_GIT');
+  fs.mkdirSync(targetRoot, { recursive: true });
+  if (fs.existsSync(finalDir)) {
+    verifyInstalled(finalDir, preview);
+    preview.installedPath = finalDir;
+    return preview.digest;
+  }
+  const tempDir = path.join(targetRoot, `.install-${crypto.randomUUID()}`);
+  fs.mkdirSync(tempDir);
+  try {
+    fs.writeFileSync(path.join(tempDir, 'adapter.json'), fs.readFileSync(path.join(preview.directory, 'adapter.json')), { flag: 'wx' });
+    for (const entry of preview.fileHashes) {
+      const source = checkedPath(preview.directory, entry.path);
+      const dest = path.join(tempDir, ...entry.path.split('/'));
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.copyFileSync(source, dest, fs.constants.COPYFILE_EXCL);
+      if (hash(fs.readFileSync(dest)) !== entry.sha256) fail('PACKAGE_CHANGED', `/${entry.path}`);
+    }
+    verifyInstalled(tempDir, preview);
+    for (const file of listFiles(tempDir)) fs.chmodSync(file, 0o444);
+    fs.renameSync(tempDir, finalDir);
+    verifyInstalled(finalDir, preview);
+    preview.installedPath = finalDir;
+    return preview.digest;
+  } catch (e) {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+    throw e;
+  }
+}
+
+function listFiles(root: string): string[] {
+  return fs.readdirSync(root, { withFileTypes: true }).flatMap((e) => {
+    const p = path.join(root, e.name);
+    return e.isDirectory() ? listFiles(p) : [p];
+  });
+}
+function verifyInstalled(directory: string, preview: AdapterPreview) {
+  const manifest = parseManifest(fs.readFileSync(path.join(directory, 'adapter.json')));
+  if (hash(fs.readFileSync(path.join(directory, 'adapter.json'))) !== hash(fs.readFileSync(path.join(preview.directory, 'adapter.json'))))
+    fail('PACKAGE_CHANGED', '/adapter.json');
+  for (const entry of preview.fileHashes) {
+    const p = path.join(directory, ...entry.path.split('/'));
+    if (!fs.existsSync(p) || hash(fs.readFileSync(p)) !== entry.sha256) fail('PACKAGE_CHANGED', `/${entry.path}`);
+  }
+  if (manifest.id !== preview.manifest.id || manifest.version !== preview.manifest.version) fail('PACKAGE_CHANGED', '/manifest');
+}
