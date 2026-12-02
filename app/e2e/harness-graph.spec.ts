@@ -404,3 +404,243 @@ test('Harness graph runtime: trust revocation and dirty SHA stop later program e
     box.cleanup();
   }
 });
+
+test('Harness P2a UI: invalid cycles keep an editable route and narrow stage forms follow panel width', async ({
+  request: _request,
+}, testInfo) => {
+  const box = makeSandbox();
+  const l = await launch(box, { HARNESS_TEST_PYTHON: python });
+  try {
+    const workflow = graph(
+      'Маршрут проверок',
+      [
+        external('gate', 'Выбор маршрута'),
+        external('left', 'Левая проверка'),
+        external('right', 'Правая проверка'),
+        program('join', 'Сводная проверка', "print('ok')"),
+        external('unused', 'Неактивная ветвь'),
+      ],
+      [
+        { from: 'gate', to: 'left', on: 'pass' },
+        { from: 'gate', to: 'right', on: 'pass' },
+        { from: 'gate', to: 'unused', on: 'fail' },
+        { from: 'left', to: 'join', on: 'pass' },
+        { from: 'right', to: 'join', on: 'pass' },
+        { from: 'join', to: 'join', on: 'fail', maxReturns: 2 },
+      ],
+    );
+    await l.page.evaluate(
+      async ({ project, workflow }) => {
+        const core = (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core;
+        await core.previewHarnessWorkflow(workflow);
+        await core.saveHarnessWorkflow(project, workflow);
+      },
+      { project: box.repo, workflow },
+    );
+    await openHarness(l.page);
+    const graphRegion = l.page.getByRole('region', { name: 'Граф этапов' });
+    const resize = async (width: number, height: number) => {
+      await l.app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setSize(size.width, size.height), {
+        width,
+        height,
+      });
+      await expect.poll(() => l.page.evaluate(() => window.innerWidth)).toBe(width);
+    };
+    const capture = async (name: string) => {
+      const directory = process.env.P2A_UI_CYCLE3_VISUAL;
+      const output = directory ? path.join(directory, name) : testInfo.outputPath(name);
+      if (directory) fs.mkdirSync(directory, { recursive: true });
+      await l.page.screenshot({ path: output });
+    };
+    const layoutMetrics = () =>
+      l.page.evaluate(() => {
+        const rect = (element: Element) => {
+          const value = element.getBoundingClientRect();
+          return { left: value.left, top: value.top, right: value.right, bottom: value.bottom, width: value.width, height: value.height };
+        };
+        const workArea = document.querySelector('.harness-workflow');
+        const layout = document.querySelector('.harness-editor-layout');
+        const list = document.querySelector('.harness-stage-list');
+        const editorColumn = layout?.children.item(1);
+        const form = document.querySelector('.harness-stage-editor');
+        const fields = form?.querySelector('.harness-fields');
+        const fieldRects = fields ? [...fields.children].slice(0, 2).map(rect) : [];
+        const scroller = document.querySelector('.harness-graph-scroller') as HTMLElement | null;
+        return {
+          viewport: window.innerWidth,
+          documentWidth: document.documentElement.scrollWidth,
+          workArea: workArea ? rect(workArea) : null,
+          layout: layout ? rect(layout) : null,
+          list: list ? rect(list) : null,
+          editorColumn: editorColumn ? rect(editorColumn) : null,
+          form: form ? rect(form) : null,
+          firstFields: fieldRects,
+          graphWidth: scroller?.scrollWidth ?? 0,
+          graphClientWidth: scroller?.clientWidth ?? 0,
+        };
+      });
+
+    await resize(1440, 1000);
+    await graphRegion.scrollIntoViewIfNeeded();
+    const wide = await layoutMetrics();
+    expect(wide.documentWidth).toBeLessThanOrEqual(wide.viewport);
+    expect(wide.list).not.toBeNull();
+    expect(wide.editorColumn).not.toBeNull();
+    expect(Math.abs(wide.list!.top - wide.editorColumn!.top)).toBeLessThan(8);
+    expect(wide.firstFields).toHaveLength(2);
+    expect(Math.abs(wide.firstFields[0].top - wide.firstFields[1].top)).toBeLessThan(8);
+    expect(wide.firstFields[0].left).toBeLessThan(wide.firstFields[1].left);
+    await capture('wide.png');
+
+    await resize(900, 900);
+    const narrow = await layoutMetrics();
+    expect(narrow.documentWidth).toBeLessThanOrEqual(narrow.viewport);
+    expect(narrow.list).not.toBeNull();
+    expect(narrow.editorColumn).not.toBeNull();
+    expect(narrow.editorColumn!.top).toBeGreaterThanOrEqual(narrow.list!.bottom - 1);
+    expect(narrow.firstFields).toHaveLength(2);
+    expect(narrow.firstFields[0].top).toBeLessThan(narrow.firstFields[1].top);
+    expect(narrow.graphWidth).toBeGreaterThan(narrow.graphClientWidth);
+    await graphRegion.scrollIntoViewIfNeeded();
+    await capture('narrow.png');
+
+    await resize(1440, 1000);
+    await graphRegion.scrollIntoViewIfNeeded();
+    const original = await l.page.evaluate(async (project) => {
+      const core = (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core;
+      return core.getHarnessWorkflow(project);
+    }, box.repo);
+    expect(original).toEqual(workflow);
+    await l.page.getByLabel('Задача для этого запуска').fill('Отладить ошибочный маршрут');
+
+    const leftNode = graphRegion.getByRole('button', { name: 'Блок Левая проверка, ID left' });
+    await leftNode.focus();
+    await l.page.keyboard.press('Enter');
+    await expect(leftNode).toHaveAttribute('aria-pressed', 'true');
+
+    const from = graphRegion.getByLabel('Связь 1: из этапа');
+    await from.focus();
+    await l.page.keyboard.press('Enter');
+    await l.page.keyboard.press('ArrowDown');
+    await l.page.keyboard.press('ArrowDown');
+    await l.page.keyboard.press('ArrowDown');
+    await l.page.keyboard.press('Enter');
+    await expect(from).toBeFocused();
+    await expect(from).toContainText('Сводная проверка');
+    const alert = l.page.locator('.harness-error[role="alert"]');
+    await expect(alert).toContainText('left');
+    await expect(alert).toContainText('join');
+    await expect(graphRegion.locator('.harness-graph-node')).toHaveCount(5);
+    await expect(graphRegion.locator('.harness-edge-list > li')).toHaveCount(6);
+    await expect(leftNode).toHaveAttribute('aria-pressed', 'true');
+    await expect(l.page.getByRole('button', { name: 'Сохранить и разрешить команды' })).toBeDisabled();
+    await expect(l.page.getByRole('button', { name: 'Запустить', exact: true })).toBeDisabled();
+    expect(
+      await l.page.evaluate(
+        async (project) => (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core.getHarnessWorkflow(project),
+        box.repo,
+      ),
+    ).toEqual(workflow);
+    await expect(graphRegion.locator('.harness-return-band')).toContainText('до 2 раз');
+
+    const routing = await l.page.evaluate(() => {
+      const nodes = [...document.querySelectorAll<HTMLElement>('.harness-graph-node')].map((node) => node.getBoundingClientRect());
+      const paths = [...document.querySelectorAll<SVGPathElement>('path[data-edge-route]')];
+      const labels = [...document.querySelectorAll<SVGRectElement>('.harness-edge-label rect')].map((node) => node.getBoundingClientRect());
+      const intersections: string[] = [];
+      for (const [pathIndex, path] of paths.entries()) {
+        const transform = path.getScreenCTM();
+        if (!transform) throw new Error('Missing SVG screen transform');
+        const length = path.getTotalLength();
+        for (let distance = 0; distance <= length; distance += 2) {
+          const point = path.getPointAtLength(distance);
+          const screen = new DOMPoint(point.x, point.y).matrixTransform(transform);
+          if (
+            nodes.some(
+              (node) => screen.x > node.left + 2 && screen.x < node.right - 2 && screen.y > node.top + 2 && screen.y < node.bottom - 2,
+            )
+          ) {
+            intersections.push(`path ${pathIndex} at ${Math.round(distance)}px`);
+            break;
+          }
+        }
+      }
+      const labelIntersections = labels.flatMap((label, labelIndex) =>
+        nodes
+          .map((node, nodeIndex) => ({ node, nodeIndex }))
+          .filter(({ node }) => label.left < node.right && label.right > node.left && label.top < node.bottom && label.bottom > node.top)
+          .map(({ nodeIndex }) => `label ${labelIndex} overlaps node ${nodeIndex}`),
+      );
+      const labelCollisions = labels.flatMap((label, labelIndex) =>
+        labels
+          .slice(labelIndex + 1)
+          .map((other, offset) => ({ other, otherIndex: labelIndex + offset + 1 }))
+          .filter(
+            ({ other }) => label.left < other.right && label.right > other.left && label.top < other.bottom && label.bottom > other.top,
+          )
+          .map(({ otherIndex }) => `label ${labelIndex} overlaps label ${otherIndex}`),
+      );
+      return {
+        pathCount: paths.length,
+        labelCount: labels.length,
+        intersections,
+        labelIntersections,
+        labelCollisions,
+        dataLayout: document.querySelector('.harness-graph-scroller')?.getAttribute('data-layout'),
+        documentWidth: document.documentElement.scrollWidth,
+        viewport: window.innerWidth,
+        graphWidth: (document.querySelector('.harness-graph-scroller') as HTMLElement).scrollWidth,
+        graphClientWidth: (document.querySelector('.harness-graph-scroller') as HTMLElement).clientWidth,
+      };
+    });
+    expect(routing.dataLayout).toBe('invalid-route');
+    expect(routing.pathCount).toBe(5);
+    expect(routing.labelCount).toBe(5);
+    expect(routing.intersections).toEqual([]);
+    expect(routing.labelIntersections).toEqual([]);
+    expect(routing.labelCollisions).toEqual([]);
+    expect(routing.documentWidth).toBeLessThanOrEqual(routing.viewport);
+    const visualDirectory = process.env.P2A_UI_CYCLE3_VISUAL;
+    if (visualDirectory) {
+      fs.writeFileSync(path.join(visualDirectory, 'metrics.json'), `${JSON.stringify({ wide, narrow, invalid: routing }, null, 2)}\n`);
+    }
+    await graphRegion.evaluate((element) => element.scrollIntoView({ block: 'start' }));
+    await capture('invalid.png');
+
+    await l.page.keyboard.press('ArrowUp');
+    await l.page.keyboard.press('ArrowUp');
+    await l.page.keyboard.press('ArrowUp');
+    await l.page.keyboard.press('ArrowUp');
+    await l.page.keyboard.press('Enter');
+    await expect(from).toBeFocused();
+    await expect(from).toContainText('Выбор маршрута');
+    await expect(l.page.locator('.harness-error[role="alert"]')).toHaveCount(0);
+    await expect(graphRegion.locator('.harness-graph-scroller')).toHaveAttribute('data-layout', 'dag');
+    await expect(graphRegion.locator('.harness-return-band')).toContainText('до 2 раз');
+    await expect(l.page.getByRole('button', { name: 'Сохранить и разрешить команды' })).toBeEnabled();
+    await expect(leftNode).toHaveAttribute('aria-pressed', 'true');
+
+    const deleteSecondEdge = graphRegion.getByRole('button', { name: 'Удалить связь 2' });
+    await deleteSecondEdge.focus();
+    await l.page.keyboard.press('Enter');
+    await expect(graphRegion.locator('.harness-edge-list > li')).toHaveCount(5);
+    const unsaved = await l.page.evaluate(
+      async (project) => (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core.getHarnessWorkflow(project),
+      box.repo,
+    );
+    expect(unsaved).toEqual(workflow);
+    await l.page.getByRole('button', { name: 'Сохранить и разрешить команды' }).click();
+    await expect(l.page.locator('.harness-notice')).toContainText('Сценарий сохранён');
+    const saved = await l.page.evaluate(
+      async (project) => (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core.getHarnessWorkflow(project),
+      box.repo,
+    );
+    if (saved.version !== 2) throw new Error('Expected graph workflow');
+    expect(saved.edges).toHaveLength(5);
+    expect(saved.edges).toContainEqual({ from: 'join', to: 'join', on: 'fail', maxReturns: 2 });
+    expect(l.errors).toEqual([]);
+  } finally {
+    await quit(l);
+    box.cleanup();
+  }
+});

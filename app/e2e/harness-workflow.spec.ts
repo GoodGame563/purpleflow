@@ -97,7 +97,9 @@ test('Harness P2a: graph draft edits accessible edges and saves after preview va
     await l.page.keyboard.press('Escape');
     await l.page.getByRole('button', { name: 'Новый граф проверок' }).click();
     await expect(l.page.getByRole('region', { name: 'Граф этапов' })).toBeVisible();
-    await l.page.getByLabel('Роль этапа', { exact: true }).click();
+    const graphRole = l.page.getByLabel('Роль этапа', { exact: true });
+    await graphRole.scrollIntoViewIfNeeded();
+    await graphRole.click();
     await expect(l.page.getByRole('option')).toHaveCount(1);
     await expect(l.page.getByRole('option', { name: 'Проверки', exact: true })).toBeVisible();
     await l.page.keyboard.press('Escape');
