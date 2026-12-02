@@ -304,6 +304,45 @@ test('Harness graph frontier joins branches, propagates skips, and counts bounde
   assert.deepEqual(returnPath(self, [], 'only'), ['only']);
 });
 
+test('Harness rejects retry of persisted v2 failures before changing cycle or attempts', async (t) => {
+  const { service, project, data } = fixture(t);
+  const workflow = graph(['check']);
+  const runsDir = path.join(data, 'harness', 'runs');
+  fs.mkdirSync(runsDir, { recursive: true });
+  for (const status of ['failed', 'blocked'] as const) {
+    const id = `graph-${status}`;
+    const run: HarnessRun = {
+      id,
+      projectPath: project,
+      request: 'Do not replay this check',
+      workflow,
+      cycle: 1,
+      status,
+      attempts: [
+        {
+          cycle: 1,
+          stages: [
+            {
+              stageId: 'check',
+              executionId: 'execution-1',
+              status,
+              tools: [],
+              artifacts: [],
+              finishedAt: '2026-12-02T00:00:00.000Z',
+            },
+          ],
+        },
+      ],
+      createdAt: '2026-12-02T00:00:00.000Z',
+      updatedAt: '2026-12-02T00:00:00.000Z',
+    };
+    const file = path.join(runsDir, `${id}.json`);
+    fs.writeFileSync(file, JSON.stringify(run, null, 2) + '\n');
+    await assert.rejects(service.retry(id), /Harness graph retry is not available yet/);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), run);
+  }
+});
+
 test('Harness blocks unsupported isolation and codex strict capabilities without invoking any model', async (t) => {
   const { service, project } = fixture(t);
   const workflow = program('throw new Error("must not launch")');

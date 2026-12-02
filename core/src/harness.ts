@@ -528,7 +528,7 @@ export class HarnessService {
     return this.locked(id, async () => {
       const run = this.load(id);
       if (!run) throw new Error('Harness run not found');
-      if (run.workflow.version === 2) throw new Error('Harness graph retry is not available yet');
+      if (run.workflow.version === 2) throw new Error('Harness graph evidence is not available yet');
       // Executor is allowed to commit its candidate while the workflow waits; other roles cannot change it.
       const result = this.stages(run).find((s) => s.status === 'waiting');
       const stage = run.workflow.stages.find((s) => s.id === stageId);
@@ -581,6 +581,7 @@ export class HarnessService {
     return this.locked(id, async () => {
       const run = this.load(id);
       if (!run) throw new Error('Harness run not found');
+      if (run.workflow.version === 2) throw new Error('Harness graph retry is not available yet');
       await this.inspect(run);
       if (!['failed', 'blocked', 'interrupted'].includes(run.status)) throw new Error('Only failed, blocked or interrupted runs can retry');
       if (run.cycle >= 6) throw new Error('Six cycles exhausted; user decision required');
