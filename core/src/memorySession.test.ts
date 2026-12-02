@@ -18,10 +18,14 @@ const contexts = new Set<{ close(): void }>();
 
 function fixture(
   t: TestContext,
-  options: { analyze?: Parameters<typeof createInstructionService>[0]['analyze']; analysisUnavailable?: boolean } = {},
+  options: {
+    analyze?: Parameters<typeof createInstructionService>[0]['analyze'];
+    analysisUnavailable?: boolean;
+    externalPolicy?: Parameters<typeof createMemoryRegistry>[0]['externalPolicy'];
+  } = {},
 ) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-memory-session-'));
-  const memory = createMemoryRegistry({ dataDir });
+  const memory = createMemoryRegistry({ dataDir, ...(options.externalPolicy ? { externalPolicy: options.externalPolicy } : {}) });
   const instructions = createInstructionService({
     dataDir,
     ...(!options.analysisUnavailable ? { analyze: options.analyze ?? (() => ({ status: 'checked' as const, conflicts: [] })) } : {}),
@@ -234,7 +238,7 @@ test('session handle identity is private to its broker and each new attempt gets
   assert.throws(() => secondBroker.search(secondHandle, 'anything'), /invalid, revoked, or stale/);
 });
 
-test('broker captures derived labels and action effects before live-port callbacks can mutate caller inputs', async (t) => {
+test('broker rejects caller action mutation in a live callback without consuming the original action', async (t) => {
   let analyzedAction: InstructionAction | undefined;
   const { instructions, memory } = fixture(t, {
     analyze: ({ action }) => {
@@ -283,8 +287,115 @@ test('broker captures derived labels and action effects before live-port callbac
   assert.deepEqual(broker.labels(handle).requires, [selected]);
 
   actionToMutate = originalAction;
+  const before = instructions.revision;
+  assert.equal(broker.authorize(handle, originalAction).state, 'unavailable');
+  assert.equal(instructions.revision, before);
+  assert.deepEqual(originalAction.effect, { filename: 'changed-by-callback.md' });
+  originalAction.effect = { filename: 'original.md' };
   assert.deepEqual(broker.authorize(handle, originalAction), { state: 'ready' });
+  assert.equal(instructions.revision, before + 1);
   assert.deepEqual(analyzedAction?.effect, { filename: 'original.md' });
+});
+
+test('broker detects caller mutation by analyzer callbacks but ignores detached callback copy mutation', async (t) => {
+  let callerAction: InstructionAction | undefined;
+  let mutateCaller = true;
+  let mutateCopy = true;
+  const { instructions, memory } = fixture(t, {
+    analyze: ({ action }) => {
+      if (mutateCopy) {
+        (action.effect as Record<string, unknown>).nested = { changed: true };
+        mutateCopy = false;
+      }
+      if (mutateCaller && callerAction) {
+        callerAction.scope = 'other-scope';
+        callerAction.actionId = 'changed-tool';
+        const effect = callerAction.effect as Record<string, unknown>;
+        effect.argv = ['changed-argument'];
+        effect.nested = { value: 'changed-nested-effect' };
+        callerAction = undefined;
+      }
+      return { status: 'checked', conflicts: [] };
+    },
+  });
+  const snapshot = addSnapshot(instructions);
+  const original: InstructionAction = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write',
+    actionId: 'write-file',
+    scope: 'report',
+    effect: { filename: 'original.md', nested: { value: 'original' } },
+  };
+  let mutateDuringPort = false;
+  const actionDuringPort: { current?: InstructionAction } = {};
+  const port = testPort({
+    onAssert: () => {
+      if (mutateDuringPort && actionDuringPort.current) {
+        actionDuringPort.current.actionId = 'changed-action';
+        mutateDuringPort = false;
+      }
+    },
+  });
+  const broker = createSessionBroker(memory, instructions, () => job(snapshot.id), port);
+  const handle = await broker.open('attempt-1');
+  callerAction = original;
+  const beforeAnalyzerMutation = instructions.revision;
+  assert.equal(broker.authorize(handle, original).state, 'unavailable');
+  assert.equal(instructions.revision, beforeAnalyzerMutation);
+  original.scope = 'report';
+  mutateCaller = false;
+  const beforeCopyOnly = instructions.revision;
+  assert.deepEqual(broker.authorize(handle, original), { state: 'ready' });
+  assert.equal(instructions.revision, beforeCopyOnly + 1);
+
+  const secondSnapshot = addSnapshot(instructions, 'attempt-2');
+  const secondBroker = createSessionBroker(memory, instructions, () => job(secondSnapshot.id, 'attempt-2'), port);
+  const secondHandle = await secondBroker.open('attempt-2');
+  const secondAction = { ...original, attempt: 'attempt-2', snapshot: secondSnapshot.id, actionId: 'write-file' };
+  actionDuringPort.current = secondAction;
+  mutateDuringPort = true;
+  const beforePortMutation = instructions.revision;
+  assert.equal(secondBroker.authorize(secondHandle, secondAction).state, 'unavailable');
+  assert.equal(instructions.revision, beforePortMutation);
+  secondAction.actionId = 'write-file';
+  assert.deepEqual(secondBroker.authorize(secondHandle, secondAction), { state: 'ready' });
+});
+
+test('broker rechecks caller fingerprint after memory label policy callbacks and leaves authorization unconsumed', async (t) => {
+  let actionToMutate: InstructionAction | undefined;
+  let armed = false;
+  const { instructions, memory } = fixture(t, {
+    externalPolicy: {
+      revision: () => {
+        if (armed && actionToMutate) {
+          (actionToMutate.effect as Record<string, unknown>).argv = ['mutated-by-label-callback'];
+          actionToMutate = undefined;
+        }
+        return 'stable-policy-revision';
+      },
+      allowed: () => true,
+    },
+  });
+  const snapshot = addSnapshot(instructions);
+  const broker = createSessionBroker(memory, instructions, () => job(snapshot.id), testPort());
+  const handle = await broker.open('attempt-1');
+  const action: InstructionAction = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write',
+    actionId: 'write-file',
+    scope: 'report',
+    effect: { filename: 'original.md', argv: ['original'] },
+  };
+  actionToMutate = action;
+  armed = true;
+  const before = instructions.revision;
+  assert.equal(broker.authorize(handle, action).state, 'unavailable');
+  assert.equal(instructions.revision, before);
+  action.effect = { filename: 'original.md', argv: ['original'] };
+  assert.deepEqual(broker.authorize(handle, action), { state: 'ready' });
+  assert.equal(instructions.revision, before + 1);
 });
 
 test('revoking a parent while admission waits cancels the exact returned session before activation', async (t) => {

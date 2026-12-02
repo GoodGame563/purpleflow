@@ -369,27 +369,25 @@ export function createSessionBroker(
         typeof capturedAction.scope !== 'string'
       )
         throw new Error('Invalid instruction action');
-      return withSession(
-        session,
-        (record) => {
-          const captured = capturedAction;
-          if (captured.attempt !== record.job.attempt || captured.snapshot !== record.job.snapshot || captured.stage !== record.job.stage)
-            return { state: 'unavailable', reason: 'action-does-not-match-saved-job' };
-          const gate = instructions.gate(captured);
-          if (gate.state !== 'ready') return gate;
-          assertCurrent(record, captured);
+      if (
+        capturedAction.attempt !== record.job.attempt ||
+        capturedAction.snapshot !== record.job.snapshot ||
+        capturedAction.stage !== record.job.stage
+      )
+        return { state: 'unavailable', reason: 'action-does-not-match-saved-job' };
+      record.busy = true;
+      try {
+        return instructions.guarded(action, () => {
+          assertCurrent(record, capturedAction);
           memory.currentLabels(record.lease);
-          instructions.consume(captured);
-          try {
-            assertCurrent(record, captured);
-            memory.currentLabels(record.lease);
-            return { state: 'ready' };
-          } catch (error) {
-            return { state: 'unavailable', reason: `strict-session-changed-after-gate: ${(error as Error).message}` };
-          }
-        },
-        capturedAction,
-      );
+          if (record.state !== 'active' || sessions.get(record.job.attempt) !== record) throw new Error('Memory session was revoked');
+          return true;
+        });
+      } catch (error) {
+        return { state: 'unavailable', reason: `strict-session-changed-before-authorization: ${(error as Error).message}` };
+      } finally {
+        record.busy = false;
+      }
     },
     finishLesson(session, ordinal, text) {
       return withSession(session, (record) => memory.appendOwn(record.lease, ordinal, text));
