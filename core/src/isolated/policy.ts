@@ -16,11 +16,19 @@ export type Policy = {
 };
 
 export type Registrations = Readonly<{
-  models: ReadonlySet<string>;
-  efforts: ReadonlySet<string>;
-  skills: ReadonlySet<string>;
-  tools: ReadonlySet<string>;
+  models: ReadonlyMap<string, ReadonlySet<string>>;
+  skills: ReadonlyMap<string, string>;
+  tools: ReadonlyMap<string, ToolRegistration>;
+  instructions: ReadonlyMap<string, InstructionRegistration>;
+  memory: ReadonlyMap<string, string>;
+  requiredInstructions: readonly (Readonly<{ id: string; digest: string; level: 'stage' | 'project' | 'global' }> & { required: true })[];
 }>;
+export type ToolRegistration = Readonly<{
+  digest: string;
+  sourceMutation: boolean;
+  programAccess: boolean;
+}>;
+export type InstructionRegistration = Readonly<{ digest: string; level: 'stage' | 'project' | 'global'; mandatory: boolean }>;
 
 export type ResolvedText = Readonly<{ id: string; digest: string; text: string }>;
 export type SourceResolver = (kind: 'skill' | 'instruction' | 'memory', ref: Ref & Record<string, string>) => ResolvedText | undefined;
@@ -64,7 +72,7 @@ function freezeDeep<T>(value: T): T {
 }
 
 /** Validate, deep-copy and freeze a stage policy so later GUI edits cannot mutate it. */
-export function freezePolicy(input: Policy, registrations?: Registrations): IsolatedPolicy {
+export function freezePolicy(input: Policy, registrations: Registrations): IsolatedPolicy {
   const p = record(input, 'policy');
   keys(p, ['version', 'executionId', 'epoch', 'model', 'effort', 'access', 'roots', 'skills', 'tools', 'memory', 'instructions'], 'policy');
   if (p.version !== 1) throw new Error('unsupported policy version');
@@ -72,8 +80,19 @@ export function freezePolicy(input: Policy, registrations?: Registrations): Isol
   if (access !== 'read-only' && access !== 'project-only') throw new Error('invalid policy access');
   const model = string(p.model, 'model', ID);
   const effort = string(p.effort, 'effort', ID);
-  if (registrations && (!registrations.models.has(model) || !registrations.efforts.has(effort)))
-    throw new Error('unregistered model or unsupported effort');
+  if (
+    !registrations ||
+    !(registrations.models instanceof Map) ||
+    !(registrations.skills instanceof Map) ||
+    !(registrations.tools instanceof Map) ||
+    !(registrations.instructions instanceof Map) ||
+    !(registrations.memory instanceof Map) ||
+    !Array.isArray(registrations.requiredInstructions)
+  ) {
+    throw new Error('registration required');
+  }
+  const modelEfforts = registrations.models.get(model);
+  if (!modelEfforts || !modelEfforts.has(effort)) throw new Error('unregistered model or unsupported effort');
   const roots = array(p.roots, 'roots').map((item) => {
     const r = record(item, 'root');
     keys(r, ['repoId', 'sha', 'access'], 'root');
@@ -85,20 +104,50 @@ export function freezePolicy(input: Policy, registrations?: Registrations): Isol
     };
   });
   if (new Set(roots.map((r) => r.repoId)).size !== roots.length) throw new Error('duplicate root');
+  if (access === 'read-only' && roots.some((root) => root.access !== 'read-only')) {
+    throw new Error('incompatible access: read-only policy contains writable root');
+  }
   const skills = refArray(p.skills, 'skills');
   const tools = refArray(p.tools, 'tools');
-  if (registrations) {
-    for (const r of skills) if (!registrations.skills.has(r.id)) throw new Error(`unregistered skill: ${r.id}`);
-    for (const r of tools) if (!registrations.tools.has(r.id)) throw new Error(`unregistered tool: ${r.id}`);
+  for (const r of skills) if (registrations.skills.get(r.id) !== r.digest) throw new Error(`unregistered skill: ${r.id}`);
+  for (const r of tools) {
+    const registration = registrations.tools.get(r.id);
+    if (!registration || registration.digest !== r.digest) throw new Error(`unregistered tool: ${r.id}`);
+    if (access === 'read-only' && (registration.sourceMutation || registration.programAccess)) {
+      throw new Error(`incompatible access: read-only policy grants mutating tool or program: ${r.id}`);
+    }
   }
   const memory = array(p.memory, 'memory').map((v) => ref(v, 'memory ref', ['sourceId', 'grantId'])) as Array<
     Ref & { sourceId: string; grantId: string }
   >;
-  const instructions = array(p.instructions, 'instructions').map((v) => {
+  const requestedInstructions = array(p.instructions, 'instructions').map((v) => {
     const i = ref(v, 'instruction ref', ['level']);
     if (!['stage', 'project', 'global'].includes(i.level)) throw new Error('invalid instruction level');
     return i as Ref & { level: 'stage' | 'project' | 'global' };
   });
+  for (const r of requestedInstructions) {
+    const registration = registrations.instructions.get(r.id);
+    if (!registration || registration.digest !== r.digest || registration.level !== r.level)
+      throw new Error(`unregistered instruction: ${r.id}`);
+  }
+  for (const r of registrations.requiredInstructions) {
+    const registration = registrations.instructions.get(r.id);
+    if (!r.required || !registration || registration.digest !== r.digest || registration.level !== r.level || !registration.mandatory)
+      throw new Error(`invalid mandatory instruction registration: ${r.id}`);
+  }
+  const requiredIds = new Set<string>();
+  for (const r of registrations.requiredInstructions) {
+    if (requiredIds.has(r.id)) throw new Error(`duplicate mandatory instruction: ${r.id}`);
+    requiredIds.add(r.id);
+  }
+  for (const [id, registration] of registrations.instructions) {
+    if (registration.mandatory && !requiredIds.has(id)) throw new Error(`mandatory instruction omitted from required set: ${id}`);
+  }
+  const instructions = [...requestedInstructions];
+  for (const r of registrations.requiredInstructions) {
+    if (!instructions.some((existing) => existing.id === r.id)) instructions.push({ id: r.id, digest: r.digest, level: r.level });
+  }
+  for (const r of memory) if (registrations.memory.get(r.id) !== r.digest) throw new Error(`unregistered memory ref: ${r.id}`);
   assertUnique(skills, 'skill');
   assertUnique(tools, 'tool');
   assertUnique(memory, 'memory');
@@ -195,10 +244,26 @@ export function resolveSelectedContext(
 
 /** Fail closed when policy IDs were not issued by the current registries. */
 export function validateRegistrations(p: IsolatedPolicy, registrations: Registrations): void {
-  if (!registrations.models.has(p.model) || !registrations.efforts.has(p.effort))
-    throw new Error('unregistered model or unsupported effort');
-  for (const r of p.skills) if (!registrations.skills.has(r.id)) throw new Error(`unregistered skill: ${r.id}`);
-  for (const r of p.tools) if (!registrations.tools.has(r.id)) throw new Error(`unregistered tool: ${r.id}`);
+  if (!registrations.models.get(p.model)?.has(p.effort)) throw new Error('unregistered model or unsupported effort');
+  for (const r of p.skills) if (registrations.skills.get(r.id) !== r.digest) throw new Error(`unregistered skill: ${r.id}`);
+  for (const r of p.tools) {
+    const registration = registrations.tools.get(r.id);
+    if (!registration || registration.digest !== r.digest) throw new Error(`unregistered tool: ${r.id}`);
+    if (p.access === 'read-only' && (registration.sourceMutation || registration.programAccess)) {
+      throw new Error(`incompatible access: read-only policy grants mutating tool or program: ${r.id}`);
+    }
+  }
+  for (const r of p.instructions) {
+    const registration = registrations.instructions.get(r.id);
+    if (!registration || registration.digest !== r.digest || registration.level !== r.level)
+      throw new Error(`unregistered instruction: ${r.id}`);
+  }
+  for (const r of registrations.requiredInstructions) {
+    if (!p.instructions.some((item) => item.id === r.id && item.digest === r.digest && item.level === r.level)) {
+      throw new Error(`missing mandatory instruction: ${r.id}`);
+    }
+  }
+  for (const r of p.memory) if (registrations.memory.get(r.id) !== r.digest) throw new Error(`unregistered memory ref: ${r.id}`);
 }
 
 export type { IsolatedRef };
