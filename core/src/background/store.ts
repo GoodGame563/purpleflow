@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { BackgroundClaim, BackgroundJournal, BackgroundPage, BackgroundSchedule } from '../model/background.js';
 import { dueSlot } from './schedule.js';
@@ -109,6 +109,25 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           version TEXT NOT NULL, value_json TEXT NOT NULL,
           PRIMARY KEY(stream, record_id, version)
         );
+        CREATE TABLE IF NOT EXISTS import_passes (
+          stream TEXT NOT NULL REFERENCES streams(stream), pass_id TEXT NOT NULL,
+          done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(stream, pass_id)
+        );
+        CREATE TABLE IF NOT EXISTS current_imports (
+          stream TEXT PRIMARY KEY REFERENCES streams(stream), pass_id TEXT NOT NULL,
+          FOREIGN KEY(stream, pass_id) REFERENCES import_passes(stream, pass_id)
+        );
+        CREATE TABLE IF NOT EXISTS cursor_history (
+          stream TEXT NOT NULL, pass_id TEXT NOT NULL, cursor_key TEXT NOT NULL,
+          PRIMARY KEY(stream, pass_id, cursor_key),
+          FOREIGN KEY(stream, pass_id) REFERENCES import_passes(stream, pass_id)
+        );
+        CREATE TABLE IF NOT EXISTS page_receipts (
+          stream TEXT NOT NULL, pass_id TEXT NOT NULL, previous_key TEXT NOT NULL,
+          checkpoint_key TEXT NOT NULL, done INTEGER NOT NULL, records_hash TEXT NOT NULL,
+          PRIMARY KEY(stream, pass_id, previous_key),
+          FOREIGN KEY(stream, pass_id) REFERENCES import_passes(stream, pass_id)
+        );
         PRAGMA user_version=${SCHEMA_VERSION};
         `);
         this.db.exec('COMMIT');
@@ -174,12 +193,10 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         { revision: number; active_run_id: string | null } | undefined;
       if (!row) throw new Error('Schedule not found');
       if (schedule.revision <= row.revision) throw new Error('Schedule revision must increase');
-      if (row.active_run_id)
-        this.db.prepare("UPDATE claims SET outcome='paused' WHERE run_id=? AND outcome IS NULL").run(row.active_run_id);
       this.db
         .prepare(
           `UPDATE schedules SET revision=?,enabled=?,first_due=?,next_due=?,period_ms=?,time_zone=?,
-        active_run_id=NULL,pending=0,paused=0 WHERE id=?`,
+        pending=0,paused=0 WHERE id=?`,
         )
         .run(
           schedule.revision,
@@ -243,9 +260,24 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
 
   finish(runId: string, outcome: 'passed' | 'paused'): void {
     this.transaction(() => {
-      const claim = this.db.prepare('SELECT schedule_id,outcome FROM claims WHERE run_id=?').get(runId) as
-        { schedule_id: string; outcome: string | null } | undefined;
-      if (!claim || claim.outcome !== null) throw new Error('Active claim not found');
+      const claim = this.db
+        .prepare(
+          `SELECT c.schedule_id,c.outcome,c.generation,s.active_run_id,m.value AS current_generation
+          FROM claims c JOIN schedules s ON s.id=c.schedule_id
+          JOIN metadata m ON m.key='generation' WHERE c.run_id=?`,
+        )
+        .get(runId) as
+        | { schedule_id: string; outcome: string | null; generation: string; active_run_id: string | null; current_generation: string }
+        | undefined;
+      if (
+        !claim ||
+        claim.outcome !== null ||
+        claim.active_run_id !== runId ||
+        claim.generation !== this.currentGeneration ||
+        claim.current_generation !== this.currentGeneration
+      ) {
+        throw new Error('Active claim not found in the current generation');
+      }
       this.db.prepare('UPDATE claims SET outcome=? WHERE run_id=?').run(outcome, runId);
       this.db
         .prepare(
@@ -258,54 +290,78 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     });
   }
 
-  page(claim: BackgroundClaim, stream: string, previous: string | null, page: BackgroundPage): number {
-    let identifiers: unknown;
-    try {
-      identifiers = JSON.parse(stream);
-    } catch {
-      throw new TypeError('Stream key must be canonical JSON');
-    }
-    if (
-      !Array.isArray(identifiers) ||
-      identifiers.length !== 4 ||
-      identifiers.some((value) => typeof value !== 'string' || value.length === 0) ||
-      JSON.stringify(identifiers) !== stream
-    ) {
-      throw new TypeError('Stream key must canonically encode four identifiers');
-    }
-    validatePage(page);
+  beginImport(claim: BackgroundClaim, stream: string): { passId: string; cursor: string | null } {
+    this.validateStream(stream);
     return this.transaction(() => {
+      this.requireCurrentClaim(claim);
+      this.db
+        .prepare('INSERT OR IGNORE INTO streams(stream,cursor,done,generation) VALUES(?,NULL,0,?)')
+        .run(stream, this.currentGeneration);
+      const cursor = (this.db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string | null }).cursor;
       const active = this.db
         .prepare(
-          `SELECT c.revision,c.generation,c.outcome,s.active_run_id,s.revision AS current_revision
-        FROM claims c JOIN schedules s ON s.id=c.schedule_id WHERE c.run_id=? AND c.schedule_id=?`,
+          `SELECT p.pass_id,p.done FROM current_imports c
+          JOIN import_passes p ON p.stream=c.stream AND p.pass_id=c.pass_id WHERE c.stream=?`,
         )
-        .get(claim.runId, claim.scheduleId) as
-        | { revision: number; generation: string; outcome: string | null; active_run_id: string | null; current_revision: number }
-        | undefined;
-      const generation = this.db.prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string };
-      if (
-        !active ||
-        active.outcome !== null ||
-        active.active_run_id !== claim.runId ||
-        active.revision !== claim.revision ||
-        active.current_revision !== claim.revision ||
-        active.generation !== claim.generation ||
-        generation.value !== claim.generation
-      ) {
-        throw new Error('Stale background claim or generation');
+        .get(stream) as { pass_id: string; done: number } | undefined;
+      if (active && !active.done) return { passId: active.pass_id, cursor };
+
+      const passId = randomUUID();
+      this.db.prepare('INSERT INTO import_passes(stream,pass_id,done) VALUES(?,?,0)').run(stream, passId);
+      this.db
+        .prepare(
+          `INSERT INTO current_imports(stream,pass_id) VALUES(?,?)
+          ON CONFLICT(stream) DO UPDATE SET pass_id=excluded.pass_id`,
+        )
+        .run(stream, passId);
+      this.db.prepare('INSERT INTO cursor_history(stream,pass_id,cursor_key) VALUES(?,?,?)').run(stream, passId, this.cursorKey(cursor));
+      this.db.prepare('UPDATE streams SET done=0,generation=? WHERE stream=?').run(this.currentGeneration, stream);
+      return { passId, cursor };
+    });
+  }
+
+  page(claim: BackgroundClaim, stream: string, passId: string, previous: string | null, page: BackgroundPage): number {
+    this.validateStream(stream);
+    validatePage(page);
+    return this.transaction(() => {
+      this.requireCurrentClaim(claim);
+      const pass = this.db
+        .prepare(
+          `SELECT p.done FROM current_imports c JOIN import_passes p
+          ON p.stream=c.stream AND p.pass_id=c.pass_id WHERE c.stream=? AND c.pass_id=?`,
+        )
+        .get(stream, passId) as { done: number } | undefined;
+      if (!pass) throw new Error('Import pass is no longer current');
+      const previousKey = this.cursorKey(previous);
+      const checkpoint = page.done ? previous : page.nextCursor;
+      const checkpointKey = this.cursorKey(checkpoint);
+      const recordsHash = createHash('sha256').update(canonicalJson(page.records)).digest('hex');
+
+      const receipt = this.db
+        .prepare(
+          `SELECT checkpoint_key,done,records_hash FROM page_receipts
+          WHERE stream=? AND pass_id=? AND previous_key=?`,
+        )
+        .get(stream, passId, previousKey) as { checkpoint_key: string; done: number; records_hash: string } | undefined;
+      if (receipt) {
+        if (receipt.checkpoint_key !== checkpointKey || receipt.done !== Number(page.done) || receipt.records_hash !== recordsHash) {
+          throw new Error('Page replay conflicts with its durable receipt');
+        }
+        this.verifyPageValues(stream, page);
+        return 0;
       }
+      if (pass.done) throw new Error('Import pass is already complete');
       const state = this.db.prepare('SELECT cursor,done FROM streams WHERE stream=?').get(stream) as
         { cursor: string | null; done: number } | undefined;
       const currentCursor = state?.cursor ?? null;
-      if (currentCursor !== previous) {
-        if (currentCursor === page.nextCursor && state?.done === Number(page.done)) {
-          this.verifyPageValues(stream, page);
-          return 0;
-        }
-        throw new Error('Import cursor changed');
+      if (currentCursor !== previous) throw new Error('Import cursor changed');
+
+      if (!page.done) {
+        const loop = this.db
+          .prepare('SELECT 1 FROM cursor_history WHERE stream=? AND pass_id=? AND cursor_key=?')
+          .get(stream, passId, this.cursorKey(page.nextCursor));
+        if (loop) throw new Error('Import cursor loop detected');
       }
-      if (state?.done) throw new Error('Import stream is already complete');
 
       this.db
         .prepare('INSERT OR IGNORE INTO streams(stream,cursor,done,generation) VALUES(?,?,0,?)')
@@ -330,9 +386,65 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           `INSERT INTO streams(stream,cursor,done,generation) VALUES(?,?,?,?)
         ON CONFLICT(stream) DO UPDATE SET cursor=excluded.cursor,done=excluded.done,generation=excluded.generation`,
         )
-        .run(stream, page.nextCursor, Number(page.done), this.currentGeneration);
+        .run(stream, checkpoint, Number(page.done), this.currentGeneration);
+      if (!page.done) {
+        this.db
+          .prepare('INSERT INTO cursor_history(stream,pass_id,cursor_key) VALUES(?,?,?)')
+          .run(stream, passId, this.cursorKey(page.nextCursor));
+      }
+      this.db.prepare('UPDATE import_passes SET done=? WHERE stream=? AND pass_id=?').run(Number(page.done), stream, passId);
+      this.db
+        .prepare(
+          `INSERT INTO page_receipts(stream,pass_id,previous_key,checkpoint_key,done,records_hash)
+          VALUES(?,?,?,?,?,?)`,
+        )
+        .run(stream, passId, previousKey, checkpointKey, Number(page.done), recordsHash);
       return inserted;
     });
+  }
+
+  private validateStream(stream: string): void {
+    let identifiers: unknown;
+    try {
+      identifiers = JSON.parse(stream);
+    } catch {
+      throw new TypeError('Stream key must be canonical JSON');
+    }
+    if (
+      !Array.isArray(identifiers) ||
+      identifiers.length !== 4 ||
+      identifiers.some((value) => typeof value !== 'string' || value.length === 0) ||
+      JSON.stringify(identifiers) !== stream
+    ) {
+      throw new TypeError('Stream key must canonically encode four identifiers');
+    }
+  }
+
+  private requireCurrentClaim(claim: BackgroundClaim): void {
+    const active = this.db
+      .prepare(
+        `SELECT c.revision,c.generation,c.outcome,s.active_run_id,m.value AS current_generation
+        FROM claims c JOIN schedules s ON s.id=c.schedule_id
+        JOIN metadata m ON m.key='generation' WHERE c.run_id=? AND c.schedule_id=?`,
+      )
+      .get(claim.runId, claim.scheduleId) as
+      | { revision: number; generation: string; outcome: string | null; active_run_id: string | null; current_generation: string }
+      | undefined;
+    if (
+      !active ||
+      active.outcome !== null ||
+      active.active_run_id !== claim.runId ||
+      active.revision !== claim.revision ||
+      active.generation !== claim.generation ||
+      active.generation !== this.currentGeneration ||
+      active.current_generation !== this.currentGeneration
+    ) {
+      throw new Error('Stale background claim or generation');
+    }
+  }
+
+  private cursorKey(cursor: string | null): string {
+    return JSON.stringify(cursor);
   }
 
   private verifyPageValues(stream: string, page: BackgroundPage): void {

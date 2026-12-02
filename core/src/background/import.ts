@@ -12,4 +12,5 @@ export function validatePage(page: BackgroundPage): void {
   if (!page || !Array.isArray(page.records) || typeof page.done !== 'boolean') throw new TypeError('Malformed import page');
   if (page.nextCursor !== null && typeof page.nextCursor !== 'string') throw new TypeError('Malformed import cursor');
   if (page.done && page.nextCursor !== null) throw new TypeError('A final page must not have a next cursor');
+  if (!page.done && page.nextCursor === null) throw new TypeError('A non-final page must include a next cursor');
 }

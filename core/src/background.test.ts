@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { once } from 'node:events';
 import { afterEach, test } from 'node:test';
@@ -11,6 +12,7 @@ import { dueSlot } from './background/schedule.js';
 
 const dirs: string[] = [];
 const journals: SqliteBackgroundJournal[] = [];
+const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 function tempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-background-'));
@@ -98,14 +100,17 @@ test('disabling clears pending, lets active work finish and blocks new claims', 
   assert.equal(j.claim('id', 180_000, 'timer')!.slot, 180_000);
 });
 
-test('revision changes invalidate the old claim and release the schedule slot', () => {
+test('editing a schedule retains its physical active claim until the old run finishes', () => {
   const j = journal();
   j.addSchedule(schedule());
   const active = j.claim('id', 60_000, 'timer')!;
   j.updateSchedule({ ...schedule(), revision: 2, firstDue: 120_000 });
   const key = canonicalStreamKey('p', 'source', 'account', 'stream');
-  assert.throws(() => j.page(active, key, null, { records: [], nextCursor: null, done: true }), /Stale/);
-  assert.equal(j.claim('id', 120_000, 'timer')?.revision, 2);
+  const pass = j.beginImport(active, key);
+  assert.equal(j.page(active, key, pass.passId, null, { records: [], nextCursor: null, done: true }), 0);
+  assert.equal(j.claim('id', 180_000, 'timer'), null);
+  j.finish(active.runId, 'passed');
+  assert.equal(j.claim('id', 180_000, 'timer')?.revision, 2);
 });
 
 test('pages atomically persist records, canonical deduplication and final empty positions', () => {
@@ -113,9 +118,10 @@ test('pages atomically persist records, canonical deduplication and final empty 
   j.addSchedule(schedule());
   const claim = j.claim('id', 60_000, 'timer')!;
   const stream = canonicalStreamKey('project', 'source', 'account', 'feed');
+  const pass = j.beginImport(claim, stream);
   assert.equal(stream, '["project","source","account","feed"]');
   assert.equal(
-    j.page(claim, stream, null, {
+    j.page(claim, stream, pass.passId, null, {
       records: [{ id: 'a', version: '1', value: { z: 2, a: 1 } }],
       nextCursor: 'cursor-1',
       done: false,
@@ -123,7 +129,7 @@ test('pages atomically persist records, canonical deduplication and final empty 
     1,
   );
   assert.equal(
-    j.page(claim, stream, null, {
+    j.page(claim, stream, pass.passId, null, {
       records: [{ id: 'a', version: '1', value: { a: 1, z: 2 } }],
       nextCursor: 'cursor-1',
       done: false,
@@ -132,7 +138,7 @@ test('pages atomically persist records, canonical deduplication and final empty 
   );
   assert.throws(
     () =>
-      j.page(claim, stream, 'cursor-1', {
+      j.page(claim, stream, pass.passId, 'cursor-1', {
         records: [
           { id: 'new', version: '1', value: 7 },
           { id: 'a', version: '1', value: { a: 99 } },
@@ -143,7 +149,7 @@ test('pages atomically persist records, canonical deduplication and final empty 
     /Conflicting/,
   );
   assert.equal(
-    j.page(claim, stream, 'cursor-1', {
+    j.page(claim, stream, pass.passId, 'cursor-1', {
       records: [{ id: 'new', version: '1', value: 7 }],
       nextCursor: null,
       done: true,
@@ -151,14 +157,70 @@ test('pages atomically persist records, canonical deduplication and final empty 
     1,
   );
   assert.equal(
-    j.page(claim, stream, 'cursor-1', {
+    j.page(claim, stream, pass.passId, 'cursor-1', {
       records: [{ id: 'new', version: '1', value: 7 }],
       nextCursor: null,
       done: true,
     }),
     0,
   );
-  assert.throws(() => j.page(claim, stream, 'stale-cursor', { records: [], nextCursor: 'bad', done: false }), /cursor changed/);
+  assert.throws(
+    () => j.page(claim, stream, pass.passId, 'stale-cursor', { records: [], nextCursor: 'bad', done: false }),
+    /cursor changed|already complete/,
+  );
+  const followingPass = j.beginImport(claim, stream);
+  assert.notEqual(followingPass.passId, pass.passId);
+  assert.equal(followingPass.cursor, 'cursor-1');
+});
+
+test('an immediate final-page replay is idempotent and changed replay payload is rejected', () => {
+  const j = journal();
+  j.addSchedule(schedule());
+  const claim = j.claim('id', 60_000, 'timer')!;
+  const stream = canonicalStreamKey('p', 's', 'a', 'f');
+  const pass = j.beginImport(claim, stream);
+  const terminal = { records: [{ id: 'one', version: '1', value: { ok: true } }], nextCursor: null, done: true };
+  assert.equal(j.page(claim, stream, pass.passId, null, terminal), 1);
+  assert.equal(j.page(claim, stream, pass.passId, null, terminal), 0);
+  assert.throws(
+    () => j.page(claim, stream, pass.passId, null, { ...terminal, records: [{ id: 'one', version: '1', value: false }] }),
+    /conflicts|match/i,
+  );
+  const emptyStream = canonicalStreamKey('p', 's', 'a', 'empty');
+  const emptyPass = j.beginImport(claim, emptyStream);
+  const emptyFinal = { records: [], nextCursor: null, done: true };
+  assert.equal(j.page(claim, emptyStream, emptyPass.passId, null, emptyFinal), 0);
+  assert.equal(j.page(claim, emptyStream, emptyPass.passId, null, emptyFinal), 0);
+});
+
+test('cursor loops are rejected without advancing the durable checkpoint', () => {
+  const j = journal();
+  j.addSchedule(schedule());
+  const claim = j.claim('id', 60_000, 'timer')!;
+  const stream = canonicalStreamKey('p', 's', 'a', 'f');
+  const pass = j.beginImport(claim, stream);
+  assert.throws(() => j.page(claim, stream, pass.passId, null, { records: [], nextCursor: null, done: false }), /next cursor/);
+  assert.equal(j.page(claim, stream, pass.passId, null, { records: [], nextCursor: 'c1', done: false }), 0);
+  assert.throws(() => j.page(claim, stream, pass.passId, 'c1', { records: [], nextCursor: 'c1', done: false }), /cursor loop/);
+  assert.equal(j.page(claim, stream, pass.passId, 'c1', { records: [], nextCursor: 'c2', done: false }), 0);
+  assert.throws(() => j.page(claim, stream, pass.passId, 'c2', { records: [], nextCursor: 'c1', done: false }), /cursor loop/);
+});
+
+test('a later scheduled import starts a fresh pass at the durable checkpoint', () => {
+  const j = journal();
+  j.addSchedule(schedule());
+  const stream = canonicalStreamKey('p', 's', 'a', 'f');
+  const firstClaim = j.claim('id', 60_000, 'timer')!;
+  const firstPass = j.beginImport(firstClaim, stream);
+  assert.equal(j.page(firstClaim, stream, firstPass.passId, null, { records: [], nextCursor: 'c1', done: false }), 0);
+  assert.equal(j.page(firstClaim, stream, firstPass.passId, 'c1', { records: [], nextCursor: null, done: true }), 0);
+  j.finish(firstClaim.runId, 'passed');
+
+  const nextClaim = j.claim('id', 120_000, 'timer')!;
+  const nextPass = j.beginImport(nextClaim, stream);
+  assert.notEqual(nextPass.passId, firstPass.passId);
+  assert.equal(nextPass.cursor, 'c1');
+  assert.equal(j.page(nextClaim, stream, nextPass.passId, 'c1', { records: [], nextCursor: 'c2', done: false }), 0);
 });
 
 test('a claim from an earlier owner generation cannot write after recovery', () => {
@@ -170,9 +232,16 @@ test('a claim from an earlier owner generation cannot write after recovery', () 
   journals.splice(journals.indexOf(oldJournal), 1);
   const recovered = journal(dir);
   assert.throws(
-    () => recovered.page(oldClaim, canonicalStreamKey('p', 's', 'a', 'f'), null, { records: [], nextCursor: null, done: true }),
+    () =>
+      recovered.page(oldClaim, canonicalStreamKey('p', 's', 'a', 'f'), 'stale-pass', null, {
+        records: [],
+        nextCursor: null,
+        done: true,
+      }),
     /Stale/,
   );
+  assert.throws(() => recovered.finish(oldClaim.runId, 'passed'), /current generation/);
+  assert.equal(recovered.claim('id', 120_000, 'timer'), null);
 });
 
 async function waitLine(child: ChildProcessWithoutNullStreams): Promise<string> {
@@ -187,7 +256,7 @@ async function waitLine(child: ChildProcessWithoutNullStreams): Promise<string> 
 function ownerChild(dir: string): ChildProcessWithoutNullStreams {
   const script = `import { SqliteBackgroundJournal } from './core/src/background/store.ts';\ntry { const j = new SqliteBackgroundJournal(process.argv[1], 100); console.log('owner-ready'); process.stdin.once('data', () => { j.close(); process.exit(0); }); } catch { console.log('owner-denied'); process.exit(2); }`;
   return spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '--eval', script, dir], {
-    cwd: path.resolve('.'),
+    cwd: repositoryRoot,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
 }

@@ -13,6 +13,8 @@ export type BackgroundPage = {
   done: boolean;
 };
 
+export type BackgroundImportCheckpoint = { passId: string; cursor: string | null };
+
 export type BackgroundSchedule = {
   id: string;
   revision: number;
@@ -28,6 +30,7 @@ export interface BackgroundJournal {
   setEnabled(scheduleId: string, enabled: boolean): void;
   claim(scheduleId: string, now: number, trigger: 'timer' | 'manual'): BackgroundClaim | null;
   finish(runId: string, outcome: 'passed' | 'paused'): void;
-  page(claim: BackgroundClaim, stream: string, previous: string | null, page: BackgroundPage): number;
+  beginImport(claim: BackgroundClaim, stream: string): BackgroundImportCheckpoint;
+  page(claim: BackgroundClaim, stream: string, passId: string, previous: string | null, page: BackgroundPage): number;
   close(): void;
 }
