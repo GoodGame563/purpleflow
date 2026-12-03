@@ -147,6 +147,45 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     expect(await scroller.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
     const controlHeights = await controls.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
     expect(Math.min(...controlHeights)).toBeGreaterThanOrEqual(32);
+    const originalTheme = await page.locator('html').getAttribute('data-theme');
+    try {
+      for (const theme of ['graphite', 'black']) {
+        await page.evaluate((id) => (document.documentElement.dataset.theme = id), theme);
+        const nativeFieldStyles = await controls.first().evaluate((el) => {
+          const style = getComputedStyle(el);
+          const dropdown = document.createElement('button');
+          dropdown.className = 'dd';
+          dropdown.style.position = 'fixed';
+          dropdown.style.visibility = 'hidden';
+          el.parentElement?.append(dropdown);
+          const dropdownStyle = getComputedStyle(dropdown);
+          const result = {
+            appearance: style.appearance,
+            height: el.getBoundingClientRect().height,
+            background: style.backgroundColor,
+            borderRadius: style.borderRadius,
+            color: style.color,
+            dropdownBackground: dropdownStyle.backgroundColor,
+            dropdownBorderRadius: dropdownStyle.borderRadius,
+            dropdownColor: dropdownStyle.color,
+            backgroundImage: style.backgroundImage,
+          };
+          dropdown.remove();
+          return result;
+        });
+        expect(nativeFieldStyles.appearance).toBe('none');
+        expect(nativeFieldStyles.height).toBeGreaterThanOrEqual(32);
+        expect(nativeFieldStyles.background).toBe(nativeFieldStyles.dropdownBackground);
+        expect(nativeFieldStyles.borderRadius).toBe(nativeFieldStyles.dropdownBorderRadius);
+        expect(nativeFieldStyles.color).toBe(nativeFieldStyles.dropdownColor);
+        expect(nativeFieldStyles.backgroundImage).toContain('data:image/svg+xml');
+      }
+    } finally {
+      await page.evaluate((id) => {
+        if (id === null) delete document.documentElement.dataset.theme;
+        else document.documentElement.dataset.theme = id;
+      }, originalTheme);
+    }
     const removeLast = registry.getByRole('button', { name: `Удалить участника ${thirdRepo}` });
     await removeLast.focus();
     await page.keyboard.press('Tab');
@@ -155,6 +194,12 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     expect(await scroller.evaluate((el) => el.scrollLeft)).toBeGreaterThan(0);
     await page.keyboard.press('Tab');
     await expect(controls.first()).toBeFocused();
+    const focusedFieldStyles = await controls.first().evaluate((el) => {
+      const style = getComputedStyle(el);
+      return { outlineStyle: style.outlineStyle, outlineWidth: parseFloat(style.outlineWidth) };
+    });
+    expect(focusedFieldStyles.outlineStyle).toBe('solid');
+    expect(focusedFieldStyles.outlineWidth).toBeGreaterThanOrEqual(2);
     for (let index = 1; index < 18; index++) await page.keyboard.press('Tab');
     await expect(controls.last()).toBeFocused();
     const horizontallyVisible = (locator: ReturnType<typeof registry.getByRole>) =>
