@@ -40,6 +40,7 @@ import { service } from './agents.js';
 import { getChangeDocs } from './runs.js';
 import { prepareApp } from './workspace.js';
 import { realPath, reposBlock } from './repos.js';
+import { ProjectMembersService } from './project-members.js';
 export function knowledgeOf(k: Kernel, repo: string): ProjectKnowledge {
   return getProjectConfig(k, repo)?.knowledge ?? {};
 }
@@ -284,6 +285,22 @@ export function listProjects(k: Kernel): ProjectListItem[] {
     if (r.status === 'running' || r.status === 'waiting' || r.status === 'queued') it.active++;
     if (!it.lastRunAt || r.createdAt > it.lastRunAt) it.lastRunAt = r.createdAt;
     map.set(p, it);
+  }
+  const gitBin = k.opts.getSettings().toolPaths.git || 'git';
+  for (const project of new ProjectMembersService(k.opts.dataDir, gitBin, k.opts.env).listProjectMembers()) {
+    for (const member of project.members) {
+      const item = map.get(member.root) ?? {
+        path: member.root,
+        configured: false,
+        exists: fs.existsSync(member.root),
+        runs: 0,
+        active: 0,
+        lastRunAt: null,
+      };
+      item.harnessProjectId = project.projectId;
+      item.registeredMembers = project.members.length;
+      map.set(member.root, item);
+    }
   }
   const at = (x: ProjectListItem) => x.lastRunAt ?? x.updatedAt ?? '';
   return [...map.values()].sort((a, b) => at(b).localeCompare(at(a)));

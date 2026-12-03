@@ -31,6 +31,9 @@ import type {
   ProjectListItem,
   ProjectOverview,
   ProjectStats,
+  NewProject,
+  ProjectMembers,
+  ProjectAccess,
 } from './project.js';
 import type { CoreCommand } from './protocol.js';
 import type { DiffFile, ManagerMessage, ModeSuggestion, PreviewState, RunFile, RunSummary } from './run.js';
@@ -53,6 +56,18 @@ export interface ChangeDocs {
 }
 
 export interface CoreApi {
+  createProject(input: NewProject): Promise<ProjectMembers>;
+  attachProject(root: string): Promise<ProjectMembers>;
+  changeMembers(projectId: string, version: number, roots: string[]): Promise<ProjectMembers>;
+  getMembers(projectId: string): Promise<ProjectMembers>;
+  listProjectMembers(): Promise<ProjectMembers[]>;
+  getProjectAccess(projectId: string): Promise<ProjectAccess>;
+  saveProjectAccess(
+    projectId: string,
+    memberVersion: number,
+    accessVersion: number,
+    stages: ProjectAccess['stages'],
+  ): Promise<ProjectAccess>;
   getHarnessWorkflow(projectPath: string): Promise<HarnessWorkflow>;
   previewHarnessWorkflow(workflow: HarnessWorkflow): Promise<string[]>;
   saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow): Promise<HarnessWorkflow>;
