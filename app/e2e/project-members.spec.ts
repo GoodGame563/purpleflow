@@ -169,16 +169,26 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
               visible: rect.width > 0 && [rect.left + 1, rect.right - 1].every((x) => el.contains(document.elementFromPoint(x, y))),
             };
           });
+          const node = el.firstChild!;
+          const wordLines = Array.from((node.textContent ?? '').matchAll(/\S+/gu), (match) => {
+            const part = document.createRange();
+            part.setStart(node, match.index!);
+            part.setEnd(node, match.index! + match[0].length);
+            return { word: match[0], tops: [...new Set(Array.from(part.getClientRects(), (rect) => Math.round(rect.top)))] };
+          });
           return {
             left,
             limit,
             offset: port.scrollLeft,
             max: port.scrollWidth - port.clientWidth,
             fragments,
+            wordLines,
           };
         }, end);
         expect(probe.offset).toBe(end ? probe.max : 0);
         expect(probe.fragments.length).toBeGreaterThan(0);
+        expect(probe.wordLines.map((word) => word.word)).toEqual(expectedLabels[index].split(/\s+/u));
+        for (const word of probe.wordLines) expect(word.tops, JSON.stringify({ label: expectedLabels[index], end, word })).toHaveLength(1);
         for (const fragment of probe.fragments)
           expect(
             fragment.x >= probe.left - 0.5 && fragment.end <= probe.limit + 0.5 && fragment.visible,
@@ -212,11 +222,28 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     try {
       for (const theme of ['graphite', 'black']) {
         await page.evaluate((id) => (document.documentElement.dataset.theme = id), theme);
-        await probeRoleLabels(false);
-        await probeRoleLabels(true);
-        const checkActionability = theme === 'graphite';
-        await probeControls(false, checkActionability);
-        await probeControls(true, checkActionability);
+        for (const [width, height] of [
+          [900, 900],
+          [1440, 1000],
+        ]) {
+          await page.setViewportSize({ width, height });
+          await expect.poll(async () => Math.min(...(await contrastAtCurrentSize()))).toBeGreaterThanOrEqual(4.5);
+          const scrollMetrics = await scroller.evaluate((el) => ({ width: el.clientWidth, total: el.scrollWidth }));
+          if (width === 900) {
+            expect(scrollMetrics.total).toBeGreaterThan(scrollMetrics.width);
+            await expect(registry.locator('.project-access-scroll-hint')).toContainText('Прокрутите таблицу по горизонтали');
+          } else {
+            expect(scrollMetrics.total).toBe(scrollMetrics.width);
+            await expect(registry.locator('.project-access-scroll-hint')).toHaveCount(0);
+          }
+          expect(await registry.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+          expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+          await probeRoleLabels(false);
+          await probeRoleLabels(true);
+          const checkActionability = theme === 'graphite' && width === 900;
+          await probeControls(false, checkActionability);
+          await probeControls(true, checkActionability);
+        }
       }
     } finally {
       await page.evaluate((id) => {
@@ -224,6 +251,8 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
         else document.documentElement.dataset.theme = id;
       }, originalTheme);
     }
+    await page.setViewportSize({ width: 900, height: 900 });
+    await expect.poll(async () => Math.min(...(await contrastAtCurrentSize()))).toBeGreaterThanOrEqual(4.5);
     const controlHeights = await controls.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
     expect(Math.min(...controlHeights)).toBeGreaterThanOrEqual(32);
     const currentTheme = await page.locator('html').getAttribute('data-theme');
@@ -232,6 +261,12 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
         await page.evaluate((id) => (document.documentElement.dataset.theme = id), theme);
         const nativeFieldStyles = await controls.first().evaluate((el) => {
           const style = getComputedStyle(el);
+          const option = el.querySelector('option')!;
+          const optionStyle = getComputedStyle(option);
+          const alpha = (color: string) => {
+            const parts = color.match(/[\d.]+/g) ?? [];
+            return parts.length === 4 ? Number(parts[3]) : 1;
+          };
           const dropdown = document.createElement('button');
           dropdown.className = 'dd';
           dropdown.style.position = 'fixed';
@@ -240,6 +275,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
           const dropdownStyle = getComputedStyle(dropdown);
           const result = {
             appearance: style.appearance,
+            colorScheme: style.colorScheme,
             height: el.getBoundingClientRect().height,
             background: style.backgroundColor,
             borderRadius: style.borderRadius,
@@ -248,16 +284,23 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
             dropdownBorderRadius: dropdownStyle.borderRadius,
             dropdownColor: dropdownStyle.color,
             backgroundImage: style.backgroundImage,
+            optionBackground: optionStyle.backgroundColor,
+            optionBackgroundAlpha: alpha(optionStyle.backgroundColor),
+            optionColor: optionStyle.color,
           };
           dropdown.remove();
           return result;
         });
         expect(nativeFieldStyles.appearance).toBe('none');
+        expect(nativeFieldStyles.colorScheme).toBe('dark');
         expect(nativeFieldStyles.height).toBeGreaterThanOrEqual(32);
         expect(nativeFieldStyles.background).toBe(nativeFieldStyles.dropdownBackground);
         expect(nativeFieldStyles.borderRadius).toBe(nativeFieldStyles.dropdownBorderRadius);
         expect(nativeFieldStyles.color).toBe(nativeFieldStyles.dropdownColor);
         expect(nativeFieldStyles.backgroundImage).toContain('data:image/svg+xml');
+        expect(nativeFieldStyles.optionBackgroundAlpha).toBe(1);
+        expect(nativeFieldStyles.optionBackground).not.toBe('rgba(0, 0, 0, 0)');
+        expect(nativeFieldStyles.optionColor).not.toBe('rgba(0, 0, 0, 0)');
       }
     } finally {
       await page.evaluate((id) => {

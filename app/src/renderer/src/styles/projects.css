@@ -502,11 +502,12 @@
   inset-inline-start: 0;
   z-index: 1;
   justify-self: start;
-  background-color: var(--bg-3);
+  background-color: var(--pop-bg);
 }
 .project-access-row > [role='rowheader'] {
   width: min-content;
-  overflow-wrap: anywhere;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 .project-access-row > [role='cell'] {
   min-width: 0;
@@ -514,6 +515,13 @@
 .project-access-row select:focus-visible {
   outline: 2px solid var(--accent-hi);
   outline-offset: 1px;
+}
+.project-access-row select {
+  color-scheme: dark;
+}
+.project-access-row select option {
+  background-color: var(--pop-bg);
+  color: var(--text-1);
 }
 .overview-card h3,
 .overview-runs h3,
