@@ -24,6 +24,20 @@ export type ImapFixtureOptions = {
   handshakeDelayMs?: number;
   fetchDelayMs?: number;
   responseFloodBytes?: number;
+  changeFlagsAfterSummary?: boolean;
+  failBodyPart?: boolean;
+  truncateBodyPart?: boolean;
+  folders?: string[];
+  authMechanism?: 'PLAIN' | 'XOAUTH2' | 'OAUTHBEARER' | 'LOGIN' | 'NONE';
+  barriers?: Array<'handshake' | 'greeting' | 'fetch'>;
+  vanishedUid?: number;
+  flagsAfterSummary?: string[];
+  bodyStructureAfterSummary?: string;
+  echoAuthPayload?: boolean;
+  echoFolder?: string;
+  uidValidityAfterSecondExamine?: number;
+  uidNextAfterSecondExamine?: number;
+  preselectedOracle?: boolean;
 };
 
 export type ImapFixture = {
@@ -33,8 +47,24 @@ export type ImapFixture = {
   readonly authenticationMethods: string[];
   readonly fetchCategories: string[];
   readonly requestedBodyParts: string[];
+  readonly bodyRequestModes: string[];
+  readonly seenMutations: string[];
+  readonly closeCount: number;
+  waitForBarrier(stage: 'handshake' | 'greeting' | 'fetch'): Promise<void>;
+  releaseBarrier(stage: 'handshake' | 'greeting' | 'fetch'): void;
+  waitForClosed(): Promise<void>;
   close(): Promise<void>;
 };
+
+type Barrier = { reached: Promise<void>; reach(): void; released: Promise<void>; release(): void };
+
+function makeBarrier(): Barrier {
+  let reach!: () => void;
+  let release!: () => void;
+  const reached = new Promise<void>((resolve) => (reach = resolve));
+  const released = new Promise<void>((resolve) => (release = resolve));
+  return { reached, reach, released, release };
+}
 
 const DEFAULT_HEADERS = [
   'Message-ID: <fixture-1@example.test>',
@@ -57,6 +87,13 @@ export async function startImapFixture(options: ImapFixtureOptions): Promise<Ima
   const authenticationMethods: string[] = [];
   const fetchCategories: string[] = [];
   const requestedBodyParts: string[] = [];
+  const bodyRequestModes: string[] = [];
+  const seenMutations: string[] = [];
+  const barrierMap = new Map((options.barriers ?? []).map((stage) => [stage, makeBarrier()]));
+  let activeSockets = 0;
+  let closeCount = 0;
+  let closedWaiters: Array<() => void> = [];
+  let authPayload = '';
   const messages = options.messages ?? [
     {
       uid: 1,
@@ -71,16 +108,22 @@ export async function startImapFixture(options: ImapFixtureOptions): Promise<Ima
     {
       key: options.key,
       cert: options.cert,
-      ...(options.handshakeDelayMs
-        ? {
-            SNICallback: (_servername, callback) => {
-              const context = tls.createSecureContext({ key: options.key, cert: options.cert });
+      ...((options.handshakeDelayMs || barrierMap.has('handshake'))
+        ? { SNICallback: (_servername: string, callback: (error: Error | null, context?: tls.SecureContext) => void) => {
+            const context = tls.createSecureContext({ key: options.key, cert: options.cert });
+            const barrier = barrierMap.get('handshake');
+            if (barrier) {
+              barrier.reach();
+              void barrier.released.then(() => callback(null, context));
+            } else {
               setTimeout(() => callback(null, context), options.handshakeDelayMs).unref?.();
-            },
-          }
+            }
+          } }
         : {}),
     },
     (socket) => {
+      authPayload = '';
+      const greetingBarrier = barrierMap.get('greeting');
       handleConnection(
         socket,
         options,
@@ -91,9 +134,27 @@ export async function startImapFixture(options: ImapFixtureOptions): Promise<Ima
         authenticationMethods,
         fetchCategories,
         requestedBodyParts,
+        bodyRequestModes,
+        seenMutations,
+        barrierMap,
+        () => authPayload,
+        (value) => { authPayload = value; },
+        greetingBarrier,
       );
     },
   );
+  server.on('connection', (socket) => {
+    activeSockets += 1;
+    socket.once('close', () => {
+      activeSockets -= 1;
+      closeCount += 1;
+      if (activeSockets === 0) {
+        const waiters = closedWaiters;
+        closedWaiters = [];
+        waiters.forEach((resolve) => resolve());
+      }
+    });
+  });
   server.on('tlsClientError', () => undefined);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -106,6 +167,21 @@ export async function startImapFixture(options: ImapFixtureOptions): Promise<Ima
     authenticationMethods,
     fetchCategories,
     requestedBodyParts,
+    bodyRequestModes,
+    seenMutations,
+    get closeCount() { return closeCount; },
+    waitForBarrier(stage) {
+      const barrier = barrierMap.get(stage);
+      if (!barrier) throw new Error('fixture-barrier-not-configured');
+      return barrier.reached;
+    },
+    releaseBarrier(stage) {
+      barrierMap.get(stage)?.release();
+    },
+    waitForClosed() {
+      if (activeSockets === 0) return Promise.resolve();
+      return new Promise<void>((resolve) => closedWaiters.push(resolve));
+    },
     async close() {
       await new Promise<void>((resolve, reject) => {
         server.close((error) => (error ? reject(error) : resolve()));
@@ -124,21 +200,34 @@ function handleConnection(
   authenticationMethods: string[],
   fetchCategories: string[],
   requestedBodyParts: string[],
+  bodyRequestModes: string[],
+  seenMutations: string[],
+  barriers: Map<string, Barrier>,
+  getAuthPayload: () => string,
+  setAuthPayload: (value: string) => void,
+  greetingBarrier?: Barrier,
 ): void {
-  let authenticated = false;
-  let selected = false;
+  let authenticated = options.preselectedOracle ?? false;
+  let selected = options.preselectedOracle ?? false;
+  let examineCount = 0;
   let challengeHandler: ((response: string) => void) | null = null;
   let buffer = Buffer.alloc(0);
   const folder = options.folder ?? 'INBOX';
   setTimeout(() => {
-    if (!socket.destroyed) {
-      socket.write('* OK loopback IMAP fixture ready\r\n');
-      if (options.responseFloodBytes && options.responseFloodBytes > 0) {
-        const line = '* 0 RECENT\r\n';
-        const repeated = line.repeat(Math.ceil(options.responseFloodBytes / Buffer.byteLength(line)));
-        socket.write(repeated.slice(0, options.responseFloodBytes));
+    const writeGreeting = (): void => {
+      if (!socket.destroyed) {
+        socket.write('* OK loopback IMAP fixture ready\r\n');
+        if (options.responseFloodBytes && options.responseFloodBytes > 0) {
+          const line = '* 0 RECENT\r\n';
+          const repeated = line.repeat(Math.ceil(options.responseFloodBytes / Buffer.byteLength(line)));
+          socket.write(repeated.slice(0, options.responseFloodBytes));
+        }
       }
-    }
+    };
+    if (greetingBarrier) {
+      greetingBarrier.reach();
+      void greetingBarrier.released.then(writeGreeting);
+    } else writeGreeting();
   }, options.greetingDelayMs ?? 0).unref?.();
 
   socket.on('data', (chunk) => {
@@ -175,6 +264,11 @@ function handleConnection(
         authenticationMethods,
         fetchCategories,
         requestedBodyParts,
+        bodyRequestModes,
+        seenMutations,
+        barriers,
+        getAuthPayload,
+        setAuthPayload,
         isAuthenticated: () => authenticated,
         setAuthenticated: (value) => {
           authenticated = value;
@@ -183,6 +277,8 @@ function handleConnection(
         setSelected: (value) => {
           selected = value;
         },
+        getExamineCount: () => examineCount,
+        incrementExamineCount: () => { examineCount += 1; },
         setChallengeHandler: (handler) => {
           challengeHandler = handler;
         },
@@ -206,10 +302,17 @@ function handleCommand(
     authenticationMethods: string[];
     fetchCategories: string[];
     requestedBodyParts: string[];
+    bodyRequestModes: string[];
+    seenMutations: string[];
+    barriers: Map<string, Barrier>;
+    getAuthPayload(): string;
+    setAuthPayload(value: string): void;
     isAuthenticated(): boolean;
     setAuthenticated(value: boolean): void;
     isSelected(): boolean;
     setSelected(value: boolean): void;
+    getExamineCount(): number;
+    incrementExamineCount(): void;
     setChallengeHandler(handler: ((response: string) => void) | null): void;
   },
 ): void {
@@ -218,11 +321,11 @@ function handleCommand(
   };
   const okay = (text = 'OK'): void => send(`${tag} ${text}`);
   const no = (text = 'NO'): void => send(`${tag} ${text}`);
-  const quotedFolder = quote(state.folder);
+  const options = state.options;
 
   switch (command) {
     case 'CAPABILITY':
-      send('* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2');
+      send(`* CAPABILITY IMAP4rev1 ${options.authMechanism === 'NONE' ? '' : options.authMechanism ? `AUTH=${options.authMechanism} AUTH=PLAIN` : 'AUTH=PLAIN AUTH=XOAUTH2'}`.trim());
       okay('OK CAPABILITY completed');
       return;
     case 'AUTHENTICATE': {
@@ -230,23 +333,26 @@ function handleCommand(
       state.authenticationMethods.push(mechanism?.toUpperCase() ?? 'UNKNOWN');
       if (mechanism?.toUpperCase() === 'PLAIN') {
         if (initial) {
+          state.setAuthPayload(initial);
           if (verifyPlain(initial, state.user, state.options.password)) state.setAuthenticated(true);
           okay(state.isAuthenticated() ? 'OK AUTHENTICATE completed' : 'NO authentication failed');
           return;
         }
         send('+');
         state.setChallengeHandler((response) => {
+          state.setAuthPayload(response.trim());
           if (verifyPlain(response, state.user, state.options.password)) state.setAuthenticated(true);
           okay(state.isAuthenticated() ? 'OK AUTHENTICATE completed' : 'NO authentication failed');
         });
         return;
       }
-      if (mechanism?.toUpperCase() === 'XOAUTH2') {
+      if (mechanism?.toUpperCase() === 'XOAUTH2' || mechanism?.toUpperCase() === 'OAUTHBEARER') {
         send('+');
         state.setChallengeHandler((response) => {
           const decoded = Buffer.from(response.trim(), 'base64').toString('utf8');
-          const expected = `user=${state.user}\u0001auth=Bearer ${state.options.password}\u0001\u0001`;
-          if (decoded === expected) state.setAuthenticated(true);
+          state.setAuthPayload(response.trim());
+          const bearer = decoded.includes(`auth=Bearer ${state.options.password}\u0001\u0001`);
+          if (bearer) state.setAuthenticated(true);
           okay(state.isAuthenticated() ? 'OK AUTHENTICATE completed' : 'NO authentication failed');
         });
         return;
@@ -259,6 +365,7 @@ function handleCommand(
       const fields = args.match(/^"((?:[^"\\]|\\.)*)"\s+"((?:[^"\\]|\\.)*)"$/u);
       const loginUser = fields?.[1]?.replaceAll('\\"', '"').replaceAll('\\\\', '\\');
       const password = fields?.[2]?.replaceAll('\\"', '"').replaceAll('\\\\', '\\');
+      if (password !== undefined) state.setAuthPayload(Buffer.from(password, 'utf8').toString('base64'));
       if (loginUser === state.user && password === state.options.password) state.setAuthenticated(true);
       okay(state.isAuthenticated() ? 'OK LOGIN completed' : 'NO authentication failed');
       return;
@@ -269,10 +376,12 @@ function handleCommand(
         no('NO authentication required');
         return;
       }
-      send(`* ${command} (\\HasNoChildren) "/" ${quotedFolder}`);
+      for (const path of state.options.folders ?? [state.options.echoFolder ?? (state.options.echoAuthPayload ? state.getAuthPayload() : state.folder)]) {
+        send(`* ${command} (\\HasNoChildren) "/" ${quote(path)}`);
+      }
       okay(`OK ${command} completed`);
       return;
-    case 'EXAMINE':
+    case 'EXAMINE': {
       if (!state.isAuthenticated()) {
         no('NO authentication required');
         return;
@@ -281,15 +390,23 @@ function handleCommand(
         no('NO folder unavailable');
         return;
       }
+      state.incrementExamineCount();
+      const currentValidity = state.getExamineCount() > 1
+        ? options.uidValidityAfterSecondExamine ?? options.uidValidity ?? 17
+        : options.uidValidity ?? 17;
+      const currentUidNext = state.getExamineCount() > 1
+        ? options.uidNextAfterSecondExamine ?? options.uidNext ?? 2
+        : options.uidNext ?? 2;
       state.setSelected(true);
       send('* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)');
       send('* OK [PERMANENTFLAGS ()] read-only fixture');
       send(`* ${state.messages.length} EXISTS`);
       send('* 0 RECENT');
-      send(`* OK [UIDVALIDITY ${state.options.uidValidity ?? 17}] UIDs valid`);
-      send(`* OK [UIDNEXT ${state.options.uidNext ?? 2}] predicted next UID`);
+      send(`* OK [UIDVALIDITY ${currentValidity}] UIDs valid`);
+      send(`* OK [UIDNEXT ${currentUidNext}] predicted next UID`);
       okay('OK [READ-ONLY] EXAMINE completed');
       return;
+    }
     case 'UID':
       if (!state.isSelected() || !state.isAuthenticated()) {
         no('NO mailbox not selected');
@@ -297,6 +414,14 @@ function handleCommand(
       }
       if (/^FETCH\b/iu.test(args)) {
         const query = args.toUpperCase();
+        const hasBodyRequest = /\bBODY(?:\.PEEK)?\[/u.test(query);
+        const usesPeek = /\bBODY\.PEEK\[/u.test(query);
+        if (hasBodyRequest) state.bodyRequestModes.push(usesPeek ? 'PEEK' : 'BODY');
+        if (hasBodyRequest && !usesPeek) {
+          state.seenMutations.push('Seen');
+          no('NO fixture rejects non-PEEK body fetch');
+          return;
+        }
         const categories = [
           query.includes('BODYSTRUCTURE') ? 'STRUCTURE' : '',
           query.includes('HEADER.FIELDS') ? 'HEADERS' : '',
@@ -305,9 +430,25 @@ function handleCommand(
         ].filter(Boolean);
         state.fetchCategories.push(categories.join('+'));
         setTimeout(() => {
-          if (!socket.destroyed) {
-            handleFetch(socket, tag, args.replace(/^FETCH\s+/iu, ''), state, send, okay, no);
-          }
+          const continueFetch = (): void => {
+            if (!socket.destroyed) {
+              handleFetch(socket, tag, args.replace(/^FETCH\s+/iu, ''), state, send, okay, no);
+              if (query.includes('BODYSTRUCTURE') && !query.includes('HEADER.FIELDS')) {
+                const first = state.messages[0];
+                if (first && state.options.changeFlagsAfterSummary) first.flags = state.options.flagsAfterSummary ?? ['\\Seen'];
+                if (first && state.options.flagsAfterSummary) first.flags = state.options.flagsAfterSummary;
+                if (first && state.options.bodyStructureAfterSummary) first.bodyStructure = state.options.bodyStructureAfterSummary;
+                if (state.options.vanishedUid !== undefined) {
+                  state.messages.splice(0, state.messages.length, ...state.messages.filter((entry) => entry.uid !== state.options.vanishedUid));
+                }
+              }
+            }
+          };
+          const barrier = state.barriers.get('fetch');
+          if (barrier) {
+            barrier.reach();
+            void barrier.released.then(continueFetch);
+          } else continueFetch();
         }, state.options.fetchDelayMs ?? 0).unref?.();
         return;
       }
@@ -350,6 +491,7 @@ function handleFetch(
     folder: string;
     messages: FixtureMessage[];
     requestedBodyParts: string[];
+    options: ImapFixtureOptions;
   },
   send: (line: string) => void,
   okay: (text?: string) => void,
@@ -392,6 +534,10 @@ function handleFetch(
     if (partRequest) {
       const part = partRequest[1] ?? '';
       state.requestedBodyParts.push(part);
+      if (state.options.failBodyPart) {
+        no('NO fixture rejected body part');
+        return;
+      }
       const body = message.bodyParts[part];
       if (!body) {
         no('NO missing body section');
@@ -399,6 +545,11 @@ function handleFetch(
       }
       fields += ` BODY[${part}] {${body.byteLength}}`;
       send(`* ${message.uid} FETCH (${fields}`);
+      if (state.options.truncateBodyPart) {
+        socket.write(body.subarray(0, Math.max(1, body.byteLength - 1)));
+        socket.destroy();
+        return;
+      }
       socket.write(body);
       socket.write(')\r\n');
       continue;

@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import tls from 'node:tls';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test, { after, before } from 'node:test';
 import { startImapFixture, type ImapFixture } from './testing/imap-server.js';
 import type { MailStart } from './mail-page.js';
+import type { MailLogin } from './mail-client.js';
+import { selectPlainTextPart } from './mail-mime.js';
 
 const openssl = 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe';
 const worker = fileURLToPath(new URL('./testing/mail-reader-worker.ts', import.meta.url));
@@ -26,6 +29,7 @@ type WorkerRequest = {
 
 let temporaryRoot = '';
 let caPath = '';
+let sessionTimeoutHook = '';
 let correctFixture: ImapFixture;
 let wrongNameFixture: ImapFixture;
 
@@ -46,6 +50,12 @@ async function createCertificates(): Promise<{
   const directory = await mkdtemp(join(tmpdir(), 'harness-mail-private-'));
   temporaryRoot = await realpath(directory);
   await writeFile(join(temporaryRoot, '.mail-test-private'), 'owned test fixture');
+  sessionTimeoutHook = join(temporaryRoot, 'session-timeout-hook.mjs');
+  // This child-only hook shortens the production timeout in isolated workers; production code stays at 60 seconds.
+  await writeFile(
+    sessionTimeoutHook,
+    "const realSetTimeout = globalThis.setTimeout; globalThis.setTimeout = (callback, delay, ...args) => realSetTimeout(callback, delay === 60000 ? 3000 : delay, ...args);\n",
+  );
   await writeFile(
     join(temporaryRoot, 'ca.cnf'),
     '[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=v3_ca\n[dn]\nCN=Harness-Mail-Fixture-CA\n[v3_ca]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n',
@@ -133,6 +143,8 @@ async function runWorker(
   fixture: ImapFixture,
   request: Omit<WorkerRequest, 'endpoint'> & { endpoint?: Partial<WorkerRequest['endpoint']> },
   trust = true,
+  killAfterMs = 8000,
+  shortenSessionTimer = false,
 ): Promise<{ result: Record<string, unknown>; stdout: string; stderr: string; elapsedMs: number }> {
   const input: WorkerRequest = {
     ...request,
@@ -147,6 +159,7 @@ async function runWorker(
   const env = { ...process.env };
   if (trust) env.NODE_EXTRA_CA_CERTS = caPath;
   else delete env.NODE_EXTRA_CA_CERTS;
+  if (shortenSessionTimer) env.NODE_OPTIONS = `--import=${pathToFileURL(sessionTimeoutHook).href}`;
 
   const child = spawn(process.execPath, ['--import', 'tsx', worker], {
     cwd: process.cwd(),
@@ -156,7 +169,7 @@ async function runWorker(
   });
   let stdout = '';
   let stderr = '';
-  const killTimer = setTimeout(() => child.kill(), 8000);
+  const killTimer = setTimeout(() => child.kill(), killAfterMs);
   child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
     stdout += chunk;
   });
@@ -180,6 +193,67 @@ async function runWorker(
     assert.fail(`private worker did not return JSON (stdout length ${stdout.length})`);
   }
   return { result, stdout, stderr, elapsedMs };
+}
+
+async function taggedCommand(socket: tls.TLSSocket, tag: string, command: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let response = '';
+    const timer = setTimeout(() => finish(new Error(`fixture-command-timeout-${tag}`)), 3000);
+    const onData = (chunk: Buffer): void => {
+      response += chunk.toString('utf8');
+      if (response.startsWith(`${tag} `) || response.includes(`\r\n${tag} `)) finish();
+    };
+    const finish = (error?: Error): void => {
+      clearTimeout(timer);
+      socket.off('data', onData);
+      if (error) reject(error);
+      else resolve(response);
+    };
+    socket.on('data', onData);
+    socket.write(`${tag} ${command}\r\n`);
+  });
+}
+
+async function runMutationWorker(fixture: ImapFixture): Promise<Record<string, unknown>> {
+  const script = [
+    "import { createInterface } from 'node:readline';",
+    "import { mailReader } from './app/src/main/mail-client.ts';",
+    "const lines=createInterface({input:process.stdin}); const iterator=lines[Symbol.asyncIterator]();",
+    "const request=JSON.parse((await iterator.next()).value); const controller=new AbortController();",
+    "const pending=mailReader.page(request.endpoint,request.login,'INBOX',request.start,controller.signal);",
+    "process.stdout.write('READY\\n'); await iterator.next(); lines.close();",
+    "request.endpoint.account='changed-account'; request.endpoint.user='changed-user@example.test';",
+    "request.login.value='changed-secret'; request.start.kind='continue'; request.start.cursor={account:'changed-account',folder:'INBOX',validity:'1',through:0,nextUid:1};",
+    "const result=await pending; process.stdout.write('RESULT:'+JSON.stringify(result));",
+  ].join('\n');
+  const env = { ...process.env, NODE_EXTRA_CA_CERTS: caPath };
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+    cwd: process.cwd(), env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+  });
+  let stdout = '';
+  let stderr = '';
+  const killTimer = setTimeout(() => child.kill(), 8000);
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+  child.stdin.write(JSON.stringify({
+    endpoint: { account: 'original-account', host: '127.0.0.1', port: fixture.port, user: fakeUser },
+    login: { kind: 'app-password', value: fakePassword },
+    start: { kind: 'full' },
+  }) + '\n');
+  const started = Date.now();
+  while (!stdout.includes('READY\n')) {
+    if (Date.now() - started > 6000) throw new Error(`mutation-worker-not-ready; stderr length ${stderr.length}`);
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
+  await fixture.waitForBarrier('greeting');
+  child.stdin.end('mutate\n');
+  fixture.releaseBarrier('greeting');
+  const [status] = (await once(child, 'close')) as [number | null];
+  clearTimeout(killTimer);
+  assert.equal(status, 0, `private mutation worker failed (stderr length ${stderr.length})`);
+  const match = stdout.match(/RESULT:(\{.*\})$/su);
+  assert.ok(match, `private mutation worker returned no result (stdout length ${stdout.length})`);
+  return JSON.parse(match[1]!) as Record<string, unknown>;
 }
 
 function valueOf<T>(result: Record<string, unknown>): T {
@@ -266,6 +340,9 @@ test('real TLS IMAP list and page use read-only UID windows and decode text safe
   assert.ok(correctFixture.fetchCategories.some((category) => category.split('+').includes('HEADERS')));
   assert.ok(correctFixture.fetchCategories.some((category) => category.split('+').includes('TEXT_PART')));
   assert.ok(correctFixture.fetchCategories.every((category) => !category.includes('SOURCE')));
+  assert.ok(correctFixture.bodyRequestModes.length > 0);
+  assert.ok(correctFixture.bodyRequestModes.every((mode) => mode === 'PEEK'));
+  assert.deepEqual(correctFixture.seenMutations, []);
   assert.deepEqual(correctFixture.requestedBodyParts, ['1']);
 });
 
@@ -414,6 +491,25 @@ test('empty UID snapshot avoids FETCH and changed UIDVALIDITY resets the cursor'
     await empty.close();
   }
 
+  const changedEmpty = await startImapFixture({
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+    password: fakePassword,
+    uidNext: 1,
+    uidValidityAfterSecondExamine: 18,
+    messages: [],
+  });
+  try {
+    const read = await runWorker(changedEmpty, {
+      mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+    });
+    assert.deepEqual(read.result, { ok: false, code: 'CHANGED' });
+    assert.equal(changedEmpty.commands.filter((command) => command === 'EXAMINE').length, 2);
+    assert.equal(changedEmpty.fetchCategories.length, 0);
+  } finally {
+    await changedEmpty.close();
+  }
+
   const resetFixture = await startImapFixture({
     key: await readFile(join(temporaryRoot, 'server.key')),
     cert: await readFile(join(temporaryRoot, 'server.pem')),
@@ -483,6 +579,188 @@ test('known oversized text returns metadata and skips the body request', async (
     assert.equal(fixture.requestedBodyParts.length, 0);
   } finally {
     await fixture.close();
+  }
+});
+
+test('page rejects metadata drift, changed mailbox generation, and mismatched body size', async () => {
+  const certificate = {
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+  };
+  const cases: Array<{ options: Partial<Parameters<typeof startImapFixture>[0]>; expected?: string; bodyRequest?: boolean }> = [
+    { options: { changeFlagsAfterSummary: true }, expected: 'CHANGED' },
+    { options: { uidValidityAfterSecondExamine: 18 }, expected: 'CHANGED', bodyRequest: true },
+    {
+      options: {
+        bodyStructureAfterSummary: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 12 1)',
+      },
+      expected: 'CHANGED',
+    },
+    {
+      options: {
+        uidNext: 2,
+        messages: [{
+          uid: 1,
+          headers: 'Subject: Size mismatch\r\n\r\n',
+          bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 6 1)',
+          bodyParts: { '1': Buffer.from('short') },
+        }],
+      },
+      expected: 'CHANGED',
+      bodyRequest: true,
+    },
+    {
+      options: {
+        uidNext: 2,
+        messages: [{
+          uid: 1,
+          headers: 'Subject: Size mismatch\r\n\r\n',
+          bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 4 1)',
+          bodyParts: { '1': Buffer.from('short') },
+        }],
+      },
+      expected: 'CHANGED',
+      bodyRequest: true,
+    },
+  ];
+  for (const scenario of cases) {
+    const fixture = await startImapFixture({ ...certificate, password: fakePassword, ...scenario.options });
+    try {
+      const read = await runWorker(fixture, {
+        mode: 'page',
+        folder: 'INBOX',
+        start: { kind: 'full' },
+        login: { kind: 'app-password', value: fakePassword },
+      });
+      assert.deepEqual(read.result, { ok: false, code: scenario.expected });
+      assert.deepEqual(fixture.seenMutations, []);
+      assert.equal(fixture.requestedBodyParts.length, scenario.bodyRequest ? 1 : 0, JSON.stringify(scenario.options));
+    } finally {
+      await fixture.close();
+    }
+  }
+});
+
+test('flag ordering is normalized but changed UID disappearance rejects the page', async () => {
+  const certificate = {
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+  };
+  const reordered = await startImapFixture({
+    ...certificate,
+    password: fakePassword,
+    messages: [{
+      uid: 1,
+      flags: ['\\Seen', '\\Answered'],
+      headers: 'Subject: Flags\r\n\r\n',
+      bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 4 1)',
+      bodyParts: { '1': Buffer.from('same') },
+    }],
+    flagsAfterSummary: ['\\Answered', '\\Seen'],
+  });
+  try {
+    const read = await runWorker(reordered, {
+      mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+    });
+    const page = valueOf<{ items: Array<{ flags: string[] }> }>(read.result);
+    assert.deepEqual(page.items[0]?.flags, ['\\Answered', '\\Seen']);
+  } finally {
+    await reordered.close();
+  }
+
+  const vanished = await startImapFixture({
+    ...certificate,
+    password: fakePassword,
+    vanishedUid: 1,
+  });
+  try {
+    const read = await runWorker(vanished, {
+      mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+    });
+    assert.equal(read.result.ok, false);
+    assert.deepEqual(vanished.seenMutations, []);
+  } finally {
+    await vanished.close();
+  }
+});
+
+test('named MIME branches are skipped while a neighboring unlabelled text part is read', async () => {
+  const certificate = {
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+  };
+  const fixture = await startImapFixture({
+    ...certificate,
+    password: fakePassword,
+    messages: [{
+      uid: 1,
+      headers: 'Subject: MIME names\r\n\r\n',
+      bodyStructure: '(("TEXT" "PLAIN" ("CHARSET" "UTF-8" "FILENAME" "named.txt") NIL NIL "8BIT" 5 1)("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 5 2) "MIXED" ("BOUNDARY" "n") NIL NIL)',
+      bodyParts: { '1': Buffer.from('named'), '2': Buffer.from('clean') },
+    }],
+  });
+  try {
+    const read = await runWorker(fixture, {
+      mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+    });
+    const page = valueOf<{ items: Array<{ plain: string | null }> }>(read.result);
+    assert.equal(page.items[0]?.plain?.trim(), 'clean');
+    assert.deepEqual(fixture.requestedBodyParts, ['2']);
+  } finally {
+    await fixture.close();
+  }
+
+  for (const bodyStructure of [
+    '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 5 1) "MIXED" ("FILENAME" "parent.txt") NIL NIL)',
+    '(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 5 1) "MIXED" NIL ("INLINE" ("NAME" "parent.txt")) NIL NIL)',
+  ]) {
+    const parentNamed = await startImapFixture({
+      ...certificate,
+      password: fakePassword,
+      messages: [{
+        uid: 1,
+        headers: 'Subject: Parent name\r\n\r\n',
+        bodyStructure,
+        bodyParts: { '1': Buffer.from('hidden') },
+      }],
+    });
+    try {
+      const read = await runWorker(parentNamed, {
+        mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+      });
+      const page = valueOf<{ items: Array<{ body: string }> }>(read.result);
+      assert.equal(page.items[0]?.body, 'no-plain');
+      assert.deepEqual(parentNamed.requestedBodyParts, []);
+    } finally {
+      await parentNamed.close();
+    }
+  }
+});
+
+test('tagged body rejection and mid-literal disconnect publish no partial result', async () => {
+  const certificate = {
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+  };
+  for (const options of [{ failBodyPart: true }, { truncateBodyPart: true }]) {
+    const fixture = await startImapFixture({ ...certificate, password: fakePassword, ...options });
+    try {
+      const read = await runWorker(fixture, {
+        mode: 'page',
+        folder: 'INBOX',
+        start: { kind: 'full' },
+        login: { kind: 'app-password', value: fakePassword },
+      });
+      assert.equal(read.result.ok, false);
+      assert.notEqual(read.result.code, undefined);
+      assert.equal(read.stdout.includes(fakePassword), false);
+      assert.equal(read.stderr.includes(fakePassword), false);
+      assert.equal(read.stderr.includes('uncaughtException'), false);
+      assert.equal(read.stderr.includes('unhandledRejection'), false);
+      assert.deepEqual(fixture.seenMutations, []);
+    } finally {
+      await fixture.close();
+    }
   }
 });
 
@@ -556,6 +834,78 @@ test('abort closes a stalled greeting or FETCH without returning partial data', 
   }
 });
 
+test('abort at handshake, greeting, and FETCH barriers closes both peers before returning', async () => {
+  const certificate = {
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+  };
+  for (const stage of ['handshake', 'greeting', 'fetch'] as const) {
+    const fixture = await startImapFixture({ ...certificate, password: fakePassword, barriers: [stage] });
+    try {
+      const readPromise = runWorker(
+        fixture,
+        {
+          mode: stage === 'fetch' ? 'page' : 'list',
+          folder: 'INBOX',
+          start: { kind: 'full' },
+          login: { kind: 'app-password', value: fakePassword },
+          endpoint: stage === 'handshake' ? { host: 'localhost' } : undefined,
+          abortAfterMs: stage === 'fetch' ? 5000 : 500,
+        },
+      );
+      await fixture.waitForBarrier(stage);
+      const read = await readPromise;
+      assert.deepEqual(read.result, { ok: false, code: 'CANCELLED' });
+      const commandsAtReturn = fixture.commands.length;
+      fixture.releaseBarrier(stage);
+      await fixture.waitForClosed();
+      assert.equal(fixture.closeCount, 1);
+      assert.equal(fixture.commands.length, commandsAtReturn);
+    } finally {
+      fixture.releaseBarrier(stage);
+      await fixture.close();
+    }
+  }
+});
+
+test('session timeout at handshake, greeting, and FETCH barriers closes both peers', { timeout: 20_000 }, async () => {
+  const certificate = {
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+  };
+  for (const stage of ['handshake', 'greeting', 'fetch'] as const) {
+    const fixture = await startImapFixture({ ...certificate, password: fakePassword, barriers: [stage] });
+    try {
+      const started = Date.now();
+      const readPromise = runWorker(
+        fixture,
+        {
+          mode: stage === 'fetch' ? 'page' : 'list',
+          folder: 'INBOX',
+          start: { kind: 'full' },
+          login: { kind: 'app-password', value: fakePassword },
+          endpoint: stage === 'handshake' ? { host: 'localhost' } : undefined,
+        },
+        true,
+        8000,
+        true,
+      );
+      await fixture.waitForBarrier(stage);
+      const read = await readPromise;
+      assert.deepEqual(read.result, { ok: false, code: 'TIMEOUT' });
+      assert.ok(Date.now() - started >= 2500);
+      const commandsAtReturn = fixture.commands.length;
+      fixture.releaseBarrier(stage);
+      await fixture.waitForClosed();
+      assert.equal(fixture.closeCount, 1);
+      assert.equal(fixture.commands.length, commandsAtReturn);
+    } finally {
+      fixture.releaseBarrier(stage);
+      await fixture.close();
+    }
+  }
+});
+
 test('credential echo in a server folder is rejected and omitted from child output', async () => {
   const echoFixture = await startImapFixture({
     key: await readFile(join(temporaryRoot, 'server.key')),
@@ -573,5 +923,184 @@ test('credential echo in a server folder is rejected and omitted from child outp
     assert.equal(echoed.stderr.includes(fakePassword), false);
   } finally {
     await echoFixture.close();
+  }
+});
+
+test('real PLAIN, XOAUTH2, and OAUTHBEARER payload echoes are rejected while clean auth passes', async () => {
+  const certificate = {
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+  };
+  const cases: Array<{
+    mechanism: 'PLAIN' | 'XOAUTH2' | 'OAUTHBEARER';
+    kind: 'app-password' | 'access-token';
+    secret: string;
+    user?: string;
+  }> = [
+    { mechanism: 'PLAIN', kind: 'app-password', secret: fakePassword },
+    { mechanism: 'XOAUTH2', kind: 'access-token', secret: fakeToken },
+    { mechanism: 'OAUTHBEARER', kind: 'access-token', secret: fakeToken, user: 'reader,=quoted@example.test' },
+  ];
+  for (const scenario of cases) {
+    const user = scenario.user ?? fakeUser;
+    const login: MailLogin = { kind: scenario.kind, value: scenario.secret };
+    const clean = await startImapFixture({ ...certificate, password: scenario.secret, user, authMechanism: scenario.mechanism });
+    try {
+      const read = await runWorker(clean, {
+        mode: 'list',
+        endpoint: { user },
+        login,
+      });
+      assert.equal(read.result.ok, true);
+      assert.equal(read.stdout.includes(scenario.secret), false);
+      assert.equal(read.stderr.includes(scenario.secret), false);
+    } finally {
+      await clean.close();
+    }
+
+    const echo = await startImapFixture({
+      ...certificate,
+      password: scenario.secret,
+      user,
+      authMechanism: scenario.mechanism,
+      echoAuthPayload: true,
+    });
+    try {
+      const read = await runWorker(echo, { mode: 'list', endpoint: { user }, login });
+      assert.deepEqual(read.result, { ok: false, code: 'PROTOCOL' });
+      assert.equal(read.stdout.includes(scenario.secret), false);
+      assert.equal(read.stderr.includes(scenario.secret), false);
+      assert.ok(echo.authenticationMethods.includes(scenario.mechanism));
+    } finally {
+      await echo.close();
+    }
+  }
+});
+
+test('raw and base64 echoes of a short password and an escaped LOGIN value are rejected', async () => {
+  const certificate = {
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+  };
+  const cases = [
+    { secret: 'abc', echoFolder: 'abc', authMechanism: undefined as 'NONE' | undefined },
+    { secret: 'abc', echoFolder: Buffer.from('abc').toString('base64'), authMechanism: undefined as 'NONE' | undefined },
+    {
+      secret: 'quoted"\\secret',
+      echoFolder: 'quoted\\"\\\\secret',
+      authMechanism: 'NONE' as const,
+    },
+  ];
+  for (const scenario of cases) {
+    const fixture = await startImapFixture({ ...certificate, password: scenario.secret, echoFolder: scenario.echoFolder, authMechanism: scenario.authMechanism });
+    try {
+      const read = await runWorker(fixture, {
+        mode: 'list',
+        login: { kind: 'app-password', value: scenario.secret },
+      });
+      assert.deepEqual(read.result, { ok: false, code: 'PROTOCOL' });
+      assert.equal(read.stdout.includes(scenario.secret), false);
+      assert.equal(read.stderr.includes(scenario.secret), false);
+    } finally {
+      await fixture.close();
+    }
+  }
+});
+
+test('MIME selector excludes every case-insensitive name parameter and rejects missing sizes', () => {
+  const contentTypeParams: Array<Record<string, string>> = [{ filename: 'leaf.txt' }, { FILENAME: 'leaf.txt' }, { Name: 'leaf.txt' }];
+  for (const parameters of contentTypeParams) {
+    assert.deepEqual(selectPlainTextPart({ type: 'text/plain', part: '1', parameters, size: 4 }), { kind: 'none' });
+  }
+  const dispositionParams: Array<Record<string, string>> = [{ filename: 'leaf.txt' }, { NAME: 'leaf.txt' }];
+  for (const dispositionParameters of dispositionParams) {
+    assert.deepEqual(selectPlainTextPart({ type: 'text/plain', part: '1', dispositionParameters, size: 4 }), { kind: 'none' });
+  }
+  assert.deepEqual(selectPlainTextPart({
+    type: 'multipart/mixed',
+    parameters: { filename: 'parent.txt' },
+    childNodes: [{ type: 'text/plain', part: '1.1', size: 4 }],
+  }), { kind: 'none' });
+  assert.deepEqual(selectPlainTextPart({ type: 'text/plain', part: '1' }), { kind: 'invalid' });
+  assert.deepEqual(selectPlainTextPart({ type: 'text/plain', part: '1', size: 1.5 }), { kind: 'invalid' });
+});
+
+test('caller mutation after greeting cannot change the captured credentials, account, or cursor', async () => {
+  const fixture = await startImapFixture({
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+    password: fakePassword,
+    barriers: ['greeting'],
+  });
+  try {
+    const result = await runMutationWorker(fixture);
+    assert.equal(result.ok, true);
+    const page = valueOf<{ account: string; items: Array<{ id: string }> }>(result);
+    assert.equal(page.account, 'original-account');
+    assert.equal(page.items[0]?.id.startsWith('["original-account"'), true);
+    assert.ok(fixture.authenticationMethods.includes('PLAIN'));
+    await fixture.waitForClosed();
+    assert.equal(fixture.closeCount, 1);
+  } finally {
+    fixture.releaseBarrier('greeting');
+    await fixture.close();
+  }
+});
+
+test('LIST enforces 256 folders in list and page before EXAMINE', async () => {
+  const certificate = {
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+  };
+  const folders256 = ['INBOX', ...Array.from({ length: 255 }, (_, index) => `Folder ${index}`)];
+  const allowed = await startImapFixture({ ...certificate, password: fakePassword, folders: folders256 });
+  try {
+    const listed = await runWorker(allowed, { mode: 'list', login: { kind: 'app-password', value: fakePassword } });
+    assert.equal(listed.result.ok, true);
+    const page = await runWorker(allowed, {
+      mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+    });
+    assert.equal(page.result.ok, true);
+    assert.equal(allowed.commands.filter((command) => command === 'EXAMINE').length, 2);
+  } finally {
+    await allowed.close();
+  }
+
+  const denied = await startImapFixture({ ...certificate, password: fakePassword, folders: ['INBOX', ...Array.from({ length: 256 }, (_, index) => `Folder ${index}`)] });
+  try {
+    const listed = await runWorker(denied, { mode: 'list', login: { kind: 'app-password', value: fakePassword } });
+    assert.deepEqual(listed.result, { ok: false, code: 'LIMIT' });
+    const page = await runWorker(denied, {
+      mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+    });
+    assert.deepEqual(page.result, { ok: false, code: 'LIMIT' });
+    assert.equal(denied.commands.includes('EXAMINE'), false);
+  } finally {
+    await denied.close();
+  }
+});
+
+test('a non-PEEK BODY request is rejected by the loopback protocol oracle', async () => {
+  const fixture = await startImapFixture({
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+    password: fakePassword,
+    preselectedOracle: true,
+  });
+  const socket = tls.connect({ host: '127.0.0.1', port: fixture.port, ca: await readFile(caPath), rejectUnauthorized: true });
+  try {
+    await once(socket, 'secureConnect');
+    const rejected = await taggedCommand(socket, 'A1', 'UID FETCH 1 (UID BODY[1])').catch(() => {
+      throw new Error(`fixture-oracle-no-reply:${JSON.stringify(fixture.commands)}:${JSON.stringify(fixture.seenMutations)}`);
+    });
+    assert.match(rejected, /A1 NO fixture rejects non-PEEK body fetch/u);
+    assert.deepEqual(fixture.bodyRequestModes, ['BODY']);
+    assert.deepEqual(fixture.seenMutations, ['Seen']);
+  } finally {
+    const closed = once(socket, 'close');
+    socket.destroy();
+    await closed;
+    await fixture.waitForClosed();
+    await fixture.close();
   }
 });

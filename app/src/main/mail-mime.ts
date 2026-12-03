@@ -14,7 +14,11 @@ export type SelectedTextPart = {
   size: number | null;
 };
 
-export type PlainTextSelection = { kind: 'selected'; part: SelectedTextPart } | { kind: 'none' } | { kind: 'unsupported' };
+export type PlainTextSelection =
+  | { kind: 'selected'; part: SelectedTextPart }
+  | { kind: 'none' }
+  | { kind: 'unsupported' }
+  | { kind: 'invalid' };
 
 export type MailHeaders = Pick<MailItem, 'date' | 'from' | 'subject' | 'messageId' | 'references' | 'inReplyTo'>;
 
@@ -68,11 +72,14 @@ export function selectPlainTextPart(root: MessageStructureObject): PlainTextSele
     if (visited > 128 || depth > 12) return { kind: 'unsupported' };
 
     const disposition = node.disposition?.toLowerCase();
-    const named = Boolean(node.parameters?.name || node.dispositionParameters?.filename || node.dispositionParameters?.name);
+    const hasNameParameter = (parameters: Record<string, string> | undefined): boolean =>
+      Object.keys(parameters ?? {}).some((key) => ['filename', 'name'].includes(key.toLowerCase()));
+    const named = hasNameParameter(node.parameters) || hasNameParameter(node.dispositionParameters);
     const blocked = excluded || disposition === 'attachment' || named || node.type.toLowerCase() === 'message/rfc822';
     if (blocked) continue;
 
     if (node.type.toLowerCase() === 'text/plain') {
+      if (!Number.isSafeInteger(node.size) || (node.size ?? -1) < 0) return { kind: 'invalid' };
       const key = node.part ?? '1';
       if (!/^\d+(?:\.\d+)*$/u.test(key)) return { kind: 'unsupported' };
       const charset = node.parameters?.charset ?? 'us-ascii';
@@ -85,7 +92,7 @@ export function selectPlainTextPart(root: MessageStructureObject): PlainTextSele
           key,
           charset,
           encoding: encoding.toLowerCase(),
-          size: Number.isSafeInteger(node.size) && (node.size ?? -1) >= 0 ? node.size! : null,
+          size: node.size!,
         },
       };
     }
