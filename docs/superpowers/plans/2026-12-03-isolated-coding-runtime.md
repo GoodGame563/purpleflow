@@ -76,6 +76,15 @@ type RuntimeManifest = {
 - [ ] Дерево зависимостей проекта готовить отдельно по точному lock и digest всех пакетов. Для первого npm fixture использовать локальный tarball без registry. Не запускать lifecycle и не читать .npmrc пользователя. При отсутствующих объектах пакетного снимка — `DEPENDENCY_MISSING`.
 - [ ] Повторить unit-тест и typecheck. После фиксации принятой ревизии supervisor выполнить `npx tsx core/scripts/bootstrap-isolated-runtime.ts --profile node22-python312`. Сохранить версии и хеши без абсолютных путей. Коммит `feat: register verified private Linux toolchains`.
 
+#### Task 1, цикл 2/6. Только форматирование
+
+На `c3393d8653f78b0f191f20f12dabaad59e3ffbfd` штатная проверка Task 1 завершилась FAIL цикла 1/6. Typecheck и ESLint прошли. Prettier отклонил три новых файла, поэтому через `&&` штатные тесты не запустились. Предыдущая ошибка поиска Node была отдельной технической ошибкой. Счётчик и исходники WSL supervisor цикла 5 не затрагиваются.
+
+- [ ] После команды оркестратора использовать локальный `C:\Users\radio\.codex\tools\node-v22.23.5-win-x64\node.exe` и Prettier проекта. Применить `--write` только к `core/scripts/bootstrap-isolated-runtime.ts`, `core/src/isolated-coding-manifest.test.ts` и `core/src/isolated/runtime-manifest.ts`.
+- [ ] Сверить diff с `c3393d8`. Тела `String.raw` для `python` и `manifestReader` должны быть побайтно прежними. Сверить хеши, полный digest и байты ранее подготовленного кандидата `7f987…` с исходной квитанцией. Без нового bootstrap, изменений схемы, логики доверия, пакетов или worker. При расхождении остановить приёмку.
+- [ ] Выполнить `npx tsx --test core/src/isolated-coding-manifest.test.ts`. Нужны пять PASS без пропусков — точные канонические байты, signer/зависимости/shim, обход путей/дубли/npm, ссылки архива, повреждение архива и файла runtime. Повторить typecheck Core, ESLint и `prettier --check` трёх файлов, затем `git diff --check`.
+- [ ] Отдельный коммит `style: format isolated runtime manifest and bootstrap`. На чистом новом SHA один полный `npm run check` и сборка `npm run build` по очереди оркестратора. Старый журнал FAIL сохранить отдельно. Передать точный SHA на независимые ревью Sol и аудит Astra цикла 2. Форматирование не подтверждает квалификацию исполнения.
+
 ### Task 2. Квалификация изоляции каждого runtime
 
 **Files** — wsl.ts, worker.py, `core/src/isolated-coding-limits.test.ts`, check-isolated-coding.ts.
