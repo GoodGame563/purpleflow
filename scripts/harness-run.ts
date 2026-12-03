@@ -2,8 +2,20 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Orchestrator } from '../core/src/orchestrator.js';
+import type { HarnessRun } from '../core/src/model/harness.js';
 import type { CoreSettings } from '../core/src/types.js';
 import { setTimeout } from 'node:timers/promises';
+
+async function waitForSettledRun(core: Orchestrator, initial: HarnessRun): Promise<HarnessRun> {
+  let run = initial;
+  while (run.status === 'running') {
+    await setTimeout(50);
+    const current = await core.getHarnessRun(run.id);
+    if (!current) throw new Error('Started Harness run disappeared');
+    run = current;
+  }
+  return run;
+}
 
 async function main() {
   let raw = '';
@@ -27,23 +39,16 @@ async function main() {
     case 'save':
       return core.saveHarnessWorkflow(input.projectPath, input.workflow);
     case 'start': {
-      let run = await core.startHarnessRun(input.projectPath, input.request, input.workflow);
-      while (run.status === 'running') {
-        await setTimeout(50);
-        const current = await core.getHarnessRun(run.id);
-        if (!current) throw new Error('Started Harness run disappeared');
-        run = current;
-      }
-      return run;
+      return waitForSettledRun(core, await core.startHarnessRun(input.projectPath, input.request, input.workflow));
     }
     case 'get':
       return core.getHarnessRun(input.id);
     case 'list':
       return core.listHarnessRuns(input.projectPath);
     case 'evidence':
-      return core.recordHarnessEvidence(input.id, input.stageId, input.evidence);
+      return waitForSettledRun(core, await core.recordHarnessEvidence(input.id, input.stageId, input.evidence));
     case 'retry':
-      return core.retryHarnessRun(input.id);
+      return waitForSettledRun(core, await core.retryHarnessRun(input.id));
     default:
       throw new Error('Unknown action: expected get-default/save/start/get/list/evidence/retry');
   }

@@ -14,11 +14,22 @@ export type HarnessStage = { id: string; title: string; role: HarnessRole; timeo
   | { kind: 'external'; profile: HarnessProfile }
 );
 
-export interface HarnessWorkflow {
+export interface HarnessLinear {
   version: 1;
   name: string;
   stages: HarnessStage[];
 }
+
+export type HarnessEdge = { from: string; to: string } & ({ on: 'pass' | 'fail'; maxReturns?: never } | { on: 'fail'; maxReturns: number });
+
+export interface HarnessGraph {
+  version: 2;
+  name: string;
+  stages: HarnessStage[];
+  edges: HarnessEdge[];
+}
+
+export type HarnessWorkflow = HarnessLinear | HarnessGraph;
 
 export interface HarnessEvidence {
   cycle: number;
@@ -29,11 +40,17 @@ export interface HarnessEvidence {
   verdict: 'pass' | 'fail';
   summary: string;
   artifacts: string[];
+  executionId?: string;
 }
 
 export interface HarnessStageResult {
   stageId: string;
-  status: 'pending' | 'running' | 'waiting' | 'passed' | 'failed' | 'blocked';
+  status: 'pending' | 'running' | 'waiting' | 'passed' | 'failed' | 'blocked' | 'skipped';
+  executionId?: string;
+  ownerPid?: number;
+  launchState?: 'reserved' | 'issued';
+  returned?: boolean;
+  unknown?: boolean;
   startedAt?: string;
   finishedAt?: string;
   message?: string;
@@ -55,6 +72,9 @@ export interface HarnessRun {
   workflow: HarnessWorkflow;
   cycle: number;
   status: 'running' | 'waiting' | 'passed' | 'failed' | 'blocked' | 'interrupted';
+  stop?: 'failed' | 'blocked' | 'interrupted';
+  storageFault?: string;
+  quarantineReason?: string;
   attempts: { cycle: number; stages: HarnessStageResult[] }[];
   createdAt: string;
   updatedAt: string;

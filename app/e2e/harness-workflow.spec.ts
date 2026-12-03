@@ -84,6 +84,97 @@ test('Harness: saved template, one-off run, real program output, failure and blo
   }
 });
 
+test('Harness P2a: graph draft edits accessible edges and saves after preview validation', async () => {
+  const box = makeSandbox();
+  const l = await launch(box);
+  try {
+    await openHarness(l.page);
+    await l.page.getByLabel('Роль этапа', { exact: true }).click();
+    await expect(l.page.getByRole('option', { name: 'Исполнитель', exact: true })).toBeVisible();
+    await l.page.keyboard.press('Escape');
+    await l.page.getByLabel('Исполнение этапа', { exact: true }).click();
+    await expect(l.page.getByRole('option', { name: 'Локальный агент', exact: true })).toBeVisible();
+    await l.page.keyboard.press('Escape');
+    await l.page.getByRole('button', { name: 'Новый граф проверок' }).click();
+    await expect(l.page.getByRole('region', { name: 'Граф этапов' })).toBeVisible();
+    const graphRole = l.page.getByLabel('Роль этапа', { exact: true });
+    await graphRole.scrollIntoViewIfNeeded();
+    await graphRole.click();
+    await expect(l.page.getByRole('option')).toHaveCount(1);
+    await expect(l.page.getByRole('option', { name: 'Проверки', exact: true })).toBeVisible();
+    await l.page.keyboard.press('Escape');
+    await l.page.getByLabel('Исполнение этапа', { exact: true }).click();
+    await expect(l.page.getByRole('option', { name: 'Локальный агент', exact: true })).toHaveCount(0);
+    await expect(l.page.getByRole('option', { name: 'Внешний агент / отчёт', exact: true })).toBeVisible();
+    await l.page.keyboard.press('Escape');
+    await expect(l.page.getByRole('note', { name: 'Предупреждения об эффектах графа' })).toContainText('могут менять проект одновременно');
+    await expect(l.page.getByRole('note', { name: 'Предупреждения об эффектах графа' })).toContainText(
+      'автоматических повторов после отказа нет',
+    );
+    await l.page.getByRole('button', { name: 'Добавить этап' }).click();
+    await l.page.getByLabel('Название этапа', { exact: true }).fill('Сборка');
+    await l.page.getByRole('button', { name: 'Добавить этап' }).click();
+    await l.page.getByLabel('Название этапа', { exact: true }).fill('Итог');
+    const graph = l.page.getByRole('region', { name: 'Граф этапов' });
+    await expect(graph.locator('.harness-graph-node')).toHaveCount(3);
+    const addEdge = graph.getByRole('button', { name: 'Добавить связь' });
+    await addEdge.click();
+    await expect(graph.locator('.harness-edge-row')).toHaveCount(1);
+    await graph.getByLabel('Связь 1: из этапа').focus();
+    await l.page.keyboard.press('Tab');
+    await expect(graph.getByLabel('Связь 1: в этап')).toBeFocused();
+    await l.page.keyboard.press('Space');
+    await l.page.keyboard.press('ArrowDown');
+    await l.page.keyboard.press('Enter');
+    await expect(graph.getByLabel('Связь 1: в этап')).toBeFocused();
+    await graph.getByLabel('Новая связь: из этапа').click();
+    await l.page.getByRole('option', { name: 'Сборка', exact: true }).click();
+    await graph.getByLabel('Новая связь: в этап').click();
+    await l.page.getByRole('option', { name: 'Сборка', exact: true }).click();
+    await graph.getByLabel('Новая связь: условие').click();
+    await l.page.getByRole('option', { name: 'Возврат после отказа', exact: true }).click();
+    await graph.getByLabel('Новый предел возвратов').fill('2');
+    await graph.getByRole('button', { name: 'Добавить связь' }).click();
+    await expect(graph.locator('.harness-graph-node').filter({ hasText: 'Сборка' })).toContainText('До 8 запусков за прогон');
+    await expect(l.page.getByRole('note', { name: 'Предупреждения об эффектах графа' })).toContainText('до 2 возвратов за весь прогон');
+    await expect(l.page.getByRole('button', { name: 'Сохранить сценарий' })).toBeEnabled();
+    await l.page.getByRole('button', { name: 'Сохранить сценарий' }).click();
+    await expect(l.page.locator('.harness-notice')).toContainText('Сценарий сохранён');
+    const saved = await l.page.evaluate(
+      (project) => (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core.getHarnessWorkflow(project),
+      box.repo,
+    );
+    expect(saved.version).toBe(2);
+    if (saved.version !== 2) throw new Error('Expected graph workflow');
+    expect(saved.edges).toEqual([
+      { from: saved.stages[0].id, to: saved.stages[1].id, on: 'pass' },
+      { from: saved.stages[1].id, to: saved.stages[1].id, on: 'fail', maxReturns: 2 },
+    ]);
+    const previewOrder = await l.page.evaluate(
+      (workflow) => (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core.previewHarnessWorkflow(workflow),
+      saved,
+    );
+    expect([...previewOrder].sort()).toEqual(saved.stages.map((stage) => stage.id).sort());
+    const cycleRejected = await l.page.evaluate(
+      async (workflow) => {
+        const core = (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core;
+        try {
+          await core.previewHarnessWorkflow(workflow);
+          return false;
+        } catch {
+          return true;
+        }
+      },
+      { ...saved, edges: [...saved.edges, { from: saved.stages[1].id, to: saved.stages[0].id, on: 'pass' as const }] },
+    );
+    expect(cycleRejected).toBe(true);
+    expect(l.errors).toEqual([]);
+  } finally {
+    await quit(l);
+    box.cleanup();
+  }
+});
+
 test('Harness: external stage waits after reopen and rejects a stale report before accepting evidence', async () => {
   const info = test.info();
   const box = makeSandbox();

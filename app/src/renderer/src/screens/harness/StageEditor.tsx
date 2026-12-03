@@ -8,8 +8,36 @@ export const KIND_OPTIONS = [
   { value: 'external' as const, label: 'Внешний агент / отчёт' },
 ];
 
-export function StageEditor({ stage, onChange }: { stage: StageDraft; onChange: (stage: StageDraft) => void }) {
+export function StageEditor({
+  stage,
+  onChange,
+  graph = false,
+}: {
+  stage: StageDraft;
+  onChange: (stage: StageDraft) => void;
+  graph?: boolean;
+}) {
   const update = (patch: Partial<StageDraft>) => onChange({ ...stage, ...patch });
+  const roleOptions = graph
+    ? [
+        ...ROLE_OPTIONS.filter((role) => role.value === 'checks'),
+        ...(stage.role === 'checks'
+          ? []
+          : [
+              {
+                value: stage.role,
+                label: `${ROLE_OPTIONS.find((role) => role.value === stage.role)?.label ?? stage.role} · недоступно`,
+                disabled: true,
+              },
+            ]),
+      ]
+    : ROLE_OPTIONS;
+  const kindOptions = graph
+    ? [
+        ...KIND_OPTIONS.filter((kind) => kind.value === 'program' || kind.value === 'external'),
+        ...(stage.kind === 'agent' ? [{ value: 'agent' as const, label: 'Локальный агент · недоступно', disabled: true }] : []),
+      ]
+    : KIND_OPTIONS;
   return (
     <div className="harness-stage-editor">
       <div className="harness-fields">
@@ -17,13 +45,13 @@ export function StageEditor({ stage, onChange }: { stage: StageDraft; onChange: 
           <Input value={stage.title} onChange={(e) => update({ title: e.target.value })} />
         </Field>
         <Field label="Роль">
-          <Select ariaLabel="Роль этапа" value={stage.role} options={ROLE_OPTIONS} onChange={(role) => update({ role })} />
+          <Select ariaLabel="Роль этапа" value={stage.role} options={roleOptions} onChange={(role) => update({ role })} />
         </Field>
         <Field label="Исполнение">
           <Select
             ariaLabel="Исполнение этапа"
             value={stage.kind}
-            options={KIND_OPTIONS}
+            options={kindOptions}
             onChange={(kind) => update({ kind, isolation: kind === 'agent' ? 'read-only' : 'project-only' })}
           />
         </Field>

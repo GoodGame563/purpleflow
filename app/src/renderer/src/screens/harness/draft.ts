@@ -1,4 +1,4 @@
-import type { HarnessEvidence, HarnessRole, HarnessStage, HarnessWorkflow } from '@purpleflow/core';
+import type { HarnessEdge, HarnessEvidence, HarnessRole, HarnessStage, HarnessWorkflow } from '@purpleflow/core';
 
 export const ROLE_OPTIONS: { value: HarnessRole; label: string }[] = [
   { value: 'planner', label: 'Планировщик' },
@@ -28,6 +28,8 @@ export interface StageDraft {
 export interface WorkflowDraft {
   name: string;
   stages: StageDraft[];
+  /** Missing means the legacy linear v1 format; an empty array is an edgeless v2 graph. */
+  edges?: HarnessEdge[];
 }
 
 export function stageDraft(stage: HarnessStage): StageDraft {
@@ -49,7 +51,11 @@ export function stageDraft(stage: HarnessStage): StageDraft {
 }
 
 export function workflowDraft(workflow: HarnessWorkflow): WorkflowDraft {
-  return { name: workflow.name, stages: workflow.stages.map(stageDraft) };
+  return {
+    name: workflow.name,
+    stages: workflow.stages.map(stageDraft),
+    ...(workflow.version === 2 ? { edges: workflow.edges.map((edge) => ({ ...edge })) } : {}),
+  };
 }
 
 export function stringArray(text: string, label: string): string[] {
@@ -105,7 +111,128 @@ export function buildWorkflow(draft: WorkflowDraft): HarnessWorkflow {
       ? { ...base, kind: 'external', profile }
       : { ...base, kind: 'agent', adapter: 'codex', profile, isolation: stage.isolation === 'read-only' ? 'read-only' : 'project-only' };
   });
-  return { version: 1, name: draft.name.trim(), stages };
+  return draft.edges === undefined
+    ? { version: 1, name: draft.name.trim(), stages }
+    : { version: 2, name: draft.name.trim(), stages, edges: draft.edges.map((edge) => ({ ...edge })) };
+}
+
+/** Create a fresh graph from the first check stage, keeping the old template untouched. */
+export function newGraphDraft(name = 'Граф проверок'): WorkflowDraft {
+  const stage: StageDraft = {
+    id: crypto.randomUUID(),
+    title: 'Проверка',
+    role: 'checks',
+    kind: 'external',
+    seconds: '600',
+    command: '',
+    args: '[]',
+    isolation: 'project-only',
+    model: 'gpt-6.1-sol',
+    effort: 'high',
+    instructions: '',
+    skills: '',
+    tools: '',
+  };
+  return { name, stages: [stage], edges: [] };
+}
+
+/** Convert only a linear checks workflow, preserving stages and making every step depend on pass. */
+export function canConvertLinearChecks(draft: WorkflowDraft): boolean {
+  return (
+    draft.edges === undefined &&
+    draft.stages.length > 0 &&
+    draft.stages.every(
+      (stage) => stage.role === 'checks' && stage.kind !== 'agent' && (stage.kind !== 'program' || stage.isolation === 'trusted-host'),
+    )
+  );
+}
+
+export function linearChecksToGraph(draft: WorkflowDraft): WorkflowDraft {
+  if (draft.edges !== undefined) throw new Error('Сценарий уже является графом');
+  if (!canConvertLinearChecks(draft))
+    throw new Error('Преобразование доступно только для проверок с доверенной программой или внешним отчётом');
+  return {
+    ...draft,
+    stages: draft.stages.map((stage) => ({ ...stage })),
+    edges: draft.stages.slice(1).map((stage, index) => ({ from: draft.stages[index].id, to: stage.id, on: 'pass' as const })),
+  };
+}
+
+export function removeStageAndEdges(draft: WorkflowDraft, id: string): WorkflowDraft {
+  return {
+    ...draft,
+    stages: draft.stages.filter((stage) => stage.id !== id),
+    ...(draft.edges === undefined ? {} : { edges: draft.edges.filter((edge) => edge.from !== id && edge.to !== id) }),
+  };
+}
+
+/** Graph editor operations are pure so its accessible controls and canvas always edit one edge list. */
+export function addGraphEdge(edges: HarnessEdge[], edge: HarnessEdge): HarnessEdge[] {
+  return [...edges, { ...edge }];
+}
+
+export function updateGraphEdge(edges: HarnessEdge[], index: number, edge: HarnessEdge): HarnessEdge[] {
+  return edges.map((current, position) => (position === index ? { ...edge } : current));
+}
+
+export function removeGraphEdge(edges: HarnessEdge[], index: number): HarnessEdge[] {
+  return edges.filter((_, position) => position !== index);
+}
+
+/** Stable layer assignment for the canvas; invalid cycles fall back to draft order. */
+export function graphLayers(draft: WorkflowDraft, preferredOrder?: string[]): string[][] {
+  const stages = draft.stages;
+  const stageIds = stages.map((stage) => stage.id);
+  if (draft.edges === undefined) return [stageIds];
+  const rank = new Map((preferredOrder ?? stageIds).map((id, index) => [id, index]));
+  const layer = new Map(stageIds.map((id) => [id, 0]));
+  const direct = draft.edges.filter((edge) => !('maxReturns' in edge));
+  let changed = false;
+  for (let pass = 0; pass < stageIds.length; pass++) {
+    changed = false;
+    for (const edge of direct) {
+      const next = (layer.get(edge.from) ?? 0) + 1;
+      if ((layer.get(edge.to) ?? 0) < next) {
+        layer.set(edge.to, next);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  if (changed) return [stageIds];
+  const grouped = new Map<number, string[]>();
+  for (const id of stageIds) {
+    const level = layer.get(id) ?? 0;
+    grouped.set(level, [...(grouped.get(level) ?? []), id]);
+  }
+  return [...grouped.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([, ids]) => ids.sort((a, b) => (rank.get(a) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b) ?? Number.MAX_SAFE_INTEGER)));
+}
+
+/** Maximum launches per node for one run, including the graph-wide return allowance. */
+export function graphRunBounds(draft: WorkflowDraft): Map<string, string> {
+  const bounds = new Map(draft.stages.map((stage) => [stage.id, '6']));
+  if (!draft.edges) return bounds;
+  for (const edge of draft.edges) {
+    if (!('maxReturns' in edge) || typeof edge.maxReturns !== 'number' || !Number.isSafeInteger(edge.maxReturns) || edge.maxReturns <= 0)
+      continue;
+    const path = [edge.from];
+    let current = edge.from;
+    for (let count = 0; count <= draft.stages.length && current !== edge.to; count++) {
+      const previous = draft.edges.filter(
+        (candidate) => !('maxReturns' in candidate) && candidate.on === 'pass' && candidate.to === current,
+      );
+      if (previous.length !== 1) break;
+      current = previous[0].from;
+      path.push(current);
+    }
+    if (current === edge.to) {
+      const maxRuns = String(6n + BigInt(edge.maxReturns));
+      for (const id of path) bounds.set(id, maxRuns);
+    }
+  }
+  return bounds;
 }
 
 export function parseEvidence(text: string): HarnessEvidence {
@@ -137,5 +264,6 @@ export function parseEvidence(text: string): HarnessEvidence {
     verdict: v.verdict,
     summary: required('summary'),
     artifacts: v.artifacts as string[],
+    ...(typeof v.executionId === 'string' && v.executionId.trim() ? { executionId: v.executionId.trim() } : {}),
   };
 }

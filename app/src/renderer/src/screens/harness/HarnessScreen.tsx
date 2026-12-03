@@ -1,13 +1,25 @@
 import { useEffect, useRef, useState } from 'react';
-import type { HarnessEvidence, HarnessRun, ProjectListItem } from '@purpleflow/core';
+import type { HarnessEdge, HarnessEvidence, HarnessRun, ProjectListItem } from '@purpleflow/core';
 import { ArrowDown, ArrowUp, FolderOpen, Plus, Play, Save, Trash2, Workflow } from 'lucide-react';
 import { Button, Empty, Field, Input, TextArea, Topbar } from '../../components/ui';
 import { Select } from '../../components/Dropdown';
 import { bridge, cleanErr } from '../../lib/api';
-import { buildWorkflow, ROLE_OPTIONS, type StageDraft, type WorkflowDraft, workflowDraft } from './draft';
+import {
+  buildWorkflow,
+  canConvertLinearChecks,
+  graphRunBounds,
+  linearChecksToGraph,
+  newGraphDraft,
+  removeStageAndEdges,
+  ROLE_OPTIONS,
+  type StageDraft,
+  type WorkflowDraft,
+  workflowDraft,
+} from './draft';
 import { KIND_OPTIONS, StageEditor } from './StageEditor';
+import { GraphEditor } from './GraphEditor';
 import { RunDetails, STATUS } from './RunDetails';
-import { HarnessOperations, type HarnessOperation } from './operations';
+import { HarnessOperations, type HarnessOperation, type HarnessRequest } from './operations';
 
 export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [project, setProject] = useState(initialProject ?? '');
@@ -19,6 +31,8 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [runs, setRuns] = useState<HarnessRun[] | null>(null);
   const [runId, setRunId] = useState('');
   const [run, setRun] = useState<HarnessRun | null>(null);
+  const [selectionEpoch, setSelectionEpoch] = useState(0);
+  const [authorityRevision, setAuthorityRevision] = useState(0);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -28,8 +42,10 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [reload, setReload] = useState(0);
   const [historyReload, setHistoryReload] = useState(0);
   const [notice, setNotice] = useState('');
+  const [preview, setPreview] = useState<{ key: string; order: string[]; error: string } | null>(null);
   const mounted = useRef(true);
   const operations = useRef(new HarnessOperations(initialProject ?? ''));
+  const redrawAuthority = () => setAuthorityRevision((revision) => revision + 1);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -82,13 +98,19 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   // History is refreshed after actions. Only the selected run is polled, without overlapping requests.
   useEffect(() => {
     let active = true;
+    const request = operations.current.issueRequest('list');
     setHistoryLoading(!!project);
     if (project)
       void bridge.core
         .listHarnessRuns(project)
         .then((items) => {
-          if (active) {
-            setRuns(items);
+          const merged = operations.current.mergeHistory(items, request);
+          if (active && merged) {
+            setRuns(merged.runs);
+            const selectedRunId = operations.current.selectedRunId;
+            if (selectedRunId) setRun(operations.current.getRun(project, selectedRunId));
+            if (merged.refreshRunIds.includes(selectedRunId)) setSelectionEpoch(operations.current.retrySelection());
+            redrawAuthority();
             setHistoryError('');
           }
         })
@@ -114,14 +136,38 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       return;
     }
     const poll = async () => {
+      const request = operations.current.issueRequest('get', runId);
       try {
         const next = await bridge.core.getHarnessRun(runId);
-        if (!active || !operations.current.isSelectedRun(runId)) return;
-        setRun((current) => (!current || !next || next.updatedAt >= current.updatedAt ? next : current));
-        setPollError(next ? '' : 'Прогон не найден. Обновите историю');
-        if (next) setRuns((items) => items?.map((item) => (item.id === next.id ? next : item)) ?? items);
+        if (!active) return;
+        if (!next) {
+          operations.current.failSelectionRead(request, 'Прогон не найден. Повторите проверку');
+          setPollError('Прогон не найден. Повторите проверку');
+          setRun(operations.current.getRun(project, runId));
+          redrawAuthority();
+        } else {
+          const merged = operations.current.mergeSnapshot(next, request);
+          if (!merged) {
+            if (operations.current.selectionStatus === 'error') setPollError('Проверка вернула другой прогон. Повторите проверку');
+            setRun(operations.current.getRun(project, runId));
+            redrawAuthority();
+          } else {
+            setRun(merged.run);
+            setRuns(operations.current.runsForProject(project));
+            setPollError(merged.conflict ? 'Состояние изменилось между ответами. Выполняется новая проверка' : '');
+            if (merged.conflict || (!merged.accepted && operations.current.selectionStatus === 'pending')) {
+              setSelectionEpoch(operations.current.retrySelection());
+            }
+            redrawAuthority();
+          }
+        }
       } catch (e) {
-        if (active && operations.current.isSelectedRun(runId)) setPollError(cleanErr(e));
+        if (active) {
+          operations.current.failSelectionRead(request, cleanErr(e));
+          setPollError(cleanErr(e));
+          setRun(operations.current.getRun(project, runId));
+          redrawAuthority();
+        }
       }
       if (active) timer = setTimeout(() => void poll(), 2000);
     };
@@ -130,9 +176,14 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       active = false;
       if (timer) clearTimeout(timer);
     };
-  }, [runId]);
+  }, [project, runId, selectionEpoch]);
 
   const dirty = !!draft && JSON.stringify(draft) !== saved;
+  void authorityRevision;
+  const selectionStatus = operations.current.selectionStatus;
+  const selectionConfirmed = operations.current.isSelectionConfirmed(runId);
+  const quarantinedRunSelected = !!runId && (operations.current.isQuarantined(project, runId) || !!run?.quarantineReason);
+  const draftKey = draft ? `${project}\u0000${JSON.stringify(draft)}` : '';
   const programs = draft?.stages.filter((stage) => stage.kind === 'program') ?? [];
   let validation = '';
   if (draft) {
@@ -142,15 +193,58 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       validation = cleanErr(e);
     }
   }
+  const previewReady = !draft?.edges || (!!preview && preview.key === draftKey && !preview.error);
+  const previewError = preview?.key === draftKey ? preview.error : '';
+  const invalidStageIds =
+    previewError && draft ? draft.stages.filter((stage) => previewError.includes(stage.id)).map((stage) => stage.id) : [];
+  const unsupportedGraphStages = draft?.edges
+    ? draft.stages.filter(
+        (stage) => stage.role !== 'checks' || stage.kind === 'agent' || (stage.kind === 'program' && stage.isolation !== 'trusted-host'),
+      )
+    : [];
+  const runBounds = draft ? graphRunBounds(draft) : new Map<string, string>();
+  const returnEdges =
+    draft?.edges?.filter(
+      (edge): edge is Extract<HarnessEdge, { maxReturns: number }> => 'maxReturns' in edge && typeof edge.maxReturns === 'number',
+    ) ?? [];
+
+  useEffect(() => {
+    setPreview(null);
+    if (!project || !draft || draft.edges === undefined) return;
+    let active = true;
+    const key = `${project}\u0000${JSON.stringify(draft)}`;
+    try {
+      const workflow = buildWorkflow(draft);
+      void bridge.core
+        .previewHarnessWorkflow(workflow)
+        .then((order) => {
+          if (active) setPreview({ key, order, error: '' });
+        })
+        .catch((e) => {
+          if (active) setPreview({ key, order: [], error: cleanErr(e) });
+        });
+    } catch (e) {
+      setPreview({ key, order: [], error: cleanErr(e) });
+    }
+    return () => {
+      active = false;
+    };
+  }, [project, draft]);
   const selected = draft?.stages.find((stage) => stage.id === stageId);
   const updateStage = (stage: StageDraft) => {
     if (draft) setDraft({ ...draft, stages: draft.stages.map((item) => (item.id === stage.id ? stage : item)) });
+  };
+  const refreshSelection = () => {
+    setPollError('');
+    setSelectionEpoch(operations.current.retrySelection());
+    redrawAuthority();
   };
   const chooseProject = (path: string) => {
     if (operations.current.busy) return;
     if (path === project) return;
     if (dirty && !window.confirm('В сценарии есть несохранённые изменения. Открыть другой проект и отбросить их?')) return;
     operations.current.selectProject(path);
+    setSelectionEpoch(operations.current.selectedGeneration);
     setRunId('');
     setRun(null);
     setRuns(null);
@@ -158,6 +252,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     setPollError('');
     setRequest('');
     setProject(path);
+    redrawAuthority();
   };
   const pickProject = async () => {
     try {
@@ -172,7 +267,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     const stage: StageDraft = {
       id: crypto.randomUUID(),
       title: 'Новый этап',
-      role: 'executor',
+      role: draft.edges === undefined ? 'executor' : 'checks',
       kind: 'external',
       seconds: '600',
       command: '',
@@ -197,16 +292,25 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   };
   const deleteStage = () => {
     if (!draft) return;
-    const stages = draft.stages.filter((stage) => stage.id !== stageId);
-    setDraft({ ...draft, stages });
-    setStageId(stages[0]?.id ?? '');
+    const next = removeStageAndEdges(draft, stageId);
+    setDraft(next);
+    setStageId(next.stages[0]?.id ?? '');
   };
-  const acceptRun = (next: HarnessRun, operation: HarnessOperation, requireRun = false) => {
+  const acceptRun = (next: HarnessRun, operation: HarnessOperation, request: HarnessRequest, selectNewRun = false, requireRun = false) => {
     if (!mounted.current || !operations.current.isCurrent(operation, requireRun) || (requireRun && next.id !== operation.runId)) return;
-    operations.current.selectRun(next.id);
-    setRun(next);
-    setRunId(next.id);
-    setRuns((items) => [next, ...(items ?? []).filter((item) => item.id !== next.id)]);
+    const merged = operations.current.mergeSnapshot(next, request);
+    if (!merged) return;
+    if (selectNewRun) {
+      setSelectionEpoch(operations.current.selectRun(next.id, true));
+      setRunId(next.id);
+    }
+    setRun(operations.current.getRun(operation.project, next.id) ?? merged.run);
+    setRuns(operations.current.runsForProject(operation.project));
+    if (merged.conflict) {
+      setPollError('Ответы расходятся. Выполняется новая проверка');
+      if (next.id === operations.current.selectedRunId) setSelectionEpoch(operations.current.retrySelection());
+    }
+    redrawAuthority();
   };
   const finishOperation = (operation: HarnessOperation) => {
     if (operations.current.finish(operation) && mounted.current) setBusy(false);
@@ -238,18 +342,30 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const start = () =>
     action(async (operation) => {
       if (!draft) return;
+      if (!operations.current.isCurrentSelection(operation) || !operations.current.canStart()) {
+        throw new Error('Сначала завершите проверку выбранного прогона');
+      }
+      const requestToken = operations.current.issueRequest('action');
+      if (!operations.current.isCurrentSelection(operation) || !operations.current.canStart()) {
+        throw new Error('Проверка выбранного прогона завершилась. Запустите действие ещё раз');
+      }
       const next = await bridge.core.startHarnessRun(operation.project, request.trim(), buildWorkflow(draft));
-      if (mounted.current && operations.current.isCurrent(operation)) {
-        acceptRun(next, operation);
+      if (mounted.current && operations.current.isCurrentSelection(operation)) {
+        acceptRun(next, operation, requestToken, true);
         setNotice('Прогон создан с текущими параметрами');
       }
     });
   const submit = async (id: string, evidence: HarnessEvidence) => {
+    if (!operations.current.canSubmitEvidence(id, evidence)) throw new Error('Сначала проверьте выбранный прогон и внешний executionId');
     const operation = operations.current.begin();
     setBusy(true);
     try {
+      if (!operations.current.isCurrent(operation, true) || !operations.current.canSubmitEvidence(id, evidence)) {
+        throw new Error('Выбор прогона изменился. Повторите проверку перед отправкой отчёта');
+      }
+      const request = operations.current.issueRequest('action', operation.runId);
       const next = await bridge.core.recordHarnessEvidence(operation.runId, id, evidence);
-      acceptRun(next, operation, true);
+      acceptRun(next, operation, request, false, true);
     } finally {
       finishOperation(operation);
     }
@@ -316,7 +432,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                     </div>
                     <Button
                       icon={<Save size={15} />}
-                      disabled={!!validation || (!dirty && !programs.length)}
+                      disabled={!!validation || !previewReady || !!previewError || (!dirty && !programs.length)}
                       busy={busy}
                       onClick={() => void save()}
                     >
@@ -324,9 +440,77 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                     </Button>
                   </div>
                   <fieldset disabled={busy} className="harness-fieldset">
+                    <div className="harness-workflow-modes">
+                      <Button
+                        disabled={busy}
+                        icon={<Workflow size={15} />}
+                        onClick={() => {
+                          if (
+                            dirty &&
+                            !window.confirm(
+                              'Заменить текущий черновик новым пустым графом проверок? Несохранённые изменения будут потеряны.',
+                            )
+                          )
+                            return;
+                          const next = newGraphDraft();
+                          setDraft(next);
+                          setStageId(next.stages[0]?.id ?? '');
+                        }}
+                      >
+                        Новый граф проверок
+                      </Button>
+                      {draft.edges === undefined && canConvertLinearChecks(draft) && (
+                        <Button
+                          disabled={busy}
+                          onClick={() => {
+                            try {
+                              const next = linearChecksToGraph(draft);
+                              setDraft(next);
+                              setStageId(next.stages[0]?.id ?? '');
+                            } catch (e) {
+                              setError(cleanErr(e));
+                            }
+                          }}
+                        >
+                          Преобразовать в граф
+                        </Button>
+                      )}
+                    </div>
+                    {draft.edges !== undefined && (
+                      <aside className="harness-graph-warning" role="note" aria-label="Предупреждения об эффектах графа">
+                        <p>
+                          Параллельные ветви могут менять проект одновременно: эффекты команд могут пересекаться. Проверьте возможные
+                          конфликты до разрешения команд
+                        </p>
+                        {returnEdges.length ? (
+                          <div>
+                            {returnEdges.map((edge) => (
+                              <p key={`${edge.from}:${edge.to}`}>
+                                После известного отказа на «{draft.stages.find((stage) => stage.id === edge.from)?.title ?? edge.from}»
+                                участок будет повторён автоматически: до {edge.maxReturns} возвратов за весь прогон, не более{' '}
+                                {runBounds.get(edge.from) ?? '6'} запусков для каждого его узла. Повтор может повторить побочные эффекты
+                              </p>
+                            ))}
+                          </div>
+                        ) : (
+                          <p>В этом графе автоматических повторов после отказа нет</p>
+                        )}
+                      </aside>
+                    )}
                     <Field label="Название сценария">
                       <Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
                     </Field>
+                    {draft.edges !== undefined && (
+                      <GraphEditor
+                        draft={draft}
+                        order={preview?.key === draftKey && !preview.error ? preview.order : draft.stages.map((stage) => stage.id)}
+                        selectedId={stageId}
+                        invalidIds={invalidStageIds}
+                        invalidLayout={Boolean(previewError)}
+                        onSelect={setStageId}
+                        onChange={(edges) => setDraft({ ...draft, edges })}
+                      />
+                    )}
                     <div className="harness-editor-layout">
                       <div className="harness-stage-list">
                         <ol aria-label="Последовательность этапов">
@@ -376,7 +560,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                               />
                               <Button title="Удалить этап" aria-label="Удалить этап" icon={<Trash2 size={15} />} onClick={deleteStage} />
                             </div>
-                            <StageEditor stage={selected} onChange={updateStage} />
+                            <StageEditor stage={selected} graph={draft.edges !== undefined} onChange={updateStage} />
                           </>
                         ) : (
                           <p className="harness-note">Добавьте этап, чтобы настроить его исполнение</p>
@@ -396,6 +580,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                         <div key={stage.id}>
                           <div className="harness-meta">
                             {stage.title} · {stage.isolation === 'trusted-host' ? 'Доверенный хост' : 'Только проект'}
+                            {draft.edges !== undefined && ` · не более ${runBounds.get(stage.id) ?? 6} запусков за прогон`}
                           </div>
                           <pre className="harness-output">
                             {stage.command}
@@ -409,6 +594,22 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                   {validation && (
                     <p className="harness-error" role="status">
                       {validation}
+                    </p>
+                  )}
+                  {draft.edges !== undefined && !validation && !previewReady && !previewError && (
+                    <p className="harness-note" role="status">
+                      Проверка графа…
+                    </p>
+                  )}
+                  {previewError && (
+                    <p className="harness-error" role="alert">
+                      Граф не прошёл проверку: {previewError}
+                    </p>
+                  )}
+                  {!!unsupportedGraphStages.length && (
+                    <p className="harness-error" role="status">
+                      Запуск графа пока ограничен этапами роли «Проверки» с доверенной программой или внешним отчётом. Исправьте:{' '}
+                      {unsupportedGraphStages.map((stage) => `${stage.title} (${stage.id})`).join(', ')}
                     </p>
                   )}
                 </section>
@@ -432,7 +633,15 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                       tone="primary"
                       icon={<Play size={15} />}
                       busy={busy}
-                      disabled={!!validation || !request.trim()}
+                      disabled={
+                        !!validation ||
+                        !previewReady ||
+                        !!previewError ||
+                        !!unsupportedGraphStages.length ||
+                        !request.trim() ||
+                        !operations.current.canStart() ||
+                        quarantinedRunSelected
+                      }
                       onClick={() => void start()}
                     >
                       Запустить
@@ -460,6 +669,16 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                   {pollError}
                 </p>
               )}
+              {runId && (selectionStatus === 'pending' || selectionStatus === 'error') && (
+                <div className="harness-note" role="status" aria-live="polite">
+                  <span>
+                    {selectionStatus === 'pending'
+                      ? 'Проверяется выбранный прогон. До ответа запуск, повтор и внешние отчёты приостановлены.'
+                      : `Проверка не подтверждена: ${pollError || 'повторите адресное чтение прогона'}`}
+                  </span>
+                  {selectionStatus === 'error' && <Button onClick={refreshSelection}>Повторить проверку</Button>}
+                </div>
+              )}
               {historyLoading && (
                 <p className="harness-note" role="status">
                   Загрузка истории…
@@ -479,15 +698,23 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                           className={`harness-run-choice ${runId === item.id ? 'is-on' : ''}`}
                           disabled={busy}
                           onClick={() => {
-                            operations.current.selectRun(item.id);
-                            setRun(item);
+                            operations.current.selectRun(item.id, true);
+                            setSelectionEpoch(operations.current.selectedGeneration);
+                            setRun(operations.current.getRun(project, item.id) ?? item);
                             setRunId(item.id);
+                            setPollError('');
+                            redrawAuthority();
                           }}
                         >
                           <strong>{item.request}</strong>
-                          <span className={`harness-status is-${item.status}`}>{STATUS[item.status]}</span>
+                          <span className={`harness-status ${item.quarantineReason ? 'is-quarantined' : `is-${item.status}`}`}>
+                            {item.quarantineReason ? 'Карантин' : STATUS[item.status]}
+                          </span>
                           <small>
-                            {new Date(item.createdAt).toLocaleString('ru-RU')} · цикл {item.cycle}/6
+                            {new Date(item.createdAt).toLocaleString('ru-RU')} ·{' '}
+                            {item.quarantineReason
+                              ? `последний сохранённый статус: ${STATUS[item.status]} (не подтверждён)`
+                              : `цикл ${item.cycle}/6`}
                           </small>
                         </button>
                       ))}
@@ -498,11 +725,19 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                   <RunDetails
                     run={run}
                     busy={busy}
+                    selectionReady={selectionConfirmed}
                     submit={submit}
                     retry={() =>
                       void action(async (operation) => {
+                        if (!operations.current.isCurrent(operation, true) || !operations.current.canRetrySelectedRun(operation.runId)) {
+                          throw new Error('Сначала проверьте выбранный прогон перед повтором');
+                        }
+                        const requestToken = operations.current.issueRequest('action', operation.runId);
+                        if (!operations.current.isCurrent(operation, true) || !operations.current.canRetrySelectedRun(operation.runId)) {
+                          throw new Error('Выбор прогона изменился. Повторите проверку');
+                        }
                         const next = await bridge.core.retryHarnessRun(operation.runId);
-                        acceptRun(next, operation, true);
+                        acceptRun(next, operation, requestToken, false, true);
                       })
                     }
                   />
