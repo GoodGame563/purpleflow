@@ -1792,6 +1792,24 @@ k32.QueryInformationJobObject.restype = ctypes.c_int
 k32.CloseHandle.argtypes = [ctypes.c_void_p]
 k32.CloseHandle.restype = ctypes.c_int
 
+TH32CS_SNAPPROCESS = 0x2
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+class PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ('dwSize', ctypes.c_ulong), ('cntUsage', ctypes.c_ulong), ('th32ProcessID', ctypes.c_ulong),
+        ('th32DefaultHeapID', ctypes.c_size_t), ('th32ModuleID', ctypes.c_ulong),
+        ('cntThreads', ctypes.c_ulong), ('th32ParentProcessID', ctypes.c_ulong),
+        ('pcPriClassBase', ctypes.c_long), ('dwFlags', ctypes.c_ulong), ('szExeFile', ctypes.c_wchar * 260),
+    ]
+
+k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_ulong, ctypes.c_ulong]
+k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+k32.Process32FirstW.restype = ctypes.c_int
+k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+k32.Process32NextW.restype = ctypes.c_int
+
 def outer_active(job):
     raw = ctypes.create_string_buffer(48)
     assert k32.QueryInformationJobObject(job, 1, raw, len(raw), None), ctypes.get_last_error()
@@ -1810,22 +1828,40 @@ def outer_snapshot(job):
     assigned, listed, pids = outer_members(job)
     return {'active': outer_active(job), 'assigned': assigned, 'listed': listed, 'pids': pids}
 
-def assert_live_pair(state, helper_pid, root_pid):
-    images = {}
-    for pid in state['pids']:
-        handle = k32.OpenProcess(QUERY_LIMITED_INFORMATION, 0, pid)
-        if not handle:
-            images[pid] = 'OpenProcess failed: %s' % ctypes.get_last_error()
-            continue
-        try:
-            image = ctypes.create_unicode_buffer(32768)
-            size = ctypes.c_ulong(len(image))
-            images[pid] = image.value if k32.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)) else 'image query failed: %s' % ctypes.get_last_error()
-        finally:
-            k32.CloseHandle(handle)
-    detail = {'state': state, 'images': images}
-    assert state['active'] == state['assigned'] == state['listed'] == 2, detail
-    assert set(state['pids']) == {helper_pid, root_pid}, detail
+CONHOST = Path(os.environ['SystemRoot']) / 'System32' / 'conhost.exe'
+
+def parent_pids():
+    snapshot = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    assert snapshot and snapshot != INVALID_HANDLE_VALUE, ctypes.get_last_error()
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        assert k32.Process32FirstW(snapshot, ctypes.byref(entry)), ctypes.get_last_error()
+        parents = {}
+        while True:
+            parents[entry.th32ProcessID] = entry.th32ParentProcessID
+            if not k32.Process32NextW(snapshot, ctypes.byref(entry)):
+                assert ctypes.get_last_error() == 18, ctypes.get_last_error()
+                return parents
+    finally:
+        k32.CloseHandle(snapshot)
+
+def process_image(handle):
+    image = ctypes.create_unicode_buffer(32768)
+    size = ctypes.c_ulong(len(image))
+    assert k32.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)), ctypes.get_last_error()
+    return Path(image.value)
+
+def validate_members(state, helper_pid, root_pid, evidence):
+    pids = set(state['pids'])
+    assert helper_pid != root_pid and {helper_pid, root_pid} <= pids, state
+    assert state['active'] == state['assigned'] == state['listed'] == len(state['pids']) == len(pids), state
+    assert set(evidence) == pids, (state, evidence)
+    assert evidence[helper_pid][0] == OWNER and evidence[root_pid] == (NODE, helper_pid), evidence
+    extras = pids - {helper_pid, root_pid}
+    assert len(extras) <= 1, (state, evidence)
+    for pid in extras:
+        assert evidence[pid] == (CONHOST, root_pid), (pid, evidence)
 
 def frame(kind, body=b''):
     return struct.pack('<BI', kind, len(body)) + body
@@ -1912,6 +1948,7 @@ def run_trial(channel, count, late_stop, receipt, split=False):
                                   stderr=subprocess.PIPE, env=helper_env, creationflags=subprocess.CREATE_NO_WINDOW)
         outer = None
         target_handle = None
+        aux_handle = None
         started = time.monotonic()
         def phase(name, **detail):
             print('PHASE', channel, receipt, count, late_stop, split, round((time.monotonic()-started)*1000,1), name,
@@ -1940,14 +1977,40 @@ def run_trial(channel, count, late_stop, receipt, split=False):
             phase('target PID and HANDLE retained', targetPid=target_pid)
             assert k32.WaitForSingleObject(target_handle, 0) == 0x102
             live = outer_snapshot(outer)
-            assert_live_pair(live, helper.pid, target_pid)
-            try:
-                assert_live_pair(initial, helper.pid, target_pid)
-            except AssertionError:
-                pass
-            else:
-                raise AssertionError('helper-only snapshot accepted as live pair')
-            phase('live root and helper before release', state=live, targetPid=target_pid)
+            handles = {helper.pid: int(helper._handle), target_pid: target_handle}
+            extra = set(live['pids']) - set(handles)
+            assert len(extra) <= 1, live
+            if extra:
+                pid = next(iter(extra))
+                aux_handle = k32.OpenProcess(SYNCHRONIZE | QUERY_LIMITED_INFORMATION, 0, pid)
+                assert aux_handle, (pid, ctypes.get_last_error())
+                handles[pid] = aux_handle
+            parents = parent_pids()
+            evidence = {pid: (process_image(handle), parents[pid]) for pid, handle in handles.items()}
+            validate_members(live, helper.pid, target_pid, evidence)
+            confirmed = outer_snapshot(outer)
+            validate_members(confirmed, helper.pid, target_pid, evidence)
+            for pid, handle in handles.items():
+                assert k32.WaitForSingleObject(handle, 0) == 0x102, ('expected live process', pid)
+            phase('owned live processes', state=confirmed, identities={
+                pid: [str(path), parent] for pid, (path, parent) in evidence.items()})
+            def reject(state, identities):
+                try:
+                    validate_members(state, helper.pid, target_pid, identities)
+                except AssertionError:
+                    return
+                raise AssertionError(('invalid live membership accepted', state, identities))
+            reject(initial, {helper.pid: evidence[helper.pid]})
+            bogus = max(handles) + 1
+            base = {pid: evidence[pid] for pid in (helper.pid, target_pid)}
+            def synthetic(ids):
+                return dict(active=len(ids), assigned=len(ids), listed=len(ids), pids=tuple(ids))
+            for bad in ((cwd / 'conhost.exe', target_pid), (CONHOST, helper.pid)):
+                ids = {**base, bogus: bad}
+                reject(synthetic(ids), ids)
+            two_aux = {**base, bogus: (CONHOST, target_pid), bogus + 1: (CONHOST, target_pid)}
+            reject(synthetic(two_aux), two_aux)
+            reject({**live, 'assigned': live['assigned'] + 1}, evidence)
             release_path.write_text('release')
             phase('target output released')
             root_exit = wait_target_exit(target_handle)
@@ -1964,6 +2027,8 @@ def run_trial(channel, count, late_stop, receipt, split=False):
             else:
                 phase('standalone uses outer-job empty observation')
             barrier = wait_only_helper(outer, helper, 'after root HANDLE signal')
+            if aux_handle:
+                assert k32.WaitForSingleObject(aux_handle, 0) == WAIT_OBJECT_0, 'root-owned conhost remained live after empty-job barrier'
             phase('complete target job empty; only helper active', state=barrier)
             assert helper.poll() is None, 'helper exited before drain barrier and late control'
             if late_stop:
@@ -2011,6 +2076,8 @@ def run_trial(channel, count, late_stop, receipt, split=False):
             helper.wait(timeout=5)
             if target_handle:
                 k32.CloseHandle(target_handle)
+            if aux_handle:
+                k32.CloseHandle(aux_handle)
             if outer:
                 k32.CloseHandle(outer)
             helper.stdin.close()
