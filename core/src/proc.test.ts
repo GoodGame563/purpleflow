@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { createLocalOwnerPort } from './windows-receipts.js';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { killGroup, killPid, liveCount, parseEtime, run, setPidTracker } from './proc.js';
 
@@ -333,6 +333,35 @@ test(
     });
     assert.equal(invalidLimit.spawnError, 'OWNER_UNAVAILABLE');
 
+    const natural = await run(process.execPath, ['-e', 'process.exit(0)'], {
+      cwd,
+      env,
+      input: '',
+      maxBytes: 32,
+      mode: 'adapter',
+      owned: { ...owner.prepare(), beforeSpawn() {} },
+      timeoutMs: 5000,
+    });
+    assert.equal(natural.code, 0);
+    assert.equal(natural.stopReason, undefined);
+    assert.equal(natural.killed, false);
+
+    const timedGroup = `owned-proc-timeout-${Date.now()}`;
+    const timed = await run(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      cwd,
+      env,
+      input: '',
+      maxBytes: 32,
+      mode: 'adapter',
+      owned: { ...owner.prepare(), beforeSpawn() {} },
+      timeoutMs: 100,
+      group: timedGroup,
+    });
+    assert.equal(timed.stopReason, 'TIMEOUT');
+    assert.equal(timed.timedOut, true);
+    assert.equal(timed.localStop, 'verified');
+    assert.equal(timed.killed, false);
+
     const group = 'owned-proc-group';
     const startedMarker = path.join(os.tmpdir(), `owned-start-${process.pid}-${Date.now()}`);
     const resultPromise = run(
@@ -360,6 +389,153 @@ test(
     assert.equal(result.localStop, 'verified');
     assert.equal(result.killed, true, JSON.stringify(result));
     assert.equal(liveCount(group), 0);
+
+    const csc = path.resolve(process.env.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+    const probeSource = path.join(dataDir, 'OwnedProcessProbe.cs');
+    const probePath = path.join(dataDir, 'OwnedProcessProbe.exe');
+    fs.writeFileSync(
+      probeSource,
+      [
+        'using System;',
+        'using System.Runtime.InteropServices;',
+        'class OwnedProcessProbe {',
+        '  [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);',
+        '  [DllImport("kernel32.dll", SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle, uint ms);',
+        '  [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr handle, out uint exitCode);',
+        '  [DllImport("kernel32.dll", SetLastError=true)] static extern bool CloseHandle(IntPtr handle);',
+        '  static int Main(string[] args) {',
+        '    IntPtr handle = OpenProcess(0x00101000, false, UInt32.Parse(args[0]));',
+        '    if (handle == IntPtr.Zero) { Console.WriteLine("OPEN_ERROR=" + Marshal.GetLastWin32Error()); return 2; }',
+        '    Console.WriteLine("READY"); string command = Console.In.ReadLine();',
+        '    uint before = WaitForSingleObject(handle, 0); Console.WriteLine("PRESTOP=" + before.ToString("X8"));',
+        '    if (command == "CHECK") { Console.WriteLine("CHECKED"); Console.In.ReadLine(); }',
+        '    uint wait = WaitForSingleObject(handle, 15000); uint exitCode;',
+        '    bool gotExit = GetExitCodeProcess(handle, out exitCode);',
+        '    Console.WriteLine("WAIT=" + wait.ToString("X8") + " EXIT=" + (gotExit ? exitCode.ToString("X8") : "ERROR"));',
+        '    CloseHandle(handle); return 0;',
+        '  }',
+        '}',
+      ].join('\n'),
+    );
+    const compiled = spawnSync(csc, ['/nologo', '/target:exe', `/out:${probePath}`, probeSource], { encoding: 'utf8' });
+    assert.equal(compiled.status, 0, `process probe compilation failed: ${compiled.stderr || compiled.stdout}`);
+
+    for (const descendantCount of [1, 3]) {
+      const trialCwd = fs.mkdtempSync(path.join(os.tmpdir(), `proc-owner-root-exit-${descendantCount}-`));
+      const currentGroup = `owned-proc-root-exit-${descendantCount}-${Date.now()}`;
+      const rootPidFile = path.join(trialCwd, `root-${descendantCount}.pid`);
+      const childPidFiles = Array.from({ length: descendantCount }, (_, index) =>
+        path.join(trialCwd, `child-${descendantCount}-${index}.pid`),
+      );
+      const releaseRootFile = path.join(trialCwd, `release-root-${descendantCount}`);
+      const markerReady = childPidFiles.map((file) => `fs.existsSync(${JSON.stringify(file)})`).join('&&');
+      const rootSource = [
+        'const fs=require("node:fs");',
+        `fs.writeFileSync(${JSON.stringify(rootPidFile)},String(process.pid));`,
+        `for(const marker of ${JSON.stringify(childPidFiles)}){const child=require("node:child_process").spawn(process.execPath,["-e",${JSON.stringify('const fs=require("node:fs");fs.writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000);')},marker],{detached:true,windowsHide:true,stdio:["ignore","inherit","inherit"]});}`,
+        `const until=Date.now()+10000;const wait=()=>{if(${markerReady}){process.stdout.write("root-ready\\n");const exit=()=>{if(fs.existsSync(${JSON.stringify(releaseRootFile)})){process.exit(0);return;}setTimeout(exit,5);};exit();return;}if(Date.now()>until)process.exit(9);setTimeout(wait,5);};wait();`,
+      ].join('');
+      type ProcessProbe = { child: ChildProcess; output: string; ready: Promise<void> };
+      const probes: ProcessProbe[] = [];
+      const launchProbe = (pid: number): ProcessProbe => {
+        const child = spawn(probePath, [String(pid)], { cwd: trialCwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+        const probe: ProcessProbe = { child, output: '', ready: Promise.resolve() };
+        probe.ready = new Promise<void>((resolveReady, rejectReady) => {
+          const receiveReady = (chunk: Buffer) => {
+            probe.output += chunk.toString('utf8');
+            if (probe.output.includes('READY')) {
+              child.stdout?.off('data', receiveReady);
+              resolveReady();
+            }
+          };
+          child.stdout?.on('data', receiveReady);
+          child.once('error', rejectReady);
+          child.once('exit', (code) => {
+            if (!probe.output.includes('READY'))
+              rejectReady(new Error(`process probe failed before opening PID ${pid} (exit ${code}): ${probe.output}`));
+          });
+        });
+        probes.push(probe);
+        return probe;
+      };
+      const checkProbe = async (probe: ProcessProbe): Promise<string> => {
+        const checked = new Promise<string>((resolveChecked, rejectChecked) => {
+          const receive = (chunk: Buffer) => {
+            probe.output += chunk.toString('utf8');
+            if (probe.output.includes('CHECKED')) {
+              probe.child.stdout?.off('data', receive);
+              resolveChecked(probe.output);
+            }
+          };
+          probe.child.stdout?.on('data', receive);
+          probe.child.once('error', rejectChecked);
+        });
+        probe.child.stdin?.write('CHECK\n');
+        return checked;
+      };
+      const waitProbe = async (probe: ProcessProbe): Promise<string> => {
+        const done = new Promise<string>((resolveDone, rejectDone) => {
+          const receive = (chunk: Buffer) => {
+            probe.output += chunk.toString('utf8');
+            if (probe.output.includes('WAIT=')) {
+              probe.child.stdout?.off('data', receive);
+              resolveDone(probe.output);
+            }
+          };
+          probe.child.stdout?.on('data', receive);
+          probe.child.once('error', rejectDone);
+        });
+        probe.child.stdin?.write('\n');
+        return done;
+      };
+      const prepared = owner.prepare();
+      const resultPromise = run(process.execPath, ['-e', rootSource], {
+        cwd: trialCwd,
+        env,
+        input: '',
+        maxBytes: 1024,
+        mode: 'adapter',
+        owned: { ...prepared, beforeSpawn() {} },
+        timeoutMs: 10_000,
+        group: currentGroup,
+        onStdoutLine: (line) => {
+          if (line !== 'root-ready' || probes.length) return;
+          const pids = [rootPidFile, ...childPidFiles].map((file) => Number(fs.readFileSync(file, 'utf8')));
+          pids.forEach(launchProbe);
+        },
+      });
+      try {
+        const untilProbes = Date.now() + 5000;
+        while (probes.length !== descendantCount + 1 && Date.now() < untilProbes) await delay(5);
+        assert.equal(probes.length, descendantCount + 1, 'root and every detached child were recorded');
+        await Promise.all(probes.map((probe) => probe.ready));
+        for (const probe of probes) assert.match(await checkProbe(probe), /PRESTOP=00000102\s+CHECKED/);
+        fs.writeFileSync(releaseRootFile, 'exit');
+        const rootExit = await waitProbe(probes[0]!);
+        assert.match(rootExit, /WAIT=00000000 EXIT=00000000/, 'the root exited naturally while its descendants remained held');
+
+        await killGroup(currentGroup);
+        const result = await resultPromise;
+        assert.equal(result.code, null, 'the wrapper keeps its existing STOP-to-null code mapping');
+        assert.equal(result.stopReason, 'STOP');
+        assert.equal(result.localStop, 'verified');
+        assert.equal(result.killed, true, JSON.stringify(result));
+        assert.equal(owner.lookup(prepared.target.ref), 'verified');
+        for (const childProbe of probes.slice(1)) assert.match(await waitProbe(childProbe), /WAIT=00000000 EXIT=E0000001/);
+        assert.equal(liveCount(currentGroup), 0);
+      } finally {
+        await killGroup(currentGroup);
+        for (const probe of probes) if (probe.child.exitCode === null) probe.child.kill();
+        await Promise.all(
+          probes.map((probe) =>
+            probe.child.exitCode !== null || probe.child.signalCode !== null
+              ? Promise.resolve()
+              : new Promise<void>((resolveClose) => probe.child.once('close', () => resolveClose())),
+          ),
+        );
+        fs.rmSync(trialCwd, { recursive: true, force: true });
+      }
+    }
   },
 );
 

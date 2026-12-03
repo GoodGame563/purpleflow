@@ -394,12 +394,7 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
           stdout: stdoutText,
           stderr: stderrText,
           timedOut: r.stopReason === 'TIMEOUT',
-          killed:
-            !!helper &&
-            ownedGroupStopRequested.has(helper) &&
-            r.stopReason === 'STOP' &&
-            r.localStop === 'verified' &&
-            r.exitCode === -536870911,
+          killed: !!helper && ownedGroupStopRequested.has(helper) && r.stopReason === 'STOP' && r.localStop === 'verified',
           durationMs: Date.now() - started,
           ...(r.errorCode ? { spawnError: r.errorCode } : callbackError || r.callbackError ? { spawnError: 'OWNER_CALLBACK_FAILED' } : {}),
           ...(r.stopReason === 'LIMIT' && r.limitStream ? { limitExceeded: r.limitStream } : {}),
