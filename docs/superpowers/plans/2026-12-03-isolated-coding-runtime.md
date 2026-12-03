@@ -98,6 +98,8 @@ Sol вернул REQUEST CHANGES на `2143bd508b45117740e4d0546b8c999f23e95fb3`
 
 ### Task 2. Квалификация изоляции каждого runtime
 
+Уточнённые условия запуска, фактические возможности WSL, состав shell и ELF loader, проверка WSLInterop и матрица I1–I8 приведены в [плане квалификации Task 2](2026-12-03-runtime-task2-qualification.md).
+
 **Files** — wsl.ts, worker.py, `core/src/isolated-coding-limits.test.ts`, check-isolated-coding.ts.
 
 **Interfaces** — `qualifyRuntime(runtime: Ref, signal: AbortSignal): Promise<Qualification>`. Результат привязан к digest ОС/ядра, worker, bwrap, BPF, набора файлов и профиля лимитов. При изменениях он недействителен.
