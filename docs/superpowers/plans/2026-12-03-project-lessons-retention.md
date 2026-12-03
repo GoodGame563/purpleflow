@@ -1,4 +1,6 @@
-# Project lessons retention — implementation plan
+# Project lessons retention Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal.** Сохранить каждый явно не удалённый урок и передавать в оба модельных контекста последние 40 записей в порядке хранения.
 
@@ -9,6 +11,8 @@
 **Spec.** [BG4](../../specs/background-runtime.md#bg4-снимок-и-восстановление), [Task 5](2026-12-02-background-runtime.md), [готовность всей Task 5](../../reports/background-task5-readiness.md).
 
 ## Global constraints
+
+Способ исполнения уже выбран владельцем: отдельные рабочие копии, Luna 6 пишет код, Sol 6.1 рецензирует, отдельная Astra 6.2 аудирует. Если дополнительные superpowers-навыки отсутствуют, действует процесс проекта; установка и повторный выбор способа исполнения не требуются.
 
 Самостоятельный пункт «Task 5 / хранение уроков». На T = 75d25e1c8182f7cc937f20b0cfaf0741f865c673 полная Task 5 не готова. Начальный source 1/6 только после GO. Не изменять счётчики других частей. Владелец назначил Luna 6 для кода, Sol 6.1 для ревью и отдельную Astra 6.2 для аудита. Применяется [процесс проекта](../../specs/development-process.md). ACCEPT-16, архив, интерфейс, действие внешнего агента и изменения ACL вне этого пункта. Реальные профили для проверки не нужны.
 
