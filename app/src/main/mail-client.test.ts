@@ -880,6 +880,162 @@ test('known oversized text returns metadata and skips the body request', async (
   }
 });
 
+test('raw BODYSTRUCTURE octets reject malformed sizes before page or part fetch', async () => {
+  const certificate = {
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+  };
+  const malformed = ['UNKNOWN', 'NIL', 'missing', '-1', '1.5', '9007199254740993'];
+  for (const phase of ['summary', 'full'] as const) {
+    for (const size of malformed) {
+      const valid = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 3 1)';
+      const invalid =
+        size === 'missing'
+          ? '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 1)'
+          : `("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" ${size} 1)`;
+      const fixture = await startImapFixture({
+        ...certificate,
+        password: fakePassword,
+        uidNext: 2,
+        messages: [
+          {
+            uid: 1,
+            headers: 'Subject: raw size\r\n\r\n',
+            bodyStructure: phase === 'summary' ? invalid : valid,
+            bodyParts: { '1': Buffer.from('abc') },
+          },
+        ],
+        ...(phase === 'full' ? { bodyStructureAfterSummary: invalid } : {}),
+      });
+      try {
+        const read = await runWorker(fixture, {
+          mode: 'page',
+          folder: 'INBOX',
+          start: { kind: 'full' },
+          login: { kind: 'app-password', value: fakePassword },
+        });
+        assert.deepEqual(read.result, { ok: false, code: 'PROTOCOL' }, `${phase}/${size}`);
+        assert.equal(read.stdout.includes(fakePassword), false, `${phase}/${size} leaked secret to stdout`);
+        assert.equal(read.stderr.includes(fakePassword), false, `${phase}/${size} leaked secret to stderr`);
+        assert.equal(fixture.requestedBodyParts.length, 0, `${phase}/${size} fetched body`);
+        assert.equal(fixture.fetchCategories.filter((entry) => entry.includes('HEADERS')).length, phase === 'summary' ? 0 : 1);
+        await fixture.waitForClosed();
+      } finally {
+        await fixture.close();
+      }
+    }
+  }
+});
+
+test('raw zero and one octets remain distinct per UID and part', async () => {
+  const fixture = await startImapFixture({
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+    password: fakePassword,
+    uidNext: 3,
+    messages: [
+      {
+        uid: 1,
+        headers: 'Subject: empty\r\n\r\n',
+        bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 0 1)',
+        bodyParts: { '1': Buffer.alloc(0) },
+      },
+      {
+        uid: 2,
+        headers: 'Subject: one\r\n\r\n',
+        bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 1 1)',
+        bodyParts: { '1': Buffer.from('x') },
+      },
+    ],
+  });
+  try {
+    const read = await runWorker(fixture, {
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
+    });
+    const page = valueOf<{ items: Array<{ uid: number; body: string; plain: string | null }> }>(read.result);
+    assert.deepEqual(
+      page.items.map(({ uid, body, plain }) => ({ uid, body, plain })),
+      [
+        { uid: 1, body: 'unsupported', plain: null },
+        { uid: 2, body: 'text', plain: 'x\n' },
+      ],
+    );
+    assert.deepEqual(fixture.requestedBodyParts, ['1', '1']);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('all window rows validate before any part is fetched and nested part keys stay exact', async () => {
+  const certificate = {
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+  };
+  const invalidSecond = await startImapFixture({
+    ...certificate,
+    password: fakePassword,
+    uidNext: 3,
+    messages: [
+      {
+        uid: 1,
+        headers: 'Subject: first\r\n\r\n',
+        bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 1 1)',
+        bodyParts: { '1': Buffer.from('a') },
+      },
+      {
+        uid: 2,
+        headers: 'Subject: second\r\n\r\n',
+        bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" UNKNOWN 1)',
+        bodyParts: { '1': Buffer.from('b') },
+      },
+    ],
+  });
+  try {
+    const read = await runWorker(invalidSecond, {
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
+    });
+    assert.deepEqual(read.result, { ok: false, code: 'PROTOCOL' });
+    assert.deepEqual(invalidSecond.requestedBodyParts, []);
+    await invalidSecond.waitForClosed();
+  } finally {
+    await invalidSecond.close();
+  }
+
+  const nested = await startImapFixture({
+    ...certificate,
+    password: fakePassword,
+    uidNext: 2,
+    messages: [
+      {
+        uid: 1,
+        headers: 'Subject: nested\r\n\r\n',
+        bodyStructure:
+          '((("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 2 1) "MIXED" ("BOUNDARY" "inside") NIL NIL) ("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 1 1) "MIXED" ("BOUNDARY" "outer") NIL NIL)',
+        bodyParts: { '1.1': Buffer.from('hi'), '2': Buffer.from('x') },
+      },
+    ],
+  });
+  try {
+    const read = await runWorker(nested, {
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
+    });
+    const page = valueOf<{ items: Array<{ plain: string | null }> }>(read.result);
+    assert.equal(page.items[0]?.plain?.trim(), 'hi');
+    assert.deepEqual(nested.requestedBodyParts, ['1.1']);
+  } finally {
+    await nested.close();
+  }
+});
+
 test('page rejects metadata drift, changed mailbox generation, and mismatched body size', async () => {
   const certificate = {
     key: await readFile(join(temporaryRoot, 'server.key')),

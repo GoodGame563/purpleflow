@@ -18,14 +18,8 @@ import {
   validUid,
   validValidity,
 } from './mail-page.js';
-import {
-  decodeMailHeaders,
-  decodePlainTextPart,
-  MAIL_HEADER_FIELDS,
-  MAIL_MAX_BODY_BYTES,
-  MAIL_MAX_HEADER_BYTES,
-  selectPlainTextPart,
-} from './mail-mime.js';
+import { decodeMailHeaders, decodePlainTextPart, MAIL_MAX_BODY_BYTES, MAIL_MAX_HEADER_BYTES, selectPlainTextPart } from './mail-mime.js';
+import { fetchUidMetadata, fetchUidWindow } from './mail-fetch.js';
 
 export type MailLogin = { kind: 'app-password'; value: string } | { kind: 'access-token'; value: string };
 
@@ -665,18 +659,19 @@ function makeReader(): MailReader {
           const { through, scanned, next, reset } = window.value;
           const items: MailItem[] = [];
           if (scanned) {
-            const listed = await client.fetchAll(
-              `${scanned.lo}:${scanned.hi}`,
-              { uid: true, flags: true, internalDate: true, bodyStructure: true },
-              { uid: true },
-            );
-            assertLive();
-            inspect(listed);
-            if (!Array.isArray(listed) || listed.length > MAX_MESSAGES_PER_PAGE) throw new MailProtocolError('LIMIT');
+            const listed = await fetchUidWindow(client, mailbox, scanned.lo, scanned.hi, assertLive, inspect);
+            if (!listed.ok) throw new MailProtocolError(listed.code);
+            if (listed.rows.length > MAX_MESSAGES_PER_PAGE) throw new MailProtocolError('LIMIT');
 
+            const candidates: Array<{
+              full: (typeof listed.rows)[number];
+              metadata: Awaited<ReturnType<typeof decodeMailHeaders>>;
+              selection: ReturnType<typeof selectPlainTextPart>;
+            }> = [];
             const seen = new Set<number>();
-            for (const summary of listed) {
+            for (const summaryRow of listed.rows) {
               assertLive();
+              const summary = summaryRow.message;
               inspect(summary);
               if (!Number.isInteger(summary.uid) || summary.uid < scanned.lo || summary.uid > scanned.hi) {
                 throw new MailProtocolError('PROTOCOL');
@@ -685,23 +680,22 @@ function makeReader(): MailReader {
               if (!summaryFlags || !validMessageDate(summary.internalDate) || !validBodyStructure(summary.bodyStructure)) {
                 throw new MailProtocolError('PROTOCOL');
               }
+              const summarySelection = selectPlainTextPart(summary.bodyStructure);
+              if (summarySelection.kind === 'invalid') throw new MailProtocolError('PROTOCOL');
+              if (summarySelection.kind === 'selected') {
+                const summaryRawSize = summaryRow.rawSizes.get(summarySelection.part.key);
+                if (summaryRawSize === null || summaryRawSize === undefined || summaryRawSize !== summarySelection.part.size) {
+                  throw new MailProtocolError('PROTOCOL');
+                }
+              }
               if (seen.has(summary.uid)) throw new MailProtocolError('PROTOCOL');
               seen.add(summary.uid);
 
-              const full = await client.fetchOne(
-                summary.uid,
-                {
-                  uid: true,
-                  flags: true,
-                  internalDate: true,
-                  bodyStructure: true,
-                  headers: MAIL_HEADER_FIELDS,
-                },
-                { uid: true },
-              );
-              assertLive();
-              inspect(full);
-              if (full === false) throw new MailProtocolError('CHANGED');
+              const fullRows = await fetchUidMetadata(client, mailbox, summary.uid, assertLive, inspect);
+              if (!fullRows.ok) throw new MailProtocolError(fullRows.code);
+              const fullRow = fullRows.rows[0];
+              if (!fullRow) throw new MailProtocolError('CHANGED');
+              const full = fullRow.message;
               const fullFlags = flagsFrom(full.flags);
               if (
                 full.uid !== summary.uid ||
@@ -710,6 +704,17 @@ function makeReader(): MailReader {
                 !validBodyStructure(full.bodyStructure)
               ) {
                 throw new MailProtocolError('PROTOCOL');
+              }
+              const selection = selectPlainTextPart(full.bodyStructure);
+              if (selection.kind === 'invalid') throw new MailProtocolError('PROTOCOL');
+              if (selection.kind === 'selected') {
+                const rawSize = fullRow.rawSizes.get(selection.part.key);
+                const summaryRawSize = summaryRow.rawSizes.get(selection.part.key);
+                if (rawSize === null || rawSize === undefined || summaryRawSize === null || summaryRawSize === undefined) {
+                  throw new MailProtocolError('PROTOCOL');
+                }
+                if (rawSize !== selection.part.size) throw new MailProtocolError('PROTOCOL');
+                if (summaryRawSize !== rawSize) throw new MailProtocolError('CHANGED');
               }
               if (
                 !sameFlags(summaryFlags, fullFlags) ||
@@ -729,12 +734,18 @@ function makeReader(): MailReader {
               } catch {
                 throw new MailProtocolError('PROTOCOL');
               }
-              const selection = selectPlainTextPart(full.bodyStructure);
+              candidates.push({ full: fullRow, metadata, selection });
+            }
+
+            // All rows and both metadata phases are validated before the first MIME part is read.
+            for (const candidate of candidates) {
+              assertLive();
+              const { full: fullRow, metadata, selection } = candidate;
+              const full = fullRow.message;
+              const uid = full.uid;
               let body: MailItem['body'] = 'no-plain';
               let plain: string | null = null;
-              if (selection.kind === 'invalid') {
-                throw new MailProtocolError('PROTOCOL');
-              } else if (selection.kind === 'unsupported') {
+              if (selection.kind === 'unsupported') {
                 body = 'unsupported';
               } else if (selection.kind === 'selected') {
                 const selectedPart = selection.part;
@@ -742,7 +753,7 @@ function makeReader(): MailReader {
                   body = 'too-large';
                 } else {
                   const partFetch = await client.fetchOne(
-                    summary.uid,
+                    uid,
                     {
                       uid: true,
                       bodyParts: [{ key: selectedPart.key, maxLength: MAIL_MAX_BODY_BYTES }],
@@ -751,7 +762,7 @@ function makeReader(): MailReader {
                   );
                   assertLive();
                   inspect(partFetch);
-                  if (partFetch === false || partFetch.uid !== summary.uid) {
+                  if (partFetch === false || partFetch.uid !== uid) {
                     throw new MailProtocolError('CHANGED');
                   }
                   const encoded = partFetch.bodyParts?.get(selectedPart.key);
@@ -770,8 +781,8 @@ function makeReader(): MailReader {
               const flags = flagsFrom(full.flags);
               if (!flags) throw new MailProtocolError('PROTOCOL');
               items.push({
-                id: mailId(requestEndpoint.account, { folder: selectedFolder.path, validity: initialValidity, uid: summary.uid }),
-                uid: summary.uid,
+                id: mailId(requestEndpoint.account, { folder: selectedFolder.path, validity: initialValidity, uid }),
+                uid,
                 flags: normalizeFlags(flags),
                 ...metadata,
                 date: metadata.date ?? messageDate(full.internalDate),
