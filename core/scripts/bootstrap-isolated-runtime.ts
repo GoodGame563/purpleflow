@@ -46,7 +46,7 @@ WORKER_DIGEST = ${JSON.stringify(sourceDigest)}
 BASE = os.path.join(os.path.expanduser('~'), '.local', 'share', 'purpleflow', 'harness', 'coding-runtimes')
 MAX_NODE_ARCHIVE = 100 * 1024 * 1024
 MAX_TOTAL = 512 * 1024 * 1024
-PACKAGE_ROOT_MODES = {}
+PACKAGE_ROOTS = {}
 
 def fail(message): raise SystemExit(message)
 def ensure_private(path):
@@ -162,41 +162,174 @@ def lock_tree(root):
     os.chmod(root,0o700)
 def same_stat_identity(left, right):
     return (left.st_dev,left.st_ino,left.st_mode,left.st_uid,left.st_gid,left.st_nlink,left.st_size,left.st_mtime_ns,left.st_ctime_ns)==(right.st_dev,right.st_ino,right.st_mode,right.st_uid,right.st_gid,right.st_nlink,right.st_size,right.st_mtime_ns,right.st_ctime_ns)
+def same_directory_identity(left, right):
+    return stat.S_ISDIR(left.st_mode) and stat.S_ISDIR(right.st_mode) and (left.st_dev,left.st_ino,left.st_mode,left.st_uid,left.st_gid)==(right.st_dev,right.st_ino,right.st_mode,right.st_uid,right.st_gid)
 def open_flags():
     if not hasattr(os,'O_NOFOLLOW') or not hasattr(os,'O_DIRECTORY'): fail('safe package descriptor traversal is unavailable')
     return os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_DIRECTORY
-def open_package_root(package_root):
-    root=os.path.abspath(package_root); base=os.path.abspath(BASE); boundary=base.rstrip(os.sep)+os.sep
-    if not root.startswith(boundary): fail('Ubuntu package root is outside private runtime storage')
-    relative=root[len(boundary):]; parts=relative.split(os.sep)
-    if not parts or any(part in ('','.','..') for part in parts): fail('Ubuntu package root has an unsafe path')
+def open_base_directory():
+    base=os.path.abspath(BASE)
+    if not os.path.isabs(base) or base==os.sep: fail('private runtime BASE path is invalid')
     _,directory_flags=open_flags(); fd=os.open('/',directory_flags)
-    for component in [part for part in base.split(os.sep) if part]:
-        item=os.stat(component,dir_fd=fd,follow_symlinks=False)
-        if not stat.S_ISDIR(item.st_mode) or item.st_uid not in (0,os.geteuid()) or stat.S_IMODE(item.st_mode)&0o022: os.close(fd); fail('private runtime ancestor is unsafe')
-        child=os.open(component,directory_flags,dir_fd=fd); current=os.fstat(child)
-        if not same_stat_identity(item,current): os.close(child); os.close(fd); fail('private runtime ancestor changed during validation')
-        os.close(fd); fd=child
-    info=os.fstat(fd)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o700: os.close(fd); fail('private runtime storage identity mismatch')
     try:
+        parts=[part for part in base.split(os.sep) if part]
         for index,component in enumerate(parts):
             item=os.stat(component,dir_fd=fd,follow_symlinks=False)
-            if not stat.S_ISDIR(item.st_mode) or item.st_uid!=os.geteuid() or stat.S_IMODE(item.st_mode)&0o022: fail('Ubuntu package path has an unsafe private ancestor')
+            if not stat.S_ISDIR(item.st_mode) or item.st_uid not in (0,os.geteuid()) or stat.S_IMODE(item.st_mode)&0o022: fail('private runtime ancestor is unsafe')
+            final=index==len(parts)-1
+            if final and (item.st_uid!=os.geteuid() or stat.S_IMODE(item.st_mode)!=0o700): fail('private runtime BASE ownership mismatch')
             child=os.open(component,directory_flags,dir_fd=fd); current=os.fstat(child)
-            if not same_stat_identity(item,current): os.close(child); fail('Ubuntu package directory changed during private-chain validation')
-            if index<len(parts)-1 and stat.S_IMODE(current.st_mode)&0o022: os.close(child); fail('Ubuntu package parent is writable by group or others')
+            if not same_stat_identity(item,current): os.close(child); fail('private runtime ancestor changed during validation')
+            if final and (current.st_uid!=os.geteuid() or stat.S_IMODE(current.st_mode)!=0o700): os.close(child); fail('private runtime BASE identity mismatch')
             os.close(fd); fd=child
-        root_info=os.fstat(fd); expected=PACKAGE_ROOT_MODES.get(root)
-        root_mode=stat.S_IMODE(root_info.st_mode)
-        if expected is None or root_mode not in (0o700,expected) or expected not in (0o700,0o755): fail('Ubuntu package root mode is not bound to its signed archive')
-        return fd,root_info
+        return fd,os.fstat(fd)
     except BaseException:
         os.close(fd); raise
+def verify_stage(stage):
+    base_fd=stage['base_fd']; stage_fd=stage['stage_fd']
+    base_info=os.fstat(base_fd); stage_info=os.fstat(stage_fd)
+    if not same_directory_identity(stage['base_info'],base_info) or base_info.st_uid!=os.geteuid() or stat.S_IMODE(base_info.st_mode)!=0o700: fail('private runtime BASE identity changed')
+    if not same_directory_identity(stage['stage_info'],stage_info) or stage_info.st_uid!=os.geteuid() or stat.S_IMODE(stage_info.st_mode)!=0o700 or stage_info.st_dev!=base_info.st_dev: fail('private stage identity changed')
+    try: base_check_fd,base_check_info=open_base_directory()
+    except BaseException: raise
+    try:
+        if not same_directory_identity(base_info,base_check_info): fail('private runtime BASE path was redirected')
+    finally: os.close(base_check_fd)
+    try: named=os.stat(stage['name'],dir_fd=base_fd,follow_symlinks=False)
+    except OSError as error: fail('private stage name disappeared: '+str(error))
+    if not same_directory_identity(stage_info,named) or named.st_uid!=os.geteuid() or stat.S_IMODE(named.st_mode)!=0o700: fail('private stage name no longer identifies its pinned directory')
+    return stage_info
+def pin_stage(stage_path):
+    base=os.path.abspath(BASE); stage_path=os.path.abspath(stage_path)
+    if os.path.dirname(stage_path)!=base: fail('private stage is not a direct child of BASE')
+    name=os.path.basename(stage_path)
+    if name in ('','.','..') or os.sep in name: fail('private stage name is invalid')
+    base_fd=None; stage_fd=None
+    try:
+        base_fd,base_info=open_base_directory(); item=os.stat(name,dir_fd=base_fd,follow_symlinks=False)
+        if not stat.S_ISDIR(item.st_mode) or item.st_uid!=os.geteuid() or stat.S_IMODE(item.st_mode)!=0o700 or item.st_dev!=base_info.st_dev: fail('private stage must be an owned 0700 directory')
+        _,directory_flags=open_flags(); stage_fd=os.open(name,directory_flags,dir_fd=base_fd); stage_info=os.fstat(stage_fd)
+        if not same_stat_identity(item,stage_info): fail('private stage changed while pinning its descriptor')
+        stage={'base_fd':base_fd,'base_info':base_info,'stage_fd':stage_fd,'stage_info':stage_info,'name':name,'path':stage_path,'apt_fd':None,'apt_info':None,'apt_mode':None}
+        verify_stage(stage)
+        base_fd=None; stage_fd=None
+        return stage
+    finally:
+        if stage_fd is not None: os.close(stage_fd)
+        if base_fd is not None: os.close(base_fd)
+def register_apt(stage):
+    verify_stage(stage)
+    if stage['apt_fd'] is not None: fail('private stage apt directory is already registered')
+    item=os.stat('apt',dir_fd=stage['stage_fd'],follow_symlinks=False)
+    if not stat.S_ISDIR(item.st_mode) or item.st_uid!=os.geteuid() or item.st_dev!=stage['stage_info'].st_dev or stat.S_IMODE(item.st_mode)&0o022: fail('private stage apt directory is unsafe')
+    _,directory_flags=open_flags(); apt_fd=os.open('apt',directory_flags,dir_fd=stage['stage_fd']); apt_info=os.fstat(apt_fd)
+    if not same_stat_identity(item,apt_info): os.close(apt_fd); fail('private stage apt directory changed while pinning its descriptor')
+    stage['apt_fd']=apt_fd; stage['apt_info']=apt_info; stage['apt_mode']=stat.S_IMODE(apt_info.st_mode)
+    verify_apt(stage)
+    return apt_fd
+def create_apt(stage):
+    verify_stage(stage); os.mkdir('apt',0o755,dir_fd=stage['stage_fd'])
+    return register_apt(stage)
+def verify_apt(stage):
+    verify_stage(stage)
+    if stage['apt_fd'] is None: fail('private stage apt directory is not registered')
+    try: named=os.stat('apt',dir_fd=stage['stage_fd'],follow_symlinks=False)
+    except OSError as error: fail('private stage apt directory disappeared: '+str(error))
+    info=os.fstat(stage['apt_fd'])
+    if not same_directory_identity(stage['apt_info'],info) or not same_directory_identity(info,named) or info.st_dev!=stage['stage_info'].st_dev or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)&0o022: fail('private stage apt directory identity or mode changed')
+    return info
+def check_stage_directory_tree(stage):
+    verify_stage(stage); _,directory_flags=open_flags(); pending=[os.dup(stage['stage_fd'])]; seen=set()
+    try:
+        while pending:
+            directory_fd=pending.pop()
+            try:
+                info=os.fstat(directory_fd); key=(info.st_dev,info.st_ino)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_dev!=stage['stage_info'].st_dev or stat.S_IMODE(info.st_mode)&0o022: fail('private stage contains an unsafe directory')
+                if key in seen: fail('private stage contains a repeated directory identity')
+                seen.add(key)
+                for name in os.listdir(directory_fd):
+                    item=os.stat(name,dir_fd=directory_fd,follow_symlinks=False)
+                    if item.st_dev!=stage['stage_info'].st_dev: fail('private stage directory crosses a device boundary')
+                    if stat.S_ISDIR(item.st_mode):
+                        child_fd=os.open(name,directory_flags,dir_fd=directory_fd); child_info=os.fstat(child_fd)
+                        if not same_stat_identity(item,child_info): os.close(child_fd); fail('private stage directory changed during validation')
+                        if child_info.st_uid!=os.geteuid() or stat.S_IMODE(child_info.st_mode)&0o022: os.close(child_fd); fail('private stage contains an unsafe child directory')
+                        pending.append(child_fd)
+            finally: os.close(directory_fd)
+    finally:
+        for fd in pending:
+            try: os.close(fd)
+            except OSError: pass
+    verify_stage(stage)
+    return len(seen)
+def register_package_root(stage, package):
+    verify_apt(stage)
+    name='extract-'+package['name']; expected=package.get('rootMode')
+    if not package['name'] or '/' in package['name'] or package['name'] in ('.','..') or not re.fullmatch('[a-f0-9]{64}',package.get('digest','')): fail('private package root identity is invalid')
+    if expected not in (0o700,0o755): fail('private package root lacks a permitted signed archive mode')
+    root_path=os.path.join(stage['path'],'apt',name)
+    if root_path in PACKAGE_ROOTS: fail('private package root was already registered')
+    item=os.stat(name,dir_fd=stage['apt_fd'],follow_symlinks=False); mode=stat.S_IMODE(item.st_mode)
+    if not stat.S_ISDIR(item.st_mode) or item.st_uid!=os.geteuid() or item.st_dev!=stage['stage_info'].st_dev or mode not in (0o700,expected) or mode&0o022: fail('Ubuntu package root does not match its signed archive mode')
+    _,directory_flags=open_flags(); root_fd=os.open(name,directory_flags,dir_fd=stage['apt_fd']); root_info=os.fstat(root_fd)
+    if not same_stat_identity(item,root_info): os.close(root_fd); fail('Ubuntu package root changed while pinning its descriptor')
+    try: check_package_directory_tree(root_fd,root_info)
+    finally: os.close(root_fd)
+    PACKAGE_ROOTS[root_path]={'stage':stage,'name':name,'packageName':package['name'],'packageDigest':package['digest'],'rootMode':expected,'rootInfo':root_info}
+    verify_apt(stage)
+    return root_path
+def close_stage(stage):
+    for path,record in list(PACKAGE_ROOTS.items()):
+        if record['stage'] is stage: del PACKAGE_ROOTS[path]
+    for key in ('apt_fd','stage_fd','base_fd'):
+        fd=stage.get(key)
+        if fd is not None:
+            os.close(fd); stage[key]=None
+def open_package_root(package_root, expected_root_mode=None):
+    root=os.fspath(package_root)
+    if not os.path.isabs(root) or os.path.normpath(root)!=root: fail('Ubuntu package root path is not canonical')
+    record=PACKAGE_ROOTS.get(root)
+    if record is None: fail('Ubuntu package root is not registered to a pinned stage')
+    stage=record['stage']; verify_apt(stage)
+    expected_path=os.path.join(stage['path'],'apt',record['name'])
+    if root!=expected_path: fail('Ubuntu package root is not the registered direct child of apt')
+    if expected_root_mode is not None and record['rootMode']!=expected_root_mode: fail('Ubuntu package root archive mode mismatch')
+    try: item=os.stat(record['name'],dir_fd=stage['apt_fd'],follow_symlinks=False)
+    except OSError as error: fail('registered Ubuntu package root disappeared: '+str(error))
+    mode=stat.S_IMODE(item.st_mode); expected=record['rootMode']
+    if not stat.S_ISDIR(item.st_mode) or item.st_uid!=os.geteuid() or item.st_dev!=stage['stage_info'].st_dev or mode not in (0o700,expected) or expected not in (0o700,0o755) or mode&0o022 or not same_directory_identity(record['rootInfo'],item): fail('registered Ubuntu package root identity or mode changed')
+    _,directory_flags=open_flags(); fd=os.open(record['name'],directory_flags,dir_fd=stage['apt_fd']); current=os.fstat(fd)
+    if not same_stat_identity(item,current) or not same_directory_identity(record['rootInfo'],current): os.close(fd); fail('registered Ubuntu package root changed during descriptor open')
+    return fd,current
 def check_package_directory(fd, root_info):
     info=os.fstat(fd)
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=root_info.st_uid or info.st_dev!=root_info.st_dev: fail('Ubuntu package path crosses an unverified directory')
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or info.st_gid!=root_info.st_gid or info.st_dev!=root_info.st_dev or stat.S_IMODE(info.st_mode)&0o022: fail('Ubuntu package path crosses an unverified or writable directory')
     return info
+def check_package_directory_tree(root_fd, root_info):
+    _,directory_flags=open_flags(); pending=[os.dup(root_fd)]; seen=set()
+    try:
+        while pending:
+            directory_fd=pending.pop()
+            try:
+                info=check_package_directory(directory_fd,root_info); key=(info.st_dev,info.st_ino)
+                if key in seen: fail('Ubuntu package contains a repeated directory identity')
+                seen.add(key)
+                for name in os.listdir(directory_fd):
+                    item=os.stat(name,dir_fd=directory_fd,follow_symlinks=False)
+                    if item.st_dev!=root_info.st_dev: fail('Ubuntu package path crosses a mount boundary')
+                    if stat.S_ISDIR(item.st_mode):
+                        child_fd=os.open(name,directory_flags,dir_fd=directory_fd); child_info=os.fstat(child_fd)
+                        if not same_stat_identity(item,child_info): os.close(child_fd); fail('Ubuntu package directory changed during private-tree validation')
+                        try: check_package_directory(child_fd,root_info)
+                        except BaseException: os.close(child_fd); raise
+                        pending.append(child_fd)
+            finally: os.close(directory_fd)
+    finally:
+        for fd in pending:
+            try: os.close(fd)
+            except OSError: pass
+    return len(seen)
 def package_hardlink_count(root_fd, root_info, target_info):
     _,directory_flags=open_flags(); pending=[os.dup(root_fd)]; seen=set(); count=0
     try:
@@ -259,8 +392,7 @@ def ubuntu_package_file(source, package_root, expected_root_mode):
     if not relative or any(part in ('','.','..') for part in source_parts): fail('Ubuntu package source contains an unsafe path component')
     root_fd=None; result_fd=None; keep_result=False; stack=[]; logical=[]
     try:
-        _,directory_flags=open_flags(); file_flags,_=open_flags(); root_fd,root_info=open_package_root(root)
-        if PACKAGE_ROOT_MODES.get(root)!=expected_root_mode: fail('Ubuntu package root archive mode mismatch')
+        _,directory_flags=open_flags(); file_flags,_=open_flags(); root_fd,root_info=open_package_root(root,expected_root_mode)
         stack=[root_fd]; root_fd=None; pending=list(reversed(source_parts)); seen=set(); links=0
         while pending:
             component=pending.pop()
@@ -314,9 +446,8 @@ def ubuntu_package_symlink(source, package_root, expected_root_mode):
     if not os.path.isabs(path) or not path.startswith(boundary): fail('Ubuntu package link is outside its signed package')
     relative=path[len(boundary):]; parts=relative.split(os.sep)
     if not relative or any(part in ('','.','..') for part in parts): fail('Ubuntu package link has an unsafe path')
-    _,directory_flags=open_flags(); root_fd,root_info=open_package_root(root); stack=[root_fd]
+    _,directory_flags=open_flags(); root_fd,root_info=open_package_root(root,expected_root_mode); stack=[root_fd]
     try:
-        if PACKAGE_ROOT_MODES.get(root)!=expected_root_mode: fail('Ubuntu package root archive mode mismatch')
         for component in parts[:-1]:
             item=os.stat(component,dir_fd=stack[-1],follow_symlinks=False)
             if not stat.S_ISDIR(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package link parent is not a regular directory')
@@ -518,11 +649,20 @@ def node_bootstrap(stage, python_components):
     return {'node':{'digest':node_digest,'version':NODE_VERSION,'files':len(node_manifest['files'])},'npm':{'digest':npm_digest,'version':npm_version,'files':len(npm_manifest['files'])}}
 
 def python_bootstrap(stage):
+    pinned=pin_stage(stage)
+    try:
+        create_apt(pinned)
+        return python_bootstrap_pinned(stage,pinned)
+    finally:
+        close_stage(pinned)
+
+def python_bootstrap_pinned(stage,pinned):
     apt=os.path.join(stage,'apt'); lists=os.path.join(apt,'lists'); cache=os.path.join(apt,'cache'); partial=os.path.join(lists,'partial')
     os.makedirs(partial,mode=0o700); os.mkdir(cache,0o700)
     source=os.path.join(apt,'sources.list')
     with open(source,'x',encoding='ascii') as f: f.write('deb https://archive.ubuntu.com/ubuntu noble main\n'+'deb https://archive.ubuntu.com/ubuntu noble-updates main\n'+'deb https://security.ubuntu.com/ubuntu noble-security main\n')
     status=os.path.join(apt,'status'); open(status,'x').close()
+    verify_apt(pinned)
     opts=['-o','Dir::State::lists='+lists,'-o','Dir::State::status='+status,'-o','Dir::Etc::sourcelist='+source,'-o','Dir::Etc::sourceparts=-','-o','Dir::Cache='+cache,'-o','Acquire::Languages=none','-o','APT::Get::AllowUnauthenticated=false']
     run(['/usr/bin/apt-get',*opts,'update'])
     release_files=[os.path.join(lists,n) for n in os.listdir(lists) if n.endswith('_InRelease')]
@@ -557,9 +697,10 @@ def python_bootstrap(stage):
     root=os.path.join(stage,'python-root'); os.mkdir(root,0o700)
     files=[]; cross_aliases=[]
     for package in packages:
+        verify_apt(pinned)
         extracted=os.path.join(apt,'extract-'+package['name']); os.mkdir(extracted,0o700)
-        PACKAGE_ROOT_MODES[os.path.abspath(extracted)]=package['rootMode']
         run(['/usr/bin/dpkg-deb','-x',package['path'],extracted])
+        register_package_root(pinned,package)
     for package in packages:
         extracted=os.path.join(apt,'extract-'+package['name'])
         if package['name']=='python3.12-minimal':
@@ -656,6 +797,7 @@ def python_bootstrap(stage):
         package=next((p for p in packages if p['name']==package_name),None)
         if package is None: fail('Node ELF dependency package is not registered: '+package_name)
         components.append((os.path.join(root,target.lstrip('/')),target,package))
+    check_stage_directory_tree(pinned)
     return {'result':{'python':{'digest':digest_value,'version':PYTHON_VERSION,'files':len(files)}},'components':components,'manifest':manifest,'crossAliases':cross_aliases}
 
 for parent in [os.path.join(os.path.expanduser('~'),'.local'),os.path.join(os.path.expanduser('~'),'.local','share'),os.path.join(os.path.expanduser('~'),'.local','share','purpleflow'),os.path.join(os.path.expanduser('~'),'.local','share','purpleflow','harness')]: ensure_owned_parent(parent)
