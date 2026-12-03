@@ -483,7 +483,11 @@ test(
       });
       let groupRegistrationObserved = false;
       const launchProbe = (pid: number, hold = false): ProcessProbe => {
-        const child = spawn(probePath, hold ? [String(pid), 'HOLD'] : [String(pid)], { cwd: trialCwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+        const child = spawn(probePath, hold ? [String(pid), 'HOLD'] : [String(pid)], {
+          cwd: trialCwd,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
         let resolveClosed!: (info: { code: number | null; signal: NodeJS.Signals | null }) => void;
         const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose) => {
           resolveClosed = resolveClose;
@@ -519,7 +523,10 @@ test(
             probe.child.stdout?.off('end', ended);
             probe.child.off('close', closed);
           };
-          const fail = (error: Error) => { cleanup(); rejectChecked(error); };
+          const fail = (error: Error) => {
+            cleanup();
+            rejectChecked(error);
+          };
           const ended = () => fail(new Error(`probe ${probe.pid} reached EOF before a complete CHECK response: ${current}`));
           const closed = () => fail(new Error(`probe ${probe.pid} closed before a complete CHECK response: ${current}`));
           const receive = (chunk: Buffer) => {
@@ -527,7 +534,10 @@ test(
             probe.output += text;
             current += text;
             const match = current.match(/(?:^|\n)PRESTOP=([0-9A-F]{8})\r?\nCHECKED\r?\n/);
-            if (match) { cleanup(); resolveChecked(match[0].replace(/^\n/, '')); }
+            if (match) {
+              cleanup();
+              resolveChecked(match[0].replace(/^\n/, ''));
+            }
           };
           probe.child.stdout?.on('data', receive);
           probe.child.once('error', fail);
@@ -543,7 +553,10 @@ test(
       const stdin = new PassThrough();
       const child = Object.assign(new ChildProcess(), { stdout, stdin });
       const controlled: ProcessProbe = {
-        child, output: '', pid: 0, ready: Promise.resolve(),
+        child,
+        output: '',
+        pid: 0,
+        ready: Promise.resolve(),
         closed: Promise.resolve({ code: 0, signal: null }),
       };
       const initial = checkProbe(controlled);
@@ -552,10 +565,13 @@ test(
       assertLive(await initial);
       for (const value of ['00000000', '00000102']) {
         let settled = false;
-        const current = checkProbe(controlled).then(reply => { settled = true; return reply; });
+        const current = checkProbe(controlled).then((reply) => {
+          settled = true;
+          return reply;
+        });
         assert.equal(stdin.read()?.toString(), 'CHECK\n');
         stdout.write('PRESTOP=' + value + '\r\nCHE');
-        await new Promise<void>(resolve => setImmediate(resolve));
+        await new Promise<void>((resolve) => setImmediate(resolve));
         assert.equal(settled, false);
         stdout.write('CKED\r\n');
         const reply = await current;
