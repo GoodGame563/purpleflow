@@ -217,6 +217,38 @@ def _event_key(event: dict) -> tuple:
     )
 
 
+def _refresh_event_acquisition_annotations(event: dict) -> dict:
+    """Recompute engine-owned fill diagnostics from retained acquisition evidence."""
+    result = dict(event)
+    proof = result.get("_correctionProof")
+    if isinstance(proof, list):
+        result["_correctionProof"] = [
+            _refresh_event_acquisition_annotations(row) if isinstance(row, dict) else row
+            for row in proof
+        ]
+    result.pop("acquisitionIssue", None)
+    result.pop("nonPositivePrice", None)
+    if result.get("kind") != "fill":
+        return result
+    ref_id = result.get("ref", {}).get("id", "?") if isinstance(result.get("ref"), dict) else "?"
+    for field in ("uid", "quantity", "price"):
+        value = result.get(field)
+        valid = isinstance(value, str) and bool(value.strip())
+        number = None
+        if valid and field != "uid":
+            try:
+                number = dec(value)
+                valid = number.is_finite() and (number != 0 if field == "quantity" else number > 0)
+            except (ValueError, DecimalException):
+                valid = False
+        if field == "price" and number is not None and number.is_finite() and number <= 0:
+            result["nonPositivePrice"] = True
+        if not valid:
+            result["acquisitionIssue"] = f"fill {ref_id} has invalid or missing {field}"
+            break
+    return result
+
+
 def _normalize_boundary(boundary: dict, accounts: set[str], label: str, issues: list[str],
                         conflicts: list[dict]) -> dict:
     if not isinstance(boundary, dict) or "at" not in boundary:
@@ -376,26 +408,8 @@ def _normalize(snapshot: dict) -> dict:
             raise ValueError("event sequence must be a canonical non-negative integer string")
         event["cash"] = decimal_text(dec(event.get("cash")))
         if event["kind"] == "fill":
-            for field in ("uid", "quantity", "price"):
-                value = event.get(field)
-                valid = isinstance(value, str) and bool(value.strip())
-                if valid and field != "uid":
-                    try:
-                        number = dec(value)
-                        valid = number.is_finite() and (number != 0 if field == "quantity" else number > 0)
-                    except (ValueError, DecimalException):
-                        valid = False
-                if not valid:
-                    if field == "price" and isinstance(value, str):
-                        try:
-                            if dec(value).is_finite() and dec(value) <= 0:
-                                event["nonPositivePrice"] = True
-                        except (ValueError, DecimalException):
-                            pass
-                    acquisition_problem = f"fill {event['ref']['id']} has invalid or missing {field}"
-                    break
-            if acquisition_problem:
-                event["acquisitionIssue"] = acquisition_problem
+            event = _refresh_event_acquisition_annotations(event)
+            acquisition_problem = event.get("acquisitionIssue")
         for field in ("quantity", "price"):
             if field in event and not acquisition_problem:
                 event[field] = decimal_text(dec(event[field]))
@@ -433,7 +447,9 @@ def _normalize(snapshot: dict) -> dict:
         if _instant(event["ref"]["received"], "event.received") < _instant(event["ref"]["effective"], "event.effective"):
             issues.append(f"invalid event evidence time for {event['ref']['id']}: received before effective")
         normalized_events.append(event)
+    normalized_events = [_refresh_event_acquisition_annotations(event) for event in normalized_events]
     normalized_events = _unique_versions(normalized_events, "event", issues, conflicts)
+    normalized_events = [_refresh_event_acquisition_annotations(event) for event in normalized_events]
     for event in normalized_events:
         if event.get("acquisitionIssue"):
             issues.append(event["acquisitionIssue"])

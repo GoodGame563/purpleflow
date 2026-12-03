@@ -145,6 +145,127 @@ class HandCheckedExamples(unittest.TestCase):
                 self.assertEqual(canonical(normalize(permuted)), canonical(normalized))
                 self.assertEqual(canonical(calculate(permuted)), canonical(report))
 
+    def test_normalized_corrected_fill_recomputes_acquisition_diagnostics(self):
+        for remove_issue in (False, True):
+            snapshot = preopening_transfer_snapshot()
+            snapshot["events"][0]["price"] = "0"
+            stored = next(event for event in normalize(snapshot)["events"] if event["ref"]["id"] == "buy-old")
+            leaf = deepcopy(stored)
+            leaf["price"] = "100"
+            leaf["cash"] = "-200"
+            leaf["ref"].update(digest="fixed", supersedes="buy-old")
+            if remove_issue:
+                leaf.pop("acquisitionIssue", None)
+            snapshot["events"].append(leaf)
+            with self.subTest(remove_issue=remove_issue):
+                report = calculate(snapshot)
+                self.assertEqual(report["totalRub"], "20")
+                self.assertEqual(report["holdings"][0]["basisRub"]["value"], "200")
+                self.assertEqual([report["metrics"][key]["value"] for key in ("openStart", "openEnd")], ["40", "60"])
+                self.assertFalse(any("non-positive ordinary share execution price" in issue for issue in report["issues"]))
+
+    def test_overlapping_historical_event_proof_recomputes_diagnostics(self):
+        for include_price_flag in (False, True):
+            snapshot = preopening_transfer_snapshot()
+            snapshot["events"][0]["price"] = "0"
+            old = deepcopy(snapshot["events"][0])
+            leaf = deepcopy(old)
+            leaf["price"] = "100"
+            leaf["cash"] = "-200"
+            leaf["ref"].update(digest="fixed", supersedes="buy-old")
+            snapshot["events"].append(leaf)
+            selected = next(event for event in normalize(snapshot)["events"] if event["ref"]["id"] == "buy-old")
+            stored_proof = deepcopy(selected["_correctionProof"][0])
+            if not include_price_flag:
+                stored_proof.pop("nonPositivePrice", None)
+            selected["_correctionProof"] = [stored_proof]
+            overlap = deepcopy(snapshot)
+            overlap["events"] = [selected, old, *snapshot["events"][1:]]
+            with self.subTest(include_price_flag=include_price_flag):
+                normalized = normalize(overlap)
+                report = calculate(overlap)
+                self.assertNotIn("versionConflicts", normalized)
+                active = next(event for event in normalized["events"] if event["ref"]["id"] == "buy-old")
+                self.assertEqual(active["ref"]["digest"], "fixed")
+                self.assertEqual(len(active["_correctionProof"]), 1)
+                self.assertEqual(report["totalRub"], "20")
+                conflict = deepcopy(overlap)
+                duplicate = next(event for event in conflict["events"] if event["ref"]["id"] == "buy-old" and event["ref"]["digest"] == "buy-old")
+                duplicate["cash"] = "-1"
+                contradicted = calculate(conflict)
+                self.assertIsNone(contradicted["totalRub"])
+                self.assertIn("versionConflicts", contradicted)
+
+    def test_three_revision_corrections_recompute_selected_fill_only(self):
+        cli = [sys.executable, "-B", "-m", "adapters.tinvest.accounting"]
+        for invalid_leaf, invalid_field, invalid_value in ((False, None, None), (True, "price", "0"),
+                                                            (True, "price", "-1"), (True, "uid", "MISSING"),
+                                                            (True, "quantity", "MISSING")):
+            snapshot = preopening_transfer_snapshot()
+            snapshot["events"][0]["price"] = "0"
+            source = next(event for event in normalize(snapshot)["events"] if event["ref"]["id"] == "buy-old")
+            middle = deepcopy(source)
+            middle["price"] = "-1"
+            middle["cash"] = "2"
+            middle["ref"].update(digest="middle", supersedes="buy-old")
+            leaf = deepcopy(middle)
+            leaf["ref"].update(digest="leaf", supersedes="middle")
+            if invalid_leaf:
+                if invalid_value == "MISSING":
+                    leaf.pop(invalid_field)
+                    leaf["cash"] = "0"
+                else:
+                    leaf[invalid_field] = invalid_value
+                    leaf["cash"] = "0" if invalid_value == "0" else "2"
+            else:
+                leaf["price"], leaf["cash"] = "100", "-200"
+            snapshot["events"].extend((middle, leaf))
+            with self.subTest(invalid_leaf=invalid_leaf, invalid_field=invalid_field, invalid_value=invalid_value):
+                normalized = normalize(snapshot)
+                self.assertEqual(canonical(normalized), canonical(normalize(normalized)))
+                duplicated = deepcopy(snapshot)
+                duplicated["events"] = list(reversed(duplicated["events"])) + deepcopy(duplicated["events"])
+                self.assertEqual(canonical(normalize(duplicated)), canonical(normalized))
+                report = calculate(snapshot)
+                if invalid_leaf:
+                    self.assertIsNone(report["totalRub"])
+                    self.assertIsNone(report["displayTotalRub"])
+                    self.assertIsNone(report["displayAdjustmentRub"])
+                    self.assertFalse(report["allTime"])
+                    self.assertEqual(report["holdings"], [])
+                    self.assertEqual(report["cashReconciliation"], [])
+                    self.assertTrue(all(row["value"] is None and row["displayRub"] is None for row in report["metrics"].values()))
+                    self.assertIsNone(replay(snapshot)["closed"])
+                    self.assertEqual(replay(snapshot)["lots"], {})
+                    if invalid_field == "price":
+                        self.assertTrue(any("non-positive ordinary share execution price" in x for x in report["issues"]))
+                        self.assertTrue(any("invalid or missing price" in x for x in report["issues"]))
+                    else:
+                        self.assertTrue(any(f"invalid or missing {invalid_field}" in x for x in report["issues"]))
+                else:
+                    self.assertEqual(report["totalRub"], "20")
+                    self.assertEqual(report["holdings"][0]["basisRub"]["value"], "200")
+                    self.assertEqual([report["metrics"][key]["value"] for key in ("openStart", "openEnd")], ["40", "60"])
+                    self.assertFalse(any("non-positive ordinary share execution price" in x for x in report["issues"]))
+                self.assertEqual(canonical(calculate(normalized)), canonical(report))
+                completed = subprocess.run(cli, input=canonical(snapshot), cwd=ROOT, capture_output=True)
+                self.assertEqual(completed.returncode, 0, completed.stderr.decode())
+                self.assertEqual(completed.stdout, canonical(report))
+
+    def test_corrected_fill_keeps_unrelated_supplied_issue(self):
+        snapshot = preopening_transfer_snapshot()
+        snapshot["issues"] = ["caller supplied audit note"]
+        snapshot["events"][0]["price"] = "0"
+        old = next(event for event in normalize(snapshot)["events"] if event["ref"]["id"] == "buy-old")
+        leaf = deepcopy(old)
+        leaf["price"], leaf["cash"] = "100", "-200"
+        leaf["ref"].update(digest="fixed", supersedes="buy-old")
+        snapshot["events"].append(leaf)
+        report = calculate(snapshot)
+        self.assertIsNone(report["totalRub"])
+        self.assertIn("caller supplied audit note", report["issues"])
+        self.assertFalse(any("non-positive ordinary share execution price" in x for x in report["issues"]))
+
     def test_all_i4_metrics_boundary_money_and_remaining_lots(self):
         metric_names = (
             "closed", "openStart", "openEnd", "dividends", "coupons", "fees", "taxes",
