@@ -457,3 +457,241 @@ finally:
     'hardlink-scan-0777',
   ]);
 });
+
+test('cross-package alias rejects target symlink segments before opening them and closes every fd', () => {
+  const source = exactBootstrapPython();
+  const probe = String.raw`
+import ast, hashlib, json, os, posixpath, shutil, stat, sys, tempfile
+payload_input=json.load(sys.stdin); source=payload_input['source']; candidate_root=payload_input['candidateRoot']
+candidate_info=os.stat(candidate_root,follow_symlinks=False)
+assert stat.S_ISDIR(candidate_info.st_mode) and candidate_info.st_uid==os.geteuid() and stat.S_IMODE(candidate_info.st_mode)==0o700,'read-only signed candidate root ownership/mode differs'
+candidate_identity=(candidate_info.st_dev,candidate_info.st_ino,candidate_info.st_uid,stat.S_IMODE(candidate_info.st_mode))
+tree=ast.parse(source,filename='bootstrap-isolated-runtime.ts embedded Python')
+names={'fail','sha','same_stat_identity','same_directory_identity','open_flags','open_base_directory','verify_stage','pin_stage','register_apt','create_apt','verify_apt','check_stage_directory_tree','register_package_root','close_stage','open_package_root','check_package_directory','check_package_directory_tree','package_hardlink_count','ubuntu_package_directory','ubuntu_package_file','ubuntu_package_regular_file','ubuntu_package_symlink','archive_tree_index','add_file','materialize_cross_package_alias'}
+body=[node for node in tree.body if isinstance(node,(ast.Import,ast.ImportFrom)) or isinstance(node,ast.FunctionDef) and node.name in names]
+assert names=={node.name for node in body if isinstance(node,ast.FunctionDef)}, names
+tmp=tempfile.mkdtemp(prefix='harness-cycle5-alias-',dir=os.path.expanduser('~')); base=os.path.join(tmp,'base'); os.mkdir(base,0o700)
+stdlib='libpython3.12-stdlib'; minimal='libpython3.12-minimal'; version='3.12.3-1ubuntu0.18'; signer='F6ECB3762474EDA9D21B7022871920D1991BC93C'
+ns={'BASE':base,'PACKAGE_ROOTS':{},'PYTHON_VERSION':version,'UBUNTU_SIGNER':signer,'MAX_TOTAL':512*1024*1024}
+try:
+ exec(compile(ast.Module(body=body,type_ignores=[]),'current-bootstrap-alias-helpers.py','exec'),ns)
+ stage=os.path.join(base,'stage'); os.mkdir(stage,0o700); pinned=ns['pin_stage'](stage); ns['create_apt'](pinned)
+ source_package={'name':stdlib,'version':version,'path':os.path.join(candidate_root,'apt','debs','libpython3.12-stdlib_3.12.3-1ubuntu0.18_amd64.deb'),'digest':'25749b7d11d40a3ee0b0acb8d6def294e9cdf5910a11d10ddb9a0114bfeaa1f9','signer':signer}
+ target_package={'name':minimal,'version':version,'path':os.path.join(candidate_root,'apt','debs','libpython3.12-minimal_3.12.3-1ubuntu0.18_amd64.deb'),'digest':'d79b8b27a0c92f47658ee72dd5c120063dba237c7d2e54c3748496ec867b17db','signer':signer}
+ packages=[source_package,target_package]; members={stdlib:ns['archive_tree_index'](source_package),minimal:ns['archive_tree_index'](target_package)}
+ aliases=[]
+ for path,member in members[stdlib].items():
+  if member.get('type')!='symlink' or not member.get('link') or '/' in member['link'] or member['link'] in ('.','..'): continue
+  target_path=posixpath.join(posixpath.dirname(path),member['link'])
+  if target_path not in members[stdlib] and members[minimal].get(target_path,{}).get('type')=='file': aliases.append((path,member,target_path,members[minimal][target_path]))
+ assert len(aliases)==1,[(item[0],item[2]) for item in aliases]
+ source_relative,source_member,target_relative,target_member=aliases[0]; alias_name=source_relative.rsplit('/',1)[1]; target_name=target_relative.rsplit('/',1)[1]
+ roots={}
+ for package in packages:
+  root=os.path.join(stage,'apt','extract-'+package['name']); os.mkdir(root,package['rootMode'])
+  roots[package['name']]=root; ns['register_package_root'](pinned,package)
+ source=os.path.join(roots[stdlib],*source_relative.split('/')); os.makedirs(os.path.dirname(source),mode=0o755,exist_ok=True); os.chmod(os.path.dirname(source),0o755); os.symlink(source_member['link'],source)
+ direct=os.path.join(roots[minimal],*target_relative.split('/')); os.makedirs(os.path.dirname(direct),mode=0o755,exist_ok=True); os.chmod(os.path.dirname(direct),0o755)
+ candidate_target=os.path.join(candidate_root,'apt','extract-'+minimal,*target_relative.split('/'))
+ with open(candidate_target,'rb') as src,open(direct,'xb') as dst: shutil.copyfileobj(src,dst)
+ payload=open(direct,'rb').read(); digest=hashlib.sha256(payload).hexdigest()
+ assert len(payload)==target_member['size'] and digest==target_member['sha256']
+ output=os.path.join(tmp,'output'); os.mkdir(output,0o700); all_files=[]; evidence=[]
+ original_open= os.open; original_stat=os.stat; original_readlink=os.readlink; original_root=ns['open_package_root']; original_add=ns['add_file']
+ observations={'targetDirs':set(),'readlink':[],'stat':[],'open':[],'addFile':0,'copyBytes':0}
+ def is_target_dir(fd):
+  if not isinstance(fd,int): return False
+  try:
+   info=os.fstat(fd); return (info.st_dev,info.st_ino) in observations['targetDirs']
+  except OSError: return False
+ def tracked_root(path,*args,**kwargs):
+  result=original_root(path,*args,**kwargs)
+  if path==roots[minimal]:
+   info=os.fstat(result[0]); observations['targetDirs'].add((info.st_dev,info.st_ino))
+  return result
+ def tracked_open(path,flags,*args,**kwargs):
+  dirfd=kwargs.get('dir_fd')
+  target=is_target_dir(dirfd)
+  event={'name':path,'dirfd':dirfd} if target else None
+  if event is not None: observations['open'].append(event)
+  fd=original_open(path,flags,*args,**kwargs)
+  if event is not None:
+   info=os.fstat(fd); event.update({'fd':fd,'device':info.st_dev,'inode':info.st_ino,'kind':stat.S_IFMT(info.st_mode),'nlink':info.st_nlink,'size':info.st_size})
+  if target and flags & getattr(os,'O_DIRECTORY',0):
+   info=os.fstat(fd); observations['targetDirs'].add((info.st_dev,info.st_ino))
+  return fd
+ def tracked_stat(path,*args,**kwargs):
+  target=is_target_dir(kwargs.get('dir_fd')); info=original_stat(path,*args,**kwargs)
+  if target: observations['stat'].append({'name':path,'followSymlinks':kwargs.get('follow_symlinks',True),'device':info.st_dev,'inode':info.st_ino,'kind':stat.S_IFMT(info.st_mode),'nlink':info.st_nlink,'size':info.st_size})
+  return info
+ def tracked_readlink(path,*args,**kwargs):
+  if is_target_dir(kwargs.get('dir_fd')): observations['readlink'].append(path)
+  return original_readlink(path,*args,**kwargs)
+ def tracked_add(opened,*args,**kwargs):
+  observations['addFile']+=1
+  before=os.path.getsize(args[0]) if args and os.path.exists(args[0]) else 0
+  result=original_add(opened,*args,**kwargs)
+  if args and os.path.exists(args[0]): observations['copyBytes']+=max(0,os.path.getsize(args[0])-before)
+  return result
+ ns['open_package_root']=tracked_root; ns['add_file']=tracked_add; os.open=tracked_open; os.stat=tracked_stat; os.readlink=tracked_readlink
+ def reset():
+  observations['targetDirs'].clear(); observations['readlink'].clear(); observations['stat'].clear(); observations['open'].clear(); observations['addFile']=0; observations['copyBytes']=0
+ def fd_snapshot():
+  result={}
+  for name in os.listdir('/proc/self/fd'):
+   try:
+    fd=int(name); info=os.fstat(fd); result[fd]=(info.st_dev,info.st_ino,stat.S_IFMT(info.st_mode))
+   except (OSError,ValueError): pass
+  return result
+ def run():
+  reset(); before=fd_snapshot()
+  accepted=False
+  try:
+   ok=ns['materialize_cross_package_alias'](source,alias_name,packages[0],roots[stdlib],output,packages,members,all_files,evidence)
+   accepted=ok is True
+  except SystemExit:
+   pass
+  after=fd_snapshot()
+  result={k:(sorted(v) if isinstance(v,set) else list(v) if isinstance(v,list) else v) for k,v in observations.items()}
+  result['accepted']=accepted; result['fdEqual']=before==after; result['leakedFds']={fd:after[fd] for fd in set(after)-set(before)}
+  return result
+ try:
+  direct_result=run()
+  assert direct_result['readlink']==[] and direct_result['addFile']==1 and direct_result['copyBytes']==len(payload),direct_result
+  assert len(all_files)==1 and len(evidence)==1 and all_files[0]['sha256']==digest and all_files[0]['size']==len(payload)
+  os.unlink(direct); os.mkdir(os.path.join(roots[minimal],'usr','lib','python3.12','real-dir'),0o755)
+  with open(os.path.join(roots[minimal],'usr','lib','python3.12','real-dir',target_name),'xb') as f: f.write(payload)
+  with open(direct,'xb') as f: f.write(payload)
+  minimal_lib=os.path.join(roots[minimal],'usr','lib'); minimal_real_lib=os.path.join(roots[minimal],'usr','real-lib'); os.rename(minimal_lib,minimal_real_lib); os.symlink('real-lib',minimal_lib)
+  # The same authentic archive index continues to declare the target as a regular file.
+  os.unlink(os.path.join(output,'python','lib','python3.12',alias_name)); all_files.clear(); evidence.clear()
+  parent_result=run()
+  os.unlink(minimal_lib); os.rename(minimal_real_lib,minimal_lib)
+  os.unlink(direct)
+  os.symlink(os.path.join('real-dir',target_name),direct)
+  leaf_result=run()
+  os.unlink(direct); with_mode=os.path.join(roots[stdlib],'usr','lib'); source_mode_results=[]
+  for mode in (0o775,0o777,0o757):
+   os.chmod(with_mode,mode); item=run(); item['mode']=mode; source_mode_results.append(item); os.chmod(with_mode,0o755)
+  final_candidate=os.stat(candidate_root,follow_symlinks=False); assert candidate_identity==(final_candidate.st_dev,final_candidate.st_ino,final_candidate.st_uid,stat.S_IMODE(final_candidate.st_mode))
+  print(json.dumps({'direct':direct_result,'parent':parent_result,'leaf':leaf_result,'sourceModes':source_mode_results,'archiveProof':{'source':{'name':source_package['name'],'version':source_package['version'],'digest':source_package['digest'],'path':source_relative,'type':source_member['type'],'link':source_member['link']},'target':{'name':target_package['name'],'version':target_package['version'],'digest':target_package['digest'],'path':target_relative,'type':target_member['type'],'size':target_member['size'],'sha256':target_member['sha256']}},'candidateIdentity':candidate_identity,'platform':os.uname().sysname,'uid':os.geteuid()},sort_keys=True))
+  leaked=set()
+  for item in [direct_result,parent_result,leaf_result,*source_mode_results]: leaked.update(int(fd) for fd in item['leakedFds'])
+  for fd in leaked:
+   try: os.close(fd)
+   except OSError: pass
+ finally:
+  os.open=original_open; os.stat=original_stat; os.readlink=original_readlink; ns['open_package_root']=original_root; ns['add_file']=original_add
+  ns['close_stage'](pinned); shutil.rmtree(tmp)
+finally:
+ if os.path.exists(tmp):
+  try: ns['close_stage'](pinned)
+  except (NameError,OSError): pass
+  shutil.rmtree(tmp)
+`;
+  const candidateRoot =
+    '/home/radio/.local/share/purpleflow/harness/coding-runtimes/candidate-7f987286947b88bba852c481ecba8215b41274b0b5af0fa74b890c154bc639b8';
+  const output = execFileSync('wsl.exe', ['--distribution', 'Ubuntu', '--cd', '/', '--exec', '/usr/bin/python3', '-I', '-c', probe], {
+    encoding: 'utf8',
+    input: Buffer.from(JSON.stringify({ source, candidateRoot })),
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  const result = JSON.parse(output) as { platform: string; uid: number };
+  assert.equal(result.platform, 'Linux');
+  assert.equal(result.uid, 1000);
+  type AliasObservation = {
+    accepted: boolean;
+    fdEqual: boolean;
+    readlink: string[];
+    open: Array<{
+      name: string;
+      dirfd: number;
+      fd?: number;
+      device?: number;
+      inode?: number;
+      kind?: number;
+      nlink?: number;
+      size?: number;
+    }>;
+    stat: Array<{
+      name: string;
+      followSymlinks: boolean;
+      device: number;
+      inode: number;
+      kind: number;
+      nlink: number;
+      size: number;
+    }>;
+    addFile: number;
+  };
+  const measured = result as unknown as {
+    direct: AliasObservation;
+    parent: AliasObservation;
+    leaf: AliasObservation;
+    sourceModes: Array<AliasObservation & { mode: number }>;
+    archiveProof: {
+      source: { name: string; version: string; digest: string; path: string; type: string; link: string };
+      target: { name: string; version: string; digest: string; path: string; type: string; size: number; sha256: string };
+    };
+  };
+  assert.equal(measured.direct.accepted, true);
+  assert.equal(measured.direct.fdEqual, true);
+  assert.deepEqual(measured.direct.readlink, []);
+  assert.equal(measured.direct.addFile, 1);
+  const targetOpen = measured.direct.open.find((item) => item.name === '_sysconfigdata__x86_64-linux-gnu.py');
+  const targetStat = measured.direct.stat.find((item) => item.name === '_sysconfigdata__x86_64-linux-gnu.py');
+  assert.ok(targetOpen);
+  assert.ok(targetStat);
+  assert.deepEqual(
+    { device: targetOpen.device, inode: targetOpen.inode, kind: targetOpen.kind, nlink: targetOpen.nlink, size: targetOpen.size },
+    { device: targetStat.device, inode: targetStat.inode, kind: 32768, nlink: 1, size: 49563 },
+  );
+  assert.equal(measured.parent.accepted, false);
+  assert.deepEqual(measured.parent.readlink, [], JSON.stringify(measured.parent));
+  assert.equal(
+    measured.parent.stat.some((item) => item.name === 'lib' && item.kind === 40960),
+    true,
+  );
+  assert.equal(
+    measured.parent.open.some((item: { name: string }) => item.name === 'python3.12'),
+    false,
+  );
+  assert.equal(measured.parent.addFile, 0);
+  assert.equal(measured.leaf.accepted, false);
+  assert.deepEqual(measured.leaf.readlink, []);
+  assert.equal(
+    measured.leaf.stat.some((item) => item.name === '_sysconfigdata__x86_64-linux-gnu.py' && item.kind === 40960),
+    true,
+  );
+  assert.equal(
+    measured.leaf.open.some((item) => item.name === 'arbitrary_regular_payload.py'),
+    false,
+  );
+  assert.equal(measured.leaf.addFile, 0);
+  assert.deepEqual(
+    measured.sourceModes.map((item) => item.mode),
+    [0o775, 0o777, 0o757],
+  );
+  assert.equal(
+    measured.sourceModes.every((item) => !item.accepted && item.fdEqual),
+    true,
+  );
+  assert.deepEqual(measured.archiveProof.source, {
+    name: 'libpython3.12-stdlib',
+    version: '3.12.3-1ubuntu0.18',
+    digest: '25749b7d11d40a3ee0b0acb8d6def294e9cdf5910a11d10ddb9a0114bfeaa1f9',
+    path: 'usr/lib/python3.12/_sysconfigdata__linux_x86_64-linux-gnu.py',
+    type: 'symlink',
+    link: '_sysconfigdata__x86_64-linux-gnu.py',
+  });
+  assert.deepEqual(measured.archiveProof.target, {
+    name: 'libpython3.12-minimal',
+    version: '3.12.3-1ubuntu0.18',
+    digest: 'd79b8b27a0c92f47658ee72dd5c120063dba237c7d2e54c3748496ec867b17db',
+    path: 'usr/lib/python3.12/_sysconfigdata__x86_64-linux-gnu.py',
+    type: 'file',
+    size: 49563,
+    sha256: 'aa2e9808d2ffc0b74cbc74edd8eb252e010b267b45b97f850e422df8ec53fb81',
+  });
+});

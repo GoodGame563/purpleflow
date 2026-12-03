@@ -451,9 +451,9 @@ def ubuntu_package_symlink(source, package_root, expected_root_mode):
         for component in parts[:-1]:
             item=os.stat(component,dir_fd=stack[-1],follow_symlinks=False)
             if not stat.S_ISDIR(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package link parent is not a regular directory')
-            child=os.open(component,directory_flags,dir_fd=stack[-1]); child_info=os.fstat(child)
-            if not same_stat_identity(item,child_info): os.close(child); fail('Ubuntu package link parent changed during validation')
-            check_package_directory(child,root_info); stack.append(child)
+            child=os.open(component,directory_flags,dir_fd=stack[-1]); stack.append(child); child_info=os.fstat(child)
+            if not same_stat_identity(item,child_info): fail('Ubuntu package link parent changed during validation')
+            check_package_directory(child,root_info)
         name=parts[-1]; item=os.stat(name,dir_fd=stack[-1],follow_symlinks=False)
         if not stat.S_ISLNK(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package alias source is not a package symlink')
         link=os.readlink(name,dir_fd=stack[-1]); after=os.stat(name,dir_fd=stack[-1],follow_symlinks=False)
@@ -464,6 +464,40 @@ def ubuntu_package_symlink(source, package_root, expected_root_mode):
     finally:
         for fd in reversed(stack):
             try: os.close(fd)
+            except OSError: pass
+def ubuntu_package_regular_file(relative, package_root, expected_root_mode):
+    parts=relative.split('/')
+    if not relative or relative.startswith('/') or any(part in ('','.','..') for part in parts): fail('Ubuntu package member has an unsafe relative path')
+    root_fd=None; result_fd=None; keep_result=False; stack=[]
+    try:
+        file_flags,directory_flags=open_flags(); root_fd,root_info=open_package_root(package_root,expected_root_mode)
+        stack=[root_fd]; root_fd=None
+        for component in parts[:-1]:
+            try: item=os.stat(component,dir_fd=stack[-1],follow_symlinks=False)
+            except OSError as error: fail('Ubuntu package member parent is unavailable: '+str(error))
+            if not stat.S_ISDIR(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package member parent is linked or crosses a mount boundary')
+            child_fd=os.open(component,directory_flags,dir_fd=stack[-1]); stack.append(child_fd); child_info=os.fstat(child_fd)
+            if not same_stat_identity(item,child_info): fail('Ubuntu package member parent changed during descriptor open')
+            check_package_directory(child_fd,root_info)
+        name=parts[-1]
+        try: item=os.stat(name,dir_fd=stack[-1],follow_symlinks=False)
+        except OSError as error: fail('Ubuntu package member is unavailable: '+str(error))
+        if not stat.S_ISREG(item.st_mode) or item.st_dev!=root_info.st_dev or item.st_uid!=os.geteuid() or item.st_nlink!=1: fail('Ubuntu package member is not an independent regular file')
+        result_fd=os.open(name,file_flags,dir_fd=stack[-1]); result_info=os.fstat(result_fd)
+        if not same_stat_identity(item,result_info) or result_info.st_uid!=os.geteuid() or result_info.st_nlink!=1: fail('Ubuntu package member changed during descriptor open')
+        keep_result=True
+        return (result_fd,result_info,False,'/'.join(parts))
+    except OSError as error:
+        fail('Ubuntu package member descriptor traversal failed: '+str(error))
+    finally:
+        for fd in reversed(stack):
+            try: os.close(fd)
+            except OSError: pass
+        if root_fd is not None:
+            try: os.close(root_fd)
+            except OSError: pass
+        if result_fd is not None and not keep_result:
+            try: os.close(result_fd)
             except OSError: pass
 def open_owned_file(source):
     file_flags,_=open_flags(); fd=os.open(source,file_flags); info=os.fstat(fd)
@@ -561,8 +595,7 @@ def materialize_cross_package_alias(source, relative, package, package_root, out
         target_package=next((item for item in packages if item['name']==target_name),None)
         if target_package is None or target_package['version']!=package['version'] or target_package['version']!=PYTHON_VERSION or target_package['signer']!=package['signer'] or target_package['signer']!=UBUNTU_SIGNER or target_package.get('architecture')!='amd64': fail('Python cross-package alias package identities differ')
         target_root=os.path.join(os.path.dirname(package_root),'extract-'+target_name)
-        target_source=os.path.join(target_root,*target_relative.split('/'))
-        opened=ubuntu_package_file(target_source,target_root,target_package['rootMode'])
+        opened=ubuntu_package_regular_file(target_relative,target_root,target_package['rootMode'])
         if opened[3]!=target_relative or opened[1].st_nlink!=1: os.close(opened[0]); fail('Python cross-package alias target is linked or resolves elsewhere')
         destination=os.path.join(output_root,'python','lib','python3.12',relative)
         target_manifest='/python/lib/python3.12/'+relative
