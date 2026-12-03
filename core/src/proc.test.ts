@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { createLocalOwnerPort } from './windows-receipts.js';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { killGroup, killPid, liveCount, parseEtime, run, setPidTracker } from './proc.js';
 
@@ -360,6 +360,161 @@ test(
     assert.equal(result.localStop, 'verified');
     assert.equal(result.killed, true, JSON.stringify(result));
     assert.equal(liveCount(group), 0);
+  },
+);
+
+test(
+  'owned proc preserves callback and encoding evidence when DONE is lost',
+  { skip: process.platform !== 'win32', timeout: 25_000 },
+  async (t) => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-owner-callback-fault-'));
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-owner-callback-profile-'));
+    t.after(() => {
+      fs.rmSync(cwd, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    });
+    const helperSource = [
+      'using System;',
+      'using System.Collections.Generic;',
+      'using System.IO;',
+      'using System.Linq;',
+      'using System.Reflection;',
+      'using System.Text;',
+      'using System.Web.Script.Serialization;',
+      'class CallbackFaultOwner {',
+      '  static Stream input=Console.OpenStandardInput(); static Stream output=Console.OpenStandardOutput();',
+      '  static byte[] Frame(byte kind,byte[] body) { byte[] r=new byte[5+body.Length]; r[0]=kind; Buffer.BlockCopy(BitConverter.GetBytes((uint)body.Length),0,r,1,4); Buffer.BlockCopy(body,0,r,5,body.Length); return r; }',
+      '  static void Send(byte kind,byte[] body) { byte[] r=Frame(kind,body); output.Write(r,0,r.Length); output.Flush(); }',
+      '  static byte[] Read(int size) { byte[] r=new byte[size]; int offset=0; while(offset<size) { int n=input.Read(r,offset,size-offset); if(n==0) throw new EndOfStreamException(); offset+=n; } return r; }',
+      '  static byte[] ReadFrame() { int kind=input.ReadByte(); if(kind<0) throw new EndOfStreamException(); uint n=BitConverter.ToUInt32(Read(4),0); return new byte[]{(byte)kind}.Concat(Read((int)n)).ToArray(); }',
+      '  static byte[] Payload(byte[] frame) { byte[] r=new byte[frame.Length-1]; Buffer.BlockCopy(frame,1,r,0,r.Length); return r; }',
+      '  static int Main() {',
+      '    Send(4,new byte[]{1}); byte[] start=ReadFrame(); if(start[0]!=1) return 4;',
+      '    var request=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(Payload(start))); string id=(string)request["requestId"];',
+      '    byte[] stdin=ReadFrame(); if(stdin[0]!=2) return 5;',
+      '    string mode=File.ReadAllText(Path.ChangeExtension(Assembly.GetExecutingAssembly().Location,".mode"));',
+      '    if(mode=="callbackNoDoneStdout") { Send(5,Encoding.UTF8.GetBytes("event")); Send(5,Encoding.UTF8.GetBytes("later")); }',
+      '    if(mode=="callbackNoDoneStderr") { Send(6,Encoding.UTF8.GetBytes("event")); Send(6,Encoding.UTF8.GetBytes("later")); }',
+      '    if(mode=="callbackNoDoneLine") Send(5,Encoding.UTF8.GetBytes("line\\nsecond\\n"));',
+      '    if(mode=="callbackNoDoneInvalid") Send(5,new byte[]{255});',
+      '    if(mode=="callbackTailDone") { Send(5,Encoding.UTF8.GetBytes("tail")); Send(7,Encoding.UTF8.GetBytes("{\\"requestId\\":\\""+id+"\\",\\"localStop\\":\\"verified\\",\\"code\\":0,\\"exitCode\\":0}")); return 0; }',
+      '    byte[] stop=ReadFrame(); return stop[0]==3?0:8;',
+      '  }',
+      '}',
+    ].join('\n');
+    const sourcePath = path.join(cwd, 'CallbackFaultOwner.cs');
+    const fakeHelper = path.join(cwd, 'CallbackFaultOwner.exe');
+    fs.writeFileSync(sourcePath, helperSource, 'utf8');
+    const csc = path.resolve(process.env.SystemRoot ?? 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+    const compiled = spawnSync(csc, ['/nologo', '/platform:x64', '/target:exe', `/out:${fakeHelper}`, sourcePath], {
+      cwd,
+      windowsHide: true,
+      shell: false,
+      encoding: 'utf8',
+    });
+    assert.equal(compiled.status, 0, compiled.stderr || compiled.stdout);
+    const fakeOwner = createLocalOwnerPort(dataDir, 'c61c81c2-a731-48a3-890a-6f22ed3501cc', {
+      exe: fakeHelper,
+      sha256: createHash('sha256').update(fs.readFileSync(fakeHelper)).digest('hex'),
+    });
+    const modePath = fakeHelper.replace(/\.exe$/i, '.mode');
+    const rejected: string[] = [];
+    const onUnhandled = (reason: unknown) => rejected.push(String(reason));
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      for (const mode of ['callbackNoDoneStdout', 'callbackNoDoneStderr', 'callbackNoDoneLine'] as const) {
+        fs.writeFileSync(modePath, mode, 'utf8');
+        const published: string[] = [];
+        const result = await run(process.execPath, ['-e', 'process.exit(0)'], {
+          cwd,
+          env: { SystemRoot: process.env.SystemRoot },
+          maxBytes: 64,
+          mode: 'adapter',
+          timeoutMs: 5000,
+          owned: { ...fakeOwner.prepare(), beforeSpawn() {} },
+          ...(mode === 'callbackNoDoneStdout'
+            ? {
+                onStdout: async (chunk: string) => {
+                  published.push(chunk);
+                  throw new Error('SYNTHETIC_LOST_DONE_SECRET');
+                },
+              }
+            : mode === 'callbackNoDoneStderr'
+              ? {
+                  onStderr: async (chunk: string) => {
+                    published.push(chunk);
+                    throw new Error('SYNTHETIC_LOST_DONE_SECRET');
+                  },
+                }
+              : {
+                  onStdoutLine: (line: string) => {
+                    published.push(line);
+                    return Promise.reject(new Error('SYNTHETIC_LOST_DONE_SECRET'));
+                  },
+                }),
+        });
+        assert.equal(result.code, null, mode);
+        assert.equal(result.spawnError, 'OWNER_DONE_MISSING', mode);
+        assert.equal(result.localStop, 'unverified', mode);
+        assert.equal(result.killed, false, mode);
+        assert.equal(result.callbackError, true, mode);
+        assert.equal(JSON.stringify(result).includes('SYNTHETIC_LOST_DONE_SECRET'), false, mode);
+        assert.equal(published.length, 1, mode);
+      }
+
+      fs.writeFileSync(modePath, 'callbackTailDone', 'utf8');
+      const tailLines: string[] = [];
+      const tail = await run(process.execPath, ['-e', 'process.exit(0)'], {
+        cwd,
+        env: { SystemRoot: process.env.SystemRoot },
+        maxBytes: 64,
+        mode: 'adapter',
+        timeoutMs: 5000,
+        owned: { ...fakeOwner.prepare(), beforeSpawn() {} },
+        onStdoutLine: (line: string) => {
+          tailLines.push(line);
+          return Promise.reject(new Error('SYNTHETIC_TAIL_SECRET'));
+        },
+      });
+      assert.equal(tail.spawnError, 'OWNER_CALLBACK_FAILED');
+      assert.equal(tail.localStop, 'verified');
+      assert.equal(tail.callbackError, true);
+      assert.deepEqual(tailLines, ['tail']);
+      assert.equal(JSON.stringify(tail).includes('SYNTHETIC_TAIL_SECRET'), false);
+
+      fs.writeFileSync(modePath, 'callbackNoDoneInvalid', 'utf8');
+      const invalid = await run(process.execPath, ['-e', 'process.exit(0)'], {
+        cwd,
+        env: { SystemRoot: process.env.SystemRoot },
+        maxBytes: 64,
+        mode: 'adapter',
+        timeoutMs: 5000,
+        owned: { ...fakeOwner.prepare(), beforeSpawn() {} },
+      });
+      assert.equal(invalid.spawnError, 'OWNER_ABORT_UNVERIFIED');
+      assert.equal(invalid.localStop, 'unverified');
+      assert.equal(invalid.encodingError, true);
+
+      const realHelper = fileURLToPath(new URL('../../app/native-bin/win32-x64/ProcessOwner.exe', import.meta.url));
+      const realOwner = createLocalOwnerPort(dataDir, 'c61c81c2-a731-48a3-890a-6f22ed3501cd', {
+        exe: realHelper,
+        sha256: createHash('sha256').update(fs.readFileSync(realHelper)).digest('hex'),
+      });
+      const recovered = await run(process.execPath, ['-e', "process.stdout.write('recovered')"], {
+        cwd,
+        env: { SystemRoot: process.env.SystemRoot },
+        maxBytes: 64,
+        mode: 'adapter',
+        timeoutMs: 5000,
+        owned: { ...realOwner.prepare(), beforeSpawn() {} },
+      });
+      assert.equal(recovered.code, 0);
+      assert.equal(recovered.stdout, 'recovered');
+    } finally {
+      process.removeListener('unhandledRejection', onUnhandled);
+    }
+    await delay(20);
+    assert.deepEqual(rejected, [], 'callback rejections are consumed without an unhandled host rejection');
   },
 );
 

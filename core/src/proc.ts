@@ -4,7 +4,7 @@ import type { ChildProcess } from 'node:child_process';
 import type { Writable } from 'node:stream';
 import treeKill from 'tree-kill';
 import { trace } from './trace.js';
-import { runWindowsOwned } from './windows-owner.js';
+import { OwnedProcessError, runWindowsOwned } from './windows-owner.js';
 import type { OwnedLaunch } from './windows-receipts.js';
 
 export interface RunOptions {
@@ -416,7 +416,7 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
           set?.delete(helper);
           if (set && !set.size) live.delete(group);
         }
-        const message = (error as { message?: string }).message;
+        const failure = error instanceof OwnedProcessError ? error : undefined;
         return {
           code: null,
           signal: null,
@@ -425,10 +425,10 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
           timedOut: false,
           killed: killedByUs.has(helper!),
           durationMs: Date.now() - started,
-          spawnError: typeof message === 'string' && /^OWNER_[A-Z_]+$/.test(message) ? message : 'OWNER_FAILED',
-          ...(message === 'OWNER_CALLBACK_FAILED'
-            ? {}
-            : { localStop: message === 'OWNER_ABORTED' ? ('verified' as const) : ('unverified' as const) }),
+          spawnError: failure?.code ?? 'OWNER_FAILED',
+          ...(failure?.code === 'OWNER_ABORTED' ? { localStop: 'verified' as const } : { localStop: 'unverified' as const }),
+          ...(callbackError || failure?.callbackError ? { callbackError: true } : {}),
+          ...(encodingError ? { encodingError: true } : {}),
         };
       },
     );

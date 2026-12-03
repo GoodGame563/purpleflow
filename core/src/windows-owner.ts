@@ -55,7 +55,16 @@ const SAFE_HELPER_ERRORS = new Set([
 ]);
 const STOP_REASONS = new Set(['TIMEOUT', 'LIMIT', 'STOP', 'EOF', 'CONTROL_ERROR']);
 
-class OwnerFailure extends Error {}
+export class OwnedProcessError extends Error {
+  readonly code: string;
+  readonly callbackError: boolean;
+
+  constructor(code: string, callbackError = false) {
+    super(code);
+    this.code = code;
+    this.callbackError = callbackError;
+  }
+}
 
 type DoneResult = Omit<OwnedProcessResult, 'stdout' | 'stderr'>;
 
@@ -164,8 +173,8 @@ function fullyQualifiedWindowsPath(value: unknown): value is string {
   return typeof value === 'string' && !value.includes('\0') && /^[A-Za-z]:[\\/]/.test(value) && win32.isAbsolute(value);
 }
 
-function ownerFailure(code: string): OwnerFailure {
-  return new OwnerFailure(code);
+function ownerFailure(code: string, callbackError = false): OwnedProcessError {
+  return new OwnedProcessError(code, callbackError);
 }
 
 function verifyOwnedTarget(target: OwnedLaunch['target'], cwd: string): void {
@@ -186,7 +195,7 @@ function verifyOwnedTarget(target: OwnedLaunch['target'], cwd: string): void {
       fs.lstatSync(win32.join(ancestor, '.git'));
       throw ownerFailure('OWNER_BAD_OPTIONS');
     } catch (error) {
-      if (error instanceof OwnerFailure) throw error;
+      if (error instanceof OwnedProcessError) throw error;
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw ownerFailure('OWNER_BAD_OPTIONS');
     }
     const parent = win32.dirname(ancestor);
@@ -200,7 +209,7 @@ function verifyOwnedTarget(target: OwnedLaunch['target'], cwd: string): void {
     fs.lstatSync(resolve(receiptRoot, `${ref.attemptId}.json`));
     throw ownerFailure('OWNER_UNAVAILABLE');
   } catch (error) {
-    if (error instanceof OwnerFailure) throw error;
+    if (error instanceof OwnedProcessError) throw error;
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw ownerFailure('OWNER_BAD_OPTIONS');
   }
 }
@@ -466,7 +475,7 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
     startFrame = frame(1, json);
     inputFrame = frame(2, input);
   } catch (error) {
-    if (error instanceof OwnerFailure) throw error;
+    if (error instanceof OwnedProcessError) throw error;
     throw ownerFailure('OWNER_BAD_OPTIONS');
   }
   let child: ChildProcess;
@@ -712,11 +721,12 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
     }
   } catch (error) {
     if (!child.killed) child.kill();
-    if (options.signal?.aborted) throw ownerFailure(startSent ? 'OWNER_ABORT_UNVERIFIED' : 'OWNER_ABORTED');
-    if (helperSpawnError) throw ownerFailure('OWNER_UNAVAILABLE');
-    if (error instanceof OwnerFailure) throw error;
+    const callbackError = callbackFailed || (error instanceof OwnedProcessError && error.callbackError);
+    if (options.signal?.aborted) throw ownerFailure(startSent ? 'OWNER_ABORT_UNVERIFIED' : 'OWNER_ABORTED', callbackError);
+    if (helperSpawnError) throw ownerFailure('OWNER_UNAVAILABLE', callbackError);
+    if (error instanceof OwnedProcessError) throw ownerFailure(error.code, callbackError);
     // The underlying process error can include data that must not appear in owner diagnostics.
-    throw ownerFailure(outerDeadlineExpired ? 'OWNER_OUTER_DEADLINE' : 'OWNER_FAILED');
+    throw ownerFailure(outerDeadlineExpired ? 'OWNER_OUTER_DEADLINE' : 'OWNER_FAILED', callbackError);
   } finally {
     options.signal?.removeEventListener('abort', stop);
     if (overallTimer) clearTimeout(overallTimer);
