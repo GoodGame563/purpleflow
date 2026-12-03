@@ -63,6 +63,7 @@ type RuntimeManifest = {
   platform: 'ubuntu-noble-x64';
   toolchain: 'node' | 'python' | 'npm';
   packages: Array<{ name: string; version: string; digest: string; signer: string }>;
+  artifacts: Array<{ name: string; digest: string }>;
   files: Array<{ target: string; sha256: string; size: number; executable: boolean }>;
   filterDigest: string;
   workerDigest: string;
@@ -78,7 +79,7 @@ type RuntimeManifest = {
 
 #### Фактическая подготовка Task 1
 
-Bootstrap выполнился на принятом supervisor `783a589b1e1a9a3742f2746b1d4bae0143e0521d`. Candidate `0b3496e8ca7d0902b97975e5a2ace0d0ada22d1390c7f892ea3088c8e7b0a184` сохранён в приватном Linux-хранилище; статус — `prepared`, не активирован. Node `22.23.5`, bundled npm `10.9.9`, Python `3.12.3-1ubuntu0.18`; подписанты Node `5BE8A3F6C8A5C01D106C0AD820B1A390B168D356` и Ubuntu `F6ECB3762474EDA9D21B7022871920D1991BC93C`. SHA-256 исполняемых файлов: Node `2f822d544601dfff107f57d945b649d15c5bf6302595735a6bd9cdc7ee9669bd`, Python `6aadb2fdb67d93edade833a074619e6be6b060d25ef47b0cebb6f0aa952bd410`, npm CLI `8e5f6f3429f8cdbe693cdc29904e9d5a7b127a494bd15c804bd54c7403bfcbe7`. Манифесты Node/npm/Python: `0e553fd98a56f57eb87bfe5e026ca0e9c4dbf5b8b1e9ee47d06c18ee615fd2fa`, `8a656bca9b1e057b4dbc2ec17fd1241742cd0df683353c427f8d96264610a677`, `6e9db609235f1f256553ce1c672136d390ad0e94048f8ad71dc477953956e786`. Проверены владелец, режим приватных каталогов и точное множество байтов файлов каждого образа. Windows shims в приватный runtime не попали. Node/Python/npm бинарники ещё не запускались: версия и syscall-профили требуют Task 2. Этот шаг также не готовит проектные npm-зависимости по lock-файлу; их снимок нужен отдельной квалификации.
+Bootstrap выполнился на принятом supervisor `783a589b1e1a9a3742f2746b1d4bae0143e0521d`. Candidate `2ddf6e064bd8758077431fba3918dac1bfbba9f8581942b115815fe1db28e084` сохранён в приватном Linux-хранилище; статус — `prepared`, не активирован. Node `22.23.5`, bundled npm `10.9.9`, Python `3.12.3-1ubuntu0.18`; подписанты Node `5BE8A3F6C8A5C01D106C0AD820B1A390B168D356` и Ubuntu `F6ECB3762474EDA9D21B7022871920D1991BC93C`. SHA-256 исполняемых файлов: Node `2f822d544601dfff107f57d945b649d15c5bf6302595735a6bd9cdc7ee9669bd`, Python `6aadb2fdb67d93edade833a074619e6be6b060d25ef47b0cebb6f0aa952bd410`, npm CLI `8e5f6f3429f8cdbe693cdc29904e9d5a7b127a494bd15c804bd54c7403bfcbe7`. Манифесты Node/npm/Python: `bd8f3585ff8bb5fc6b481f0ad08de55d6fdb5f30f101145baf38c373d2a4e107`, `9cbc7c97ede982df1bf229cff7f8f62d90f9397a9c9890713871431bc14df49c`, `6c98539655f1a6871bdc5e9e66dbd07aca081d77817b3cad55e0a3e56d878940`. Образы содержат 321 файл Node с ELF-зависимостями, 2 278 npm-файлов и 944 Python-файла. Проверены владелец, режим приватных каталогов и точное множество байтов файлов каждого образа. Windows shims в приватный runtime не попали. Node/Python/npm бинарники ещё не запускались: версия и syscall-профили требуют Task 2. Этот шаг также не готовит проектные npm-зависимости по lock-файлу; их снимок нужен отдельной квалификации.
 
 ### Task 2. Квалификация изоляции каждого runtime
 
