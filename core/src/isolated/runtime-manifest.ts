@@ -28,10 +28,7 @@ const WINDOWS = /(?:\.exe$|\.dll$|\.cmd$|\.bat$|\.ps1$|\\|:)/i;
 // Node.js release fingerprints are copied from nodejs/node README. Ubuntu's archive
 // signing key is the Noble archive key. Neither key material nor signer identity is
 // learned from the artifact being verified.
-const TRUSTED_SIGNERS = new Set([
-  '5BE8A3F6C8A5C01D106C0AD820B1A390B168D356',
-  'F6ECB3762474EDA9D21B7022871920D1991BC93C',
-]);
+const TRUSTED_SIGNERS = new Set(['5BE8A3F6C8A5C01D106C0AD820B1A390B168D356', 'F6ECB3762474EDA9D21B7022871920D1991BC93C']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -40,7 +37,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function canonicalJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (isRecord(value)) {
-    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`)
+      .join(',')}}`;
   }
   const encoded = JSON.stringify(value);
   if (encoded === undefined) throw new Error('unsupported canonical JSON value');
@@ -85,7 +85,11 @@ export function verifyRuntime(expected: Ref, bytes: Uint8Array): RuntimeManifest
     throw new Error('invalid runtime manifest encoding');
   }
   if (!isRecord(parsed)) throw new Error('invalid runtime manifest');
-  exactKeys(parsed, ['version', 'platform', 'toolchain', 'packages', 'artifacts', 'files', 'filterDigest', 'workerDigest'], 'runtime manifest');
+  exactKeys(
+    parsed,
+    ['version', 'platform', 'toolchain', 'packages', 'artifacts', 'files', 'filterDigest', 'workerDigest'],
+    'runtime manifest',
+  );
   if (parsed.version !== 1 || parsed.platform !== 'ubuntu-noble-x64' || !['node', 'python', 'npm'].includes(String(parsed.toolchain)))
     throw new Error('unsupported runtime manifest');
   digest(parsed.filterDigest, 'filter');
@@ -94,7 +98,12 @@ export function verifyRuntime(expected: Ref, bytes: Uint8Array): RuntimeManifest
   const packages = parsed.packages.map((value) => {
     if (!isRecord(value)) throw new Error('invalid runtime package');
     exactKeys(value, ['name', 'version', 'digest', 'signer'], 'runtime package');
-    if (typeof value.name !== 'string' || !/^[a-z0-9][a-z0-9.+_-]{0,80}$/.test(value.name) || typeof value.version !== 'string' || !/^\d[\w.+:~-]{0,63}$/.test(value.version))
+    if (
+      typeof value.name !== 'string' ||
+      !/^[a-z0-9][a-z0-9.+_-]{0,80}$/.test(value.name) ||
+      typeof value.version !== 'string' ||
+      !/^\d[\w.+:~-]{0,63}$/.test(value.version)
+    )
       throw new Error('invalid runtime package identity');
     digest(value.digest, 'package');
     if (typeof value.signer !== 'string' || !TRUSTED_SIGNERS.has(value.signer)) throw new Error('untrusted package signer');
@@ -116,12 +125,13 @@ export function verifyRuntime(expected: Ref, bytes: Uint8Array): RuntimeManifest
     exactKeys(value, ['target', 'sha256', 'size', 'executable'], 'runtime file');
     safeTarget(value.target);
     digest(value.sha256, 'file');
-    if (!Number.isSafeInteger(value.size) || Number(value.size) < 0 || typeof value.executable !== 'boolean') throw new Error('invalid runtime file metadata');
+    if (!Number.isSafeInteger(value.size) || Number(value.size) < 0 || typeof value.executable !== 'boolean')
+      throw new Error('invalid runtime file metadata');
     if (value.target.startsWith('/npm/') && parsed.toolchain !== 'npm') throw new Error('unselected npm file');
     if (value.target.startsWith('/python/') && parsed.toolchain !== 'python') throw new Error('unselected Python file');
     if (value.target === '/bin/node' && parsed.toolchain === 'python') throw new Error('unselected Node file');
     if (value.target === '/bin/python3' && parsed.toolchain !== 'python') throw new Error('unselected Python file');
-    if (value.executable !== (value.target.startsWith('/bin/'))) throw new Error('unexpected executable runtime file');
+    if (value.executable !== value.target.startsWith('/bin/')) throw new Error('unexpected executable runtime file');
     return Object.freeze({ target: value.target, sha256: value.sha256, size: Number(value.size), executable: value.executable });
   });
   if (new Set(files.map((item) => item.target)).size !== files.length) throw new Error('duplicate runtime target');
@@ -163,17 +173,20 @@ export function selectRuntimeArchiveEntries(entries: readonly { name: string; ty
 
 function requiredFiles(toolchain: RuntimeManifest['toolchain']): readonly string[] {
   switch (toolchain) {
-    case 'node': return [
-      '/bin/node',
-      '/lib/x86_64-linux-gnu/libdl.so.2',
-      '/lib/x86_64-linux-gnu/libstdc++.so.6',
-      '/lib/x86_64-linux-gnu/libm.so.6',
-      '/lib/x86_64-linux-gnu/libgcc_s.so.1',
-      '/lib/x86_64-linux-gnu/libpthread.so.0',
-      '/lib/x86_64-linux-gnu/libc.so.6',
-      '/lib64/ld-linux-x86-64.so.2',
-    ];
-    case 'python': return ['/bin/python3', '/python/lib/python3.12/os.py', '/lib64/ld-linux-x86-64.so.2', '/lib/x86_64-linux-gnu/libc.so.6'];
-    case 'npm': return ['/bin/node', '/npm/bin/npm-cli.js', '/lib64/ld-linux-x86-64.so.2', '/lib/x86_64-linux-gnu/libc.so.6'];
+    case 'node':
+      return [
+        '/bin/node',
+        '/lib/x86_64-linux-gnu/libdl.so.2',
+        '/lib/x86_64-linux-gnu/libstdc++.so.6',
+        '/lib/x86_64-linux-gnu/libm.so.6',
+        '/lib/x86_64-linux-gnu/libgcc_s.so.1',
+        '/lib/x86_64-linux-gnu/libpthread.so.0',
+        '/lib/x86_64-linux-gnu/libc.so.6',
+        '/lib64/ld-linux-x86-64.so.2',
+      ];
+    case 'python':
+      return ['/bin/python3', '/python/lib/python3.12/os.py', '/lib64/ld-linux-x86-64.so.2', '/lib/x86_64-linux-gnu/libc.so.6'];
+    case 'npm':
+      return ['/bin/node', '/npm/bin/npm-cli.js', '/lib64/ld-linux-x86-64.so.2', '/lib/x86_64-linux-gnu/libc.so.6'];
   }
 }

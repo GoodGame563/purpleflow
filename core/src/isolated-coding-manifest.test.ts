@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { canonicalManifestBytes, selectRuntimeArchiveEntries, verifyRuntime, verifyRuntimeBytes, type RuntimeManifest } from './isolated/runtime-manifest.js';
+import {
+  canonicalManifestBytes,
+  selectRuntimeArchiveEntries,
+  verifyRuntime,
+  verifyRuntimeBytes,
+  type RuntimeManifest,
+} from './isolated/runtime-manifest.js';
 
 const h = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const signer = '5BE8A3F6C8A5C01D106C0AD820B1A390B168D356';
@@ -26,7 +32,9 @@ function manifest(): RuntimeManifest {
     workerDigest: h('worker'),
   };
 }
-function encode(value: RuntimeManifest): Uint8Array { return canonicalManifestBytes(value); }
+function encode(value: RuntimeManifest): Uint8Array {
+  return canonicalManifestBytes(value);
+}
 function verify(value: unknown) {
   const bytes = encode(value as RuntimeManifest);
   return verifyRuntime({ id: 'node-22-linux-x64', digest: h(bytes) }, bytes);
@@ -66,10 +74,17 @@ test('rejects traversal, duplicate targets and unselected npm payloads', () => {
   (duplicate.files as unknown as Array<{ target: string; executable: boolean }>)[1]!.executable = true;
   assert.throws(() => verify(duplicate), /duplicate runtime target/);
 
-  assert.throws(() => selectRuntimeArchiveEntries([
-    { name: 'package/bin/node', type: 'file' },
-    { name: 'package/etc/passwd', type: 'file' },
-  ], new Set(['package/bin/node'])), /unselected archive entry/);
+  assert.throws(
+    () =>
+      selectRuntimeArchiveEntries(
+        [
+          { name: 'package/bin/node', type: 'file' },
+          { name: 'package/etc/passwd', type: 'file' },
+        ],
+        new Set(['package/bin/node']),
+      ),
+    /unselected archive entry/,
+  );
 });
 
 test('rejects symlink and hardlink archive entries before extraction', () => {

@@ -29,7 +29,9 @@ if (process.argv[3] !== 'node22-python312') {
 
 const nonce = randomBytes(16).toString('hex');
 const workerPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/isolated/worker.py');
-const sourceDigest = createHash('sha256').update(await readFile(workerPath)).digest('hex');
+const sourceDigest = createHash('sha256')
+  .update(await readFile(workerPath))
+  .digest('hex');
 const wslExe = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'wsl.exe');
 const python = String.raw`
 import ctypes, hashlib, json, os, pathlib, posixpath, re, shutil, stat, subprocess, sys, tarfile, tempfile, urllib.request
@@ -429,7 +431,8 @@ const result = JSON.parse(output) as {
 if (result.status !== 'prepared' || !result.runtimes.node || !result.runtimes.npm || !result.runtimes.python) {
   throw new Error('runtime bootstrap did not report all qualified manifests');
 }
-if (!result.binarySha256.node || !result.binarySha256.python || !result.binarySha256.npmCli) throw new Error('runtime executable identity report is incomplete');
+if (!result.binarySha256.node || !result.binarySha256.python || !result.binarySha256.npmCli)
+  throw new Error('runtime executable identity report is incomplete');
 if (!/^[a-f0-9]{64}$/.test(result.runtimeId)) throw new Error('runtime identity is malformed');
 const manifestReader = String.raw`
 import base64,json,os,re,stat,sys
@@ -446,11 +449,17 @@ for name in ('node','npm','python'):
 print(json.dumps(out,separators=(',',':')))
 `;
 const manifestRead = await new Promise<{ code: number; stdout: Buffer; stderr: Buffer }>((resolve, reject) => {
-  const reader = spawn(wslExe, ['--distribution', 'Ubuntu', '--cd', '/', '--exec', '/usr/bin/python3', '-I', '-c', manifestReader, result.runtimeId], {
-    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
-    env: { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR },
-  });
-  const out: Buffer[] = []; const err: Buffer[] = [];
+  const reader = spawn(
+    wslExe,
+    ['--distribution', 'Ubuntu', '--cd', '/', '--exec', '/usr/bin/python3', '-I', '-c', manifestReader, result.runtimeId],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: { SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR },
+    },
+  );
+  const out: Buffer[] = [];
+  const err: Buffer[] = [];
   reader.stdout.on('data', (chunk: Buffer) => out.push(chunk));
   reader.stderr.on('data', (chunk: Buffer) => err.push(chunk));
   reader.once('error', reject);
