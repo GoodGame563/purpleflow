@@ -559,6 +559,88 @@ test('real TLS IMAP list and page use read-only UID windows and decode text safe
   assert.deepEqual(correctFixture.requestedBodyParts, ['1']);
 });
 
+test('page rejects a noselect folder before EXAMINE or UID FETCH', async () => {
+  const fixture = await startImapFixture({
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+    password: fakePassword,
+    folders: ['INBOX'],
+    noSelectFolder: 'INBOX',
+  });
+  try {
+    const listed = await runWorker(fixture, { mode: 'list', login: { kind: 'app-password', value: fakePassword } });
+    assert.deepEqual(valueOf<Array<{ path: string; selectable: boolean }>>(listed.result), [{ path: 'INBOX', selectable: false }]);
+    await fixture.waitForClosed();
+    assert.equal(fixture.closeCount, 1);
+
+    const before = {
+      examine: fixture.commands.filter((command) => command === 'EXAMINE').length,
+      fetch: fixture.commands.filter((command) => command === 'FETCH').length,
+      uidFetch: fixture.commands.filter((command) => command === 'UID').length,
+      fetchCategories: fixture.fetchCategories.length,
+      lists: fixture.commands.filter((command) => command === 'LIST').length,
+    };
+    const page = await runWorker(fixture, {
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
+    });
+    await fixture.waitForClosed();
+    assert.deepEqual(page.result, { ok: false, code: 'NO_ACCESS' });
+    assert.ok(fixture.commands.filter((command) => command === 'LIST').length > before.lists);
+    assert.equal(fixture.commands.filter((command) => command === 'EXAMINE').length - before.examine, 0);
+    assert.equal(fixture.commands.filter((command) => command === 'FETCH').length - before.fetch, 0);
+    assert.equal(fixture.commands.filter((command) => command === 'UID').length - before.uidFetch, 0);
+    assert.equal(fixture.fetchCategories.length - before.fetchCategories, 0);
+    assert.equal(fixture.closeCount, 2);
+  } finally {
+    await fixture.close();
+  }
+});
+
+test('page reads a selectable folder read-only after LIST', async () => {
+  const fixture = await startImapFixture({
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+    password: fakePassword,
+    folders: ['INBOX'],
+  });
+  try {
+    const listed = await runWorker(fixture, { mode: 'list', login: { kind: 'app-password', value: fakePassword } });
+    assert.deepEqual(valueOf<Array<{ path: string; selectable: boolean }>>(listed.result), [{ path: 'INBOX', selectable: true }]);
+    await fixture.waitForClosed();
+    assert.equal(fixture.closeCount, 1);
+
+    const before = {
+      examine: fixture.commands.filter((command) => command === 'EXAMINE').length,
+      uidFetch: fixture.commands.filter((command) => command === 'UID').length,
+      fetchCategories: fixture.fetchCategories.length,
+      lists: fixture.commands.filter((command) => command === 'LIST').length,
+      bodyModes: fixture.bodyRequestModes.length,
+    };
+    const read = await runWorker(fixture, {
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
+    });
+    const page = valueOf<{ items: Array<{ plain: string | null; body: string }> }>(read.result);
+    assert.equal(page.items[0]?.plain, 'Привет, мир!\n');
+    assert.equal(page.items[0]?.body, 'text');
+    await fixture.waitForClosed();
+    assert.ok(fixture.commands.filter((command) => command === 'LIST').length > before.lists);
+    assert.equal(fixture.commands.filter((command) => command === 'EXAMINE').length - before.examine, 2);
+    assert.ok(fixture.commands.filter((command) => command === 'UID').length > before.uidFetch);
+    assert.ok(fixture.fetchCategories.length > before.fetchCategories);
+    assert.ok(fixture.bodyRequestModes.length > before.bodyModes);
+    assert.ok(fixture.bodyRequestModes.every((mode) => mode === 'PEEK'));
+    assert.equal(fixture.closeCount, 2);
+  } finally {
+    await fixture.close();
+  }
+});
+
 test('access tokens use XOAUTH2 and duplicate Message-ID values remain separate UIDs', async () => {
   const fixture = await startImapFixture({
     key: await readFile(join(temporaryRoot, 'server.key')),

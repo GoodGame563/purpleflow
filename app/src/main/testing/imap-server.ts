@@ -28,6 +28,7 @@ export type ImapFixtureOptions = {
   failBodyPart?: boolean;
   truncateBodyPart?: boolean;
   folders?: string[];
+  noSelectFolder?: string;
   authMechanism?: 'PLAIN' | 'XOAUTH2' | 'OAUTHBEARER' | 'LOGIN' | 'NONE';
   barriers?: Array<'handshake' | 'greeting' | 'fetch'>;
   vanishedUid?: number;
@@ -389,7 +390,8 @@ function handleCommand(
       for (const path of state.options.folders ?? [
         state.options.echoFolder ?? (state.options.echoAuthPayload ? state.getAuthPayload() : state.folder),
       ]) {
-        send(`* ${command} (\\HasNoChildren) "/" ${quote(path)}`);
+        const flags = path === state.options.noSelectFolder ? '\\HasNoChildren \\Noselect' : '\\HasNoChildren';
+        send(`* ${command} (${flags}) "/" ${quote(path)}`);
       }
       okay(`OK ${command} completed`);
       return;

@@ -632,7 +632,7 @@ function makeReader(): MailReader {
       return run(requestEndpoint, requestLogin, signal, async (client, requestEndpoint, _login, assertLive, inspect) => {
         const folders = await listFolders(client, assertLive, inspect);
         const selectedFolder = folders.find((entry) => sameFolder(entry.path, requestFolder));
-        if (!selectedFolder || !listFolderSelectable(selectedFolder)) throw new MailProtocolError('NO_ACCESS');
+        if (!selectedFolder || !selectedFolder.selectable) throw new MailProtocolError('NO_ACCESS');
         const selectedScope: MailScope = { account: requestEndpoint.account, folder: selectedFolder.path };
 
         const mailbox = await client.mailboxOpen(selectedFolder.path, { readOnly: true });
