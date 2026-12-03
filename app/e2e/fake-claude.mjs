@@ -298,8 +298,7 @@ if (/планировщик/.test(sys)) {
 }
 
 const quickEdit =
-  prompt.startsWith('Ты — исполнитель в конвейере PurpleFlow.') &&
-  /^Выполни быструю правку в текущей рабочей папке\.$/m.test(prompt);
+  prompt.startsWith('Ты — исполнитель в конвейере PurpleFlow.') && /^Выполни быструю правку в текущей рабочей папке\.$/m.test(prompt);
 if (quickEdit || /исполнитель/.test(sys) || /Реализуй изменение|Продолжаем то же изменение/.test(prompt)) {
   if (/СЛОМАЙ_АГЕНТА/.test(prompt)) {
     process.stderr.write('API Error: квота исчерпана\n');
