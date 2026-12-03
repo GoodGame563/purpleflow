@@ -260,7 +260,10 @@ function assertProbeTransfer(record: SupervisedChild): void {
 }
 
 function raceChildFailure<T>(record: SupervisedChild, operation: Promise<T>): Promise<T> {
-  if (record.firstFailureCode) return Promise.reject(new ProfileError(record.firstFailureCode));
+  if (record.firstFailureCode) {
+    void operation.catch(() => undefined);
+    return Promise.reject(new ProfileError(record.firstFailureCode));
+  }
   const failure = record.failure.then((code) => {
     throw new ProfileError(code);
   });

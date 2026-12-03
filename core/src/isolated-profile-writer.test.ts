@@ -563,6 +563,29 @@ test('probe requires the exact locked fixture files and uses an owned environmen
   assert.equal(JSON.stringify(Object.entries(process.env).sort(([a], [b]) => a.localeCompare(b))), savedEnv);
 });
 
+test('latched child failure observes a later ownership rejection', async () => {
+  const f = fixture();
+  const w = await writer(f);
+  await w.bundled();
+  await w.writeNew('catalog.json', modelText);
+  await w.writeNew('config.toml', configText);
+  const child = await w.startProbe('high');
+  assert.equal(await w.raceProcessFailure(Promise.resolve(42)), 42);
+  child.emit('error', new Error('synthetic'));
+  child.emit('close', 1, null);
+  const mutations = [...f.fakeFs.mutations];
+  const calls = f.calls.length;
+  let refuse!: (error: Error) => void;
+  const ownership = new Promise<void>((_, reject) => {
+    refuse = reject;
+  });
+  await assert.rejects(w.raceProcessFailure(ownership), /PROFILE_SPAWN_FAILED/);
+  refuse(new Error('PROFILE_MARKER_MISSING'));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(f.fakeFs.mutations, mutations);
+  assert.equal(f.calls.length, calls);
+});
+
 test('parallel probes receive distinct roots and cleanup of one preserves the other', async () => {
   const f = fixture();
   const first = await writer(f);
