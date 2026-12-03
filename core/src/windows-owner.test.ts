@@ -1425,3 +1425,154 @@ test(
     }
   },
 );
+
+test(
+  'native records LIMIT before output backpressure in standalone and receipt protocols',
+  { skip: process.platform !== 'win32', timeout: 45_000 },
+  async () => {
+    const cwd = await fixtureDir();
+    const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+    const helperPath = join(repositoryRoot, 'app', 'native-bin', 'win32-x64', 'ProcessOwner.exe');
+    const nodeExe = process.execPath;
+    const scriptPath = join(cwd, 'native-drain-matrix.py');
+    const script = String.raw`import ctypes, json, os, struct, subprocess, sys, tempfile, time, uuid
+from pathlib import Path
+
+OWNER = Path(sys.argv[1]).resolve()
+NODE = Path(sys.argv[2]).resolve()
+SYNCHRONIZE = 0x00100000
+WAIT_OBJECT_0 = 0
+k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+k32.OpenProcess.restype = ctypes.c_void_p
+k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+k32.WaitForSingleObject.restype = ctypes.c_uint32
+k32.CloseHandle.argtypes = [ctypes.c_void_p]
+k32.CloseHandle.restype = ctypes.c_int
+
+def frame(kind, body=b''):
+    return struct.pack('<BI', kind, len(body)) + body
+
+def exact(stream, size):
+    result = bytearray()
+    while len(result) < size:
+        chunk = stream.read(size - len(result))
+        if not chunk:
+            if not result:
+                return None
+            raise AssertionError('truncated helper frame')
+        result.extend(chunk)
+    return bytes(result)
+
+def wait_target(pid_file):
+    deadline = time.monotonic() + 15
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert pid_file.exists(), 'target did not publish its synthetic pid'
+    pid = int(pid_file.read_text())
+    handle = k32.OpenProcess(SYNCHRONIZE, 0, pid)
+    assert handle, 'could not retain target process handle'
+    try:
+        assert k32.WaitForSingleObject(handle, 15000) == WAIT_OBJECT_0, 'target handle did not signal'
+    finally:
+        k32.CloseHandle(handle)
+
+def run_trial(channel, count, late_stop, receipt, split=False):
+    with tempfile.TemporaryDirectory(prefix='owner-drain-') as base:
+        cwd = Path(base)
+        receipt_root = cwd / 'proof'
+        if receipt:
+            receipt_root.mkdir()
+        attempt, profile, owner = [str(uuid.uuid4()) for _ in range(3)]
+        receipt_path = receipt_root / (attempt + '.json')
+        pid_file = cwd / 'target.pid'
+        helper_args = [str(OWNER)]
+        if receipt:
+            helper_args += ['--receipt-v1', str(receipt_root), profile, owner]
+        helper_env = {key: os.environ[key] for key in ('SystemRoot', 'TEMP', 'TMP') if key in os.environ}
+        helper = subprocess.Popen(helper_args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=helper_env, creationflags=subprocess.CREATE_NO_WINDOW)
+        try:
+            assert exact(helper.stdout, 6) == frame(4, b'\x01'), 'READY mismatch'
+            if split:
+                target_code = "const fs=require('node:fs');const [p,ch]=process.argv.slice(1);fs.writeFileSync(p,String(process.pid));const fd=ch==='stdout'?1:2;setTimeout(()=>{fs.writeSync(fd,Buffer.alloc(5000,120));setTimeout(()=>{fs.writeSync(fd,Buffer.from('y'));process.exit(0);},100);},50);"
+            else:
+                target_code = "const fs=require('node:fs');const [p,ch,count]=process.argv.slice(1);fs.writeFileSync(p,String(process.pid));const fd=ch==='stdout'?1:2;setTimeout(()=>{fs.writeSync(fd,Buffer.alloc(Number(count),120));process.exit(0);},50);"
+            request = {'protocol': 1, 'requestId': attempt, 'executable': str(NODE),
+                       'cwd': str(cwd), 'argv': ['-e', target_code, str(pid_file), channel, str(count)] + (['1'] if split else []),
+                       'env': {'SystemRoot': os.environ['SystemRoot']}, 'timeoutMs': 9000, 'maxBytes': 5000}
+            helper.stdin.write(frame(1, json.dumps(request).encode('utf-8')) + frame(2))
+            helper.stdin.flush()
+            if receipt:
+                deadline = time.monotonic() + 15
+                while not receipt_path.exists() and time.monotonic() < deadline:
+                    time.sleep(.005)
+                assert receipt_path.exists(), 'receipt did not prove empty job'
+                assert json.loads(receipt_path.read_text()) == {'version': 1, 'profileId': profile,
+                       'ownerId': owner, 'attemptId': attempt, 'localStop': 'verified'}
+            else:
+                wait_target(pid_file)
+            assert helper.poll() is None, 'helper exited before drain barrier and late control'
+            if late_stop:
+                helper.stdin.write(frame(3))
+                helper.stdin.flush()
+                time.sleep(.1)
+            delivered = 0
+            done = None
+            while True:
+                header = exact(helper.stdout, 5)
+                assert header is not None, 'helper closed without DONE'
+                kind, length = struct.unpack('<BI', header)
+                payload = exact(helper.stdout, length)
+                if kind in (5, 6):
+                    assert kind == (5 if channel == 'stdout' else 6), 'output crossed channels'
+                    delivered += len(payload)
+                elif kind == 7:
+                    done = json.loads(payload.decode('utf-8'))
+                    break
+                else:
+                    raise AssertionError(f'unexpected frame kind {kind}')
+            assert delivered == 5000, f'delivered {delivered}, expected 5000'
+            over = count > 5000
+            assert done['requestId'] == attempt
+            assert done['localStop'] == 'verified', done
+            if not over:
+                assert done['exitCode'] == 0
+            assert done.get('errorCode') is None
+            assert done.get('stopReason') == ('LIMIT' if over else None), done
+            assert done.get('code') == (None if over else 0), done
+            if receipt and over:
+                assert done.get('limitStream') == channel, done
+            else:
+                assert 'limitStream' not in done, done
+            assert helper.wait(timeout=5) == 0
+            assert helper.stderr.read() == b''
+            print('PASS', channel, 'receipt', receipt, 'written', count, 'lateStop', late_stop,
+                  'split', split, 'reason', done.get('stopReason'), flush=True)
+        finally:
+            if helper.poll() is None:
+                helper.kill()
+            helper.wait(timeout=5)
+            helper.stdin.close()
+            helper.stdout.close()
+            helper.stderr.close()
+
+for receipt in (False, True):
+    for channel in ('stdout', 'stderr'):
+        run_trial(channel, 5001, False, receipt)
+        run_trial(channel, 5000, True, receipt)
+        run_trial(channel, 5001, True, receipt)
+        run_trial(channel, 5001, True, receipt, split=True)
+`;
+    writeFileSync(scriptPath, script, 'utf8');
+    const result = spawnSync('C:\\Python312\\python.exe', [scriptPath, helperPath, nodeExe], {
+      cwd,
+      windowsHide: true,
+      shell: false,
+      encoding: 'utf8',
+      timeout: 120_000,
+    });
+    assert.equal(result.status, 0, `python stdout:\n${result.stdout}\npython stderr:\n${result.stderr}`);
+    assert.equal(result.stdout.trim().split(/\r?\n/).length, 16, result.stdout);
+  },
+);

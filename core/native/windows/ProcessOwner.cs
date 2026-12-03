@@ -190,6 +190,7 @@ namespace PurpleFlow.ProcessOwner
         internal const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
         internal const int JobObjectExtendedLimitInformation = 9;
         internal const int JobObjectBasicAccountingInformation = 1;
+        internal const int JobObjectBasicProcessIdList = 3;
         internal const int PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
         internal const int PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D;
         internal const uint WAIT_OBJECT_0 = 0;
@@ -228,6 +229,7 @@ namespace PurpleFlow.ProcessOwner
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] internal static extern SafeKernelHandle CreateJobObjectW(IntPtr attrs, string name);
         [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool SetInformationJobObject(SafeKernelHandle job, int infoClass, IntPtr info, uint infoLength);
         [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool QueryInformationJobObject(SafeKernelHandle job, int infoClass, out JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info, uint infoLength, IntPtr returnedLength);
+        [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool QueryInformationJobObject(SafeKernelHandle job, int infoClass, IntPtr info, uint infoLength, out uint returnedLength);
         [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool TerminateJobObject(SafeKernelHandle job, uint exitCode);
         [DllImport("kernel32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool IsProcessInJob(SafeKernelHandle process, SafeKernelHandle job, out bool result);
         [DllImport("kernel32.dll", SetLastError = true)] internal static extern uint ResumeThread(SafeKernelHandle thread);
@@ -253,28 +255,68 @@ namespace PurpleFlow.ProcessOwner
         static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = MAX_FRAME };
         static int stdoutBytes;
         static int stderrBytes;
-        static readonly object LimitLock = new object();
         static readonly object StopLock = new object();
         static string limitStream;
         static volatile bool limitReached;
         static volatile bool stopRequested;
         static string stopReason;
+        static string stopRequestReason;
+        static string terminalLimitStream;
+        static bool stopApplicationClosed;
         static bool terminal;
 
         static void RequestStop(string reason)
         {
             lock (StopLock)
             {
-                if (!terminal && stopReason == null) stopReason = reason;
-                if (!terminal) stopRequested = true;
+                if (terminal || stopApplicationClosed) return;
+                if (stopRequestReason == null) stopRequestReason = reason;
+                stopRequested = true;
             }
         }
 
-        static string TerminalReason(bool stopApplied)
+        static void RecordLimit(byte kind)
         {
             lock (StopLock)
             {
-                if (!stopApplied && stopReason == "STOP") stopReason = null;
+                if (terminal) return;
+                if (!limitReached)
+                {
+                    limitStream = kind == STDOUT ? "stdout" : "stderr";
+                    limitReached = true;
+                }
+                if (stopReason == null) stopReason = "LIMIT";
+                stopRequested = true;
+            }
+        }
+
+        static string RequestedStopReason()
+        {
+            lock (StopLock)
+            {
+                if (terminal || stopApplicationClosed) return null;
+                return stopReason ?? stopRequestReason;
+            }
+        }
+
+        static void RecordAppliedStop(string reason)
+        {
+            lock (StopLock)
+            {
+                if (!terminal && !stopApplicationClosed && stopReason == null) stopReason = reason;
+            }
+        }
+
+        static void CloseStopApplication()
+        {
+            lock (StopLock) stopApplicationClosed = true;
+        }
+
+        static string TerminalReason()
+        {
+            lock (StopLock)
+            {
+                terminalLimitStream = limitStream;
                 terminal = true;
                 return stopReason;
             }
@@ -310,7 +352,8 @@ namespace PurpleFlow.ProcessOwner
             }
             catch (Exception ex)
             {
-                SendDone(new DoneMessage { requestId = activeRequestId, localStop = "unverified", stopReason = stopReason, errorCode = SafeError(ex) });
+                var finalReason = TerminalReason();
+                SendDone(new DoneMessage { requestId = activeRequestId, localStop = "unverified", stopReason = finalReason, errorCode = SafeError(ex) });
                 return 2;
             }
         }
@@ -386,7 +429,7 @@ namespace PurpleFlow.ProcessOwner
                         { "requestId", done.requestId }, { "code", done.code }, { "exitCode", done.exitCode },
                         { "localStop", done.localStop }, { "stopReason", done.stopReason }, { "errorCode", done.errorCode }
                     };
-                    if (done.stopReason == "LIMIT") fields.Add("limitStream", limitStream);
+                    if (done.stopReason == "LIMIT") fields.Add("limitStream", terminalLimitStream ?? limitStream);
                     json = Json.Serialize(fields);
                 }
                 else json = Json.Serialize(done);
@@ -484,8 +527,8 @@ namespace PurpleFlow.ProcessOwner
             SafeKernelHandle childStdin = null, parentStdin = null, parentStdout = null, childStdout = null, parentStderr = null, childStderr = null;
             IntPtr attributeList = IntPtr.Zero; UIntPtr attrSize = UIntPtr.Zero; IntPtr jobList = IntPtr.Zero; IntPtr handleList = IntPtr.Zero;
             SafeKernelHandle process = null, thread = null;
+            uint rootProcessId = 0;
             bool attrsInitialized = false; bool started = false; bool verified = false; bool parentExited = false; int? exitCode = null;
-            bool stopApplied = false;
             var elapsed = Stopwatch.StartNew();
             try
             {
@@ -513,6 +556,7 @@ namespace PurpleFlow.ProcessOwner
                 Native.PROCESS_INFORMATION pi;
                 if (!Native.CreateProcessW(request.executable, cmd, IntPtr.Zero, IntPtr.Zero, true, Native.CREATE_SUSPENDED | Native.EXTENDED_STARTUPINFO_PRESENT | Native.CREATE_UNICODE_ENVIRONMENT | Native.CREATE_NO_WINDOW, envBlock, request.cwd, ref info, out pi)) throw Native.Win32("CREATE_PROCESS_FAILED");
                 process = new SafeKernelHandle(pi.hProcess); thread = new SafeKernelHandle(pi.hThread);
+                rootProcessId = pi.dwProcessId;
                 childStdin.Dispose(); childStdin = null; childStdout.Dispose(); childStdout = null; childStderr.Dispose(); childStderr = null;
                 bool inJob;
                 if (!Native.IsProcessInJob(process, job, out inJob)) throw Native.Win32("VERIFY_JOB_FAILED");
@@ -530,23 +574,30 @@ namespace PurpleFlow.ProcessOwner
                 var stderrTask = Pump(stderrStream, STDERR, request.maxBytes);
                 Task.Run(() => ReadControls(stdinStream, request));
 
-                while (elapsed.ElapsedMilliseconds < request.timeoutMs && !limitReached && !stopRequested)
+                while (true)
                 {
                     int active = Active(job);
-                    if (active == 0) break;
+                    if (active == 0) { CloseStopApplication(); break; }
+                    if (elapsed.ElapsedMilliseconds >= request.timeoutMs) RequestStop("TIMEOUT");
+                    var requestedReason = stopRequested ? RequestedStopReason() : null;
+                    if (requestedReason != null)
+                    {
+                        if (requestedReason == "STOP" && Native.WaitForSingleObject(process, 0) == Native.WAIT_OBJECT_0 && !HasOtherActiveProcess(job, rootProcessId))
+                        {
+                            CloseStopApplication();
+                            break;
+                        }
+                        if (!Native.TerminateJobObject(job, 0xE0000001)) throw Native.Win32("TERMINATE_JOB_FAILED");
+                        RecordAppliedStop(requestedReason);
+                        break;
+                    }
                     Thread.Sleep(10);
-                }
-                if (elapsed.ElapsedMilliseconds >= request.timeoutMs) RequestStop("TIMEOUT");
-                if (limitReached) RequestStop("LIMIT");
-                if (stopRequested && Active(job) > 0)
-                {
-                    lock (StopLock) stopApplied = stopReason == "STOP";
-                    if (!Native.TerminateJobObject(job, 0xE0000001)) throw Native.Win32("TERMINATE_JOB_FAILED");
                 }
                 var cleanup = Stopwatch.StartNew();
                 while (Active(job) != 0 && cleanup.Elapsed < TimeSpan.FromSeconds(5)) Thread.Sleep(10);
                 verified = Active(job) == 0;
                 if (!verified) throw new InvalidOperationException("JOB_NOT_EMPTY");
+                CloseStopApplication();
                 var remainingWait = TimeSpan.FromSeconds(5) - cleanup.Elapsed;
                 uint waitMilliseconds = remainingWait <= TimeSpan.Zero ? 0u : (uint)Math.Ceiling(remainingWait.TotalMilliseconds);
                 uint processWait = Native.WaitForSingleObject(process, waitMilliseconds);
@@ -558,9 +609,7 @@ namespace PurpleFlow.ProcessOwner
                 if (parentStdin != null) parentStdin.Dispose(); parentStdin = null;
                 int drainRemaining = Math.Max(0, 5000 - (int)cleanup.ElapsedMilliseconds);
                 if (!Task.WaitAll(new[] { stdoutTask, stderrTask }, drainRemaining)) throw new InvalidOperationException("OUTPUT_DRAIN_TIMEOUT");
-                if (limitReached) RequestStop("LIMIT");
-                if (elapsed.ElapsedMilliseconds >= request.timeoutMs) RequestStop("TIMEOUT");
-                var finalReason = TerminalReason(stopApplied);
+                var finalReason = TerminalReason();
                 SendDone(new DoneMessage { requestId = request.requestId, exitCode = exitCode, code = finalReason == null ? exitCode : null, localStop = verified ? "verified" : "unverified", stopReason = finalReason });
             }
             catch
@@ -622,13 +671,8 @@ namespace PurpleFlow.ProcessOwner
                 if (next > maxBytes)
                 {
                     int allowed = Math.Max(0, maxBytes - (next - n));
+                    RecordLimit(kind);
                     if (allowed > 0) Send(kind, buffer.Take(allowed).ToArray());
-                    lock (LimitLock)
-                    {
-                        if (!limitReached) limitStream = kind == STDOUT ? "stdout" : "stderr";
-                        limitReached = true;
-                        RequestStop("LIMIT");
-                    }
                     continue;
                 }
                 Send(kind, buffer.Take(n).ToArray());
@@ -640,6 +684,31 @@ namespace PurpleFlow.ProcessOwner
             Native.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
             if (!Native.QueryInformationJobObject(job, Native.JobObjectBasicAccountingInformation, out info, (uint)Marshal.SizeOf(typeof(Native.JOBOBJECT_BASIC_ACCOUNTING_INFORMATION)), IntPtr.Zero)) throw Native.Win32("QUERY_JOB_FAILED");
             return (int)info.ActiveProcesses;
+        }
+        static bool HasOtherActiveProcess(SafeKernelHandle job, uint rootProcessId)
+        {
+            const int HEADER_SIZE = 8;
+            const int QUERY_SIZE = 64 * 1024;
+            IntPtr buffer = Marshal.AllocHGlobal(QUERY_SIZE);
+            try
+            {
+                uint returned;
+                if (!Native.QueryInformationJobObject(job, Native.JobObjectBasicProcessIdList, buffer, QUERY_SIZE, out returned)) throw Native.Win32("QUERY_JOB_FAILED");
+                uint capacity = (QUERY_SIZE - HEADER_SIZE) / (uint)UIntPtr.Size;
+                uint assigned = unchecked((uint)Marshal.ReadInt32(buffer));
+                uint count = unchecked((uint)Marshal.ReadInt32(buffer, sizeof(uint)));
+                if (count > capacity) throw new InvalidOperationException("QUERY_JOB_FAILED");
+                if (assigned > count) return true;
+                for (uint index = 0; index < count; index++)
+                {
+                    ulong processId = UIntPtr.Size == 8
+                        ? unchecked((ulong)Marshal.ReadInt64(buffer, HEADER_SIZE + (int)(index * (uint)UIntPtr.Size)))
+                        : unchecked((uint)Marshal.ReadInt32(buffer, HEADER_SIZE + (int)(index * (uint)UIntPtr.Size)));
+                    if (processId != rootProcessId) return true;
+                }
+                return false;
+            }
+            finally { Marshal.FreeHGlobal(buffer); }
         }
         static byte[] BuildEnvironment(Dictionary<string, string> values)
         {
