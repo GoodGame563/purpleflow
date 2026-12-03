@@ -22,6 +22,7 @@ function exactBootstrapPython(): string {
   const filename = fileURLToPath(new URL('../scripts/bootstrap-isolated-runtime.ts', import.meta.url));
   const source = readFileSync(filename, 'utf8');
   const file = ts.createSourceFile(filename, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  assert.deepEqual(file.parseDiagnostics, [], 'bootstrap TypeScript source must parse cleanly');
   let template: ts.TemplateExpression | undefined;
   const visit = (node: ts.Node) => {
     if (
@@ -551,6 +552,91 @@ finally:
   assert.deepEqual(result.success.liveIdentity, result.success.expectedIdentity);
   assert.equal(result.success.sameAfterCallerClose, true, 'caller close did not restore descriptor baseline');
   assert.deepEqual(result.success.afterStageClose, result.success.expectedAfterStageClose);
+});
+
+test('all package walkers retain opened descriptors across owner-allocation and close failures', () => {
+  const source = exactBootstrapPython();
+  const probe = String.raw`
+import ast, errno, json, os, shutil, stat, sys, tempfile
+source=json.load(sys.stdin)['source']; tree=ast.parse(source,filename='current bootstrap Python'); compile(tree,'current bootstrap Python','exec')
+names={'fail','same_stat_identity','same_directory_identity','open_flags','open_base_directory','verify_stage','pin_stage','register_apt','create_apt','verify_apt','register_package_root','close_stage','open_package_root','check_package_directory','check_package_directory_tree','package_hardlink_count','ubuntu_package_directory','ubuntu_package_file','ubuntu_package_regular_file','ubuntu_package_symlink','FDLease','close_owned','close_owned_many'}
+body=[node for node in tree.body if isinstance(node,(ast.Import,ast.ImportFrom)) or isinstance(node,(ast.FunctionDef,ast.ClassDef)) and node.name in names]
+assert names<={node.name for node in body if isinstance(node,(ast.FunctionDef,ast.ClassDef))}, names-{node.name for node in body if isinstance(node,(ast.FunctionDef,ast.ClassDef))}
+ns={'BASE':'','PACKAGE_ROOTS':{}}; exec(compile(ast.Module(body=body,type_ignores=[]),'current-walker-regressions.py','exec'),ns)
+def inventory():
+ result={}
+ for name in os.listdir('/proc/self/fd'):
+  try:
+   fd=int(name); info=os.fstat(fd); result[fd]=(info.st_dev,info.st_ino,stat.S_IFMT(info.st_mode))
+  except (OSError,ValueError): pass
+ return result
+def fixture(kind):
+ base=tempfile.mkdtemp(prefix='harness-cycle7-',dir=os.path.expanduser('~')); os.chmod(base,0o700); ns['BASE']=base
+ stage=os.path.join(base,'stage'); os.mkdir(stage,0o700); initial=inventory(); pinned=ns['pin_stage'](stage); ns['create_apt'](pinned)
+ root=os.path.join(stage,'apt','extract-own'); os.mkdir(root,0o700); parent=os.path.join(root,'parent'); os.mkdir(parent,0o700)
+ leaf=os.path.join(parent,'leaf'); open(leaf,'xb').write(b'A'); link=os.path.join(parent,'link'); os.symlink('leaf',link)
+ ns['register_package_root'](pinned,{'name':'own','digest':'a'*64,'rootMode':0o700})
+ args={'ordinary':('ubuntu_package_file',(leaf,root,0o700),0),'strict':('ubuntu_package_regular_file',('parent/leaf',root,0o700),0),'directory':('ubuntu_package_directory',(parent,root),None),'symlink':('ubuntu_package_symlink',(link,root,0o700),1)}[kind]
+ return base,initial,pinned,parent,args
+cases=[]
+for kind in ('ordinary','strict','directory','symlink'):
+ base,initial,pinned,parent,(name,args,index)=fixture(kind); fn=ns[name]; baseline=inventory()
+ # Successful controls transfer any result to the caller and restore the descriptor inventory.
+ value=fn(*args)
+ if index is not None: os.close(value[index])
+ assert inventory()==baseline,(kind,'positive control leaked descriptors')
+ # Simulate failure constructing a subsequent lease after the root fd was returned.
+ hits=[]; held=None
+ def allocation_fault(frame,event,arg):
+  if event=='call' and frame.f_code is ns['FDLease'].__init__.__code__ and frame.f_back.f_code is fn.__code__ and 'root_fd' in frame.f_back.f_locals:
+   hits.append(frame.f_back.f_locals['root_fd']); raise MemoryError('simulated FDLease construction failure')
+  return allocation_fault
+ try:
+  sys.settrace(allocation_fault)
+  try: fn(*args)
+  except MemoryError as error: held=(error,error.__traceback__)
+ finally: sys.settrace(None)
+ assert held is not None and hits,(kind,'constructor fault was not reached')
+ after_allocation=inventory(); assert after_allocation==baseline,(kind,'constructor fault changed the live descriptor inventory',after_allocation,baseline)
+ ns['close_stage'](pinned); after_stage=inventory()
+ assert after_stage==initial,(kind,'constructor fault leaked descriptors',after_stage,initial)
+ # Rebuild for a post-close error on the actual parent fd; retain the full traceback through cleanup.
+ shutil.rmtree(base); base,initial,pinned,parent,(name,args,index)=fixture(kind); fn=ns[name]; baseline=inventory(); parent_ino=os.stat(parent).st_ino
+ original_close=os.close; close_hits=[]; held=None
+ def close_then_error(fd):
+  info=os.fstat(fd); original_close(fd)
+  if info.st_ino==parent_ino and not close_hits:
+   close_hits.append((fd,info.st_dev,info.st_ino)); raise OSError(errno.EIO,'simulated post-close directory error')
+ try:
+  os.close=close_then_error
+  try: fn(*args)
+  except BaseException as error: held=(error,error.__traceback__)
+ finally: os.close=original_close
+ assert held is not None and close_hits and (held[0].errno==errno.EIO if isinstance(held[0],OSError) else isinstance(held[0],SystemExit) and isinstance(held[0].__context__,OSError) and held[0].__context__.errno==errno.EIO),(kind,'parent close fault not reached')
+ after_failure=inventory(); assert after_failure==baseline,(kind,'retained close-error traceback leaked descriptors',after_failure,baseline)
+ ns['close_stage'](pinned); after_stage=inventory()
+ assert after_stage==initial,(kind,'close failure leaked descriptors',after_stage,initial)
+ cases.append({'kind':kind,'constructorHit':hits,'constructorAfter':after_allocation,'closeHit':close_hits,'afterFailure':after_failure,'afterStageClose':after_stage,'tracebackRetained':held is not None})
+ shutil.rmtree(base)
+print(json.dumps({'platform':os.uname().sysname,'uid':os.geteuid(),'cases':cases},sort_keys=True))
+`;
+  const output = execFileSync('wsl.exe', ['--distribution', 'Ubuntu', '--cd', '/', '--exec', '/usr/bin/python3', '-I', '-c', probe], {
+    encoding: 'utf8',
+    input: Buffer.from(JSON.stringify({ source })),
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  const result = JSON.parse(output) as { platform: string; uid: number; cases: { kind: string; tracebackRetained: boolean }[] };
+  assert.equal(result.platform, 'Linux');
+  assert.equal(result.uid, 1000);
+  assert.deepEqual(
+    result.cases.map((item) => item.kind),
+    ['ordinary', 'strict', 'directory', 'symlink'],
+  );
+  assert.equal(
+    result.cases.every((item) => item.tracebackRetained),
+    true,
+  );
 });
 
 test('archive indexing reaps its child and closes both pipes on parser failure', () => {

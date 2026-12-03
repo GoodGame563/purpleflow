@@ -424,7 +424,7 @@ def ubuntu_package_directory(source, package_root):
     if not relative or any(part in ('','.','..') for part in parts): fail('Ubuntu package directory contains an unsafe path component')
     root_owner=None; stack=[]
     try:
-        _,directory_flags=open_flags(); root_fd,root_info=open_package_root(root); root_owner=FDLease(); root_owner.acquire(root_fd)
+        _,directory_flags=open_flags(); root_owner=FDLease(); root_fd,root_info=open_package_root(root); root_owner.acquire(root_fd)
         stack=[root_owner]; root_owner=None
         for component in parts:
             try: item=os.stat(component,dir_fd=stack[-1].fd,follow_symlinks=False)
@@ -444,6 +444,43 @@ def ubuntu_package_directory(source, package_root):
     finally:
         close_owned_many(reversed(stack))
         if root_owner is not None: close_owned(root_owner)
+def ubuntu_package_symlink(source, package_root, expected_root_mode):
+    root=os.path.abspath(package_root); path=os.fspath(source); boundary=root.rstrip(os.sep)+os.sep
+    if not os.path.isabs(path) or not path.startswith(boundary): fail('Ubuntu package link is outside its signed package')
+    relative=path[len(boundary):]; parts=relative.split(os.sep)
+    if not relative or any(part in ('','.','..') for part in parts): fail('Ubuntu package link has an unsafe path')
+    root_owner=FDLease(); duplicate_owner=None; stack=[]
+    try:
+        try:
+            _,directory_flags=open_flags(); root_fd,root_info=open_package_root(root,expected_root_mode); root_owner.acquire(root_fd); stack.append(root_owner); root_owner=None
+            for component in parts[:-1]:
+                item=os.stat(component,dir_fd=stack[-1].fd,follow_symlinks=False)
+                if not stat.S_ISDIR(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package link parent is not a regular directory')
+                child_owner=FDLease()
+                try:
+                    child_owner.acquire(os.open(component,directory_flags,dir_fd=stack[-1].fd)); child_info=os.fstat(child_owner.fd)
+                    if not same_stat_identity(item,child_info): fail('Ubuntu package link parent changed during validation')
+                    check_package_directory(child_owner.fd,root_info)
+                    stack.append(child_owner); child_owner=None
+                finally:
+                    if child_owner is not None: close_owned(child_owner)
+            name=parts[-1]; item=os.stat(name,dir_fd=stack[-1].fd,follow_symlinks=False)
+            if not stat.S_ISLNK(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package alias source is not a package symlink')
+            link=os.readlink(name,dir_fd=stack[-1].fd); after=os.stat(name,dir_fd=stack[-1].fd,follow_symlinks=False)
+            if not same_stat_identity(item,after): fail('Ubuntu package alias changed during validation')
+            duplicate_owner=FDLease(); duplicate_owner.acquire(os.dup(stack[-1].fd)); result=(link,duplicate_owner.fd,name,item)
+        except OSError as error:
+            fail('Ubuntu package symlink validation failed: '+str(error))
+        finally:
+            try:
+                close_owned_many(reversed(stack))
+            finally:
+                if root_owner is not None: close_owned(root_owner)
+        duplicate_owner.release()
+        return result
+    finally:
+        if duplicate_owner is not None: close_owned(duplicate_owner)
+
 def ubuntu_package_file(source, package_root, expected_root_mode):
     root=os.path.abspath(package_root); path=os.fspath(source)
     boundary=root.rstrip(os.sep)+os.sep
@@ -452,114 +489,100 @@ def ubuntu_package_file(source, package_root, expected_root_mode):
     if not relative or any(part in ('','.','..') for part in source_parts): fail('Ubuntu package source contains an unsafe path component')
     root_owner=None; result_owner=None; stack=[]; logical=[]
     try:
-        _,directory_flags=open_flags(); file_flags,_=open_flags(); root_fd,root_info=open_package_root(root,expected_root_mode); root_owner=FDLease(); root_owner.acquire(root_fd)
-        stack=[root_owner]; root_owner=None; pending=list(reversed(source_parts)); seen=set(); links=0
-        while pending:
-            component=pending.pop()
-            if component in ('','.'): continue
-            if component=='..':
-                if len(stack)==1: fail('Ubuntu package link escapes its signed package')
-                close_owned(stack.pop()); logical.pop(); continue
-            parent_fd=stack[-1].fd
-            item=os.stat(component,dir_fd=parent_fd,follow_symlinks=False)
-            if item.st_dev!=root_info.st_dev: fail('Ubuntu package path crosses a mount boundary')
-            if stat.S_ISLNK(item.st_mode):
-                links+=1
-                if links>32: fail('Ubuntu package link depth exceeded')
-                state=(item.st_dev,item.st_ino,tuple((os.fstat(owner.fd).st_dev,os.fstat(owner.fd).st_ino) for owner in stack),tuple(pending))
-                if state in seen: fail('Ubuntu package link cycle')
-                seen.add(state); link=os.readlink(component,dir_fd=parent_fd); after=os.stat(component,dir_fd=parent_fd,follow_symlinks=False)
-                if not same_stat_identity(item,after): fail('Ubuntu package link changed during resolution')
-                if os.path.isabs(link):
-                    while len(stack)>1: close_owned(stack.pop()); logical.pop()
-                    target_parts=link.split('/')[1:]
-                else: target_parts=link.split('/')
-                pending.extend(reversed(target_parts)); continue
-            if pending:
-                if not stat.S_ISDIR(item.st_mode): fail('Ubuntu package intermediate path is not a directory')
-                child_owner=FDLease()
-                try:
-                    child_owner.acquire(os.open(component,directory_flags,dir_fd=parent_fd)); child_info=os.fstat(child_owner.fd)
-                    if not same_stat_identity(item,child_info): fail('Ubuntu package directory changed during resolution')
-                    check_package_directory(child_owner.fd,root_info)
-                    stack.append(child_owner); child_owner=None; logical.append(component)
-                finally:
-                    if child_owner is not None: close_owned(child_owner)
-                continue
-            if not stat.S_ISREG(item.st_mode): fail('Ubuntu package entry is not a regular file')
-            result_owner=FDLease(); result_owner.acquire(os.open(component,file_flags,dir_fd=parent_fd)); result_info=os.fstat(result_owner.fd)
-            if not same_stat_identity(item,result_info) or result_info.st_uid!=os.getuid(): fail('Ubuntu package file changed during resolution')
-            if result_info.st_nlink>1 and package_hardlink_count(stack[0].fd,root_info,result_info)!=result_info.st_nlink: fail('Ubuntu package hardlink leaves its signed package')
-            result=(result_owner.fd,result_info,result_info.st_nlink>1,'/'.join(logical+[component])); result_owner.release(); return result
-        fail('Ubuntu package link does not resolve to a file')
-    except OSError as error:
-        fail('Ubuntu package descriptor traversal failed: '+str(error))
-    finally:
-        close_owned_many(reversed(stack))
-        if root_owner is not None: close_owned(root_owner)
-        if result_owner is not None: close_owned(result_owner)
-def ubuntu_package_symlink(source, package_root, expected_root_mode):
-    root=os.path.abspath(package_root); path=os.fspath(source); boundary=root.rstrip(os.sep)+os.sep
-    if not os.path.isabs(path) or not path.startswith(boundary): fail('Ubuntu package link is outside its signed package')
-    relative=path[len(boundary):]; parts=relative.split(os.sep)
-    if not relative or any(part in ('','.','..') for part in parts): fail('Ubuntu package link has an unsafe path')
-    root_owner=FDLease(); duplicate_owner=None; stack=[]
-    try:
-        _,directory_flags=open_flags(); root_fd,root_info=open_package_root(root,expected_root_mode); root_owner.acquire(root_fd); stack.append(root_owner); root_owner=None
-        for component in parts[:-1]:
-            item=os.stat(component,dir_fd=stack[-1].fd,follow_symlinks=False)
-            if not stat.S_ISDIR(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package link parent is not a regular directory')
-            child_owner=FDLease()
+        try:
+            _,directory_flags=open_flags(); file_flags,_=open_flags(); root_owner=FDLease(); root_fd,root_info=open_package_root(root,expected_root_mode); root_owner.acquire(root_fd)
+            stack=[root_owner]; root_owner=None; pending=list(reversed(source_parts)); seen=set(); links=0
+            while pending:
+                component=pending.pop()
+                if component in ('','.'): continue
+                if component=='..':
+                    if len(stack)==1: fail('Ubuntu package link escapes its signed package')
+                    close_owned(stack.pop()); logical.pop(); continue
+                parent_fd=stack[-1].fd
+                item=os.stat(component,dir_fd=parent_fd,follow_symlinks=False)
+                if item.st_dev!=root_info.st_dev: fail('Ubuntu package path crosses a mount boundary')
+                if stat.S_ISLNK(item.st_mode):
+                    links+=1
+                    if links>32: fail('Ubuntu package link depth exceeded')
+                    state=(item.st_dev,item.st_ino,tuple((os.fstat(owner.fd).st_dev,os.fstat(owner.fd).st_ino) for owner in stack),tuple(pending))
+                    if state in seen: fail('Ubuntu package link cycle')
+                    seen.add(state); link=os.readlink(component,dir_fd=parent_fd); after=os.stat(component,dir_fd=parent_fd,follow_symlinks=False)
+                    if not same_stat_identity(item,after): fail('Ubuntu package link changed during resolution')
+                    if os.path.isabs(link):
+                        while len(stack)>1: close_owned(stack.pop()); logical.pop()
+                        target_parts=link.split('/')[1:]
+                    else: target_parts=link.split('/')
+                    pending.extend(reversed(target_parts)); continue
+                if pending:
+                    if not stat.S_ISDIR(item.st_mode): fail('Ubuntu package intermediate path is not a directory')
+                    child_owner=FDLease()
+                    try:
+                        child_owner.acquire(os.open(component,directory_flags,dir_fd=parent_fd)); child_info=os.fstat(child_owner.fd)
+                        if not same_stat_identity(item,child_info): fail('Ubuntu package directory changed during resolution')
+                        check_package_directory(child_owner.fd,root_info)
+                        stack.append(child_owner); child_owner=None; logical.append(component)
+                    finally:
+                        if child_owner is not None: close_owned(child_owner)
+                    continue
+                if not stat.S_ISREG(item.st_mode): fail('Ubuntu package entry is not a regular file')
+                result_owner=FDLease(); result_owner.acquire(os.open(component,file_flags,dir_fd=parent_fd)); result_info=os.fstat(result_owner.fd)
+                if not same_stat_identity(item,result_info) or result_info.st_uid!=os.getuid(): fail('Ubuntu package file changed during resolution')
+                if result_info.st_nlink>1 and package_hardlink_count(stack[0].fd,root_info,result_info)!=result_info.st_nlink: fail('Ubuntu package hardlink leaves its signed package')
+                result=(result_owner.fd,result_info,result_info.st_nlink>1,'/'.join(logical+[component]))
+                break
+            else:
+                fail('Ubuntu package link does not resolve to a file')
+        except OSError as error:
+            fail('Ubuntu package descriptor traversal failed: '+str(error))
+        finally:
             try:
-                child_owner.acquire(os.open(component,directory_flags,dir_fd=stack[-1].fd)); child_info=os.fstat(child_owner.fd)
-                if not same_stat_identity(item,child_info): fail('Ubuntu package link parent changed during validation')
-                check_package_directory(child_owner.fd,root_info)
-                stack.append(child_owner); child_owner=None
+                close_owned_many(reversed(stack))
             finally:
-                if child_owner is not None: close_owned(child_owner)
-        name=parts[-1]; item=os.stat(name,dir_fd=stack[-1].fd,follow_symlinks=False)
-        if not stat.S_ISLNK(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package alias source is not a package symlink')
-        link=os.readlink(name,dir_fd=stack[-1].fd); after=os.stat(name,dir_fd=stack[-1].fd,follow_symlinks=False)
-        if not same_stat_identity(item,after): fail('Ubuntu package alias changed during validation')
-        duplicate_owner=FDLease(); duplicate_owner.acquire(os.dup(stack[-1].fd)); result=(link,duplicate_owner.fd,name,item); duplicate_owner.release(); return result
-    except OSError as error:
-        fail('Ubuntu package symlink validation failed: '+str(error))
+                if root_owner is not None: close_owned(root_owner)
+        result_owner.release()
+        return result
     finally:
-        if duplicate_owner is not None: close_owned(duplicate_owner)
-        close_owned_many(reversed(stack))
-        if root_owner is not None: close_owned(root_owner)
+        if result_owner is not None: close_owned(result_owner)
+
 def ubuntu_package_regular_file(relative, package_root, expected_root_mode):
     parts=relative.split('/')
     if not relative or relative.startswith('/') or any(part in ('','.','..') for part in parts): fail('Ubuntu package member has an unsafe relative path')
     root_owner=None; result_owner=None; stack=[]
     try:
-        file_flags,directory_flags=open_flags(); root_fd,root_info=open_package_root(package_root,expected_root_mode); root_owner=FDLease(); root_owner.acquire(root_fd)
-        stack=[root_owner]; root_owner=None
-        for component in parts[:-1]:
-            try: item=os.stat(component,dir_fd=stack[-1].fd,follow_symlinks=False)
-            except OSError as error: fail('Ubuntu package member parent is unavailable: '+str(error))
-            if not stat.S_ISDIR(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package member parent is linked or crosses a mount boundary')
-            child_owner=FDLease()
+        try:
+            file_flags,directory_flags=open_flags(); root_owner=FDLease(); root_fd,root_info=open_package_root(package_root,expected_root_mode); root_owner.acquire(root_fd)
+            stack=[root_owner]; root_owner=None
+            for component in parts[:-1]:
+                try: item=os.stat(component,dir_fd=stack[-1].fd,follow_symlinks=False)
+                except OSError as error: fail('Ubuntu package member parent is unavailable: '+str(error))
+                if not stat.S_ISDIR(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package member parent is linked or crosses a mount boundary')
+                child_owner=FDLease()
+                try:
+                    child_owner.acquire(os.open(component,directory_flags,dir_fd=stack[-1].fd)); child_info=os.fstat(child_owner.fd)
+                    if not same_stat_identity(item,child_info): fail('Ubuntu package member parent changed during descriptor open')
+                    check_package_directory(child_owner.fd,root_info)
+                    stack.append(child_owner); child_owner=None
+                finally:
+                    if child_owner is not None: close_owned(child_owner)
+            name=parts[-1]
+            try: item=os.stat(name,dir_fd=stack[-1].fd,follow_symlinks=False)
+            except OSError as error: fail('Ubuntu package member is unavailable: '+str(error))
+            if not stat.S_ISREG(item.st_mode) or item.st_dev!=root_info.st_dev or item.st_uid!=os.geteuid() or item.st_nlink!=1: fail('Ubuntu package member is not an independent regular file')
+            result_owner=FDLease(); result_owner.acquire(os.open(name,file_flags,dir_fd=stack[-1].fd)); result_info=os.fstat(result_owner.fd)
+            if not same_stat_identity(item,result_info) or result_info.st_uid!=os.geteuid() or result_info.st_nlink!=1: fail('Ubuntu package member changed during descriptor open')
+            result=(result_owner.fd,result_info,False,'/'.join(parts))
+        except OSError as error:
+            fail('Ubuntu package member descriptor traversal failed: '+str(error))
+        finally:
             try:
-                child_owner.acquire(os.open(component,directory_flags,dir_fd=stack[-1].fd)); child_info=os.fstat(child_owner.fd)
-                if not same_stat_identity(item,child_info): fail('Ubuntu package member parent changed during descriptor open')
-                check_package_directory(child_owner.fd,root_info)
-                stack.append(child_owner); child_owner=None
+                close_owned_many(reversed(stack))
             finally:
-                if child_owner is not None: close_owned(child_owner)
-        name=parts[-1]
-        try: item=os.stat(name,dir_fd=stack[-1].fd,follow_symlinks=False)
-        except OSError as error: fail('Ubuntu package member is unavailable: '+str(error))
-        if not stat.S_ISREG(item.st_mode) or item.st_dev!=root_info.st_dev or item.st_uid!=os.geteuid() or item.st_nlink!=1: fail('Ubuntu package member is not an independent regular file')
-        result_owner=FDLease(); result_owner.acquire(os.open(name,file_flags,dir_fd=stack[-1].fd)); result_info=os.fstat(result_owner.fd)
-        if not same_stat_identity(item,result_info) or result_info.st_uid!=os.geteuid() or result_info.st_nlink!=1: fail('Ubuntu package member changed during descriptor open')
-        result=(result_owner.fd,result_info,False,'/'.join(parts)); result_owner.release(); return result
-    except OSError as error:
-        fail('Ubuntu package member descriptor traversal failed: '+str(error))
+                if root_owner is not None: close_owned(root_owner)
+        result_owner.release()
+        return result
     finally:
-        close_owned_many(reversed(stack))
-        if root_owner is not None: close_owned(root_owner)
         if result_owner is not None: close_owned(result_owner)
+
 def open_owned_file(source):
     file_flags,_=open_flags(); owner=FDLease()
     try:
