@@ -12,16 +12,17 @@
 
 ## Global Constraints
 
-Точка исследования `766927288dcf3af6307a490a0385115a15d01b77`. Источники, принятые по отдельности, — граф `d978766f4afbfb268a45599a228142a9def605a0` (backend G2–G7, 6/6), участие `a023ab905063e460ee6c96c093a242a601c2c446` (3/6), расписания Task 1 (5/6). Кандидат интеграции `d3d9155c597aa73f880ebb57c74aa17395b6fcca` на этапе подготовки не принят. Проверка UI графа также продолжается.
+Общая принятая база для первого цикла — `41616851dce8759ca1a915ed4a3b3c7598f8aabf`. На ней граф и журнал совпадают с принятыми источниками `d978766f4afbfb268a45599a228142a9def605a0` (backend G2–G7, 6/6) и `a023ab905063e460ee6c96c093a242a601c2c446` (участие 3/6). Расписания Task 1 приняты на 5/6. Общая база включает UI графа и контроль сессий памяти. Изменения 2B требуют собственного ревью и независимого аудита.
 
 - [ ] До назначения исполнителя оркестратор фиксирует фактический общий SHA и независимые результаты интеграции. В его чистой worktree выполнить команды ниже. Совпадение файлов подтверждает содержание, но само по себе не подтверждает приёмку. При расхождениях перечитать diff, актуализировать контракт и получить подтверждение оркестратора. Убедиться, что для работы нет параллельных записей в те же файлы.
 
 ```powershell
-git rev-parse HEAD
-git status --short
-git diff d978766 HEAD -- core/src/harness.ts core/src/harness-graph.ts core/src/model/harness.ts
-git diff a023ab9 HEAD -- core/src/background core/src/model/background.ts
-git diff 7669272 HEAD -- core/src/orchestrator.ts app/src/main/core-host.ts core/src/proc.ts scripts/harness-run.ts
+if ((git rev-parse HEAD) -ne '41616851dce8759ca1a915ed4a3b3c7598f8aabf') { throw 'Unexpected base' }
+if (git status --porcelain) { throw 'Worktree is not clean' }
+git diff --exit-code d978766 HEAD -- core/src/harness.ts core/src/harness-graph.ts core/src/model/harness.ts
+if ($LASTEXITCODE) { throw 'Review graph differences' }
+git diff --exit-code a023ab9 HEAD -- core/src/background core/src/model/background.ts
+if ($LASTEXITCODE) { throw 'Review journal differences' }
 node --version
 python --version
 ```
@@ -30,6 +31,16 @@ python --version
 - Luna 6 пишет код в отдельной worktree, Sol 6.1 независимо проверяет, отдельная Astra 6.2 проводит аудит точного SHA. Для реальной визуальной проверки после готовности UI нужна Terra 6.1. Тяжёлые проверки по очереди оркестратора.
 - Нет общего потолка времени, стоимости или числа агентов. Не изменять `proc.ts`, idleTimeout, `engine.ts`, native-исполнитель, память, сервис адаптеров, renderer или правила графа. Не вводить тестовые разрешения, альтернативный launcher и автоматически подтверждающий порт.
 - Для каждого шага сначала красная проверка ожидаемого поведения, затем минимальный код и повтор команды. Перед коммитом выбрать только перечисленные файлы, выполнить `git diff --cached --check`, просмотреть `git diff --cached`. Проверки одного шага не означают приёмку всего кандидата.
+
+## Поручение исполнителю
+
+Оркестратор создаёт рабочую копию от указанного SHA, передаёт исполнителю SHA этой редакции плана и следующие инструкции. Не выбирать движущийся HEAD вместо базы.
+
+```powershell
+git worktree add -b codex/background-local/luna-1 "$env:USERPROFILE\.codex\worktrees\harness-background-local-luna" 41616851dce8759ca1a915ed4a3b3c7598f8aabf
+```
+
+> Luna 6 (`gpt-6-luna`), выполни P6 Task 2B, цикл 1/6, только в назначенной worktree. Сначала проверь базу и прочитай BG3.4 и переданную редакцию плана из docs-коммита. Реализуй шаги A–D, каждый с красной проверкой, исправлением и отдельным коммитом. Документы подготовки в кодовые коммиты не включай. При дефекте принятой зависимости передай оркестратору воспроизведение. Верни SHA кандидата, результаты, пропуски и воспроизводимые команды. Task 2C и новые разрешения внешних действий исключены.
 
 ## Разрешённые файлы
 
@@ -178,6 +189,28 @@ interface LocalRuntime {
 - [ ] Таймер ждёт ближайший срок с ограничением длины одного ожидания. Не опрашивать просроченные pending/paused по кругу. Старт, изменение расписания и завершение обновляют срок. На одном задании CAS и один pending. Не удерживать общую очередь на время команды. Проверить два проекта, один в карантине. Проверить гонки timer/manual, disable во время выдачи, отзыв grant перед второй страницей и stale resume после редактирования.
 - [ ] `node --import tsx --test core/src/background-runtime.test.ts core/src/background-pages.test.ts core/src/harness.test.ts`. Коммит `feat: recover scheduled graph claims at verified page boundaries`.
 
+### Уточнение интерфейсов общей базы для шагов B–D
+
+На `4161685` `Orchestrator.previewHarnessWorkflow(workflow)` возвращает порядок этапов после validate/compile. Это проверка структуры. Она не подтверждает выбор `allowExact`. Метод `saveHarnessWorkflow` сохраняет существующее доверие графу, но не выдаёт отдельного допуска фоновой программе. В `graphGrant` оставить прежний четырёхэлементный массив программы при отсутствии pageImport. Для opt-in добавить пятый элемент с каноническим кортежем параметров страниц. Для SHA, интерпретатора и области продолжить использовать отдельный проверенный снимок BG3.4.
+
+**Память.** В `core/src/kernel.ts` уже есть `getMemorySessionBroker(loadJob)`, `preflightStrictRoute(): never` и `closeMemoryServices(): void`. Production StrictPort отсутствует. Не создавать job из claim, не вызывать open/delegate, не передавать lease, транскрипт, книги или результат search программе. Не заменять `STRICT_UNAVAILABLE` выбором trusted-host. Проверять отсутствие неподдерживаемой маршрутизации, включая собственное поле `memoryRoute` со значением null, в исходных управляющих данных до нормализации, записи или выдачи. Пользовательские записи `WirePage.records[].value` остаются данными, не интерпретировать их как команды. Доверенный хост не обеспечивает изоляцию файлов памяти от ОС. Если задана такая изоляция, исполнение недоступно.
+
+**Владение профилем.** Предлагаемые внутренние `Orchestrator.openOwned(opts: CoreOptions, mode: 'desktop' | 'cli'): Orchestrator` и `closeOwned(): Promise<void>` обязательны для двух production entry points. Фабрика получает journal до `new Kernel(opts)`, который настраивает глобальный трекер PID и trace. При неудаче сборки закрыть только приобретённые ресурсы. Прежний конструктор без owner для библиотечных клиентов не получает доступа к новому runtime или связанным мутациям. `CoreApi` объявлен явно в `core/src/model/api.ts`. Не добавлять в него, allowlist IPC или CLI JSON методы доверия, adoption, изменения политики и передачи сессий. Для истории достаточно прежних list/get и необязательных полей HarnessRun.
+
+- [ ] В `core-host.ts` подписать события до recover, публиковать `methods = api(core)` после завершения восстановления. Не объявлять невозможность захвата профиля успехом. При shutdown сначала заблокировать новые вызовы и выдачу, затем дождаться подтверждения остановки детей и писателей. Только после этого вызвать `kernel.closeMemoryServices()` и закрыть journal в finally. Идемпотентное закрытие с одним общим Promise. Пока дети или писатели не подтверждены остановленными, не передавать владение другому живому host.
+- [ ] В CLI сохранить `waitForSettledRun` для start, evidence и retry. Вынести существующий switch в `dispatch`, сохранить импорт исходников данной worktree. Внутри try обязательно ждать результат до finally. CLI не вызывает общий `engine.recover` и не включает таймер.
+
+```ts
+const core = Orchestrator.openOwned(opts, 'cli');
+try {
+  return await dispatch(core, input);
+} finally {
+  await core.closeOwned();
+}
+```
+
+- [ ] В синтетическом профиле проверить, что preview и обычный save не дают scheduled-допуск. Содержимое strict-маршрута не проходит через таймер, историю, stderr или stdin. Конкурент с отказом не перехватывает PID tracker, не закрывает сессии владельца. Проверить ошибку команды CLI и последующее успешное открытие, включая повторный close. Сохранить все проверки strict chat и session broker.
+
 ### D. Один владелец и история
 
 До восстановления активного задания делегировать чтение `inspectClaim`. Метод возвращает проверенный снимок без записи, выдачи или автоматической переклассификации безопасной границы как потерянного исполнения. Использовать существующие проверки и карантин графа. Применять этот путь и в коротком CLI-сеансе. Для ручной выдачи по тому же заданию нужен внутренний `runScheduleNow` с существующим допуском. Исполнитель не получает права менять допуск.
@@ -189,10 +222,10 @@ interface LocalRuntime {
 - [ ] Согласовать полные проверки. Сохранить результаты регрессий принятого графа, схем 1–3, участия и памяти. Указать фактические пропуски и SHA. Коммит `feat: share the scheduled workflow owner across desktop and CLI`.
 
 ```powershell
-node --import tsx --test core/src/background*.test.ts core/src/harness*.test.ts core/src/memory.test.ts
+node --import tsx --test core/src/background*.test.ts core/src/harness.test.ts core/src/memory.test.ts core/src/memorySession.test.ts core/src/instructions.test.ts core/src/chat.test.ts
 npm.cmd run build:core
 npm.cmd run check
-npm.cmd run test:e2e -w @purpleflow/app -- background-history.spec.ts harness-workflow.spec.ts
+npm.cmd run test:e2e -w @purpleflow/app -- background-history.spec.ts harness-workflow.spec.ts harness-graph.spec.ts
 git diff --check
 ```
 
