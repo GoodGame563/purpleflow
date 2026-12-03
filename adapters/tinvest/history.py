@@ -243,9 +243,8 @@ def _refresh_event_acquisition_annotations(event: dict) -> dict:
                 valid = False
         if field == "price" and number is not None and number.is_finite() and number <= 0:
             result["nonPositivePrice"] = True
-        if not valid:
+        if not valid and "acquisitionIssue" not in result:
             result["acquisitionIssue"] = f"fill {ref_id} has invalid or missing {field}"
-            break
     return result
 
 

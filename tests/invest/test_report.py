@@ -252,6 +252,63 @@ class HandCheckedExamples(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr.decode())
                 self.assertEqual(completed.stdout, canonical(report))
 
+    def test_selected_fill_keeps_finite_nonpositive_price_detail_with_primary_error(self):
+        absent = object()
+        detail = "unsupported non-positive ordinary share execution price for buy-old"
+        for field, bad in (("uid", absent), ("uid", " "), ("quantity", absent), ("quantity", "0")):
+            for price, expect_detail in (("0", True), ("-0.01", True), ("100", False),
+                                         ("NaN", False), ("Infinity", False), (absent, False), (-1, False)):
+                with self.subTest(field=field, bad=bad, price=price):
+                    snapshot = preopening_transfer_snapshot()
+                    leaf = deepcopy(snapshot["events"][0])
+                    leaf["ref"].update(digest="fixed", supersedes="buy-old")
+                    for key, value in ((field, bad), ("price", price)):
+                        if value is absent:
+                            leaf.pop(key)
+                        else:
+                            leaf[key] = value
+                    snapshot["events"].append(leaf)
+                    normalized = normalize(snapshot)
+                    report = calculate(snapshot)
+                    self.assertIn(f"fill buy-old has invalid or missing {field}", report["issues"])
+                    self.assertEqual(detail in report["issues"], expect_detail)
+                    self.assertIsNone(report["totalRub"])
+                    self.assertIsNone(report["displayTotalRub"])
+                    self.assertIsNone(report["displayAdjustmentRub"])
+                    self.assertFalse(report["allTime"])
+                    self.assertEqual(report["holdings"], [])
+                    self.assertEqual(report["cashReconciliation"], [])
+                    self.assertTrue(all(m["value"] is None and m["displayRub"] is None for m in report["metrics"].values()))
+                    self.assertIsNone(replay(snapshot)["closed"])
+                    self.assertEqual(replay(snapshot)["lots"], {})
+                    self.assertEqual(canonical(normalize(normalized)), canonical(normalized))
+                    self.assertEqual(canonical(calculate(normalized)), canonical(report))
+                    dup = deepcopy(snapshot)
+                    dup["events"] = list(reversed(dup["events"])) + dup["events"]
+                    self.assertEqual(canonical(normalize(dup)), canonical(normalized))
+                    cli = subprocess.run([sys.executable, "-B", "-m", "adapters.tinvest.accounting"],
+                                         input=canonical(snapshot), cwd=ROOT, capture_output=True)
+                    self.assertEqual(cli.returncode, 0, cli.stderr)
+                    self.assertEqual(cli.stdout, canonical(report))
+
+    def test_selected_fill_proof_overlap_recomputes_compound_acquisition_issue(self):
+        snapshot = preopening_transfer_snapshot()
+        old = snapshot["events"][0]
+        leaf = deepcopy(old)
+        leaf["ref"].update(digest="fixed", supersedes="buy-old")
+        old.pop("uid")
+        old["price"] = "-0.01"
+        snapshot["events"].append(leaf)
+        normalized = normalize(snapshot)
+        selected = next(event for event in normalized["events"] if event["ref"]["digest"] == "fixed")
+        selected["_correctionProof"][0].pop("nonPositivePrice", None)
+        snapshot["events"].append(selected)
+        report = calculate(snapshot)
+        self.assertFalse(report.get("versionConflicts"))
+        self.assertEqual(report["issues"], [])
+        self.assertEqual(report["totalRub"], "20")
+        self.assertEqual(report["holdings"][0]["basisRub"]["value"], "200")
+
     def test_corrected_fill_keeps_unrelated_supplied_issue(self):
         snapshot = preopening_transfer_snapshot()
         snapshot["issues"] = ["caller supplied audit note"]
