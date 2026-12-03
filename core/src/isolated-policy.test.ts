@@ -14,6 +14,12 @@ import {
 
 const ref = { id: 'harness_read', digest: 'a'.repeat(64) };
 const digestText = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+const requiredRule = (id: string, digest: string, level: 'stage' | 'project' | 'global' = 'stage') => ({
+  id,
+  digest,
+  level,
+  required: true as const,
+});
 const policy = (): Policy => ({
   version: 1,
   executionId: 'e1',
@@ -43,6 +49,8 @@ function registrationsFor(
     requiredInstructions: overrides.requiredInstructions ?? [],
   };
 }
+const mutableInstructions = (registrations: Registrations) => registrations.instructions as Map<string, InstructionRegistration>;
+const mutableTools = (registrations: Registrations) => registrations.tools as Map<string, ToolRegistration>;
 const defaultPolicy = policy();
 const registered = registrationsFor(defaultPolicy);
 
@@ -305,4 +313,225 @@ test('requires model-specific effort registration and retains mandatory instruct
     ['safety-stage', 'global-note'],
   );
   assert.doesNotThrow(() => validateRegistrations(snapshot, regs));
+});
+
+test('mandatory reference is canonical, deduplicated, revalidated, and materialized from its UTF-8 digest', () => {
+  const text = 'Обязательная инструкция\n🙂';
+  const digest = digestText(text);
+  const required = requiredRule('safety-rule', digest, 'stage');
+  const input: Policy = {
+    ...policy(),
+    tools: [],
+    instructions: [{ id: required.id, digest, level: required.level }],
+  };
+  const regs = registrationsFor(input, { requiredInstructions: [required] });
+  mutableInstructions(regs).set('optional-rule', { digest: digestText('optional'), level: 'global', mandatory: false });
+
+  const snapshot = freezePolicy(input, regs);
+  assert.deepEqual(snapshot.instructions, [{ id: required.id, digest, level: required.level }]);
+  assert.doesNotThrow(() => validateRegistrations(snapshot, regs));
+  const resolved = resolveSelectedContext(snapshot, '1', { instructions: [] }, (_kind, source) => ({
+    ...source,
+    text,
+  }));
+  assert.deepEqual(resolved.instructions, [{ id: required.id, digest, level: required.level, text }]);
+});
+
+test('mandatory catalog creation rejects malformed or inconsistent entries', () => {
+  const cases: { name: string; expected: RegExp; prepare: (input: Policy, regs: Registrations) => void }[] = [
+    {
+      name: 'invalid required ID',
+      expected: /mandatory instruction reference id/,
+      prepare: (_input, regs) => {
+        (regs.requiredInstructions[0] as { id: string }).id = 'bad id';
+      },
+    },
+    {
+      name: 'invalid required digest',
+      expected: /mandatory instruction reference digest/,
+      prepare: (_input, regs) => {
+        (regs.requiredInstructions[0] as { digest: string }).digest = 'invalid';
+      },
+    },
+    {
+      name: 'non-canonical uppercase required digest',
+      expected: /mandatory instruction reference digest/,
+      prepare: (_input, regs) => {
+        (regs.requiredInstructions[0] as { digest: string }).digest = 'A'.repeat(64);
+      },
+    },
+    {
+      name: 'invalid required level',
+      expected: /mandatory instruction level/,
+      prepare: (_input, regs) => {
+        (regs.requiredInstructions[0] as { level: string }).level = 'owner';
+      },
+    },
+    {
+      name: 'non-true required flag',
+      expected: /required must be true/,
+      prepare: (_input, regs) => {
+        (regs.requiredInstructions[0] as { required: unknown }).required = 1;
+      },
+    },
+    {
+      name: 'duplicate required IDs',
+      expected: /duplicate mandatory instruction/,
+      prepare: (_input, regs) => {
+        (regs.requiredInstructions as object[]).push({ ...regs.requiredInstructions[0] });
+      },
+    },
+    {
+      name: 'unknown required fields',
+      expected: /unknown mandatory instruction field/,
+      prepare: (_input, regs) => {
+        (regs.requiredInstructions[0] as Record<string, unknown>).extra = 'not-allowed';
+      },
+    },
+    {
+      name: 'unknown registration fields',
+      expected: /unknown instruction registration field/,
+      prepare: (_input, regs) => {
+        mutableInstructions(regs).set('required-rule', {
+          digest: digestText('required'),
+          level: 'stage',
+          mandatory: true,
+          extra: 'not-allowed',
+        } as never);
+      },
+    },
+    {
+      name: 'required entry without a matching registration',
+      expected: /invalid mandatory instruction registration/,
+      prepare: (_input, regs) => {
+        mutableInstructions(regs).delete('required-rule');
+      },
+    },
+    {
+      name: 'required entry with mismatched registration digest',
+      expected: /invalid mandatory instruction registration/,
+      prepare: (_input, regs) => {
+        mutableInstructions(regs).set('required-rule', { digest: 'f'.repeat(64), level: 'stage', mandatory: true });
+      },
+    },
+    {
+      name: 'required entry with mismatched registration level',
+      expected: /invalid mandatory instruction registration/,
+      prepare: (_input, regs) => {
+        mutableInstructions(regs).set('required-rule', { digest: digestText('required'), level: 'global', mandatory: true });
+      },
+    },
+    {
+      name: 'required entry whose registration is optional',
+      expected: /invalid mandatory instruction registration/,
+      prepare: (_input, regs) => {
+        mutableInstructions(regs).set('required-rule', { digest: digestText('required'), level: 'stage', mandatory: false });
+      },
+    },
+    {
+      name: 'registration with a non-boolean mandatory flag',
+      expected: /mandatory flag/,
+      prepare: (_input, regs) => {
+        mutableInstructions(regs).set('required-rule', { digest: digestText('required'), level: 'stage', mandatory: 'true' as never });
+      },
+    },
+    {
+      name: 'registered mandatory entry omitted from required list',
+      expected: /omitted from required set/,
+      prepare: (_input, regs) => {
+        (regs.requiredInstructions as object[]).splice(0);
+      },
+    },
+    {
+      name: 'required instruction colliding with a tool ID',
+      expected: /duplicate ID across categories/,
+      prepare: (input, regs) => {
+        input.tools.push({ id: 'required-rule', digest: 'a'.repeat(64) });
+        mutableTools(regs).set('required-rule', { digest: 'a'.repeat(64), sourceMutation: false, programAccess: false });
+      },
+    },
+    {
+      name: 'unsupported policy version',
+      expected: /unsupported policy version/,
+      prepare: (input) => {
+        (input as { version: number }).version = 2;
+      },
+    },
+  ];
+
+  for (const entry of cases) {
+    const input: Policy = { ...policy(), tools: [] };
+    const required = requiredRule('required-rule', digestText('required'));
+    const regs = registrationsFor(input, { requiredInstructions: [required] });
+    entry.prepare(input, regs);
+    assert.throws(() => freezePolicy(input, regs), entry.expected, entry.name);
+  }
+});
+
+test('current mandatory catalog is checked before resolution and stale snapshots fail closed', () => {
+  const emptyInput: Policy = { ...policy(), tools: [] };
+  const regs = registrationsFor(emptyInput);
+  const snapshot = freezePolicy(emptyInput, regs);
+
+  const invalidCurrentRequired = requiredRule('invalid-current-rule', 'invalid');
+  const invalidCurrentCatalog = registrationsFor(emptyInput, { requiredInstructions: [invalidCurrentRequired] });
+  let invalidCatalogCalls = 0;
+  assert.throws(() => {
+    validateRegistrations(snapshot, invalidCurrentCatalog);
+    resolveSelectedContext(snapshot, '1', {}, () => {
+      invalidCatalogCalls++;
+      return undefined;
+    });
+  }, /digest/);
+  assert.equal(invalidCatalogCalls, 0);
+
+  const newRule = requiredRule('new-required-rule', digestText('new required text'), 'project');
+  mutableInstructions(regs).set(newRule.id, { digest: newRule.digest, level: newRule.level, mandatory: true });
+
+  let calls = 0;
+  const resolve = (_kind: 'skill' | 'instruction' | 'memory', source: { id: string; digest: string }) => {
+    calls++;
+    return { ...source, text: 'new required text' };
+  };
+  assert.throws(() => {
+    validateRegistrations(snapshot, regs);
+    resolveSelectedContext(snapshot, '1', {}, resolve);
+  }, /omitted from required set/);
+  assert.equal(calls, 0);
+
+  (regs.requiredInstructions as object[]).push(newRule);
+  assert.throws(() => {
+    validateRegistrations(snapshot, regs);
+    resolveSelectedContext(snapshot, '1', {}, resolve);
+  }, /missing mandatory instruction/);
+  assert.equal(calls, 0);
+
+  const fresh = freezePolicy(emptyInput, regs);
+  assert.deepEqual(fresh.instructions, [{ id: newRule.id, digest: newRule.digest, level: newRule.level }]);
+  assert.doesNotThrow(() => validateRegistrations(fresh, regs));
+  assert.throws(
+    () => resolveSelectedContext(fresh, '1', { instructions: [newRule.id, 'unauthorized-final-selection'] }, resolve),
+    /denied/,
+  );
+  assert.equal(calls, 0);
+  assert.equal(resolveSelectedContext(fresh, '1', {}, resolve).instructions[0]!.text, 'new required text');
+  assert.equal(calls, 1);
+
+  assert.throws(() => {
+    validateRegistrations(fresh, regs);
+    resolveSelectedContext(fresh, '1', {}, (_kind, source) => {
+      calls++;
+      return { ...source, text: 'different bytes' };
+    });
+  }, /changed/);
+  assert.equal(calls, 2);
+
+  const changedDigest = digestText('changed required text');
+  mutableInstructions(regs).set(newRule.id, { digest: changedDigest, level: newRule.level, mandatory: true });
+  (regs.requiredInstructions as object[]).splice(0, 1, requiredRule(newRule.id, changedDigest, newRule.level));
+  assert.throws(() => validateRegistrations(fresh, regs), /unregistered instruction/);
+
+  mutableInstructions(regs).set(newRule.id, { digest: newRule.digest, level: 'global', mandatory: true });
+  (regs.requiredInstructions as object[]).splice(0, 1, requiredRule(newRule.id, newRule.digest, 'global'));
+  assert.throws(() => validateRegistrations(fresh, regs), /unregistered instruction/);
 });

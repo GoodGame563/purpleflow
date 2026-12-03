@@ -30,6 +30,7 @@ export type ToolRegistration = Readonly<{
   programAccess: boolean;
 }>;
 export type InstructionRegistration = Readonly<{ digest: string; level: 'stage' | 'project' | 'global'; mandatory: boolean }>;
+type RequiredInstruction = Readonly<{ id: string; digest: string; level: 'stage' | 'project' | 'global'; required: true }>;
 
 export type ResolvedText = Readonly<{ id: string; digest: string; text: string }>;
 export type SourceResolver = (kind: 'skill' | 'instruction' | 'memory', ref: Ref & Record<string, string>) => ResolvedText | undefined;
@@ -64,6 +65,55 @@ function ref(value: unknown, label: string, extras: readonly string[] = []): Rec
   return result;
 }
 
+function instructionLevel(value: unknown, label: string): 'stage' | 'project' | 'global' {
+  const level = string(value, label, ID);
+  if (level !== 'stage' && level !== 'project' && level !== 'global') throw new Error(`invalid ${label}`);
+  return level;
+}
+
+/** Enforce a one-to-one relationship between mandatory catalog entries and instruction registrations. */
+function validateMandatoryInstructionCatalog(registrations: Registrations): RequiredInstruction[] {
+  if (!(registrations.instructions instanceof Map) || !Array.isArray(registrations.requiredInstructions)) {
+    throw new Error('registration required');
+  }
+  const instructionRegistrations = new Map<string, InstructionRegistration>();
+  for (const [rawId, rawRegistration] of registrations.instructions) {
+    const id = string(rawId, 'instruction registration id', ID);
+    const value = record(rawRegistration, `instruction registration ${id}`);
+    keys(value, ['digest', 'level', 'mandatory'], 'instruction registration');
+    const digest = string(value.digest, `instruction registration ${id} digest`, DIGEST);
+    const level = instructionLevel(value.level, `instruction registration ${id} level`);
+    if (typeof value.mandatory !== 'boolean') throw new Error(`invalid instruction registration mandatory flag: ${id}`);
+    instructionRegistrations.set(id, { digest, level, mandatory: value.mandatory });
+  }
+
+  const requiredById = new Map<string, RequiredInstruction>();
+  const requiredInstructions = registrations.requiredInstructions.map((raw, index) => {
+    const value = record(raw, `mandatory instruction ${index}`);
+    keys(value, ['id', 'digest', 'level', 'required'], 'mandatory instruction');
+    if (value.required !== true) throw new Error('invalid mandatory instruction: required must be true');
+    const reference = ref({ id: value.id, digest: value.digest }, 'mandatory instruction reference');
+    const required: RequiredInstruction = {
+      id: reference.id!,
+      digest: reference.digest!,
+      level: instructionLevel(value.level, 'mandatory instruction level'),
+      required: true,
+    };
+    if (requiredById.has(required.id)) throw new Error(`duplicate mandatory instruction: ${required.id}`);
+    const registration = instructionRegistrations.get(required.id);
+    if (!registration || !registration.mandatory || registration.digest !== required.digest || registration.level !== required.level) {
+      throw new Error(`invalid mandatory instruction registration: ${required.id}`);
+    }
+    requiredById.set(required.id, required);
+    return required;
+  });
+
+  for (const [id, registration] of instructionRegistrations) {
+    if (registration.mandatory && !requiredById.has(id)) throw new Error(`mandatory instruction omitted from required set: ${id}`);
+  }
+  return requiredInstructions;
+}
+
 function freezeDeep<T>(value: T): T {
   if (value && typeof value === 'object' && !Object.isFrozen(value)) {
     for (const child of Object.values(value as Record<string, unknown>)) freezeDeep(child);
@@ -92,6 +142,7 @@ export function freezePolicy(input: Policy, registrations: Registrations): Isola
   ) {
     throw new Error('registration required');
   }
+  const requiredInstructions = validateMandatoryInstructionCatalog(registrations);
   const modelEfforts = registrations.models.get(model);
   if (!modelEfforts || !modelEfforts.has(effort)) throw new Error('unregistered model or unsupported effort');
   const roots = array(p.roots, 'roots').map((item) => {
@@ -123,29 +174,19 @@ export function freezePolicy(input: Policy, registrations: Registrations): Isola
   >;
   const requestedInstructions = array(p.instructions, 'instructions').map((v) => {
     const i = ref(v, 'instruction ref', ['level']);
-    if (!['stage', 'project', 'global'].includes(i.level)) throw new Error('invalid instruction level');
-    return i as Ref & { level: 'stage' | 'project' | 'global' };
+    return {
+      id: i.id!,
+      digest: i.digest!,
+      level: instructionLevel(i.level, 'instruction level'),
+    };
   });
   for (const r of requestedInstructions) {
     const registration = registrations.instructions.get(r.id);
     if (!registration || registration.digest !== r.digest || registration.level !== r.level)
       throw new Error(`unregistered instruction: ${r.id}`);
   }
-  for (const r of registrations.requiredInstructions) {
-    const registration = registrations.instructions.get(r.id);
-    if (!r.required || !registration || registration.digest !== r.digest || registration.level !== r.level || !registration.mandatory)
-      throw new Error(`invalid mandatory instruction registration: ${r.id}`);
-  }
-  const requiredIds = new Set<string>();
-  for (const r of registrations.requiredInstructions) {
-    if (requiredIds.has(r.id)) throw new Error(`duplicate mandatory instruction: ${r.id}`);
-    requiredIds.add(r.id);
-  }
-  for (const [id, registration] of registrations.instructions) {
-    if (registration.mandatory && !requiredIds.has(id)) throw new Error(`mandatory instruction omitted from required set: ${id}`);
-  }
   const instructions = [...requestedInstructions];
-  for (const r of registrations.requiredInstructions) {
+  for (const r of requiredInstructions) {
     if (!instructions.some((existing) => existing.id === r.id)) instructions.push({ id: r.id, digest: r.digest, level: r.level });
   }
   for (const r of memory) if (registrations.memory.get(r.id) !== r.digest) throw new Error(`unregistered memory ref: ${r.id}`);
@@ -251,6 +292,7 @@ export function resolveSelectedContext(
 
 /** Fail closed when policy IDs were not issued by the current registries. */
 export function validateRegistrations(p: IsolatedPolicy, registrations: Registrations): void {
+  const requiredInstructions = validateMandatoryInstructionCatalog(registrations);
   if (!registrations.models.get(p.model)?.has(p.effort)) throw new Error('unregistered model or unsupported effort');
   for (const r of p.skills) if (registrations.skills.get(r.id) !== r.digest) throw new Error(`unregistered skill: ${r.id}`);
   for (const r of p.tools) {
@@ -265,7 +307,7 @@ export function validateRegistrations(p: IsolatedPolicy, registrations: Registra
     if (!registration || registration.digest !== r.digest || registration.level !== r.level)
       throw new Error(`unregistered instruction: ${r.id}`);
   }
-  for (const r of registrations.requiredInstructions) {
+  for (const r of requiredInstructions) {
     if (!p.instructions.some((item) => item.id === r.id && item.digest === r.digest && item.level === r.level)) {
       throw new Error(`missing mandatory instruction: ${r.id}`);
     }
