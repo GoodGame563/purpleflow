@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { createLocalOwnerPort } from './windows-receipts.js';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { PassThrough } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { killGroup, killPid, liveCount, parseEtime, run, setPidTracker } from './proc.js';
 
@@ -424,11 +425,11 @@ test(
         '    IntPtr handle = OpenProcess(0x00101000, false, UInt32.Parse(args[0]));',
         '    if (handle == IntPtr.Zero) { Console.WriteLine("OPEN_ERROR=" + Marshal.GetLastWin32Error()); return 2; }',
         '    Console.WriteLine("READY"); string command = Console.In.ReadLine();',
-        '    uint before = WaitForSingleObject(handle, 0); Console.WriteLine("PRESTOP=" + before.ToString("X8"));',
-        '    while (command == "CHECK") { Console.WriteLine("CHECKED"); command = Console.In.ReadLine(); before = WaitForSingleObject(handle, 0); Console.WriteLine("PRESTOP=" + before.ToString("X8")); }',
+        '    while (command == "CHECK") { uint before = WaitForSingleObject(handle, 0); Console.WriteLine("PRESTOP=" + before.ToString("X8")); Console.WriteLine("CHECKED"); command = Console.In.ReadLine(); }',
         '    uint wait = WaitForSingleObject(handle, 15000); uint exitCode;',
         '    bool gotExit = GetExitCodeProcess(handle, out exitCode);',
         '    Console.WriteLine("WAIT=" + wait.ToString("X8") + " EXIT=" + (gotExit ? exitCode.ToString("X8") : "ERROR"));',
+        '    if (args.Length > 1 && args[1] == "HOLD") { if (Console.In.ReadLine() == "CHECK") { uint after = WaitForSingleObject(handle, 0); Console.WriteLine("PRESTOP=" + after.ToString("X8")); Console.WriteLine("CHECKED"); if (Console.In.ReadLine() != "CLOSE") return 3; } }',
         '    CloseHandle(handle); return 0;',
         '  }',
         '}',
@@ -481,8 +482,8 @@ test(
         resolveProbesCreated = resolveCreated;
       });
       let groupRegistrationObserved = false;
-      const launchProbe = (pid: number): ProcessProbe => {
-        const child = spawn(probePath, [String(pid)], { cwd: trialCwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      const launchProbe = (pid: number, hold = false): ProcessProbe => {
+        const child = spawn(probePath, hold ? [String(pid), 'HOLD'] : [String(pid)], { cwd: trialCwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
         let resolveClosed!: (info: { code: number | null; signal: NodeJS.Signals | null }) => void;
         const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose) => {
           resolveClosed = resolveClose;
@@ -510,22 +511,62 @@ test(
         return probe;
       };
       const checkProbe = async (probe: ProcessProbe): Promise<string> => {
-        const checked = new Promise<string>((resolveChecked, rejectChecked) => {
+        const output = await new Promise<string>((resolveChecked, rejectChecked) => {
+          let current = '';
+          const cleanup = () => {
+            probe.child.stdout?.off('data', receive);
+            probe.child.off('error', fail);
+            probe.child.stdout?.off('end', ended);
+            probe.child.off('close', closed);
+          };
+          const fail = (error: Error) => { cleanup(); rejectChecked(error); };
+          const ended = () => fail(new Error(`probe ${probe.pid} reached EOF before a complete CHECK response: ${current}`));
+          const closed = () => fail(new Error(`probe ${probe.pid} closed before a complete CHECK response: ${current}`));
           const receive = (chunk: Buffer) => {
-            probe.output += chunk.toString('utf8');
-            if (probe.output.includes('CHECKED')) {
-              probe.child.stdout?.off('data', receive);
-              resolveChecked(probe.output);
-            }
+            const text = chunk.toString('utf8');
+            probe.output += text;
+            current += text;
+            const match = current.match(/(?:^|\n)PRESTOP=([0-9A-F]{8})\r?\nCHECKED\r?\n/);
+            if (match) { cleanup(); resolveChecked(match[0].replace(/^\n/, '')); }
           };
           probe.child.stdout?.on('data', receive);
-          probe.child.once('error', rejectChecked);
+          probe.child.once('error', fail);
+          probe.child.stdout?.once('end', ended);
+          probe.child.once('close', closed);
+          if (!probe.child.stdin?.write('CHECK\n')) fail(new Error(`probe ${probe.pid} rejected CHECK input`));
         });
-        probe.child.stdin?.write('CHECK\n');
-        const output = await checked;
         recordPhase('probe-wait-timeout', { pid: probe.pid, output: output.trim() });
         return output;
       };
+      const assertLive = (reply: string) => assert.match(reply, /^PRESTOP=00000102\r?\nCHECKED\r?\n$/);
+      const stdout = new PassThrough();
+      const stdin = new PassThrough();
+      const child = Object.assign(new ChildProcess(), { stdout, stdin });
+      const controlled: ProcessProbe = {
+        child, output: '', pid: 0, ready: Promise.resolve(),
+        closed: Promise.resolve({ code: 0, signal: null }),
+      };
+      const initial = checkProbe(controlled);
+      assert.equal(stdin.read()?.toString(), 'CHECK\n');
+      stdout.write('PRESTOP=00000102\r\nCHECKED\r\n');
+      assertLive(await initial);
+      for (const value of ['00000000', '00000102']) {
+        let settled = false;
+        const current = checkProbe(controlled).then(reply => { settled = true; return reply; });
+        assert.equal(stdin.read()?.toString(), 'CHECK\n');
+        stdout.write('PRESTOP=' + value + '\r\nCHE');
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(settled, false);
+        stdout.write('CKED\r\n');
+        const reply = await current;
+        if (value === '00000102') assertLive(reply);
+        else {
+          assert.equal(reply, 'PRESTOP=00000000\r\nCHECKED\r\n');
+          assert.throws(() => assertLive(reply), { code: 'ERR_ASSERTION' });
+        }
+      }
+      stdin.destroy();
+      stdout.destroy();
       const waitProbe = async (probe: ProcessProbe): Promise<string> => {
         const done = new Promise<string>((resolveDone, rejectDone) => {
           const receive = (chunk: Buffer) => {
@@ -579,7 +620,7 @@ test(
             if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error(`invalid synthetic PID for ${label}`);
             return pid;
           });
-          pids.forEach(launchProbe);
+          pids.forEach((pid, index) => launchProbe(pid, index === 0));
           resolveProbesCreated();
         },
       });
@@ -655,6 +696,12 @@ test(
         const rootExit = await awaitPhase('root-exit', waitProbe(probes[0]!));
         assert.match(rootExit, /WAIT=00000000 EXIT=00000000/, 'the root exited naturally while its descendants remained held');
         recordPhase('root-exit-proven');
+        const rootCheck = await awaitPhase('root-signaled-check', checkProbe(probes[0]!));
+        assert.match(rootCheck, /^PRESTOP=00000000\r?\nCHECKED\r?\n$/);
+        assert.throws(() => assertLive(rootCheck), { code: 'ERR_ASSERTION' });
+        probes[0]!.child.stdin?.write('CLOSE\n');
+        await awaitPhase('root-probe-close', waitProbeClose(probes[0]!));
+        recordPhase('root-signaled-check-proven');
         for (const probe of probes.slice(1))
           assert.match(await awaitPhase(`probe-${probe.pid}-post-root-check`, checkProbe(probe)), /PRESTOP=00000102\s+CHECKED/);
         recordPhase('descendants-still-live-after-root-exit');

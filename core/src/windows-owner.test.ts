@@ -1732,6 +1732,10 @@ def outer_snapshot(job):
     assigned, listed, pids = outer_members(job)
     return {'active': outer_active(job), 'assigned': assigned, 'listed': listed, 'pids': pids}
 
+def assert_live_pair(state, helper_pid, root_pid):
+    assert state['active'] == state['assigned'] == state['listed'] == 2, state
+    assert set(state['pids']) == {helper_pid, root_pid}, state
+
 def frame(kind, body=b''):
     return struct.pack('<BI', kind, len(body)) + body
 
@@ -1745,6 +1749,30 @@ def exact(stream, size):
             raise AssertionError('truncated helper frame')
         result.extend(chunk)
     return bytes(result)
+
+def assert_stdout_eof(stream):
+    byte = stream.read(1)
+    assert byte == b'', ('trailing stdout after DONE', byte)
+
+for mode in ('clean', 'same', 'split'):
+    r, w = os.pipe()
+    with os.fdopen(r, 'rb') as reader, os.fdopen(w, 'wb', buffering=0) as writer:
+        wire = frame(7, b'{}')
+        writer.write(wire + (b'x' if mode == 'same' else b''))
+        assert exact(reader, 5) == wire[:5]
+        assert exact(reader, 2) == b'{}'
+        if mode == 'split':
+            writer.write(b'x')
+        writer.close()
+        if mode == 'clean':
+            assert_stdout_eof(reader)
+        else:
+            try:
+                assert_stdout_eof(reader)
+            except AssertionError as error:
+                assert error.args == (('trailing stdout after DONE', b'x'),)
+            else:
+                raise AssertionError(mode + ' accepted trailing byte')
 
 def open_target(pid_file):
     deadline = time.monotonic() + 15
@@ -1819,6 +1847,16 @@ def run_trial(channel, count, late_stop, receipt, split=False):
             phase('START and empty INPUT sent')
             target_pid, target_handle = open_target(pid_file)
             phase('target PID and HANDLE retained', targetPid=target_pid)
+            assert k32.WaitForSingleObject(target_handle, 0) == 0x102
+            live = outer_snapshot(outer)
+            assert_live_pair(live, helper.pid, target_pid)
+            try:
+                assert_live_pair(initial, helper.pid, target_pid)
+            except AssertionError:
+                pass
+            else:
+                raise AssertionError('helper-only snapshot accepted as live pair')
+            phase('live root and helper before release', state=live, targetPid=target_pid)
             release_path.write_text('release')
             phase('target output released')
             root_exit = wait_target_exit(target_handle)
@@ -1870,6 +1908,7 @@ def run_trial(channel, count, late_stop, receipt, split=False):
             else:
                 assert 'limitStream' not in done, done
             assert helper.wait(timeout=5) == 0
+            assert_stdout_eof(helper.stdout)
             assert helper.stderr.read() == b''
             phase('DONE parsed and helper exited', delivered=delivered, stopReason=done.get('stopReason'),
                   limitStream=done.get('limitStream'), code=done.get('code'), exitCode=done.get('exitCode'))
