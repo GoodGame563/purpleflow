@@ -214,16 +214,201 @@ async function taggedCommand(socket: tls.TLSSocket, tag: string, command: string
   });
 }
 
+type ObservedChildTerminal =
+  | { kind: 'spawn-error' | 'stdin-error' | 'stdout-error' | 'stderr-error' | 'watchdog' }
+  | { kind: 'exit'; code: number | null; signal: NodeJS.Signals | null }
+  | { kind: 'close'; code: number | null; signal: NodeJS.Signals | null };
+
+type ChildMarkerOutcome = { kind: 'marker' } | { kind: 'timeout' } | { kind: 'terminal'; terminal: ObservedChildTerminal };
+
+function observeChild(child: ReturnType<typeof spawn>) {
+  let stdout = '';
+  let stderr = '';
+  let terminal: ObservedChildTerminal | null = null;
+  let closeResult: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+  const markerWaiters = new Set<() => void>();
+  const terminalWaiters = new Set<(value: ObservedChildTerminal) => void>();
+  let resolveClosed!: (value: { code: number | null; signal: NodeJS.Signals | null }) => void;
+  const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    resolveClosed = resolve;
+  });
+  const recordTerminal = (value: ObservedChildTerminal): void => {
+    if (terminal) return;
+    terminal = value;
+    for (const waiter of [...terminalWaiters]) waiter(value);
+  };
+  const onStdout = (chunk: Buffer | string): void => {
+    stdout += chunk.toString();
+    for (const waiter of [...markerWaiters]) waiter();
+  };
+  const onStderr = (chunk: Buffer | string): void => {
+    stderr += chunk.toString();
+  };
+  const onSpawnError = (): void => recordTerminal({ kind: 'spawn-error' });
+  const onExit = (code: number | null, signal: NodeJS.Signals | null): void => recordTerminal({ kind: 'exit', code, signal });
+  const onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
+    const result = { code, signal };
+    closeResult = result;
+    recordTerminal({ kind: 'close', code, signal });
+    resolveClosed(result);
+  };
+  const onStdinError = (): void => recordTerminal({ kind: 'stdin-error' });
+  const onStdoutError = (): void => recordTerminal({ kind: 'stdout-error' });
+  const onStderrError = (): void => recordTerminal({ kind: 'stderr-error' });
+
+  child.stdout?.setEncoding('utf8');
+  child.stderr?.setEncoding('utf8');
+  child.on('error', onSpawnError);
+  child.on('exit', onExit);
+  child.on('close', onClose);
+  child.stdout?.on('data', onStdout);
+  child.stdout?.on('error', onStdoutError);
+  child.stderr?.on('data', onStderr);
+  child.stderr?.on('error', onStderrError);
+  child.stdin?.on('error', onStdinError);
+
+  const watchdog = setTimeout(() => {
+    recordTerminal({ kind: 'watchdog' });
+    if (!closeResult) child.kill();
+  }, 8000);
+
+  function waitForMarker(marker: string, milliseconds: number): Promise<ChildMarkerOutcome> {
+    if (stdout.includes(marker)) return Promise.resolve({ kind: 'marker' });
+    if (terminal) return Promise.resolve({ kind: 'terminal', terminal });
+    return new Promise((resolve) => {
+      let done = false;
+      const timerHolder: { current?: NodeJS.Timeout } = {};
+      const finish = (value: ChildMarkerOutcome): void => {
+        if (done) return;
+        done = true;
+        if (timerHolder.current) clearTimeout(timerHolder.current);
+        markerWaiters.delete(checkMarker);
+        terminalWaiters.delete(onTerminal);
+        resolve(value);
+      };
+      const checkMarker = (): void => {
+        if (stdout.includes(marker)) finish({ kind: 'marker' });
+      };
+      const onTerminal = (value: ObservedChildTerminal): void => finish({ kind: 'terminal', terminal: value });
+      markerWaiters.add(checkMarker);
+      terminalWaiters.add(onTerminal);
+      timerHolder.current = setTimeout(() => finish({ kind: 'timeout' }), milliseconds);
+      if (terminal) onTerminal(terminal);
+      else checkMarker();
+    });
+  }
+
+  function waitForOperation<T>(
+    operation: Promise<T>,
+    milliseconds: number,
+  ): Promise<
+    | { kind: 'operation'; value: T }
+    | { kind: 'operation-error' }
+    | { kind: 'timeout' }
+    | { kind: 'terminal'; terminal: ObservedChildTerminal }
+  > {
+    const observed = operation.then(
+      (value) => ({ kind: 'operation' as const, value }),
+      () => ({ kind: 'operation-error' as const }),
+    );
+    let onTerminal: ((value: ObservedChildTerminal) => void) | null = null;
+    let timer!: NodeJS.Timeout;
+    const terminalResult = new Promise<{ kind: 'terminal'; terminal: ObservedChildTerminal }>((resolve) => {
+      onTerminal = (value) => resolve({ kind: 'terminal', terminal: value });
+      terminalWaiters.add(onTerminal);
+      if (terminal) onTerminal(terminal);
+    });
+    const timeoutResult = new Promise<{ kind: 'timeout' }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: 'timeout' }), milliseconds);
+    });
+    return Promise.race([observed, terminalResult, timeoutResult]).finally(() => {
+      clearTimeout(timer);
+      if (onTerminal) terminalWaiters.delete(onTerminal);
+    });
+  }
+
+  async function waitForClose(
+    milliseconds: number,
+  ): Promise<{ kind: 'closed'; code: number | null; signal: NodeJS.Signals | null } | { kind: 'timeout' }> {
+    if (closeResult) return { kind: 'closed', ...closeResult };
+    let timer!: NodeJS.Timeout;
+    const timeout = new Promise<{ kind: 'timeout' }>((resolve) => {
+      timer = setTimeout(() => resolve({ kind: 'timeout' }), milliseconds);
+    });
+    const result = await Promise.race([closed.then((value) => ({ kind: 'closed' as const, ...value })), timeout]);
+    clearTimeout(timer);
+    return result;
+  }
+
+  function writeInput(value: string): boolean {
+    try {
+      if (!child.stdin || child.stdin.destroyed || terminal) return false;
+      child.stdin.write(value);
+      return true;
+    } catch {
+      recordTerminal({ kind: 'stdin-error' });
+      return false;
+    }
+  }
+
+  function endInput(): void {
+    try {
+      if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end();
+    } catch {
+      recordTerminal({ kind: 'stdin-error' });
+    }
+  }
+
+  async function cleanup(): Promise<void> {
+    clearTimeout(watchdog);
+    if (!closeResult) child.kill();
+    if (!closeResult) await closed;
+    child.off('error', onSpawnError);
+    child.off('exit', onExit);
+    child.off('close', onClose);
+    child.stdout?.off('data', onStdout);
+    child.stdout?.off('error', onStdoutError);
+    child.stderr?.off('data', onStderr);
+    child.stderr?.off('error', onStderrError);
+    child.stdin?.off('error', onStdinError);
+    markerWaiters.clear();
+    terminalWaiters.clear();
+  }
+
+  return {
+    waitForMarker,
+    waitForOperation,
+    waitForClose,
+    writeInput,
+    endInput,
+    cleanup,
+    get terminal() {
+      return terminal;
+    },
+    get stdout() {
+      return stdout;
+    },
+    get stderrLength() {
+      return stderr.length;
+    },
+    get isClosed() {
+      return closeResult !== null;
+    },
+  };
+}
+
 async function runMutationWorker(fixture: ImapFixture): Promise<Record<string, unknown>> {
+  const clientUrl = new URL('./mail-client.ts', import.meta.url).href;
   const script = [
     "import { createInterface } from 'node:readline';",
-    "import { mailReader } from './app/src/main/mail-client.ts';",
+    `import { mailReader } from ${JSON.stringify(clientUrl)};`,
     'const lines=createInterface({input:process.stdin}); const iterator=lines[Symbol.asyncIterator]();',
     'const request=JSON.parse((await iterator.next()).value); const controller=new AbortController();',
     "const pending=mailReader.page(request.endpoint,request.login,'INBOX',request.start,controller.signal);",
     "process.stdout.write('READY\\n'); await iterator.next(); lines.close();",
     "request.endpoint.account='changed-account'; request.endpoint.user='changed-user@example.test';",
     "request.login.value='changed-secret'; request.start.kind='continue'; request.start.cursor={account:'changed-account',folder:'INBOX',validity:'1',through:0,nextUid:1};",
+    "process.stdout.write('MUTATED\\n');",
     "const result=await pending; process.stdout.write('RESULT:'+JSON.stringify(result));",
   ].join('\n');
   const env = { ...process.env, NODE_EXTRA_CA_CERTS: caPath };
@@ -233,36 +418,55 @@ async function runMutationWorker(fixture: ImapFixture): Promise<Record<string, u
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
-  let stdout = '';
-  let stderr = '';
-  const killTimer = setTimeout(() => child.kill(), 8000);
-  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-    stdout += chunk;
-  });
-  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
-    stderr += chunk;
-  });
-  child.stdin.write(
-    JSON.stringify({
+  const observed = observeChild(child);
+  let greetingReleased = false;
+  try {
+    const request = {
       endpoint: { account: 'original-account', host: '127.0.0.1', port: fixture.port, user: fakeUser },
       login: { kind: 'app-password', value: fakePassword },
       start: { kind: 'full' },
-    }) + '\n',
-  );
-  const started = Date.now();
-  while (!stdout.includes('READY\n')) {
-    if (Date.now() - started > 6000) throw new Error(`mutation-worker-not-ready; stderr length ${stderr.length}`);
-    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    };
+    assert.equal(observed.writeInput(`${JSON.stringify(request)}\n`), true, 'private mutation worker stdin closed before request');
+    const ready = await observed.waitForMarker('READY\n', 6000);
+    assert.equal(
+      ready.kind,
+      'marker',
+      `private mutation worker did not reach READY (terminal ${observed.terminal?.kind ?? ready.kind}; stderr length ${observed.stderrLength})`,
+    );
+    assert.equal(observed.writeInput('mutate\n'), true, 'private mutation worker stdin closed before mutation');
+    const mutated = await observed.waitForMarker('MUTATED\n', 6000);
+    assert.equal(
+      mutated.kind,
+      'marker',
+      `private mutation worker did not reach MUTATED (terminal ${observed.terminal?.kind ?? mutated.kind}; stderr length ${observed.stderrLength})`,
+    );
+    const barrier = await observed.waitForOperation(fixture.waitForBarrier('greeting'), 6000);
+    assert.equal(
+      barrier.kind,
+      'operation',
+      `private mutation worker ended before greeting barrier (terminal ${observed.terminal?.kind ?? barrier.kind}; stderr length ${observed.stderrLength})`,
+    );
+    fixture.releaseBarrier('greeting');
+    greetingReleased = true;
+    const closed = await observed.waitForClose(8000);
+    assert.equal(
+      closed.kind,
+      'closed',
+      `private mutation worker did not close (terminal ${observed.terminal?.kind ?? closed.kind}; stderr length ${observed.stderrLength})`,
+    );
+    assert.equal(closed.code, 0, `private mutation worker exited unsuccessfully (stderr length ${observed.stderrLength})`);
+    const match = observed.stdout.match(/RESULT:(\{.*\})$/su);
+    assert.ok(match, `private mutation worker returned no result (stdout length ${observed.stdout.length})`);
+    try {
+      return JSON.parse(match[1]!) as Record<string, unknown>;
+    } catch {
+      throw new Error(`private mutation worker returned invalid result JSON (stdout length ${observed.stdout.length})`);
+    }
+  } finally {
+    if (!greetingReleased) fixture.releaseBarrier('greeting');
+    observed.endInput();
+    await observed.cleanup();
   }
-  await fixture.waitForBarrier('greeting');
-  child.stdin.end('mutate\n');
-  fixture.releaseBarrier('greeting');
-  const [status] = (await once(child, 'close')) as [number | null];
-  clearTimeout(killTimer);
-  assert.equal(status, 0, `private mutation worker failed (stderr length ${stderr.length})`);
-  const match = stdout.match(/RESULT:(\{.*\})$/su);
-  assert.ok(match, `private mutation worker returned no result (stdout length ${stdout.length})`);
-  return JSON.parse(match[1]!) as Record<string, unknown>;
 }
 
 function valueOf<T>(result: Record<string, unknown>): T {
@@ -1084,6 +1288,74 @@ test('caller mutation after greeting cannot change the captured credentials, acc
   } finally {
     fixture.releaseBarrier('greeting');
     await fixture.close();
+  }
+});
+
+test('mutation child supervisor joins spawn errors, early exits, and disconnects without exposing output', async () => {
+  const childSecret = 'private-child-output-canary-should-not-appear';
+  const spawnOptions = { stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'], windowsHide: true };
+  const earlyExit = spawn(
+    process.execPath,
+    ['-e', `process.stdout.write(${JSON.stringify(childSecret)}); process.stderr.write(${JSON.stringify(childSecret)}); process.exit(17);`],
+    spawnOptions,
+  );
+  const early = observeChild(earlyExit);
+  try {
+    const outcome = await early.waitForMarker('READY\n', 6000);
+    assert.equal(outcome.kind, 'terminal');
+    assert.equal(early.terminal?.kind, 'exit');
+    if (early.terminal?.kind === 'exit') assert.equal(early.terminal.code, 17);
+    const closed = await early.waitForClose(8000);
+    assert.equal(closed.kind, 'closed');
+    assert.equal(early.isClosed, true);
+    assert.ok(early.stdout.length > 0);
+    assert.ok(early.stderrLength > 0);
+    assert.equal(JSON.stringify(early.terminal).includes(childSecret), false);
+  } finally {
+    early.endInput();
+    await early.cleanup();
+  }
+
+  const disconnectAfterReady = spawn(
+    process.execPath,
+    [
+      '-e',
+      `process.stdout.write('READY\\n'); setTimeout(() => { process.stdout.write(${JSON.stringify(childSecret)}); process.stderr.write(${JSON.stringify(childSecret)}); process.exit(19); }, 50);`,
+    ],
+    spawnOptions,
+  );
+  const disconnected = observeChild(disconnectAfterReady);
+  try {
+    const ready = await disconnected.waitForMarker('READY\n', 6000);
+    assert.equal(ready.kind, 'marker');
+    const outcome = await disconnected.waitForMarker('MUTATED\n', 6000);
+    assert.equal(outcome.kind, 'terminal');
+    assert.equal(disconnected.terminal?.kind, 'exit');
+    if (disconnected.terminal?.kind === 'exit') assert.equal(disconnected.terminal.code, 19);
+    const closed = await disconnected.waitForClose(8000);
+    assert.equal(closed.kind, 'closed');
+    assert.equal(disconnected.isClosed, true);
+    assert.ok(disconnected.stderrLength > 0);
+    assert.equal(JSON.stringify(disconnected.terminal).includes(childSecret), false);
+  } finally {
+    disconnected.endInput();
+    await disconnected.cleanup();
+  }
+
+  const missingExecutable = join(temporaryRoot, 'missing-private-worker.exe');
+  const spawnFailure = spawn(missingExecutable, [], spawnOptions);
+  const failedToSpawn = observeChild(spawnFailure);
+  try {
+    const outcome = await failedToSpawn.waitForMarker('READY\n', 6000);
+    assert.equal(outcome.kind, 'terminal');
+    assert.equal(failedToSpawn.terminal?.kind, 'spawn-error');
+    const closed = await failedToSpawn.waitForClose(8000);
+    assert.equal(closed.kind, 'closed');
+    assert.equal(failedToSpawn.isClosed, true);
+    assert.equal(JSON.stringify(failedToSpawn.terminal).includes(childSecret), false);
+  } finally {
+    failedToSpawn.endInput();
+    await failedToSpawn.cleanup();
   }
 });
 
