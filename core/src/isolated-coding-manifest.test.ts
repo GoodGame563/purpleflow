@@ -5,7 +5,9 @@ import {
   canonicalManifestBytes,
   selectRuntimeArchiveEntries,
   verifyRuntime,
+  verifyRuntimePackageAliasEvidence,
   verifyRuntimeBytes,
+  type RuntimePackageAliasEvidence,
   type RuntimeManifest,
 } from './isolated/runtime-manifest.js';
 
@@ -37,7 +39,8 @@ function encode(value: RuntimeManifest): Uint8Array {
 }
 function verify(value: unknown) {
   const bytes = encode(value as RuntimeManifest);
-  return verifyRuntime({ id: 'node-22-linux-x64', digest: h(bytes) }, bytes);
+  const toolchain = (value as RuntimeManifest).toolchain;
+  return verifyRuntime({ id: `${toolchain}-22-linux-x64`, digest: h(bytes) }, bytes);
 }
 
 test('accepts a canonical manifest only when its Ref covers exact bytes', () => {
@@ -62,6 +65,134 @@ test('rejects unknown signers, missing dependencies and Windows shims', () => {
   const shim = manifest();
   (shim.files as unknown as Array<{ target: string }>)[0]!.target = '/bin/node.exe';
   assert.throws(() => verify(shim), /invalid runtime target/);
+});
+
+test('npm requires every shared Node ELF dependency from its canonical manifest', () => {
+  const node = manifest();
+  const npm: RuntimeManifest = {
+    ...node,
+    toolchain: 'npm',
+    packages: [...node.packages, { name: 'npm', version: '10.9.9', digest: h('npm'), signer }],
+    artifacts: [...node.artifacts, { name: 'npm-package.tar.xz', digest: h('npm archive') }],
+    files: [...node.files, { target: '/npm/bin/npm-cli.js', sha256: h('npm cli'), size: 128, executable: false }],
+  };
+
+  assert.equal(verify(npm).toolchain, 'npm');
+
+  const requiredByNode = new Set([
+    '/bin/node',
+    '/lib/x86_64-linux-gnu/libdl.so.2',
+    '/lib/x86_64-linux-gnu/libstdc++.so.6',
+    '/lib/x86_64-linux-gnu/libm.so.6',
+    '/lib/x86_64-linux-gnu/libgcc_s.so.1',
+    '/lib/x86_64-linux-gnu/libpthread.so.0',
+    '/lib/x86_64-linux-gnu/libc.so.6',
+    '/lib64/ld-linux-x86-64.so.2',
+  ]);
+  for (const target of requiredByNode) {
+    const changed: RuntimeManifest = { ...npm, files: npm.files.filter((file) => file.target !== target) };
+    assert.throws(() => verify(changed), new RegExp(`runtime dependency missing: ${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  }
+});
+
+test('binds a cross-package Python alias witness to two signed artifacts and identical selected bytes', () => {
+  const sourceDigest = h('signed stdlib archive');
+  const targetDigest = h('signed minimal archive');
+  const targetSha = h('selected target bytes');
+  const aliasPath = 'usr/lib/python3.12/arbitrary_alias_name.py';
+  const targetPath = 'usr/lib/python3.12/arbitrary_payload.py';
+  const python: RuntimeManifest = {
+    ...manifest(),
+    toolchain: 'python',
+    packages: [
+      { name: 'libpython3.12-stdlib', version: '3.12.3-1ubuntu0.18', digest: sourceDigest, signer },
+      { name: 'libpython3.12-minimal', version: '3.12.3-1ubuntu0.18', digest: targetDigest, signer },
+    ],
+    artifacts: [
+      { name: 'libpython3.12-stdlib.deb', digest: sourceDigest },
+      { name: 'libpython3.12-minimal.deb', digest: targetDigest },
+    ],
+    files: [
+      { target: `/python/lib/python3.12/${aliasPath.slice('usr/lib/python3.12/'.length)}`, sha256: targetSha, size: 37, executable: false },
+      {
+        target: `/python/lib/python3.12/${targetPath.slice('usr/lib/python3.12/'.length)}`,
+        sha256: targetSha,
+        size: 37,
+        executable: false,
+      },
+    ],
+  };
+  const evidence: RuntimePackageAliasEvidence = {
+    source: {
+      package: 'libpython3.12-stdlib',
+      packageDigest: sourceDigest,
+      architecture: 'amd64',
+      path: aliasPath,
+      linkText: 'arbitrary_payload.py',
+    },
+    target: {
+      package: 'libpython3.12-minimal',
+      packageDigest: targetDigest,
+      architecture: 'amd64',
+      path: targetPath,
+      size: 37,
+      sha256: targetSha,
+    },
+  };
+
+  verifyRuntimePackageAliasEvidence(python, [evidence]);
+  verifyRuntimePackageAliasEvidence({ ...python, packages: [...python.packages].reverse() }, [evidence]);
+
+  const rejects = (change: (value: RuntimePackageAliasEvidence) => RuntimePackageAliasEvidence, message: RegExp) => {
+    assert.throws(() => verifyRuntimePackageAliasEvidence(python, [change(evidence)]), message);
+  };
+  rejects((value) => ({ ...value, source: { ...value.source, architecture: 'arm64' } }), /invalid signed package alias identity/);
+  rejects((value) => ({ ...value, target: { ...value.target, architecture: 'arm64' } }), /invalid signed package alias identity/);
+  rejects((value) => ({ ...value, source: { ...value.source, linkText: '../outside.py' } }), /invalid signed package alias path/);
+  rejects((value) => ({ ...value, source: { ...value.source, linkText: '/etc/passwd' } }), /invalid signed package alias path/);
+  rejects((value) => ({ ...value, source: { ...value.source, linkText: 'nested/target.py' } }), /invalid signed package alias path/);
+  rejects(
+    (value) => ({ ...value, target: { ...value.target, path: 'usr/lib/python3.12/elsewhere/target.py' } }),
+    /invalid signed package alias path/,
+  );
+  rejects(
+    (value) => ({ ...value, target: { ...value.target, sha256: h('changed bytes') } }),
+    /signed package alias bytes are absent or inconsistent/,
+  );
+  rejects(
+    (value) => ({ ...value, target: { ...value.target, packageDigest: h('unregistered archive') } }),
+    /signed package alias artifacts are absent or ambiguous/,
+  );
+  assert.throws(
+    () => verifyRuntimePackageAliasEvidence({ ...python, artifacts: [python.artifacts[0]!] }, [evidence]),
+    /signed package alias artifacts are absent or ambiguous/,
+  );
+  assert.throws(
+    () => verifyRuntimePackageAliasEvidence({ ...python, artifacts: [python.artifacts[1]!] }, [evidence]),
+    /signed package alias artifacts are absent or ambiguous/,
+  );
+  assert.throws(
+    () => verifyRuntimePackageAliasEvidence({ ...python, files: [python.files[0]!] }, [evidence]),
+    /signed package alias bytes are absent or inconsistent/,
+  );
+  assert.throws(() => verifyRuntimePackageAliasEvidence(python, []), /unexpected number of signed package aliases/);
+  assert.throws(
+    () => verifyRuntimePackageAliasEvidence({ ...python, packages: [...python.packages, python.packages[1]!] }, [evidence]),
+    /signed package alias artifacts are absent or ambiguous/,
+  );
+  assert.throws(
+    () =>
+      verifyRuntimePackageAliasEvidence(
+        {
+          ...python,
+          packages: python.packages.map((item) =>
+            item.name === 'libpython3.12-minimal' ? { ...item, version: '3.12.3-1ubuntu0.19' } : item,
+          ),
+        },
+        [evidence],
+      ),
+    /signed package alias artifacts are absent or ambiguous/,
+  );
 });
 
 test('rejects traversal, duplicate targets and unselected npm payloads', () => {

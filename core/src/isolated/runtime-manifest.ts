@@ -20,6 +20,11 @@ export type RuntimeManifest = Readonly<{
 
 export type Ref = Readonly<{ id: string; digest: string }>;
 
+export type RuntimePackageAliasEvidence = Readonly<{
+  source: Readonly<{ package: string; packageDigest: string; architecture: string; path: string; linkText: string }>;
+  target: Readonly<{ package: string; packageDigest: string; architecture: string; path: string; size: number; sha256: string }>;
+}>;
+
 const HEX = /^[a-f0-9]{64}$/;
 const SAFE_ID = /^[a-z0-9][a-z0-9._-]{0,80}$/;
 const ARTIFACT_NAME = /^[a-z0-9][a-z0-9.+_-]{0,100}$/;
@@ -29,6 +34,97 @@ const WINDOWS = /(?:\.exe$|\.dll$|\.cmd$|\.bat$|\.ps1$|\\|:)/i;
 // signing key is the Noble archive key. Neither key material nor signer identity is
 // learned from the artifact being verified.
 const TRUSTED_SIGNERS = new Set(['5BE8A3F6C8A5C01D106C0AD820B1A390B168D356', 'F6ECB3762474EDA9D21B7022871920D1991BC93C']);
+const NODE_REQUIRED_FILES = [
+  '/bin/node',
+  '/lib/x86_64-linux-gnu/libdl.so.2',
+  '/lib/x86_64-linux-gnu/libstdc++.so.6',
+  '/lib/x86_64-linux-gnu/libm.so.6',
+  '/lib/x86_64-linux-gnu/libgcc_s.so.1',
+  '/lib/x86_64-linux-gnu/libpthread.so.0',
+  '/lib/x86_64-linux-gnu/libc.so.6',
+  '/lib64/ld-linux-x86-64.so.2',
+] as const;
+
+export function verifyRuntimePackageAliasEvidence(manifest: RuntimeManifest, evidence: readonly RuntimePackageAliasEvidence[]): void {
+  if (manifest.toolchain !== 'python') throw new Error('package alias evidence requires the Python manifest');
+  if (evidence.length !== 1) throw new Error('unexpected number of signed package aliases');
+  for (const alias of evidence) {
+    const { source, target } = alias;
+    if (
+      source.package !== 'libpython3.12-stdlib' ||
+      target.package !== 'libpython3.12-minimal' ||
+      source.architecture !== 'amd64' ||
+      target.architecture !== 'amd64' ||
+      source.packageDigest === target.packageDigest ||
+      !HEX.test(source.packageDigest) ||
+      !HEX.test(target.packageDigest) ||
+      !HEX.test(target.sha256) ||
+      !Number.isSafeInteger(target.size) ||
+      target.size < 0
+    ) {
+      throw new Error('invalid signed package alias identity');
+    }
+    const sourcePath = source.path.split('/');
+    const targetPath = target.path.split('/');
+    if (
+      sourcePath.length < 4 ||
+      sourcePath[0] !== 'usr' ||
+      sourcePath[1] !== 'lib' ||
+      sourcePath[2] !== 'python3.12' ||
+      sourcePath.some((part) => !part || part === '.' || part === '..') ||
+      targetPath.length !== sourcePath.length ||
+      targetPath.slice(0, -1).join('/') !== sourcePath.slice(0, -1).join('/') ||
+      !source.linkText ||
+      source.linkText === '.' ||
+      source.linkText === '..' ||
+      source.linkText.includes('/') ||
+      source.linkText.includes('\\') ||
+      targetPath[targetPath.length - 1] !== source.linkText ||
+      targetPath.join('/') !== [...sourcePath.slice(0, -1), source.linkText].join('/')
+    ) {
+      throw new Error('invalid signed package alias path');
+    }
+    const sourcePackages = manifest.packages.filter((item) => item.name === source.package && item.digest === source.packageDigest);
+    const targetPackages = manifest.packages.filter((item) => item.name === target.package && item.digest === target.packageDigest);
+    const sourceNamed = manifest.packages.filter((item) => item.name === source.package);
+    const targetNamed = manifest.packages.filter((item) => item.name === target.package);
+    const sourceArtifacts = manifest.artifacts.filter((item) => item.name === `${source.package}.deb`);
+    const targetArtifacts = manifest.artifacts.filter((item) => item.name === `${target.package}.deb`);
+    if (
+      sourcePackages.length !== 1 ||
+      targetPackages.length !== 1 ||
+      sourceNamed.length !== 1 ||
+      targetNamed.length !== 1 ||
+      sourcePackages[0]!.version !== '3.12.3-1ubuntu0.18' ||
+      targetPackages[0]!.version !== '3.12.3-1ubuntu0.18' ||
+      sourcePackages[0]!.version !== targetPackages[0]!.version ||
+      sourcePackages[0]!.signer !== targetPackages[0]!.signer ||
+      !TRUSTED_SIGNERS.has(sourcePackages[0]!.signer) ||
+      sourceArtifacts.length !== 1 ||
+      targetArtifacts.length !== 1 ||
+      sourceArtifacts[0]!.digest !== source.packageDigest ||
+      targetArtifacts[0]!.digest !== target.packageDigest
+    ) {
+      throw new Error('signed package alias artifacts are absent or ambiguous');
+    }
+    const aliasTarget = `/python/lib/python3.12/${sourcePath.slice(3).join('/')}`;
+    const targetTarget = `/python/lib/python3.12/${targetPath.slice(3).join('/')}`;
+    const aliasFiles = manifest.files.filter((item) => item.target === aliasTarget);
+    const targetFiles = manifest.files.filter((item) => item.target === targetTarget);
+    if (
+      aliasFiles.length !== 1 ||
+      targetFiles.length !== 1 ||
+      aliasFiles[0]!.size !== target.size ||
+      targetFiles[0]!.size !== target.size ||
+      aliasFiles[0]!.sha256 !== target.sha256 ||
+      targetFiles[0]!.sha256 !== target.sha256 ||
+      aliasFiles[0]!.executable ||
+      targetFiles[0]!.executable
+    ) {
+      throw new Error('signed package alias bytes are absent or inconsistent');
+    }
+  }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -174,19 +270,10 @@ export function selectRuntimeArchiveEntries(entries: readonly { name: string; ty
 function requiredFiles(toolchain: RuntimeManifest['toolchain']): readonly string[] {
   switch (toolchain) {
     case 'node':
-      return [
-        '/bin/node',
-        '/lib/x86_64-linux-gnu/libdl.so.2',
-        '/lib/x86_64-linux-gnu/libstdc++.so.6',
-        '/lib/x86_64-linux-gnu/libm.so.6',
-        '/lib/x86_64-linux-gnu/libgcc_s.so.1',
-        '/lib/x86_64-linux-gnu/libpthread.so.0',
-        '/lib/x86_64-linux-gnu/libc.so.6',
-        '/lib64/ld-linux-x86-64.so.2',
-      ];
+      return NODE_REQUIRED_FILES;
     case 'python':
       return ['/bin/python3', '/python/lib/python3.12/os.py', '/lib64/ld-linux-x86-64.so.2', '/lib/x86_64-linux-gnu/libc.so.6'];
     case 'npm':
-      return ['/bin/node', '/npm/bin/npm-cli.js', '/lib64/ld-linux-x86-64.so.2', '/lib/x86_64-linux-gnu/libc.so.6'];
+      return [...NODE_REQUIRED_FILES, '/npm/bin/npm-cli.js'];
   }
 }

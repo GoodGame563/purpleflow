@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { verifyRuntime } from '../src/isolated/runtime-manifest.js';
+import { verifyRuntime, verifyRuntimePackageAliasEvidence, type RuntimePackageAliasEvidence } from '../src/isolated/runtime-manifest.js';
 
 const NODE_VERSION = '22.23.5';
 const PYTHON_PACKAGE_VERSION = '3.12.3-1ubuntu0.18';
@@ -46,6 +46,7 @@ WORKER_DIGEST = ${JSON.stringify(sourceDigest)}
 BASE = os.path.join(os.path.expanduser('~'), '.local', 'share', 'purpleflow', 'harness', 'coding-runtimes')
 MAX_NODE_ARCHIVE = 100 * 1024 * 1024
 MAX_TOTAL = 512 * 1024 * 1024
+PACKAGE_ROOT_MODES = {}
 
 def fail(message): raise SystemExit(message)
 def ensure_private(path):
@@ -82,6 +83,52 @@ def fetch(url, target, maximum):
     os.chmod(target,0o600)
 def run(args, cwd=None, env=None, capture=True):
     return subprocess.run(args,cwd=cwd,env=env,check=True,stdout=subprocess.PIPE if capture else None,stderr=subprocess.PIPE if capture else None,text=True)
+def archive_tree_index(package):
+    package_name=subprocess.run(['/usr/bin/dpkg-deb','-f',package['path'],'Package'],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True).stdout.strip()
+    info=subprocess.run(['/usr/bin/dpkg-deb','-f',package['path'],'Version'],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True).stdout.strip()
+    architecture=subprocess.run(['/usr/bin/dpkg-deb','-f',package['path'],'Architecture'],check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True).stdout.strip()
+    if package_name!=package['name'] or info!=package['version'] or architecture!='amd64' or sha(package['path'])!=package['digest'] or package['signer']!=UBUNTU_SIGNER: fail('verified Ubuntu archive metadata differs from signed package record: '+package['name'])
+    process=subprocess.Popen(['/usr/bin/dpkg-deb','--fsys-tarfile',package['path']],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    entries={}; root_mode=None; seen=set(); selected_total=0; selected_prefix='usr/lib/python3.12/'
+    try:
+        with tarfile.open(fileobj=process.stdout,mode='r|*') as archive:
+            for member in archive:
+                raw=member.name
+                if raw.startswith('/') or '\\' in raw: fail('Ubuntu package contains an unsafe archive path')
+                while raw.startswith('./'): raw=raw[2:]
+                path=raw.rstrip('/')
+                if path in ('','.'): path='.'
+                components=[] if path=='.' else path.split('/')
+                if any(part in ('','.','..') for part in components): fail('Ubuntu package contains an unsafe archive path')
+                if path in seen: fail('Ubuntu package contains a duplicate archive path: '+path)
+                seen.add(path)
+                if path=='.': root_mode=stat.S_IMODE(member.mode); continue
+                if not path.startswith(selected_prefix) and not (package['name']=='python3.12-minimal' and path=='usr/bin/python3.12'): continue
+                if member.isdir(): entry={'type':'directory','mode':stat.S_IMODE(member.mode)}
+                elif member.issym(): entry={'type':'symlink','link':member.linkname,'mode':stat.S_IMODE(member.mode)}
+                elif member.isfile():
+                    stream=archive.extractfile(member)
+                    if stream is None: fail('Ubuntu package regular member has no byte stream: '+path)
+                    digest=hashlib.sha256(); size=0
+                    with stream:
+                        for block in iter(lambda:stream.read(1024*1024),b''):
+                            size+=len(block)
+                            if size>MAX_TOTAL: fail('Ubuntu package selected member exceeds size limit')
+                            digest.update(block)
+                    if size!=member.size: fail('Ubuntu package member size differs from archive header: '+path)
+                    selected_total+=size
+                    if selected_total>MAX_TOTAL: fail('Ubuntu package selected namespace exceeds byte limit')
+                    entry={'type':'file','mode':stat.S_IMODE(member.mode),'size':size,'sha256':digest.hexdigest()}
+                elif member.islnk(): entry={'type':'hardlink','link':member.linkname,'mode':stat.S_IMODE(member.mode)}
+                else: entry={'type':'other','mode':stat.S_IMODE(member.mode)}
+                entries[path]=entry
+        stderr=process.stderr.read(); code=process.wait()
+        if code!=0: fail('Ubuntu package archive stream failed: '+stderr.decode('utf-8','replace')[:400])
+    except BaseException:
+        process.kill(); process.wait(); raise
+    if root_mode is None or root_mode not in (0o700,0o755): fail('Ubuntu package lacks a permitted signed extraction-root mode: '+package['name'])
+    package['rootMode']=root_mode; package['architecture']=architecture
+    return entries
 def canonical(value): return (json.dumps(value,sort_keys=True,separators=(',',':'))+'\n').encode()
 def write_manifest(stage, toolchain, packages, artifacts, files):
     m={'version':1,'platform':'ubuntu-noble-x64','toolchain':toolchain,'packages':packages,'artifacts':artifacts,
@@ -113,44 +160,285 @@ def lock_tree(root):
             if not stat.S_ISDIR(item.st_mode) or item.st_uid!=os.getuid(): fail('runtime contains an unowned directory')
             os.chmod(directory,0o700)
     os.chmod(root,0o700)
-def add_file(source, destination, target, executable, all_files, allow_owned_links=False):
-    info=os.lstat(source)
-    if not stat.S_ISREG(info.st_mode) or (info.st_nlink!=1 and not allow_owned_links): fail('runtime source is not an independent regular file: '+target)
-    if len(all_files)>100000: fail('runtime file count limit exceeded')
-    size=info.st_size
-    if size<0: fail('invalid runtime file size: '+target)
-    total=sum(item['size'] for item in all_files)+size
-    if total>MAX_TOTAL: fail('runtime byte limit exceeded')
-    os.makedirs(os.path.dirname(destination),mode=0o700,exist_ok=True)
-    if os.path.lexists(destination):
-        existing=os.lstat(destination)
-        if not stat.S_ISREG(existing.st_mode) or existing.st_uid!=os.getuid() or existing.st_nlink!=1 or existing.st_size!=size or sha(destination)!=sha(source):
-            fail('conflicting runtime destination: '+target)
-        return
-    with open(source,'rb') as src, open(destination,'xb') as dst: shutil.copyfileobj(src,dst,1024*1024); dst.flush(); os.fsync(dst.fileno())
-    os.chmod(destination,0o500 if executable else 0o400)
-    all_files.append({'target':target,'sha256':sha(destination),'size':size,'executable':executable})
-def ubuntu_package_file(source, package_root):
-    root=os.path.abspath(package_root)
-    resolved=os.path.abspath(source)
-    for _ in range(32):
-        if os.path.commonpath([root,resolved])!=root: fail('Ubuntu package link escapes its signed package: '+os.path.relpath(source,root))
-        info=os.lstat(resolved)
-        if not stat.S_ISLNK(info.st_mode): break
-        link=os.readlink(resolved)
-        resolved=os.path.normpath(os.path.join(root,link.lstrip('/'))) if os.path.isabs(link) else os.path.normpath(os.path.join(os.path.dirname(resolved),link))
-    else: fail('Ubuntu package link cycle')
-    if not stat.S_ISREG(info.st_mode): fail('Ubuntu package entry is not a regular file')
-    if info.st_nlink>1:
-        count=0
-        for parent,dirs,names in os.walk(root,followlinks=False):
-            for name in names:
-                candidate=os.path.join(parent,name)
-                try: item=os.lstat(candidate)
-                except OSError: continue
-                if stat.S_ISREG(item.st_mode) and item.st_dev==info.st_dev and item.st_ino==info.st_ino: count+=1
-        if count!=info.st_nlink: fail('Ubuntu package hardlink leaves its signed package')
-    return resolved
+def same_stat_identity(left, right):
+    return (left.st_dev,left.st_ino,left.st_mode,left.st_uid,left.st_gid,left.st_nlink,left.st_size,left.st_mtime_ns,left.st_ctime_ns)==(right.st_dev,right.st_ino,right.st_mode,right.st_uid,right.st_gid,right.st_nlink,right.st_size,right.st_mtime_ns,right.st_ctime_ns)
+def open_flags():
+    if not hasattr(os,'O_NOFOLLOW') or not hasattr(os,'O_DIRECTORY'): fail('safe package descriptor traversal is unavailable')
+    return os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW|os.O_DIRECTORY
+def open_package_root(package_root):
+    root=os.path.abspath(package_root); base=os.path.abspath(BASE); boundary=base.rstrip(os.sep)+os.sep
+    if not root.startswith(boundary): fail('Ubuntu package root is outside private runtime storage')
+    relative=root[len(boundary):]; parts=relative.split(os.sep)
+    if not parts or any(part in ('','.','..') for part in parts): fail('Ubuntu package root has an unsafe path')
+    _,directory_flags=open_flags(); fd=os.open('/',directory_flags)
+    for component in [part for part in base.split(os.sep) if part]:
+        item=os.stat(component,dir_fd=fd,follow_symlinks=False)
+        if not stat.S_ISDIR(item.st_mode) or item.st_uid not in (0,os.geteuid()) or stat.S_IMODE(item.st_mode)&0o022: os.close(fd); fail('private runtime ancestor is unsafe')
+        child=os.open(component,directory_flags,dir_fd=fd); current=os.fstat(child)
+        if not same_stat_identity(item,current): os.close(child); os.close(fd); fail('private runtime ancestor changed during validation')
+        os.close(fd); fd=child
+    info=os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o700: os.close(fd); fail('private runtime storage identity mismatch')
+    try:
+        for index,component in enumerate(parts):
+            item=os.stat(component,dir_fd=fd,follow_symlinks=False)
+            if not stat.S_ISDIR(item.st_mode) or item.st_uid!=os.geteuid() or stat.S_IMODE(item.st_mode)&0o022: fail('Ubuntu package path has an unsafe private ancestor')
+            child=os.open(component,directory_flags,dir_fd=fd); current=os.fstat(child)
+            if not same_stat_identity(item,current): os.close(child); fail('Ubuntu package directory changed during private-chain validation')
+            if index<len(parts)-1 and stat.S_IMODE(current.st_mode)&0o022: os.close(child); fail('Ubuntu package parent is writable by group or others')
+            os.close(fd); fd=child
+        root_info=os.fstat(fd); expected=PACKAGE_ROOT_MODES.get(root)
+        root_mode=stat.S_IMODE(root_info.st_mode)
+        if expected is None or root_mode not in (0o700,expected) or expected not in (0o700,0o755): fail('Ubuntu package root mode is not bound to its signed archive')
+        return fd,root_info
+    except BaseException:
+        os.close(fd); raise
+def check_package_directory(fd, root_info):
+    info=os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid!=root_info.st_uid or info.st_dev!=root_info.st_dev: fail('Ubuntu package path crosses an unverified directory')
+    return info
+def package_hardlink_count(root_fd, root_info, target_info):
+    _,directory_flags=open_flags(); pending=[os.dup(root_fd)]; seen=set(); count=0
+    try:
+        while pending:
+            directory_fd=pending.pop()
+            try:
+                directory_info=check_package_directory(directory_fd,root_info); key=(directory_info.st_dev,directory_info.st_ino)
+                if key in seen: fail('Ubuntu package contains a repeated directory identity')
+                seen.add(key)
+                for name in os.listdir(directory_fd):
+                    item=os.stat(name,dir_fd=directory_fd,follow_symlinks=False)
+                    if item.st_dev!=root_info.st_dev: fail('Ubuntu package path crosses a mount boundary')
+                    if stat.S_ISDIR(item.st_mode):
+                        child_fd=os.open(name,directory_flags,dir_fd=directory_fd)
+                        child_info=os.fstat(child_fd)
+                        if not same_stat_identity(item,child_info): os.close(child_fd); fail('Ubuntu package directory changed during ownership scan')
+                        try: check_package_directory(child_fd,root_info)
+                        except BaseException: os.close(child_fd); raise
+                        pending.append(child_fd)
+                    elif stat.S_ISREG(item.st_mode) and (item.st_dev,item.st_ino)==(target_info.st_dev,target_info.st_ino): count+=1
+            finally: os.close(directory_fd)
+    finally:
+        for fd in pending:
+            try: os.close(fd)
+            except OSError: pass
+    return count
+def ubuntu_package_directory(source, package_root):
+    root=os.path.abspath(package_root); path=os.fspath(source); boundary=root.rstrip(os.sep)+os.sep
+    if not os.path.isabs(path) or not path.startswith(boundary): fail('Ubuntu package directory is outside its signed package')
+    relative=path[len(boundary):]; parts=relative.split(os.sep)
+    if not relative or any(part in ('','.','..') for part in parts): fail('Ubuntu package directory contains an unsafe path component')
+    root_fd=None; stack=[]
+    try:
+        _,directory_flags=open_flags(); root_fd,root_info=open_package_root(root)
+        stack=[root_fd]; root_fd=None
+        for component in parts:
+            try: item=os.stat(component,dir_fd=stack[-1],follow_symlinks=False)
+            except FileNotFoundError: return False
+            if not stat.S_ISDIR(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package directory is linked or crosses a mount boundary')
+            child_fd=os.open(component,directory_flags,dir_fd=stack[-1]); child_info=os.fstat(child_fd)
+            if not same_stat_identity(item,child_info): os.close(child_fd); fail('Ubuntu package directory changed during validation')
+            try: check_package_directory(child_fd,root_info)
+            except BaseException: os.close(child_fd); raise
+            stack.append(child_fd)
+        return True
+    except OSError as error:
+        fail('Ubuntu package directory validation failed: '+str(error))
+    finally:
+        for fd in reversed(stack):
+            try: os.close(fd)
+            except OSError: pass
+        if root_fd is not None:
+            try: os.close(root_fd)
+            except OSError: pass
+def ubuntu_package_file(source, package_root, expected_root_mode):
+    root=os.path.abspath(package_root); path=os.fspath(source)
+    boundary=root.rstrip(os.sep)+os.sep
+    if not os.path.isabs(path) or not path.startswith(boundary): fail('Ubuntu package path is outside its signed package')
+    relative=path[len(boundary):]; source_parts=relative.split(os.sep)
+    if not relative or any(part in ('','.','..') for part in source_parts): fail('Ubuntu package source contains an unsafe path component')
+    root_fd=None; result_fd=None; keep_result=False; stack=[]; logical=[]
+    try:
+        _,directory_flags=open_flags(); file_flags,_=open_flags(); root_fd,root_info=open_package_root(root)
+        if PACKAGE_ROOT_MODES.get(root)!=expected_root_mode: fail('Ubuntu package root archive mode mismatch')
+        stack=[root_fd]; root_fd=None; pending=list(reversed(source_parts)); seen=set(); links=0
+        while pending:
+            component=pending.pop()
+            if component in ('','.'): continue
+            if component=='..':
+                if len(stack)==1: fail('Ubuntu package link escapes its signed package')
+                os.close(stack.pop()); logical.pop(); continue
+            parent_fd=stack[-1]
+            item=os.stat(component,dir_fd=parent_fd,follow_symlinks=False)
+            if item.st_dev!=root_info.st_dev: fail('Ubuntu package path crosses a mount boundary')
+            if stat.S_ISLNK(item.st_mode):
+                links+=1
+                if links>32: fail('Ubuntu package link depth exceeded')
+                state=(item.st_dev,item.st_ino,tuple((os.fstat(fd).st_dev,os.fstat(fd).st_ino) for fd in stack),tuple(pending))
+                if state in seen: fail('Ubuntu package link cycle')
+                seen.add(state); link=os.readlink(component,dir_fd=parent_fd); after=os.stat(component,dir_fd=parent_fd,follow_symlinks=False)
+                if not same_stat_identity(item,after): fail('Ubuntu package link changed during resolution')
+                if os.path.isabs(link):
+                    while len(stack)>1: os.close(stack.pop()); logical.pop()
+                    target_parts=link.split('/')[1:]
+                else: target_parts=link.split('/')
+                pending.extend(reversed(target_parts)); continue
+            if pending:
+                if not stat.S_ISDIR(item.st_mode): fail('Ubuntu package intermediate path is not a directory')
+                child_fd=os.open(component,directory_flags,dir_fd=parent_fd); child_info=os.fstat(child_fd)
+                if not same_stat_identity(item,child_info): os.close(child_fd); fail('Ubuntu package directory changed during resolution')
+                try: check_package_directory(child_fd,root_info)
+                except BaseException: os.close(child_fd); raise
+                stack.append(child_fd); logical.append(component); continue
+            if not stat.S_ISREG(item.st_mode): fail('Ubuntu package entry is not a regular file')
+            result_fd=os.open(component,file_flags,dir_fd=parent_fd); result_info=os.fstat(result_fd)
+            if not same_stat_identity(item,result_info) or result_info.st_uid!=os.getuid(): fail('Ubuntu package file changed during resolution')
+            if result_info.st_nlink>1 and package_hardlink_count(stack[0],root_info,result_info)!=result_info.st_nlink: fail('Ubuntu package hardlink leaves its signed package')
+            keep_result=True
+            return (result_fd,result_info,result_info.st_nlink>1,'/'.join(logical+[component]))
+        fail('Ubuntu package link does not resolve to a file')
+    except OSError as error:
+        fail('Ubuntu package descriptor traversal failed: '+str(error))
+    finally:
+        for fd in reversed(stack):
+            try: os.close(fd)
+            except OSError: pass
+        if root_fd is not None:
+            try: os.close(root_fd)
+            except OSError: pass
+        if result_fd is not None and not keep_result:
+            try: os.close(result_fd)
+            except OSError: pass
+def ubuntu_package_symlink(source, package_root, expected_root_mode):
+    root=os.path.abspath(package_root); path=os.fspath(source); boundary=root.rstrip(os.sep)+os.sep
+    if not os.path.isabs(path) or not path.startswith(boundary): fail('Ubuntu package link is outside its signed package')
+    relative=path[len(boundary):]; parts=relative.split(os.sep)
+    if not relative or any(part in ('','.','..') for part in parts): fail('Ubuntu package link has an unsafe path')
+    _,directory_flags=open_flags(); root_fd,root_info=open_package_root(root); stack=[root_fd]
+    try:
+        if PACKAGE_ROOT_MODES.get(root)!=expected_root_mode: fail('Ubuntu package root archive mode mismatch')
+        for component in parts[:-1]:
+            item=os.stat(component,dir_fd=stack[-1],follow_symlinks=False)
+            if not stat.S_ISDIR(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package link parent is not a regular directory')
+            child=os.open(component,directory_flags,dir_fd=stack[-1]); child_info=os.fstat(child)
+            if not same_stat_identity(item,child_info): os.close(child); fail('Ubuntu package link parent changed during validation')
+            check_package_directory(child,root_info); stack.append(child)
+        name=parts[-1]; item=os.stat(name,dir_fd=stack[-1],follow_symlinks=False)
+        if not stat.S_ISLNK(item.st_mode) or item.st_dev!=root_info.st_dev: fail('Ubuntu package alias source is not a package symlink')
+        link=os.readlink(name,dir_fd=stack[-1]); after=os.stat(name,dir_fd=stack[-1],follow_symlinks=False)
+        if not same_stat_identity(item,after): fail('Ubuntu package alias changed during validation')
+        return link,os.dup(stack[-1]),name,item
+    except OSError as error:
+        fail('Ubuntu package symlink validation failed: '+str(error))
+    finally:
+        for fd in reversed(stack):
+            try: os.close(fd)
+            except OSError: pass
+def open_owned_file(source):
+    file_flags,_=open_flags(); fd=os.open(source,file_flags); info=os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_nlink!=1:
+        os.close(fd); fail('runtime source is not an owned independent regular file: '+source)
+    return fd,info,False
+def add_file(opened, destination, target, executable, all_files, expected_sha=None, expected_size=None):
+    source_fd,expected_info,package_links_verified=opened[:3]
+    try:
+        info=os.fstat(source_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or (info.st_nlink!=1 and not package_links_verified) or not same_stat_identity(info,expected_info): fail('runtime source descriptor identity mismatch: '+target)
+        if len(all_files)>100000: fail('runtime file count limit exceeded')
+        size=info.st_size
+        if size<0: fail('invalid runtime file size: '+target)
+        if expected_size is not None and size!=expected_size: fail('signed package member size differs from opened file: '+target)
+        total=sum(item['size'] for item in all_files)+size
+        if total>MAX_TOTAL: fail('runtime byte limit exceeded')
+        os.makedirs(os.path.dirname(destination),mode=0o700,exist_ok=True)
+        if expected_sha is not None:
+            if os.path.lexists(destination):
+                existing_fd=os.open(destination,os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW); existing=os.fstat(existing_fd); existing_hash=hashlib.sha256()
+                try:
+                    for block in iter(lambda:os.read(existing_fd,1024*1024),b''): existing_hash.update(block)
+                finally: os.close(existing_fd)
+                source_hash=hashlib.sha256(); os.lseek(source_fd,0,os.SEEK_SET)
+                for block in iter(lambda:os.read(source_fd,1024*1024),b''): source_hash.update(block)
+                after=os.fstat(source_fd)
+                if not same_stat_identity(info,after) or not stat.S_ISREG(existing.st_mode) or existing.st_uid!=os.geteuid() or existing.st_nlink!=1 or existing.st_size!=size or existing_hash.hexdigest()!=expected_sha or source_hash.hexdigest()!=expected_sha: fail('conflicting signed package alias destination: '+target)
+                return
+            pending_fd,pending_path=tempfile.mkstemp(prefix='.verified-alias-',dir=os.path.dirname(destination)); pending_initial=os.fstat(pending_fd); source_hash=hashlib.sha256()
+            try:
+                os.lseek(source_fd,0,os.SEEK_SET)
+                with os.fdopen(os.dup(source_fd),'rb') as src,os.fdopen(pending_fd,'wb',closefd=False) as dst:
+                    while True:
+                        block=src.read(1024*1024)
+                        if not block: break
+                        source_hash.update(block); dst.write(block)
+                    dst.flush(); os.fsync(dst.fileno())
+                after=os.fstat(source_fd)
+                pending_before_mode=os.fstat(pending_fd); pending_hash=hashlib.sha256(); os.lseek(pending_fd,0,os.SEEK_SET)
+                for block in iter(lambda:os.read(pending_fd,1024*1024),b''): pending_hash.update(block)
+                pending_after_read=os.fstat(pending_fd)
+                if not stat.S_ISREG(pending_before_mode.st_mode) or (pending_initial.st_dev,pending_initial.st_ino)!=(pending_before_mode.st_dev,pending_before_mode.st_ino) or not same_stat_identity(pending_before_mode,pending_after_read): fail('private alias staging descriptor changed before publication: '+target)
+                if not same_stat_identity(info,after) or source_hash.hexdigest()!=expected_sha or pending_hash.hexdigest()!=expected_sha: fail('signed package alias bytes differ from archive member: '+target)
+                if expected_size is not None and pending_after_read.st_size!=expected_size: fail('signed package alias size differs from archive member: '+target)
+                os.fchmod(pending_fd,0o500 if executable else 0o400)
+                pending_info=os.fstat(pending_fd); pending_path_info=os.stat(pending_path,follow_symlinks=False)
+                if not same_stat_identity(pending_info,pending_path_info) or not stat.S_ISREG(pending_info.st_mode) or pending_info.st_uid!=os.geteuid() or pending_info.st_nlink!=1: fail('private alias staging file changed before publication: '+target)
+                os.link(pending_path,destination,follow_symlinks=False)
+                pending_after=os.lstat(pending_path); linked=os.lstat(destination)
+                if not stat.S_ISREG(linked.st_mode) or linked.st_nlink!=2 or linked.st_size!=size: fail('signed package alias publication identity mismatch: '+target)
+                if not same_stat_identity(pending_after,linked): fail('signed package alias destination differs from verified staging file: '+target)
+                os.unlink(pending_path); directory_fd=os.open(os.path.dirname(destination),os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC|os.O_NOFOLLOW)
+                try: os.fsync(directory_fd)
+                finally: os.close(directory_fd)
+                all_files.append({'target':target,'sha256':expected_sha,'size':size,'executable':executable})
+            finally: os.close(pending_fd)
+            return
+        os.lseek(source_fd,0,os.SEEK_SET); source_hash=hashlib.sha256()
+        if os.path.lexists(destination):
+            existing=os.lstat(destination)
+            for block in iter(lambda:os.read(source_fd,1024*1024),b''): source_hash.update(block)
+            after=os.fstat(source_fd)
+            if not same_stat_identity(info,after) or not stat.S_ISREG(existing.st_mode) or existing.st_uid!=os.getuid() or existing.st_nlink!=1 or existing.st_size!=size or sha(destination)!=source_hash.hexdigest() or (expected_sha is not None and source_hash.hexdigest()!=expected_sha): fail('conflicting runtime destination: '+target)
+            return
+        with os.fdopen(os.dup(source_fd),'rb') as src,open(destination,'xb') as dst:
+            while True:
+                block=src.read(1024*1024)
+                if not block: break
+                source_hash.update(block); dst.write(block)
+            dst.flush(); os.fsync(dst.fileno())
+        after=os.fstat(source_fd)
+        if not same_stat_identity(info,after) or source_hash.hexdigest()!=sha(destination) or (expected_sha is not None and source_hash.hexdigest()!=expected_sha): fail('runtime source changed while materializing: '+target)
+        os.chmod(destination,0o500 if executable else 0o400)
+        all_files.append({'target':target,'sha256':source_hash.hexdigest(),'size':size,'executable':executable})
+    finally: os.close(source_fd)
+def materialize_cross_package_alias(source, relative, package, package_root, output_root, packages, members, all_files, evidence):
+    archive_path='usr/lib/python3.12/'+relative
+    source_member=members[package['name']].get(archive_path)
+    if source_member is None or source_member.get('type')!='symlink': fail('Python alias is absent from signed source archive: '+relative)
+    link,parent_fd,_,_=ubuntu_package_symlink(source,package_root,package['rootMode'])
+    try:
+        if source_member.get('link')!=link: fail('Python alias differs from signed package member: '+relative)
+        if not link or '/' in link or link in ('.','..'): return False
+        target_relative=posixpath.join(posixpath.dirname(archive_path),link)
+        if target_relative in members[package['name']]: return False
+        try: os.stat(link,dir_fd=parent_fd,follow_symlinks=False)
+        except FileNotFoundError: pass
+        else: fail('Python cross-package alias target exists only in extracted source package: '+relative)
+        if package['name']!='libpython3.12-stdlib' or package['version']!=PYTHON_VERSION or package.get('architecture')!='amd64' or package['signer']!=UBUNTU_SIGNER: fail('Python cross-package alias source package identity is not allowed')
+        matches=[(candidate,entries[target_relative]) for candidate,entries in members.items() if target_relative in entries]
+        if len(matches)!=1: fail('Python cross-package alias target has missing or ambiguous package ownership: '+target_relative)
+        target_name,target_member=matches[0]
+        if target_name!='libpython3.12-minimal' or target_member.get('type')!='file': fail('Python cross-package alias target is not the selected signed regular member: '+target_relative)
+        target_package=next((item for item in packages if item['name']==target_name),None)
+        if target_package is None or target_package['version']!=package['version'] or target_package['version']!=PYTHON_VERSION or target_package['signer']!=package['signer'] or target_package['signer']!=UBUNTU_SIGNER or target_package.get('architecture')!='amd64': fail('Python cross-package alias package identities differ')
+        target_root=os.path.join(os.path.dirname(package_root),'extract-'+target_name)
+        target_source=os.path.join(target_root,*target_relative.split('/'))
+        opened=ubuntu_package_file(target_source,target_root,target_package['rootMode'])
+        if opened[3]!=target_relative or opened[1].st_nlink!=1: os.close(opened[0]); fail('Python cross-package alias target is linked or resolves elsewhere')
+        destination=os.path.join(output_root,'python','lib','python3.12',relative)
+        target_manifest='/python/lib/python3.12/'+relative
+        add_file(opened,destination,target_manifest,False,all_files,target_member['sha256'],target_member['size'])
+        evidence.append({'source':{'package':package['name'],'packageDigest':package['digest'],'architecture':'amd64','path':archive_path,'linkText':link},'target':{'package':target_name,'packageDigest':target_package['digest'],'architecture':'amd64','path':target_relative,'size':target_member['size'],'sha256':target_member['sha256']}})
+        return True
+    finally: os.close(parent_fd)
 def status_signer(result):
     fingerprints=[line.split()[2] for line in result.stdout.splitlines() if line.startswith('[GNUPG:] VALIDSIG ')]
     if len(fingerprints)!=1: fail('signature did not have one verified signing identity')
@@ -220,7 +508,7 @@ def node_bootstrap(stage, python_components):
             files.append({'target':target,'sha256':sha(dest),'size':os.path.getsize(dest),'executable':executable})
     # The loader and libc are pinned Ubuntu files, copied as private read-only bytes.
     for source,target,package in python_components:
-        add_file(source,os.path.join(root,target.lstrip('/')),target,False,files)
+        add_file(open_owned_file(source),os.path.join(root,target.lstrip('/')),target,False,files)
     dependency_packages={package['name']:package for _,_,package in python_components}
     package=[{'name':'node','version':NODE_VERSION,'digest':NODE_SHA,'signer':signer}]+[{'name':p['name'],'version':p['version'],'digest':p['digest'],'signer':p['signer']} for p in dependency_packages.values()]
     artifact=[{'name':'node-v'+NODE_VERSION+'-linux-x64.tar.xz','digest':NODE_SHA}]+[{'name':p['name']+'.deb','digest':p['digest']} for p in dependency_packages.values()]
@@ -263,36 +551,50 @@ def python_bootstrap(stage):
         if not path or sha(path)!=package_sha.group(1): fail('Ubuntu package hash mismatch: '+name)
         signer=UBUNTU_SIGNER
         packages.append({'name':name,'version':ver,'digest':package_sha.group(1),'signer':signer,'path':path})
+    package_members={}
+    for package in packages:
+        package_members[package['name']]=archive_tree_index(package)
     root=os.path.join(stage,'python-root'); os.mkdir(root,0o700)
-    files=[]; python_aliases=[]
+    files=[]; cross_aliases=[]
     for package in packages:
         extracted=os.path.join(apt,'extract-'+package['name']); os.mkdir(extracted,0o700)
+        PACKAGE_ROOT_MODES[os.path.abspath(extracted)]=package['rootMode']
         run(['/usr/bin/dpkg-deb','-x',package['path'],extracted])
+    for package in packages:
+        extracted=os.path.join(apt,'extract-'+package['name'])
         if package['name']=='python3.12-minimal':
-            source=os.path.join(extracted,'usr/bin/python3.12'); add_file(source,os.path.join(root,'bin/python3'),'/bin/python3',True,files)
+            source=os.path.join(extracted,'usr/bin/python3.12'); member=package_members[package['name']].get('usr/bin/python3.12')
+            if member is None or member.get('type')!='file': fail('Python executable is absent from signed package member index')
+            add_file(ubuntu_package_file(source,extracted,package['rootMode']),os.path.join(root,'bin/python3'),'/bin/python3',True,files,member['sha256'],member['size'])
         if package['name'] in ('libpython3.12-stdlib','libpython3.12-minimal'):
             base=os.path.join(extracted,'usr/lib/python3.12')
-            if not os.path.isdir(base): continue
+            if not ubuntu_package_directory(base,extracted): continue
             for parent,dirs,names in os.walk(base,followlinks=False):
                 dirs.sort(); names.sort()
                 for d in dirs:
                     full=os.path.join(parent,d)
-                    if os.path.islink(full): fail('Python package has a linked directory')
+                    if stat.S_ISLNK(os.lstat(full).st_mode): fail('Python package has a linked directory')
                 for name in names:
                     source=os.path.join(parent,name); rel=os.path.relpath(source,base)
                     if rel.lower().endswith(('.exe','.dll','.cmd','.bat','.ps1')): continue
-                    if stat.S_ISLNK(os.lstat(source).st_mode):
-                        if rel.startswith('config-'): continue
-                        if rel in ('sitecustomize.py','usercustomize.py'): continue
-                        python_aliases.append((rel,os.readlink(source)))
+                    if stat.S_ISLNK(os.lstat(source).st_mode) and (
+                        rel.startswith('config-') or rel in ('sitecustomize.py','usercustomize.py')
+                    ): continue
+                    if stat.S_ISLNK(os.lstat(source).st_mode) and materialize_cross_package_alias(source,rel,package,extracted,root,packages,package_members,files,cross_aliases):
                         continue
-                    source=ubuntu_package_file(source,extracted)
+                    archive_path='usr/lib/python3.12/'+rel
+                    source_member=package_members[package['name']].get(archive_path)
+                    if source_member is None or source_member.get('type') not in ('file','symlink'): fail('selected Python file is absent from signed package index: '+rel)
+                    opened=ubuntu_package_file(source,extracted,package['rootMode'])
+                    resolved_relative=opened[3]
+                    if not resolved_relative.startswith('usr/lib/python3.12/'):
+                        os.close(opened[0]); fail('Python stdlib alias targets outside its registered root: '+rel+' -> '+resolved_relative)
+                    target_member=package_members[package['name']].get(resolved_relative)
+                    if target_member is None or target_member.get('type')!='file':
+                        os.close(opened[0]); fail('Python stdlib alias target is not a signed regular member: '+rel+' -> '+resolved_relative)
                     destination=os.path.join(root,'python','lib','python3.12',rel)
                     target='/python/lib/python3.12/'+rel
-                    if os.path.exists(destination):
-                        if sha(destination)!=sha(source): fail('conflicting Python package file: '+rel)
-                        continue
-                    add_file(source,destination,target,False,files,True)
+                    add_file(opened,destination,target,False,files,target_member['sha256'],target_member['size'])
         if package['name'] in ('libpython3.12-minimal','libc6','libexpat1','zlib1g','libssl3t64','libbz2-1.0','libcrypt1','libdb5.3t64','libffi8','liblzma5','libncursesw6','libreadline8t64','libsqlite3-0','libtinfo6','libstdc++6','libgcc-s1'):
             for parent,dirs,names in os.walk(extracted,followlinks=False):
                 dirs.sort(); names.sort()
@@ -301,10 +603,10 @@ def python_bootstrap(stage):
                     if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)): continue
                     rel=os.path.relpath(source,extracted).replace(os.sep,'/')
                     if not (rel.startswith('lib/') or rel.startswith('usr/lib/x86_64-linux-gnu/')): continue
-                    source=ubuntu_package_file(source,extracted)
+                    opened=ubuntu_package_file(source,extracted,package['rootMode'])
                     target='/lib/'+rel[len('usr/lib/'):] if rel.startswith('usr/lib/x86_64-linux-gnu/') else '/'+rel
                     dest=os.path.join(root,target.lstrip('/'))
-                    add_file(source,dest,target,False,files,True)
+                    add_file(opened,dest,target,False,files)
             aliases={'libstdc++6':'/lib/x86_64-linux-gnu/libstdc++.so.6','libgcc-s1':'/lib/x86_64-linux-gnu/libgcc_s.so.1'}
             if package['name'] in aliases:
                 soname=aliases[package['name']].rsplit('/',1)[1]
@@ -315,18 +617,16 @@ def python_bootstrap(stage):
                             full=os.path.join(parent,filename)
                             if stat.S_ISREG(os.lstat(full).st_mode): candidates_in_package.append(full)
                 if not candidates_in_package: fail('ELF dependency missing from Ubuntu package: '+package['name'])
-                source=ubuntu_package_file(max(candidates_in_package,key=lambda p:os.stat(p).st_size),extracted)
-                add_file(source,os.path.join(root,aliases[package['name']].lstrip('/')),aliases[package['name']],False,files,True)
-    for rel,link in python_aliases:
-        if os.path.isabs(link):
-            if not link.startswith('/usr/lib/python3.12/'): fail('Python stdlib alias targets outside its registered root: '+rel+' -> '+link)
-            resolved_rel=link[len('/usr/lib/python3.12/'):]
-        else: resolved_rel=os.path.normpath(os.path.join(os.path.dirname(rel),link))
-        if resolved_rel.startswith('../') or resolved_rel in ('.','..'): fail('Python stdlib alias escapes its registered root')
-        source=os.path.join(root,'python','lib','python3.12',resolved_rel)
-        if os.path.islink(source) or not os.path.isfile(source): fail('Python stdlib alias target is absent or not regular: '+rel)
-        destination=os.path.join(root,'python','lib','python3.12',rel)
-        add_file(source,destination,'/python/lib/python3.12/'+rel,False,files)
+                opened_candidates=[]
+                try:
+                    for source in candidates_in_package: opened_candidates.append(ubuntu_package_file(source,extracted,package['rootMode']))
+                    selected=max(opened_candidates,key=lambda item:item[1].st_size)
+                    opened_candidates.remove(selected)
+                    add_file(selected,os.path.join(root,aliases[package['name']].lstrip('/')),aliases[package['name']],False,files)
+                finally:
+                    for opened in opened_candidates:
+                        try: os.close(opened[0])
+                        except OSError: pass
     # Drop duplicate paths only when byte identity agrees; conflicting package owners fail.
     by_target={}
     for item in files:
@@ -337,7 +637,7 @@ def python_bootstrap(stage):
     loader='/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2'
     loader_source=os.path.join(root,loader.lstrip('/'))
     if not os.path.isfile(loader_source): fail('Ubuntu ELF loader missing')
-    add_file(loader_source,os.path.join(root,'lib64/ld-linux-x86-64.so.2'),'/lib64/ld-linux-x86-64.so.2',False,files)
+    add_file(open_owned_file(loader_source),os.path.join(root,'lib64/ld-linux-x86-64.so.2'),'/lib64/ld-linux-x86-64.so.2',False,files)
     python_pkg=[{'name':p['name'],'version':p['version'],'digest':p['digest'],'signer':UBUNTU_SIGNER} for p in packages]
     artifact=[{'name':p['name']+'.deb','digest':p['digest']} for p in packages]
     digest_value,manifest=write_manifest(stage,'python',python_pkg,artifact,files)
@@ -356,7 +656,7 @@ def python_bootstrap(stage):
         package=next((p for p in packages if p['name']==package_name),None)
         if package is None: fail('Node ELF dependency package is not registered: '+package_name)
         components.append((os.path.join(root,target.lstrip('/')),target,package))
-    return {'result':{'python':{'digest':digest_value,'version':PYTHON_VERSION,'files':len(files)}},'components':components,'manifest':manifest}
+    return {'result':{'python':{'digest':digest_value,'version':PYTHON_VERSION,'files':len(files)}},'components':components,'manifest':manifest,'crossAliases':cross_aliases}
 
 for parent in [os.path.join(os.path.expanduser('~'),'.local'),os.path.join(os.path.expanduser('~'),'.local','share'),os.path.join(os.path.expanduser('~'),'.local','share','purpleflow'),os.path.join(os.path.expanduser('~'),'.local','share','purpleflow','harness')]: ensure_owned_parent(parent)
 ensure_private(BASE)
@@ -397,7 +697,7 @@ try:
     renameat2.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
     if renameat2(-100,os.fsencode(stage),-100,os.fsencode(final),1)!=0:
         error=ctypes.get_errno(); fail('atomic private candidate preparation failed: '+os.strerror(error))
-    report={'status':'prepared','runtimeId':runtime_id,'runtimes':result,'manifestDigests':{'node':node_report['_manifestDigest'],'npm':npm_report['_manifestDigest'],'python':python_report['_manifestDigest']},'binarySha256':{'node':node_report['_binaryHashes']['node'],'python':python_report['_binaryHashes']['python'],'npmCli':npm_report['_binaryHashes']['npmCli']},'artifacts':{label:[{'name':a['name'],'sha256':a['digest']} for a in data['artifacts']] for label,data in [('node',node_report),('npm',npm_report),('python',python_report)]},'packageProvenance':{label:[{'name':p['name'],'version':p['version'],'sha256':p['digest'],'signer':p['signer']} for p in data['packages']] for label,data in [('node',node_report),('npm',npm_report),('python',python_report)]}}
+    report={'status':'prepared','runtimeId':runtime_id,'runtimes':result,'manifestDigests':{'node':node_report['_manifestDigest'],'npm':npm_report['_manifestDigest'],'python':python_report['_manifestDigest']},'binarySha256':{'node':node_report['_binaryHashes']['node'],'python':python_report['_binaryHashes']['python'],'npmCli':npm_report['_binaryHashes']['npmCli']},'artifacts':{label:[{'name':a['name'],'sha256':a['digest']} for a in data['artifacts']] for label,data in [('node',node_report),('npm',npm_report),('python',python_report)]},'packageProvenance':{label:[{'name':p['name'],'version':p['version'],'sha256':p['digest'],'signer':p['signer']} for p in data['packages']] for label,data in [('node',node_report),('npm',npm_report),('python',python_report)]},'crossPackageAliases':python_result['crossAliases']}
     print(json.dumps(report,sort_keys=True,separators=(',',':')))
 except BaseException:
     # Preserve failed private staging for inspection; never recursively delete by pathname.
@@ -427,6 +727,7 @@ const result = JSON.parse(output) as {
   binarySha256: Record<string, string>;
   artifacts: Record<string, Array<{ name: string; sha256: string }>>;
   packageProvenance: Record<string, Array<{ name: string; version: string; sha256: string; signer: string }>>;
+  crossPackageAliases: RuntimePackageAliasEvidence[];
 };
 if (result.status !== 'prepared' || !result.runtimes.node || !result.runtimes.npm || !result.runtimes.python) {
   throw new Error('runtime bootstrap did not report all qualified manifests');
@@ -469,6 +770,7 @@ if (manifestRead.code !== 0) throw new Error(`cannot verify private runtime mani
 const manifests = JSON.parse(manifestRead.stdout.toString('utf8')) as Record<string, string>;
 for (const name of ['node', 'npm', 'python'] as const) {
   const bytes = Buffer.from(manifests[name] ?? '', 'base64');
-  verifyRuntime({ id: `${name}-${result.runtimeId.slice(0, 16)}`, digest: result.manifestDigests[name]! }, bytes);
+  const verified = verifyRuntime({ id: `${name}-${result.runtimeId.slice(0, 16)}`, digest: result.manifestDigests[name]! }, bytes);
+  if (name === 'python') verifyRuntimePackageAliasEvidence(verified, result.crossPackageAliases);
 }
 console.log(JSON.stringify(result));
