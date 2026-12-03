@@ -14,6 +14,58 @@ const STAGES = [
 const LEVELS: ProjectAccessLevel[] = ['none', 'read', 'write'];
 const LEVEL_LABEL: Record<ProjectAccessLevel, string> = { none: 'Нет доступа', read: 'Чтение', write: 'Запись' };
 
+function PermissionSelect({
+  label,
+  value,
+  onLevel,
+}: {
+  label: string;
+  value: ProjectAccessLevel;
+  onLevel: (level: ProjectAccessLevel) => void;
+}) {
+  const openingValue = useRef<ProjectAccessLevel | null>(null);
+  return (
+    <select
+      aria-label={label}
+      value={value}
+      onPointerDown={(event) => {
+        if (event.button === 0) openingValue.current = value;
+      }}
+      onKeyDown={(event) => {
+        if (event.currentTarget.matches(':open')) return;
+        const opens =
+          (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) ||
+          event.key === 'F4' ||
+          event.key === ' ' ||
+          event.key === 'Enter';
+        openingValue.current = opens ? value : null;
+      }}
+      onKeyUp={(event) => {
+        const start = openingValue.current;
+        // The native popup can still match :open during the Escape keyup that
+        // carries its final input/change event. Reconcile that cancel signal first.
+        if (event.key === 'Escape' && start !== null) {
+          openingValue.current = null;
+          onLevel(start);
+          return;
+        }
+        if (event.currentTarget.matches(':open')) return;
+        openingValue.current = null;
+      }}
+      onBlur={() => {
+        openingValue.current = null;
+      }}
+      onChange={(event) => onLevel(event.currentTarget.value as ProjectAccessLevel)}
+    >
+      {LEVELS.map((level) => (
+        <option key={level} value={level}>
+          {LEVEL_LABEL[level]}
+        </option>
+      ))}
+    </select>
+  );
+}
+
 export function ProjectRegistryPanel({ repo }: { repo: string }) {
   const [projects, setProjects] = useState<ProjectMembers[]>([]);
   const [selected, setSelected] = useState('');
@@ -235,17 +287,12 @@ export function ProjectRegistryPanel({ repo }: { repo: string }) {
                       <span role="rowheader">{label}</span>
                       {current.members.map((m) => (
                         <div key={m.repoId} role="cell">
-                          <select
-                            aria-label={`${label}, ${m.root}`}
+                          <PermissionSelect
+                            key={current.projectId}
+                            label={`${label}, ${m.root}`}
                             value={access.stages[stage]?.[m.repoId] ?? 'none'}
-                            onChange={(e) => setLevel(stage, m.repoId, e.target.value as ProjectAccessLevel)}
-                          >
-                            {LEVELS.map((x) => (
-                              <option key={x} value={x}>
-                                {LEVEL_LABEL[x]}
-                              </option>
-                            ))}
-                          </select>
+                            onLevel={(level) => setLevel(stage, m.repoId, level)}
+                          />
                         </div>
                       ))}
                     </div>

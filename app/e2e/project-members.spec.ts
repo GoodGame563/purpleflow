@@ -356,6 +356,72 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
         await registry.getByRole('combobox', { name: key, exact: true }).selectOption(value);
       }
     }
+
+    const picker = registry.getByRole('combobox', { name: `${stages[0]}, ${secondRepo}`, exact: true });
+    const persistedPath = path.join(box.profile, 'data', 'project-members.json');
+    const persistedBeforePicker = fs.readFileSync(persistedPath, 'utf8');
+    await l.app.evaluate(({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows()[0];
+      window.show();
+      window.focus();
+    });
+    const pickerOpen = () => picker.evaluate((el) => el.matches(':open'));
+
+    // Closed keyboard navigation is a commit, and a later closed Escape must not
+    // roll it back using a stale opening snapshot.
+    await picker.selectOption('none');
+    await picker.focus();
+    await page.keyboard.press('ArrowDown');
+    await expect(picker).toHaveValue('read');
+    await page.keyboard.press('Escape');
+    await expect(picker).toHaveValue('read');
+
+    // A real pointer-opened native picker must keep its own opening value too.
+    await picker.click();
+    await expect.poll(pickerOpen).toBe(true);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Escape');
+    await expect.poll(pickerOpen).toBe(false);
+    await expect(picker).toHaveValue('read');
+    await expect(picker).toBeFocused();
+
+    // Enter commits write. A subsequent closed Escape is unrelated and must not
+    // restore the value captured by the prior opening gesture.
+    await page.keyboard.press('Alt+ArrowDown');
+    await expect.poll(pickerOpen).toBe(true);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await expect.poll(pickerOpen).toBe(false);
+    await expect(picker).toHaveValue('write');
+    await page.keyboard.press('Escape');
+    await expect(picker).toHaveValue('write');
+
+    // Moving up inside an open picker and cancelling a write start restores write.
+    await page.keyboard.press('Alt+ArrowDown');
+    await expect.poll(pickerOpen).toBe(true);
+    await page.keyboard.press('ArrowUp');
+    await page.keyboard.press('Escape');
+    await expect.poll(pickerOpen).toBe(false);
+    await expect(picker).toHaveValue('write');
+
+    // Start the primary regression from none, then commit read before cancelling
+    // an attempted write. This returns the draft to its fixture value.
+    await picker.selectOption('none');
+    await page.keyboard.press('Alt+ArrowDown');
+    await expect.poll(pickerOpen).toBe(true);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Enter');
+    await expect.poll(pickerOpen).toBe(false);
+    await expect(picker).toHaveValue('read');
+    await page.keyboard.press('Alt+ArrowDown');
+    await expect.poll(pickerOpen).toBe(true);
+    await page.keyboard.press('ArrowDown');
+    await page.keyboard.press('Escape');
+    await expect.poll(pickerOpen).toBe(false);
+    expect(fs.readFileSync(persistedPath, 'utf8')).toBe(persistedBeforePicker);
+    await expect(picker).toHaveValue('read');
+    await expect(picker).toBeFocused();
+
     await registry.getByRole('button', { name: 'Сохранить права' }).click();
     await expect(registry).toContainText('Права этапов сохранены');
     const saved = JSON.parse(fs.readFileSync(path.join(box.profile, 'data', 'project-members.json'), 'utf8')) as {
