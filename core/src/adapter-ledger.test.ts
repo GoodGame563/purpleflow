@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import test from 'node:test';
+import { AdapterJournal, AdapterJournalError, type AdapterJournalRecord } from './adapters/journal.js';
+import { AdapterPolicyStore, adapterModeIntersection, type AdapterPolicyScope, type ProjectAdapterPolicy } from './adapters/policy.js';
+import { canonical } from './adapters/schema.js';
+
+function temp(t: test.TestContext): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'adapter-ledger-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+function pendingRecord(key: string): Omit<AdapterJournalRecord, 'version'> {
+  const input = { text: 'hello' };
+  return {
+    row: {
+      key,
+      seq: 1,
+      state: 'dispatching',
+      call: { connectionId: 'connection-1', revision: 'r1', operation: 'reply', input, intent: 'daily-reply' },
+      context: { project: 'p1', source: 'owner', principalId: 'owner' },
+      artifactIds: [],
+    },
+    inputHash: createHash('sha256').update(canonical(input), 'utf8').digest('hex'),
+    config: {},
+    digest: 'digest',
+    policyEpoch: ['policy-1'],
+    events: [],
+    attempts: [{ method: 'execute', startedAt: new Date().toISOString() }],
+    access: 'write',
+    destination: 'account-1',
+    capability: 'site.reply',
+    packageId: 'reply-adapter',
+    retry: { intervalMs: 1000, limit: 3, status: true, idempotency: 'key' },
+  };
+}
+
+test('adapter journal requires the authorized host and serializes profile writers', (t) => {
+  const dir = temp(t);
+  assert.throws(
+    () => new AdapterJournal(dir, false),
+    (e: unknown) => e instanceof AdapterJournalError && e.code === 'SERVICE_UNAVAILABLE',
+  );
+  const first = new AdapterJournal(dir, true);
+  t.after(() => first.close());
+  assert.throws(
+    () => new AdapterJournal(dir, true),
+    (e: unknown) => e instanceof AdapterJournalError && e.code === 'PROFILE_BUSY',
+  );
+  const worker = path.resolve('src/adapters/testing/worker.ts');
+  const child = spawnSync(process.execPath, ['--import', 'tsx', worker, 'lock-probe', dir], { cwd: process.cwd(), encoding: 'utf8' });
+  assert.equal(child.status, 2);
+  assert.match(child.stdout, /PROFILE_BUSY/);
+});
+
+test('adapter journal recovers dispatching as unknown with unverified local stop and refuses corrupt history', (t) => {
+  const dir = temp(t);
+  const journal = new AdapterJournal(dir, true);
+  const key = '23456789-abcd-4abc-8def-0123456789ab';
+  journal.create(pendingRecord(key));
+  journal.close();
+  const recovered = new AdapterJournal(dir, true);
+  t.after(() => recovered.close());
+  const row = recovered.get(key);
+  assert.equal(row.row.state, 'unknown');
+  assert.equal(row.row.code, 'OUTCOME_UNKNOWN');
+  assert.equal(row.attempts[0]?.localStop, 'unverified');
+  recovered.close();
+  fs.writeFileSync(path.join(dir, 'adapters', 'operations', `${key}.json`), '{broken');
+  assert.throws(
+    () => new AdapterJournal(dir, true),
+    (e: unknown) => e instanceof AdapterJournalError && e.code === 'JOURNAL_CORRUPT',
+  );
+});
+
+test('startup scan rejects duplicate persistent intent tuples but keeps separate principals distinct', (t) => {
+  const dir = temp(t);
+  const journal = new AdapterJournal(dir, true);
+  const keyA = '23456789-abcd-4abc-8def-0123456789ab';
+  const keyB = '3456789a-bcde-4abc-8def-0123456789ab';
+  journal.create(pendingRecord(keyA));
+  journal.close();
+  const source = path.join(dir, 'adapters', 'operations', `${keyA}.json`);
+  const duplicate = JSON.parse(fs.readFileSync(source, 'utf8')) as AdapterJournalRecord;
+  duplicate.row.key = keyB;
+  fs.writeFileSync(path.join(dir, 'adapters', 'operations', `${keyB}.json`), JSON.stringify(duplicate));
+  assert.throws(
+    () => new AdapterJournal(dir, true),
+    (error: unknown) => error instanceof AdapterJournalError && error.code === 'JOURNAL_CORRUPT',
+  );
+
+  const independent = temp(t);
+  const secondJournal = new AdapterJournal(independent, true);
+  const sameIntentDifferentPrincipal = pendingRecord(keyA);
+  sameIntentDifferentPrincipal.row.context.principalId = 'agent-2';
+  secondJournal.create(pendingRecord(keyA));
+  secondJournal.create({ ...sameIntentDifferentPrincipal, row: { ...sameIntentDifferentPrincipal.row, key: keyB } });
+  assert.equal(secondJournal.list().length, 2);
+  secondJournal.close();
+});
+
+test('journal staging rename failure preserves prior record and never deletes foreign staging files', (t) => {
+  const dir = temp(t);
+  const journal = new AdapterJournal(dir, true);
+  const key = '23456789-abcd-4abc-8def-0123456789ab';
+  const created = journal.create(pendingRecord(key));
+  const before = fs.readFileSync(path.join(dir, 'adapters', 'operations', `${key}.json`));
+  const originalRename = fs.renameSync;
+  let inject = true;
+  Object.defineProperty(fs, 'renameSync', {
+    configurable: true,
+    value: ((from: fs.PathLike, to: fs.PathLike) => {
+      if (inject && String(to).endsWith(`${key}.json`)) {
+        inject = false;
+        const error = new Error('injected EIO') as NodeJS.ErrnoException;
+        error.code = 'EIO';
+        throw error;
+      }
+      return originalRename(from, to);
+    }) as typeof fs.renameSync,
+  });
+  try {
+    created.row.state = 'failed';
+    assert.throws(() => journal.save(created));
+  } finally {
+    Object.defineProperty(fs, 'renameSync', { configurable: true, value: originalRename });
+  }
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'adapters', 'operations', `${key}.json`)), before);
+  const staging = path.join(dir, 'adapters', 'staging');
+  assert.deepEqual(fs.readdirSync(staging), []);
+  const foreign = path.join(staging, 'foreign.tmp');
+  fs.writeFileSync(foreign, 'foreign');
+  journal.close();
+  const reopened = new AdapterJournal(dir, true);
+  assert.equal(reopened.get(key).row.state, 'unknown');
+  assert.equal(fs.readFileSync(foreign, 'utf8'), 'foreign');
+  reopened.close();
+});
+
+test('policy intersects scopes, defaults a write scope to ask, and Automatic accepts new inputs unless narrowed', (t) => {
+  const dir = temp(t);
+  const store = new AdapterPolicyStore(dir);
+  const project = 'C:/work/project';
+  const base = {
+    connectionId: 'c1',
+    revision: 'r1',
+    destination: 'site-a',
+    operation: 'reply',
+    capability: 'site.reply',
+  };
+  const rights: AdapterPolicyScope[] = [{ ...base, mode: 'ask' }];
+  const policy: ProjectAdapterPolicy = {
+    version: 1,
+    epoch: 1,
+    git: {},
+    trade: [],
+  };
+  store.write(project, policy);
+  assert.equal(store.evaluate(project, rights, base, undefined, { text: 'one' }).mode, 'ask');
+  policy.epoch++;
+  rights[0] = { ...base, mode: 'automatic' };
+  store.write(project, policy);
+  assert.equal(store.evaluate(project, rights, base, undefined, { text: 'one' }).mode, 'automatic');
+  assert.equal(store.evaluate(project, rights, base, 'ask', { text: 'new input' }).mode, 'ask');
+  policy.epoch++;
+  rights[0] = { ...base, mode: 'automatic', allowedInputs: [{ text: 'one' }] };
+  store.write(project, policy);
+  assert.equal(store.evaluate(project, rights, base, undefined, { text: 'one' }).allowed, true);
+  assert.equal(store.evaluate(project, rights, base, undefined, { text: 'two' }).code, 'INPUT_NOT_ALLOWED');
+  assert.equal(adapterModeIntersection(['automatic', 'ask', 'forbidden']), 'forbidden');
+});

@@ -17,3 +17,4 @@ e2e-linux-results/
 !.env.*.example
 Thumbs.db
 Desktop.ini
+app/native-bin/

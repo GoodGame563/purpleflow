@@ -10,6 +10,7 @@
   "scripts": {
     "postinstall": "node scripts/fix-node-pty.mjs",
     "build:core": "npm run build -w @purpleflow/core",
+    "build:windows-owner": "node scripts/build-windows-owner.mjs",
     "dev": "npm run dev -w @purpleflow/app",
     "dev:installer": "npm run dev -w @purpleflow/installer",
     "build": "npm run build -w @purpleflow/core && npm run build -w @purpleflow/app && npm run build -w @purpleflow/installer",

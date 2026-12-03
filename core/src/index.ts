@@ -40,3 +40,7 @@ export type {
 export type { MemoryRuntime } from './services/memory.js';
 export { createMemoryRegistry, matches } from './services/memory.js';
 export { explicitProxyUrl, personalProxy, personalEnv, retiredEndpoint } from './retired-provider.js';
+export { canonical, validate } from './adapters/schema.js';
+export { parseManifest } from './adapters/manifest.js';
+export { inspect as inspectAdapterPackage, install as installAdapterPackage } from './adapters/packages.js';
+export { invoke as invokeAdapter, AdapterTransportError, ADAPTER_LIMIT_BYTES } from './adapters/transport.js';
