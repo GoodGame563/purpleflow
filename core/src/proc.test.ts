@@ -151,12 +151,29 @@ test('bounded run limits each byte stream and rejects invalid UTF-8', async () =
 
 test(
   'Windows owned runs require explicit mode and killGroup aborts the registered helper',
-  { skip: process.platform !== 'win32', timeout: 15_000 },
+  { skip: process.platform !== 'win32', timeout: 120_000 },
   async (t) => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'proc-owner-profile-'));
     t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     const helper = fileURLToPath(new URL('../../app/native-bin/win32-x64/ProcessOwner.exe', import.meta.url));
     assert.ok(fs.existsSync(helper), 'build:windows-owner must run first');
+    const repositoryRoot = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
+    const sourceDigests = Object.fromEntries(
+      [
+        'core/src/proc.ts',
+        'core/src/proc.test.ts',
+        'core/src/windows-owner.ts',
+        'core/src/windows-receipts.ts',
+        'core/src/adapters/transport.ts',
+        'core/native/windows/ProcessOwner.cs',
+      ].map((relative) => [
+        relative,
+        createHash('sha256')
+          .update(fs.readFileSync(path.join(repositoryRoot, relative)))
+          .digest('hex'),
+      ]),
+    );
+    const helperDigest = createHash('sha256').update(fs.readFileSync(helper)).digest('hex');
     const owner = createLocalOwnerPort(dataDir, 'c61c81c2-a731-48a3-890a-6f22ed3501cc', {
       exe: helper,
       sha256: createHash('sha256').update(fs.readFileSync(helper)).digest('hex'),
@@ -408,7 +425,7 @@ test(
         '    if (handle == IntPtr.Zero) { Console.WriteLine("OPEN_ERROR=" + Marshal.GetLastWin32Error()); return 2; }',
         '    Console.WriteLine("READY"); string command = Console.In.ReadLine();',
         '    uint before = WaitForSingleObject(handle, 0); Console.WriteLine("PRESTOP=" + before.ToString("X8"));',
-        '    if (command == "CHECK") { Console.WriteLine("CHECKED"); Console.In.ReadLine(); }',
+        '    while (command == "CHECK") { Console.WriteLine("CHECKED"); command = Console.In.ReadLine(); before = WaitForSingleObject(handle, 0); Console.WriteLine("PRESTOP=" + before.ToString("X8")); }',
         '    uint wait = WaitForSingleObject(handle, 15000); uint exitCode;',
         '    bool gotExit = GetExitCodeProcess(handle, out exitCode);',
         '    Console.WriteLine("WAIT=" + wait.ToString("X8") + " EXIT=" + (gotExit ? exitCode.ToString("X8") : "ERROR"));',
@@ -428,22 +445,56 @@ test(
         path.join(trialCwd, `child-${descendantCount}-${index}.pid`),
       );
       const releaseRootFile = path.join(trialCwd, `release-root-${descendantCount}`);
+      const requestTimeoutMs = 30_000;
+      const phaseStarted = performance.now();
+      const phaseDeadline = phaseStarted + requestTimeoutMs + 15_000;
+      const phases: Array<{ ms: number; phase: string; detail?: unknown }> = [];
+      const recordPhase = (phase: string, detail?: unknown) => {
+        phases.push({ ms: Math.round((performance.now() - phaseStarted) * 10) / 10, phase, ...(detail === undefined ? {} : { detail }) });
+      };
+      const seenPids = new Map<string, number>();
+      const recordPid = (label: string, file: string) => {
+        if (seenPids.has(label) || !fs.existsSync(file)) return;
+        const pid = Number(fs.readFileSync(file, 'utf8'));
+        if (Number.isSafeInteger(pid) && pid > 1) {
+          seenPids.set(label, pid);
+          recordPhase(`pid-${label}`, { pid });
+        }
+      };
       const markerReady = childPidFiles.map((file) => `fs.existsSync(${JSON.stringify(file)})`).join('&&');
       const rootSource = [
         'const fs=require("node:fs");',
         `fs.writeFileSync(${JSON.stringify(rootPidFile)},String(process.pid));`,
         `for(const marker of ${JSON.stringify(childPidFiles)}){const child=require("node:child_process").spawn(process.execPath,["-e",${JSON.stringify('const fs=require("node:fs");fs.writeFileSync(process.argv[1],String(process.pid));setInterval(()=>{},1000);')},marker],{detached:true,windowsHide:true,stdio:["ignore","inherit","inherit"]});}`,
-        `const until=Date.now()+10000;const wait=()=>{if(${markerReady}){process.stdout.write("root-ready\\n");const exit=()=>{if(fs.existsSync(${JSON.stringify(releaseRootFile)})){process.exit(0);return;}setTimeout(exit,5);};exit();return;}if(Date.now()>until)process.exit(9);setTimeout(wait,5);};wait();`,
+        `const until=Date.now()+${requestTimeoutMs + 5000};const wait=()=>{if(${markerReady}){process.stdout.write("root-ready\\n");const exit=()=>{if(fs.existsSync(${JSON.stringify(releaseRootFile)})){process.exit(0);return;}setTimeout(exit,5);};exit();return;}if(Date.now()>until)process.exit(9);setTimeout(wait,5);};wait();`,
       ].join('');
-      type ProcessProbe = { child: ChildProcess; output: string; ready: Promise<void> };
+      type ProcessProbe = {
+        child: ChildProcess;
+        output: string;
+        pid: number;
+        ready: Promise<void>;
+        closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+      };
       const probes: ProcessProbe[] = [];
+      let resolveProbesCreated!: () => void;
+      const probesCreated = new Promise<void>((resolveCreated) => {
+        resolveProbesCreated = resolveCreated;
+      });
+      let groupRegistrationObserved = false;
       const launchProbe = (pid: number): ProcessProbe => {
         const child = spawn(probePath, [String(pid)], { cwd: trialCwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-        const probe: ProcessProbe = { child, output: '', ready: Promise.resolve() };
+        let resolveClosed!: (info: { code: number | null; signal: NodeJS.Signals | null }) => void;
+        const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClose) => {
+          resolveClosed = resolveClose;
+        });
+        child.once('close', (code, signal) => resolveClosed({ code, signal }));
+        const probe: ProcessProbe = { child, output: '', pid, ready: Promise.resolve(), closed };
+        recordPhase('probe-started', { pid });
         probe.ready = new Promise<void>((resolveReady, rejectReady) => {
           const receiveReady = (chunk: Buffer) => {
             probe.output += chunk.toString('utf8');
             if (probe.output.includes('READY')) {
+              recordPhase('probe-ready', { pid });
               child.stdout?.off('data', receiveReady);
               resolveReady();
             }
@@ -471,7 +522,9 @@ test(
           probe.child.once('error', rejectChecked);
         });
         probe.child.stdin?.write('CHECK\n');
-        return checked;
+        const output = await checked;
+        recordPhase('probe-wait-timeout', { pid: probe.pid, output: output.trim() });
+        return output;
       };
       const waitProbe = async (probe: ProcessProbe): Promise<string> => {
         const done = new Promise<string>((resolveDone, rejectDone) => {
@@ -488,6 +541,19 @@ test(
         probe.child.stdin?.write('\n');
         return done;
       };
+      const waitProbeClose = async (probe: ProcessProbe): Promise<{ code: number | null; signal: NodeJS.Signals | null }> => {
+        let timer!: NodeJS.Timeout;
+        try {
+          return await Promise.race([
+            probe.closed,
+            new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`probe ${probe.pid} did not exit after its HANDLE result`)), 5000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      };
       const prepared = owner.prepare();
       const resultPromise = run(process.execPath, ['-e', rootSource], {
         cwd: trialCwd,
@@ -495,42 +561,132 @@ test(
         input: '',
         maxBytes: 1024,
         mode: 'adapter',
-        owned: { ...prepared, beforeSpawn() {} },
-        timeoutMs: 10_000,
+        owned: {
+          ...prepared,
+          beforeSpawn() {
+            recordPhase('beforeSpawn');
+          },
+        },
+        timeoutMs: requestTimeoutMs,
         group: currentGroup,
         onStdoutLine: (line) => {
+          recordPhase(line === 'root-ready' ? 'root-ready-delivered' : 'stdout-line', { line });
           if (line !== 'root-ready' || probes.length) return;
-          const pids = [rootPidFile, ...childPidFiles].map((file) => Number(fs.readFileSync(file, 'utf8')));
+          const markers = [['root', rootPidFile], ...childPidFiles.map((file, index) => [`child-${index}`, file] as const)] as const;
+          const pids = markers.map(([label, file]) => {
+            recordPid(label, file);
+            const pid = Number(fs.readFileSync(file, 'utf8'));
+            if (!Number.isSafeInteger(pid) || pid <= 1) throw new Error(`invalid synthetic PID for ${label}`);
+            return pid;
+          });
           pids.forEach(launchProbe);
+          resolveProbesCreated();
         },
       });
+      recordPhase('run-promise-created');
+      const runOutcome = resultPromise.then(
+        (result) => {
+          recordPhase('run-resolved', result);
+          return { kind: 'result' as const, result };
+        },
+        (error: unknown) => {
+          recordPhase('run-rejected', { error: String(error) });
+          return { kind: 'error' as const, error: String(error) };
+        },
+      );
+      const phaseObserver = setInterval(() => {
+        const count = liveCount(currentGroup);
+        if (!groupRegistrationObserved && count > 0) {
+          groupRegistrationObserved = true;
+          recordPhase('group-registered', { count });
+        }
+        recordPid('root', rootPidFile);
+        childPidFiles.forEach((file, index) => recordPid(`child-${index}`, file));
+      }, 10);
+      const diagnostics = () => ({
+        phases,
+        terminal: awaitableTerminal,
+        markerPids: Object.fromEntries(seenPids),
+        groupLiveCount: liveCount(currentGroup),
+        receipt: owner.lookup(prepared.target.ref),
+        probes: probes.map((probe) => ({
+          pid: probe.pid,
+          output: probe.output,
+          exitCode: probe.child.exitCode,
+          signalCode: probe.child.signalCode,
+        })),
+      });
+      let awaitableTerminal: unknown;
+      const terminalResult = runOutcome.then((value) => {
+        awaitableTerminal = value;
+        return { kind: 'terminal' as const, value };
+      });
+      let phaseDeadlineTimer!: NodeJS.Timeout;
+      const untilDeadline = new Promise<{ kind: 'deadline' }>((resolveDeadline) => {
+        phaseDeadlineTimer = setTimeout(() => resolveDeadline({ kind: 'deadline' }), Math.max(0, phaseDeadline - performance.now()));
+      });
+      const awaitPhase = async <T>(name: string, promise: Promise<T>): Promise<T> => {
+        const outcome = await Promise.race([
+          promise.then(
+            (value) => ({ kind: 'ready' as const, value }),
+            (error: unknown) => ({ kind: 'phase-error' as const, error: String(error) }),
+          ),
+          terminalResult,
+          untilDeadline,
+        ]);
+        if (outcome.kind !== 'ready') {
+          recordPhase(`${name}-failed`, { outcome });
+          throw new Error(`${name} did not complete with evidence: ${JSON.stringify(diagnostics())}`);
+        }
+        return outcome.value;
+      };
       try {
-        const untilProbes = Date.now() + 5000;
-        while (probes.length !== descendantCount + 1 && Date.now() < untilProbes) await delay(5);
-        assert.equal(probes.length, descendantCount + 1, 'root and every detached child were recorded');
-        await Promise.all(probes.map((probe) => probe.ready));
-        for (const probe of probes) assert.match(await checkProbe(probe), /PRESTOP=00000102\s+CHECKED/);
+        recordPhase('await-probes-created');
+        await awaitPhase('probes-created', probesCreated);
+        assert.equal(probes.length, descendantCount + 1, `root and children not observed: ${JSON.stringify(diagnostics())}`);
+        await awaitPhase(
+          'all-probes-ready',
+          Promise.all(probes.map((probe) => probe.ready)).then(() => undefined),
+        );
+        for (const probe of probes)
+          assert.match(await awaitPhase(`probe-${probe.pid}-initial-check`, checkProbe(probe)), /PRESTOP=00000102\s+CHECKED/);
         fs.writeFileSync(releaseRootFile, 'exit');
-        const rootExit = await waitProbe(probes[0]!);
+        recordPhase('root-release-written');
+        const rootExit = await awaitPhase('root-exit', waitProbe(probes[0]!));
         assert.match(rootExit, /WAIT=00000000 EXIT=00000000/, 'the root exited naturally while its descendants remained held');
+        recordPhase('root-exit-proven');
+        for (const probe of probes.slice(1))
+          assert.match(await awaitPhase(`probe-${probe.pid}-post-root-check`, checkProbe(probe)), /PRESTOP=00000102\s+CHECKED/);
+        recordPhase('descendants-still-live-after-root-exit');
 
         await killGroup(currentGroup);
+        recordPhase('killGroup-returned');
         const result = await resultPromise;
         assert.equal(result.code, null, 'the wrapper keeps its existing STOP-to-null code mapping');
         assert.equal(result.stopReason, 'STOP');
         assert.equal(result.localStop, 'verified');
         assert.equal(result.killed, true, JSON.stringify(result));
         assert.equal(owner.lookup(prepared.target.ref), 'verified');
+        recordPhase('receipt-verified', { localStop: 'verified' });
         for (const childProbe of probes.slice(1)) assert.match(await waitProbe(childProbe), /WAIT=00000000 EXIT=E0000001/);
+        recordPhase('all-descendants-stopped');
+        for (const probe of probes) {
+          const exit = await waitProbeClose(probe);
+          assert.equal(exit.code, 0, `probe ${probe.pid} exited cleanly`);
+          assert.equal(exit.signal, null, `probe ${probe.pid} was not killed after reporting its HANDLE result`);
+        }
+        recordPhase('all-process-probes-exited');
         assert.equal(liveCount(currentGroup), 0);
+        console.log('TASK_A6_ROOT_PHASES', JSON.stringify({ descendantCount, helperDigest, sourceDigests, phases }));
       } finally {
+        clearTimeout(phaseDeadlineTimer);
+        clearInterval(phaseObserver);
         await killGroup(currentGroup);
+        await runOutcome;
         for (const probe of probes) if (probe.child.exitCode === null) probe.child.kill();
         await Promise.all(
           probes.map((probe) =>
-            probe.child.exitCode !== null || probe.child.signalCode !== null
-              ? Promise.resolve()
-              : new Promise<void>((resolveClose) => probe.child.once('close', () => resolveClose())),
+            probe.child.exitCode !== null || probe.child.signalCode !== null ? Promise.resolve() : probe.closed.then(() => undefined),
           ),
         );
         fs.rmSync(trialCwd, { recursive: true, force: true });

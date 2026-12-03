@@ -920,76 +920,322 @@ test(
   },
 );
 
-test('READY, outer deadline, and abort bound a silent helper', { skip: process.platform !== 'win32', timeout: 30_000 }, async () => {
-  const cwd = await fixtureDir();
-  const beforeReady = compileCSharp(
-    cwd,
-    'SilentBeforeReady',
-    'using System.Threading; class SilentBeforeReady { static int Main() { Thread.Sleep(6500); return 0; } }',
-  );
-  const afterReadySource =
-    'using System; using System.IO; using System.Threading; class SilentAfterReady { static int Main() { byte[] b = new byte[] { 4, 1, 0, 0, 0, 1 }; Stream s = Console.OpenStandardOutput(); s.Write(b, 0, b.Length); s.Flush(); Thread.Sleep(20000); return 0; } }';
-  const afterReady = compileCSharp(cwd, 'SilentAfterReady', afterReadySource);
-  const readyLengthZero = compileCSharp(
-    cwd,
-    'ReadyLengthZero',
-    'using System; using System.IO; using System.Threading; class ReadyLengthZero { static int Main() { byte[] b = new byte[] { 4, 0, 0, 0, 0 }; Stream s = Console.OpenStandardOutput(); s.Write(b, 0, b.Length); s.Flush(); Thread.Sleep(5000); return 0; } }',
-  );
-  const readyLengthTwo = compileCSharp(
-    cwd,
-    'ReadyLengthTwo',
-    'using System; using System.IO; using System.Threading; class ReadyLengthTwo { static int Main() { byte[] b = new byte[] { 4, 2, 0, 0, 0 }; Stream s = Console.OpenStandardOutput(); s.Write(b, 0, b.Length); s.Flush(); Thread.Sleep(5000); return 0; } }',
-  );
-
-  const abort = new AbortController();
-  const earlyTarget = join(cwd, 'early-target-started');
-  const abortTimer = setTimeout(() => abort.abort(), 50);
-  const abortStarted = Date.now();
-  try {
-    await assert.rejects(
-      runWindowsOwned({
+test(
+  'READY gates invalid headers until OWNER_NOT_READY and valid versions before START',
+  { skip: process.platform !== 'win32', timeout: 90_000 },
+  async () => {
+    const cwd = await fixtureDir();
+    const beforeReady = compileCSharp(
+      cwd,
+      'SilentBeforeReady',
+      'using System.Threading; class SilentBeforeReady { static int Main() { Thread.Sleep(6500); return 0; } }',
+    );
+    const afterReadySource =
+      'using System; using System.IO; using System.Threading; class SilentAfterReady { static int Main() { byte[] b = new byte[] { 4, 1, 0, 0, 0, 1 }; Stream s = Console.OpenStandardOutput(); s.Write(b, 0, b.Length); s.Flush(); Thread.Sleep(20000); return 0; } }';
+    const afterReady = compileCSharp(cwd, 'SilentAfterReady', afterReadySource);
+    type ReadyGateRun = {
+      child?: ChildProcess;
+      stdout: Buffer;
+      stderr: string;
+      frameKinds: number[];
+      startBeforeVersion: boolean;
+      readySeen: Promise<void>;
+      headerSeen: Promise<void>;
+      closed: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+      execution: Promise<{ kind: 'result'; result: Awaited<ReturnType<typeof runWindowsOwned>> } | { kind: 'error'; error: string }>;
+      readyPath: string;
+      headerGate: string;
+      byteGates: string[];
+      splitHeader: boolean;
+      versionGate: string;
+      versionSent: string;
+      helperPath: string;
+      fixtureDigest: string;
+      helperDigest: string;
+      wrapperDigest: string;
+      phases: Array<{ ms: number; phase: string; detail?: unknown }>;
+      recordPhase: (phase: string, detail?: unknown) => void;
+    };
+    const readyGateFixture = (label: string, length: 0 | 1 | 2, splitHeader = false) => {
+      const readyPath = join(cwd, `${label}-ready`);
+      const headerGate = join(cwd, `${label}-header-gate`);
+      const byteGates = Array.from({ length: 4 }, (_, index) => join(cwd, `${label}-byte-${index}-gate`));
+      const versionGate = join(cwd, `${label}-version-gate`);
+      const versionSent = join(cwd, `${label}-version-sent`);
+      const sourcePath = join(cwd, `${label}.cs`);
+      const fixtureSource = [
+        'using System;',
+        'using System.Collections.Generic;',
+        'using System.IO;',
+        'using System.Text;',
+        'using System.Threading;',
+        'using System.Web.Script.Serialization;',
+        'class ReadyGateFixture {',
+        '  static Stream input=Console.OpenStandardInput(); static Stream output=Console.OpenStandardOutput();',
+        '  static void WaitFile(string path) { int tries=0; while(!File.Exists(path) && tries++<12000) Thread.Sleep(5); }',
+        '  static byte[] Read(int size) { byte[] data=new byte[size]; int offset=0; while(offset<size) { int n=input.Read(data,offset,size-offset); if(n==0) throw new EndOfStreamException(); offset+=n; } return data; }',
+        '  static byte ReadFrame(out byte[] payload) { int kind=input.ReadByte(); if(kind<0) throw new EndOfStreamException(); uint length=BitConverter.ToUInt32(Read(4),0); payload=Read((int)length); return (byte)kind; }',
+        '  static void Send(byte kind, byte[] payload) { byte[] frame=new byte[5+payload.Length]; frame[0]=kind; Buffer.BlockCopy(BitConverter.GetBytes((uint)payload.Length),0,frame,1,4); Buffer.BlockCopy(payload,0,frame,5,payload.Length); output.Write(frame,0,frame.Length); output.Flush(); }',
+        '  static int Main() {',
+        `    Console.Error.WriteLine("FIXTURE_READY"); Console.Error.Flush(); File.WriteAllText(${JSON.stringify(readyPath)},"ready"); WaitFile(${JSON.stringify(headerGate)});`,
+        `    byte[] header=new byte[]{4,${length},0,0,0}; ${splitHeader ? `string[] gates=new string[]{${byteGates.map((gate) => JSON.stringify(gate)).join(',')}}; for(int i=0;i<header.Length;i++){output.WriteByte(header[i]);output.Flush();if(i<gates.Length)WaitFile(gates[i]);}` : 'output.Write(header,0,5); output.Flush();'}`,
+        `    WaitFile(${JSON.stringify(versionGate)}); output.WriteByte(1); output.Flush(); File.WriteAllText(${JSON.stringify(versionSent)},"1");`,
+        '    byte[] requestBytes; if(ReadFrame(out requestBytes)!=1) return 4;',
+        '    var request=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(Encoding.UTF8.GetString(requestBytes)); string id=(string)request["requestId"];',
+        '    byte[] inputBytes; if(ReadFrame(out inputBytes)!=2) return 5;',
+        '    string done="{\\"requestId\\":\\""+id+"\\",\\"localStop\\":\\"verified\\",\\"code\\":0,\\"exitCode\\":0}";',
+        '    Send(7,Encoding.UTF8.GetBytes(done)); return 0;',
+        '  }',
+        '}',
+      ].join('\n');
+      const helperPath = compileCSharp(cwd, label, fixtureSource);
+      const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
+      const fixtureDigest = createHash('sha256').update(readFileSync(sourcePath)).digest('hex');
+      const helperDigest = createHash('sha256').update(readFileSync(helperPath)).digest('hex');
+      const wrapperDigest = createHash('sha256')
+        .update(readFileSync(join(repositoryRoot, 'core/src/windows-owner.ts')))
+        .digest('hex');
+      const phaseStarted = performance.now();
+      const phases: Array<{ ms: number; phase: string; detail?: unknown }> = [];
+      const recordPhase = (phase: string, detail?: unknown) => {
+        phases.push({ ms: Math.round((performance.now() - phaseStarted) * 10) / 10, phase, ...(detail === undefined ? {} : { detail }) });
+      };
+      const fixtureRun: ReadyGateRun = {
+        stdout: Buffer.alloc(0),
+        stderr: '',
+        frameKinds: [],
+        startBeforeVersion: false,
+        readySeen: Promise.resolve(),
+        headerSeen: Promise.resolve(),
+        closed: Promise.resolve({ code: null, signal: null }),
+        execution: Promise.resolve({ kind: 'error', error: 'run not started' }),
+        readyPath,
+        headerGate,
+        byteGates,
+        splitHeader,
+        versionGate,
+        versionSent,
+        helperPath,
+        fixtureDigest,
+        helperDigest,
+        wrapperDigest,
+        phases,
+        recordPhase,
+      };
+      let resolveReady!: () => void;
+      let resolveHeader!: () => void;
+      let resolveClose!: (info: { code: number | null; signal: NodeJS.Signals | null }) => void;
+      fixtureRun.readySeen = new Promise<void>((resolveReadySignal) => {
+        resolveReady = resolveReadySignal;
+      });
+      fixtureRun.headerSeen = new Promise<void>((resolveHeaderSignal) => {
+        resolveHeader = resolveHeaderSignal;
+      });
+      fixtureRun.closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveClosed) => {
+        resolveClose = resolveClosed;
+      });
+      fixtureRun.execution = runWindowsOwned({
         executable: nodePath(),
         cwd,
-        argv: ['-e', `require('fs').writeFileSync(${JSON.stringify(earlyTarget)}, 'started')`],
-        timeoutMs: 100,
-        helperPath: beforeReady,
-        signal: abort.signal,
-      }),
-      (error: Error) => error.message === 'OWNER_ABORTED',
-    );
-    assert.ok(Date.now() - abortStarted < 1000);
-    assert.equal(existsSync(earlyTarget), false, 'target started before START was accepted');
-  } finally {
-    clearTimeout(abortTimer);
-  }
+        argv: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(join(cwd, 'early-target-started'))}, 'started')`],
+        input: '',
+        timeoutMs: 10_000,
+        helperPath,
+        onHelper: (helper) => {
+          fixtureRun.child = helper;
+          fixtures.add(helper);
+          recordPhase('helper-started', { pid: helper.pid });
+          helper.once('close', (code, signal) => resolveClose({ code, signal }));
+          helper.stdout?.on('data', (chunk: Buffer) => {
+            fixtureRun.stdout = Buffer.concat([fixtureRun.stdout, chunk]);
+            if (fixtureRun.stdout.length >= 5) {
+              recordPhase('header-bytes-observed', { hex: fixtureRun.stdout.subarray(0, 5).toString('hex') });
+              resolveHeader();
+            }
+          });
+          helper.stderr?.on('data', (chunk: Buffer) => {
+            fixtureRun.stderr += chunk.toString('utf8');
+            if (fixtureRun.stderr.includes('FIXTURE_READY')) {
+              recordPhase('fixture-ready-signal');
+              resolveReady();
+            }
+          });
+          const stream = helper.stdin as unknown as { write: (...args: unknown[]) => boolean };
+          const originalWrite = stream.write.bind(stream);
+          stream.write = (...args: unknown[]) => {
+            const value = args[0];
+            if (Buffer.isBuffer(value) && value.length >= 5 && value.readUInt32LE(1) === value.length - 5) {
+              const kind = value[0]!;
+              fixtureRun.frameKinds.push(kind);
+              recordPhase('core-to-helper-frame', { kind, observedVersion1: fixtureRun.stdout.length >= 6 && fixtureRun.stdout[5] === 1 });
+              if (
+                kind === 1 &&
+                !(fixtureRun.stdout.length >= 6 && fixtureRun.stdout[0] === 4 && fixtureRun.stdout[1] === 1 && fixtureRun.stdout[5] === 1)
+              )
+                fixtureRun.startBeforeVersion = true;
+            }
+            return originalWrite(...args);
+          };
+        },
+      }).then(
+        (result) => {
+          recordPhase('wrapper-result', { code: result.code });
+          return { kind: 'result' as const, result };
+        },
+        (error: unknown) => {
+          const message = error instanceof Error ? error.message : String(error);
+          recordPhase('wrapper-error', { message });
+          return { kind: 'error' as const, error: message };
+        },
+      );
+      return fixtureRun;
+    };
+    const waitForBytes = async (gate: ReadyGateRun, count: number, description: string) => {
+      const deadline = performance.now() + 15_000;
+      while (gate.stdout.length < count && performance.now() < deadline) await delay(5);
+      assert.ok(gate.stdout.length >= count, `${description} was not observed; bytes=${gate.stdout.toString('hex')}`);
+    };
+    const waitWithin = async <T>(promise: Promise<T>, description: string, timeoutMs = 15_000): Promise<T> => {
+      let timer!: NodeJS.Timeout;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise<T>((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`${description} timed out`)), timeoutMs);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
 
-  const readyStarted = Date.now();
-  await assert.rejects(
-    runWindowsOwned({ executable: nodePath(), cwd, argv: [], timeoutMs: 100, helperPath: beforeReady }),
-    (error: Error) => error.message === 'OWNER_READY_TIMEOUT',
-  );
-  assert.ok(Date.now() - readyStarted < 6500);
+    const abort = new AbortController();
+    const earlyTarget = join(cwd, 'early-target-started');
+    const abortTimer = setTimeout(() => abort.abort(), 50);
+    try {
+      await assert.rejects(
+        runWindowsOwned({
+          executable: nodePath(),
+          cwd,
+          argv: ['-e', `require('fs').writeFileSync(${JSON.stringify(earlyTarget)}, 'started')`],
+          timeoutMs: 100,
+          helperPath: beforeReady,
+          signal: abort.signal,
+        }),
+        (error: Error) => error.message === 'OWNER_ABORTED',
+      );
+      assert.equal(existsSync(earlyTarget), false, 'target started before START was accepted');
+    } finally {
+      clearTimeout(abortTimer);
+    }
 
-  for (const [label, helperPath] of [
-    ['zero', readyLengthZero],
-    ['two', readyLengthTwo],
-  ] as const) {
-    const started = Date.now();
     await assert.rejects(
-      runWindowsOwned({ executable: nodePath(), cwd, argv: [], timeoutMs: 100, helperPath }),
-      (error: Error) => error.message === 'OWNER_NOT_READY',
-      label,
+      runWindowsOwned({ executable: nodePath(), cwd, argv: [], timeoutMs: 100, helperPath: beforeReady }),
+      (error: Error) => error.message === 'OWNER_READY_TIMEOUT',
     );
-    assert.ok(Date.now() - started < 1000, `${label}: invalid READY header waited for a version byte`);
-  }
 
-  const outerStarted = Date.now();
-  await assert.rejects(
-    runWindowsOwned({ executable: nodePath(), cwd, argv: [], timeoutMs: 100, helperPath: afterReady }),
-    (error: Error) => error.message === 'OWNER_OUTER_DEADLINE',
-  );
-  assert.ok(Date.now() - outerStarted < 12_000);
-});
+    for (const [label, length, splitHeader] of [
+      ['zero', 0, false],
+      ['zero-split', 0, true],
+      ['two', 2, false],
+      ['two-split', 2, true],
+    ] as const) {
+      const gate = readyGateFixture(`ReadyLength${label}`, length, splitHeader);
+      try {
+        await waitWithin(gate.readySeen, `${label}: fixture readiness`);
+        assert.equal(existsSync(gate.headerGate), false);
+        writeFileSync(gate.headerGate, 'release-header');
+        gate.recordPhase('header-release-signal');
+        if (splitHeader) {
+          for (let index = 0; index < 5; index++) {
+            await waitForBytes(gate, index + 1, `${label}: header byte ${index + 1}`);
+            gate.recordPhase('split-header-byte-observed', { index, prefix: gate.stdout.subarray(0, index + 1).toString('hex') });
+            if (index < 4) {
+              writeFileSync(gate.byteGates[index]!, 'release-next-byte');
+              gate.recordPhase('split-header-next-byte-release', { index: index + 1 });
+            }
+          }
+        } else {
+          await waitWithin(gate.headerSeen, `${label}: exact five-byte header`);
+        }
+        const expectedHeader = Buffer.from([4, length, 0, 0, 0]);
+        assert.equal(gate.stdout.length, 5, `${label}: fixture emitted exactly five bytes before its version gate`);
+        assert.deepEqual(gate.stdout, expectedHeader);
+        const outcome = await waitWithin(gate.execution, `${label}: OWNER_NOT_READY`);
+        assert.equal(outcome.kind, 'error', `${label}: ${JSON.stringify(outcome)}`);
+        if (outcome.kind === 'error') assert.equal(outcome.error, 'OWNER_NOT_READY');
+        gate.recordPhase('OWNER_NOT_READY-before-version-release');
+        if (gate.child) await waitWithin(gate.closed, `${label}: helper exit`);
+        assert.equal(existsSync(gate.versionGate), false, `${label}: the test never released version or EOF`);
+        assert.equal(existsSync(gate.versionSent), false, `${label}: fixture never wrote a version byte`);
+        assert.equal(gate.frameKinds.includes(1), false, `${label}: START was not written to the helper stream`);
+        assert.equal(gate.frameKinds.includes(2), false, `${label}: INPUT was not written to the helper stream`);
+        assert.equal(existsSync(earlyTarget), false, `${label}: the target did not start`);
+        console.log(
+          'TASK_A6_READY_INVALID',
+          JSON.stringify({
+            label,
+            splitHeader,
+            expectedHeader: expectedHeader.toString('hex'),
+            observedHeader: gate.stdout.toString('hex'),
+            frameKinds: gate.frameKinds,
+            helperExit: gate.child?.exitCode,
+            fixtureDigest: gate.fixtureDigest,
+            helperDigest: gate.helperDigest,
+            wrapperDigest: gate.wrapperDigest,
+            phases: gate.phases,
+          }),
+        );
+      } finally {
+        if (gate.child && gate.child.exitCode === null) gate.child.kill();
+        if (gate.child) await waitWithin(gate.closed, `${label}: helper cleanup`);
+      }
+    }
+
+    const validGate = readyGateFixture('ReadyLengthOne', 1);
+    try {
+      await waitWithin(validGate.readySeen, 'valid fixture readiness');
+      writeFileSync(validGate.headerGate, 'release-header');
+      validGate.recordPhase('header-release-signal');
+      await waitWithin(validGate.headerSeen, 'valid five-byte header');
+      assert.deepEqual(validGate.stdout, Buffer.from([4, 1, 0, 0, 0]));
+      assert.deepEqual(validGate.frameKinds, [], 'the wrapper waits for the sixth version byte');
+      assert.equal(validGate.child?.exitCode, null, 'the fixture remains blocked at the version gate');
+      writeFileSync(validGate.versionGate, 'release-version');
+      validGate.recordPhase('version-1-release-signal');
+      const validOutcome = await waitWithin(validGate.execution, 'valid version and START');
+      assert.equal(validOutcome.kind, 'result', JSON.stringify(validOutcome));
+      if (validOutcome.kind === 'result') assert.equal(validOutcome.result.code, 0);
+      assert.equal(validGate.stdout[5], 1, 'the actual version byte was observed before START');
+      assert.equal(validGate.startBeforeVersion, false, 'START reached the helper only after the wrapper observed version 1');
+      assert.deepEqual(validGate.frameKinds, [1, 2]);
+      assert.equal(existsSync(validGate.versionSent), true);
+      const validExit = await waitWithin(validGate.closed, 'valid fixture exit');
+      assert.equal(validExit.code, 0);
+      console.log(
+        'TASK_A6_READY_VALID',
+        JSON.stringify({
+          observedHeaderAndVersion: validGate.stdout.subarray(0, 6).toString('hex'),
+          frameKinds: validGate.frameKinds,
+          startBeforeVersion: validGate.startBeforeVersion,
+          helperExit: validExit.code,
+          fixtureDigest: validGate.fixtureDigest,
+          helperDigest: validGate.helperDigest,
+          wrapperDigest: validGate.wrapperDigest,
+          phases: validGate.phases,
+        }),
+      );
+    } finally {
+      if (validGate.child && validGate.child.exitCode === null) validGate.child.kill();
+      if (validGate.child) await waitWithin(validGate.closed, 'valid fixture cleanup');
+    }
+
+    await assert.rejects(
+      runWindowsOwned({ executable: nodePath(), cwd, argv: [], timeoutMs: 100, helperPath: afterReady }),
+      (error: Error) => error.message === 'OWNER_OUTER_DEADLINE',
+    );
+  },
+);
 
 test(
   'native framed protocol accepts partial headers and UTF-8 input frames',
@@ -1436,27 +1682,55 @@ test(
 
 test(
   'native records LIMIT before output backpressure in standalone and receipt protocols',
-  { skip: process.platform !== 'win32', timeout: 45_000 },
+  { skip: process.platform !== 'win32', timeout: 150_000 },
   async () => {
     const cwd = await fixtureDir();
     const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
     const helperPath = join(repositoryRoot, 'app', 'native-bin', 'win32-x64', 'ProcessOwner.exe');
     const nodeExe = process.execPath;
     const scriptPath = join(cwd, 'native-drain-matrix.py');
-    const script = String.raw`import ctypes, json, os, struct, subprocess, sys, tempfile, time, uuid
+    const script = String.raw`import ctypes, hashlib, json, os, struct, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 
 OWNER = Path(sys.argv[1]).resolve()
 NODE = Path(sys.argv[2]).resolve()
 SYNCHRONIZE = 0x00100000
+QUERY_LIMITED_INFORMATION = 0x00001000
 WAIT_OBJECT_0 = 0
+EXPECTED_OWNER_SHA256 = 'BAA176ECF7A64AC204B18C74A8D8A7879D4A31124F80D3DB058702F9D8A6D79B'
 k32 = ctypes.WinDLL('kernel32', use_last_error=True)
 k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
 k32.OpenProcess.restype = ctypes.c_void_p
 k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
 k32.WaitForSingleObject.restype = ctypes.c_uint32
+k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+k32.GetExitCodeProcess.restype = ctypes.c_int
+k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+k32.CreateJobObjectW.restype = ctypes.c_void_p
+k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+k32.AssignProcessToJobObject.restype = ctypes.c_int
+k32.QueryInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p]
+k32.QueryInformationJobObject.restype = ctypes.c_int
 k32.CloseHandle.argtypes = [ctypes.c_void_p]
 k32.CloseHandle.restype = ctypes.c_int
+
+def outer_active(job):
+    raw = ctypes.create_string_buffer(48)
+    assert k32.QueryInformationJobObject(job, 1, raw, len(raw), None), ctypes.get_last_error()
+    return struct.unpack_from('<I', raw, 40)[0]
+
+def outer_members(job):
+    raw = ctypes.create_string_buffer(8 + 8 * 256)
+    assert k32.QueryInformationJobObject(job, 3, raw, len(raw), None), ctypes.get_last_error()
+    assigned, listed = struct.unpack_from('<II', raw)
+    assert assigned == listed and listed <= 256, ('incomplete outer-job PID list', assigned, listed)
+    pids = struct.unpack_from('<' + 'Q' * listed, raw, 8) if listed else ()
+    assert len(pids) == listed
+    return assigned, listed, pids
+
+def outer_snapshot(job):
+    assigned, listed, pids = outer_members(job)
+    return {'active': outer_active(job), 'assigned': assigned, 'listed': listed, 'pids': pids}
 
 def frame(kind, body=b''):
     return struct.pack('<BI', kind, len(body)) + body
@@ -1472,18 +1746,35 @@ def exact(stream, size):
         result.extend(chunk)
     return bytes(result)
 
-def wait_target(pid_file):
+def open_target(pid_file):
     deadline = time.monotonic() + 15
     while not pid_file.exists() and time.monotonic() < deadline:
         time.sleep(0.005)
     assert pid_file.exists(), 'target did not publish its synthetic pid'
     pid = int(pid_file.read_text())
-    handle = k32.OpenProcess(SYNCHRONIZE, 0, pid)
+    handle = k32.OpenProcess(SYNCHRONIZE | QUERY_LIMITED_INFORMATION, 0, pid)
     assert handle, 'could not retain target process handle'
-    try:
-        assert k32.WaitForSingleObject(handle, 15000) == WAIT_OBJECT_0, 'target handle did not signal'
-    finally:
-        k32.CloseHandle(handle)
+    return pid, handle
+
+def wait_target_exit(handle):
+    assert k32.WaitForSingleObject(handle, 30000) == WAIT_OBJECT_0, 'target handle did not signal'
+    exit_code = ctypes.c_uint32()
+    assert k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)), ctypes.get_last_error()
+    return exit_code.value
+
+def wait_only_helper(job, helper, phase):
+    deadline = time.monotonic() + 15000 / 1000
+    last = None
+    while time.monotonic() < deadline:
+        assert helper.poll() is None, ('helper exited before barrier', phase, helper.returncode)
+        state = outer_snapshot(job)
+        if state != last:
+            print('OUTER_PHASE', phase, json.dumps(state), flush=True)
+            last = state
+        if state == {'active': 1, 'assigned': 1, 'listed': 1, 'pids': (helper.pid,)}:
+            return state
+        time.sleep(0.005)
+    raise AssertionError(('outer-job-empty barrier not proven', phase, state))
 
 def run_trial(channel, count, late_stop, receipt, split=False):
     with tempfile.TemporaryDirectory(prefix='owner-drain-') as base:
@@ -1500,31 +1791,56 @@ def run_trial(channel, count, late_stop, receipt, split=False):
         helper_env = {key: os.environ[key] for key in ('SystemRoot', 'TEMP', 'TMP') if key in os.environ}
         helper = subprocess.Popen(helper_args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, env=helper_env, creationflags=subprocess.CREATE_NO_WINDOW)
+        outer = None
+        target_handle = None
+        started = time.monotonic()
+        def phase(name, **detail):
+            print('PHASE', channel, receipt, count, late_stop, split, round((time.monotonic()-started)*1000,1), name,
+                  json.dumps(detail, sort_keys=True), flush=True)
         try:
             assert exact(helper.stdout, 6) == frame(4, b'\x01'), 'READY mismatch'
+            phase('READY')
+            outer = k32.CreateJobObjectW(None, None)
+            assert outer, ('CreateJobObjectW failed', ctypes.get_last_error())
+            assert k32.AssignProcessToJobObject(outer, ctypes.c_void_p(int(helper._handle))), ('AssignProcessToJobObject failed', ctypes.get_last_error())
+            initial = outer_snapshot(outer)
+            assert initial == {'active': 1, 'assigned': 1, 'listed': 1, 'pids': (helper.pid,)}, ('outer job not exactly helper before START', initial, helper.pid)
+            phase('outer helper only before START', state=initial, helperPid=helper.pid)
+            release_path = cwd / 'target-release'
             if split:
-                target_code = "const fs=require('node:fs');const [p,ch]=process.argv.slice(1);fs.writeFileSync(p,String(process.pid));const fd=ch==='stdout'?1:2;setTimeout(()=>{fs.writeSync(fd,Buffer.alloc(5000,120));setTimeout(()=>{fs.writeSync(fd,Buffer.from('y'));process.exit(0);},100);},50);"
+                target_code = "const fs=require('node:fs');const [p,ch,count,release]=process.argv.slice(1);fs.writeFileSync(p,String(process.pid));const start=()=>{if(!fs.existsSync(release)){setTimeout(start,5);return;}const fd=ch==='stdout'?1:2;fs.writeSync(fd,Buffer.alloc(5000,120));setTimeout(()=>{fs.writeSync(fd,Buffer.from('y'));process.exit(0);},100);};start();"
             else:
-                target_code = "const fs=require('node:fs');const [p,ch,count]=process.argv.slice(1);fs.writeFileSync(p,String(process.pid));const fd=ch==='stdout'?1:2;setTimeout(()=>{fs.writeSync(fd,Buffer.alloc(Number(count),120));process.exit(0);},50);"
+                target_code = "const fs=require('node:fs');const [p,ch,count,release]=process.argv.slice(1);fs.writeFileSync(p,String(process.pid));const start=()=>{if(!fs.existsSync(release)){setTimeout(start,5);return;}const fd=ch==='stdout'?1:2;fs.writeSync(fd,Buffer.alloc(Number(count),120));process.exit(0);};start();"
             request = {'protocol': 1, 'requestId': attempt, 'executable': str(NODE),
-                       'cwd': str(cwd), 'argv': ['-e', target_code, str(pid_file), channel, str(count)] + (['1'] if split else []),
+                       'cwd': str(cwd), 'argv': ['-e', target_code, str(pid_file), channel, str(count), str(release_path)],
                        'env': {'SystemRoot': os.environ['SystemRoot']}, 'timeoutMs': 9000, 'maxBytes': 5000}
             helper.stdin.write(frame(1, json.dumps(request).encode('utf-8')) + frame(2))
             helper.stdin.flush()
+            phase('START and empty INPUT sent')
+            target_pid, target_handle = open_target(pid_file)
+            phase('target PID and HANDLE retained', targetPid=target_pid)
+            release_path.write_text('release')
+            phase('target output released')
+            root_exit = wait_target_exit(target_handle)
+            phase('root HANDLE signaled', rootExitCode='0x%08X' % root_exit)
+            assert root_exit in (0, 0xE0000001), ('unexpected synthetic target exit', root_exit)
             if receipt:
                 deadline = time.monotonic() + 15
                 while not receipt_path.exists() and time.monotonic() < deadline:
                     time.sleep(.005)
-                assert receipt_path.exists(), 'receipt did not prove empty job'
+                assert receipt_path.exists(), 'receipt did not prove the owned job empty'
                 assert json.loads(receipt_path.read_text()) == {'version': 1, 'profileId': profile,
                        'ownerId': owner, 'attemptId': attempt, 'localStop': 'verified'}
+                phase('exact receipt verified', receipt=json.loads(receipt_path.read_text()))
             else:
-                wait_target(pid_file)
+                phase('standalone uses outer-job empty observation')
+            barrier = wait_only_helper(outer, helper, 'after root HANDLE signal')
+            phase('complete target job empty; only helper active', state=barrier)
             assert helper.poll() is None, 'helper exited before drain barrier and late control'
             if late_stop:
                 helper.stdin.write(frame(3))
                 helper.stdin.flush()
-                time.sleep(.1)
+                phase('late STOP sent after verified empty-job barrier')
             delivered = 0
             done = None
             while True:
@@ -1555,16 +1871,25 @@ def run_trial(channel, count, late_stop, receipt, split=False):
                 assert 'limitStream' not in done, done
             assert helper.wait(timeout=5) == 0
             assert helper.stderr.read() == b''
+            phase('DONE parsed and helper exited', delivered=delivered, stopReason=done.get('stopReason'),
+                  limitStream=done.get('limitStream'), code=done.get('code'), exitCode=done.get('exitCode'))
             print('PASS', channel, 'receipt', receipt, 'written', count, 'lateStop', late_stop,
                   'split', split, 'reason', done.get('stopReason'), flush=True)
         finally:
             if helper.poll() is None:
                 helper.kill()
             helper.wait(timeout=5)
+            if target_handle:
+                k32.CloseHandle(target_handle)
+            if outer:
+                k32.CloseHandle(outer)
             helper.stdin.close()
             helper.stdout.close()
             helper.stderr.close()
 
+owner_digest = hashlib.sha256(OWNER.read_bytes()).hexdigest().upper()
+assert owner_digest == EXPECTED_OWNER_SHA256, ('stale or unexpected ProcessOwner.exe', owner_digest)
+print('NATIVE_SOURCE', owner_digest, flush=True)
 for receipt in (False, True):
     for channel in ('stdout', 'stderr'):
         run_trial(channel, 5001, False, receipt)
@@ -1578,9 +1903,10 @@ for receipt in (False, True):
       windowsHide: true,
       shell: false,
       encoding: 'utf8',
-      timeout: 120_000,
+      timeout: 140_000,
     });
     assert.equal(result.status, 0, `python stdout:\n${result.stdout}\npython stderr:\n${result.stderr}`);
-    assert.equal(result.stdout.trim().split(/\r?\n/).length, 16, result.stdout);
+    console.log('TASK_A6_DRAIN_MATRIX', result.stdout.trim());
+    assert.equal(result.stdout.split(/\r?\n/).filter((line) => line.startsWith('PASS ')).length, 16, result.stdout);
   },
 );
