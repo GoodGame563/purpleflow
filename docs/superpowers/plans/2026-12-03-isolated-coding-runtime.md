@@ -98,6 +98,8 @@ Sol вернул REQUEST CHANGES на `2143bd508b45117740e4d0546b8c999f23e95fb3`
 
 ### Task 2. Квалификация изоляции каждого runtime
 
+До начала кода требуется принятая общая ревизия подготовки приватных runtime и работающего Dash. Два этапа переноса, шов типов и проверка упакованного worker описаны в [плане общей интеграции Task 1 и Dash](2026-12-03-runtime-task1-common-integration.md).
+
 Уточнённые условия запуска, фактические возможности WSL, состав shell и ELF loader, проверка WSLInterop и матрица I1–I8 приведены в [плане квалификации Task 2](2026-12-03-runtime-task2-qualification.md).
 
 **Files** — wsl.ts, worker.py, `core/src/isolated-coding-limits.test.ts`, check-isolated-coding.ts.
