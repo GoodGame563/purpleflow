@@ -1,0 +1,335 @@
+{
+  "partial": {
+    "allTime": true,
+    "totalRub": "158",
+    "metrics": {
+      "closed": "130",
+      "openStart": "0",
+      "openEnd": "10",
+      "dividends": "20",
+      "coupons": "5",
+      "fees": "4",
+      "taxes": "3",
+      "cashFx": "0",
+      "navStart": "0",
+      "navEnd": "958",
+      "funding": "1000",
+      "withdrawals": "200",
+      "detail": "158",
+      "control": "158",
+      "delta": "0",
+      "bankNavStart": "0",
+      "bankNavEnd": "958"
+    },
+    "boundaryCash": {
+      "a": {
+        "RUB": "0"
+      },
+      "b": {
+        "RUB": "708"
+      }
+    },
+    "lots": [
+      {
+        "account": "acct-a",
+        "uid": "share-1",
+        "quantity": "2",
+        "unitRub": "120"
+      }
+    ],
+    "holdings": [
+      {
+        "account": "acct-a",
+        "uid": "share-1",
+        "currency": "RUB",
+        "quantity": "2",
+        "basisRub": "240",
+        "marketRub": "250",
+        "openRub": "10"
+      }
+    ]
+  },
+  "window": {
+    "allTime": false,
+    "totalRub": "148",
+    "metrics": {
+      "closed": "130",
+      "openStart": "10",
+      "openEnd": "10",
+      "dividends": "20",
+      "coupons": "5",
+      "fees": "4",
+      "taxes": "3",
+      "cashFx": "0",
+      "navStart": "1010",
+      "navEnd": "958",
+      "funding": "0",
+      "withdrawals": "200",
+      "detail": "148",
+      "control": "148",
+      "delta": "0",
+      "bankNavStart": "1010",
+      "bankNavEnd": "958"
+    },
+    "boundaryCash": {
+      "a": {
+        "RUB": "240"
+      },
+      "b": {
+        "RUB": "708"
+      }
+    },
+    "lots": [
+      {
+        "account": "acct-a",
+        "uid": "share-1",
+        "quantity": "2",
+        "unitRub": "120"
+      }
+    ],
+    "holdings": [
+      {
+        "account": "acct-a",
+        "uid": "share-1",
+        "currency": "RUB",
+        "quantity": "2",
+        "basisRub": "240",
+        "marketRub": "250",
+        "openRub": "10"
+      }
+    ]
+  },
+  "fx": {
+    "allTime": true,
+    "totalRub": "280",
+    "metrics": {
+      "closed": "0",
+      "openStart": "0",
+      "openEnd": "190",
+      "dividends": "0",
+      "coupons": "0",
+      "fees": "0",
+      "taxes": "0",
+      "cashFx": "90",
+      "navStart": "0",
+      "navEnd": "900",
+      "funding": "800",
+      "withdrawals": "180",
+      "detail": "280",
+      "control": "280",
+      "delta": "0",
+      "bankNavStart": "0",
+      "bankNavEnd": "900"
+    },
+    "boundaryCash": {
+      "a": {
+        "USD": "0"
+      },
+      "b": {
+        "USD": "2"
+      }
+    },
+    "lots": [
+      {
+        "account": "acct-fx",
+        "uid": "usd-share",
+        "quantity": "1",
+        "unitRub": "510"
+      }
+    ],
+    "holdings": [
+      {
+        "account": "acct-fx",
+        "uid": "usd-share",
+        "currency": "USD",
+        "quantity": "1",
+        "basisRub": "510",
+        "marketRub": "700",
+        "openRub": "190"
+      }
+    ]
+  },
+  "transfer": {
+    "allTime": true,
+    "totalRub": "0",
+    "metrics": {
+      "closed": "0",
+      "openStart": "0",
+      "openEnd": "0",
+      "dividends": "0",
+      "coupons": "0",
+      "fees": "0",
+      "taxes": "0",
+      "cashFx": "0",
+      "navStart": "400",
+      "navEnd": "400",
+      "funding": "0",
+      "withdrawals": "0",
+      "detail": "0",
+      "control": "0",
+      "delta": "0",
+      "bankNavStart": "400",
+      "bankNavEnd": "400"
+    },
+    "boundaryCash": {
+      "a": {
+        "RUB": "400"
+      },
+      "b": {
+        "RUB": "400"
+      }
+    },
+    "lots": [],
+    "holdings": []
+  },
+  "short": {
+    "allTime": true,
+    "totalRub": "30",
+    "metrics": {
+      "closed": "10",
+      "openStart": "0",
+      "openEnd": "20",
+      "dividends": "0",
+      "coupons": "0",
+      "fees": "0",
+      "taxes": "0",
+      "cashFx": "0",
+      "navStart": "500",
+      "navEnd": "530",
+      "funding": "0",
+      "withdrawals": "0",
+      "detail": "30",
+      "control": "30",
+      "delta": "0",
+      "bankNavStart": "500",
+      "bankNavEnd": "530"
+    },
+    "boundaryCash": {
+      "a": {
+        "RUB": "500"
+      },
+      "b": {
+        "RUB": "610"
+      }
+    },
+    "lots": [
+      {
+        "account": "acct-short",
+        "uid": "share-short",
+        "quantity": "-1",
+        "unitRub": "100"
+      }
+    ],
+    "holdings": [
+      {
+        "account": "acct-short",
+        "uid": "share-short",
+        "currency": "RUB",
+        "quantity": "-1",
+        "basisRub": "-100",
+        "marketRub": "-80",
+        "openRub": "20"
+      }
+    ]
+  },
+  "correction": {
+    "allTime": true,
+    "totalRub": "156",
+    "metrics": {
+      "closed": "130",
+      "openStart": "0",
+      "openEnd": "10",
+      "dividends": "20",
+      "coupons": "5",
+      "fees": "6",
+      "taxes": "3",
+      "cashFx": "0",
+      "navStart": "0",
+      "navEnd": "956",
+      "funding": "1000",
+      "withdrawals": "200",
+      "detail": "156",
+      "control": "156",
+      "delta": "0",
+      "bankNavStart": "0",
+      "bankNavEnd": "956"
+    },
+    "boundaryCash": {
+      "a": {
+        "RUB": "0"
+      },
+      "b": {
+        "RUB": "706"
+      }
+    },
+    "lots": [
+      {
+        "account": "acct-a",
+        "uid": "share-1",
+        "quantity": "2",
+        "unitRub": "120"
+      }
+    ],
+    "holdings": [
+      {
+        "account": "acct-a",
+        "uid": "share-1",
+        "currency": "RUB",
+        "quantity": "2",
+        "basisRub": "240",
+        "marketRub": "250",
+        "openRub": "10"
+      }
+    ]
+  },
+  "gap": {
+    "allTime": false,
+    "totalRub": null,
+    "metrics": {
+      "closed": "130",
+      "openStart": "0",
+      "openEnd": "10",
+      "dividends": "20",
+      "coupons": "5",
+      "fees": "4",
+      "taxes": "3",
+      "cashFx": "0",
+      "navStart": "0",
+      "navEnd": "957",
+      "funding": "1000",
+      "withdrawals": "200",
+      "detail": "158",
+      "control": "157",
+      "delta": "1",
+      "bankNavStart": "0",
+      "bankNavEnd": "957"
+    },
+    "boundaryCash": {
+      "a": {
+        "RUB": "0"
+      },
+      "b": {
+        "RUB": "707"
+      }
+    },
+    "lots": [
+      {
+        "account": "acct-a",
+        "uid": "share-1",
+        "quantity": "2",
+        "unitRub": "120"
+      }
+    ],
+    "holdings": [
+      {
+        "account": "acct-a",
+        "uid": "share-1",
+        "currency": "RUB",
+        "quantity": "2",
+        "basisRub": "240",
+        "marketRub": "250",
+        "openRub": "10"
+      }
+    ]
+  }
+}
