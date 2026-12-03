@@ -389,14 +389,13 @@ def _normalize(snapshot: dict) -> dict:
                     if field == "price" and isinstance(value, str):
                         try:
                             if dec(value).is_finite() and dec(value) <= 0:
-                                issues.append(f"unsupported non-positive ordinary share execution price for {event['ref']['id']}")
+                                event["nonPositivePrice"] = True
                         except (ValueError, DecimalException):
                             pass
                     acquisition_problem = f"fill {event['ref']['id']} has invalid or missing {field}"
                     break
             if acquisition_problem:
                 event["acquisitionIssue"] = acquisition_problem
-                issues.append(acquisition_problem)
         for field in ("quantity", "price"):
             if field in event and not acquisition_problem:
                 event[field] = decimal_text(dec(event[field]))
@@ -416,7 +415,7 @@ def _normalize(snapshot: dict) -> dict:
             if qty.is_zero():
                 raise ValueError("fill quantity must be non-zero")
             if price <= 0:
-                issues.append(f"unsupported non-positive ordinary share execution price for {event['ref']['id']}")
+                event["nonPositivePrice"] = True
             try:
                 expected_cash = -(qty * price)
             except DecimalException:
@@ -435,6 +434,11 @@ def _normalize(snapshot: dict) -> dict:
             issues.append(f"invalid event evidence time for {event['ref']['id']}: received before effective")
         normalized_events.append(event)
     normalized_events = _unique_versions(normalized_events, "event", issues, conflicts)
+    for event in normalized_events:
+        if event.get("acquisitionIssue"):
+            issues.append(event["acquisitionIssue"])
+        if event.get("nonPositivePrice"):
+            issues.append(f"unsupported non-positive ordinary share execution price for {event['ref']['id']}")
     normalized_events.sort(key=_event_key)
     tied: dict[tuple, list[dict]] = {}
     for event in normalized_events:

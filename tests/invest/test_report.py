@@ -113,6 +113,38 @@ class HandCheckedExamples(unittest.TestCase):
                     self.assertEqual(restored["totalRub"], "20")
                     self.assertEqual(restored["holdings"][0]["basisRub"]["value"], "200")
 
+    def test_corrected_acquisition_fill_replaces_inactive_malformed_leaf(self):
+        for field, malformed in (("quantity", "MISSING"), ("uid", "MISSING"),
+                                 ("price", "MISSING"), ("price", "0")):
+            snapshot = preopening_transfer_snapshot()
+            for row in snapshot["coverage"]:
+                if row["account"] == "acct-b" and row["stream"] != "initialLots":
+                    row["opened"] = row["from"] = "2026-01-01T00:00:00Z"
+            old = snapshot["events"][0]
+            replacement = deepcopy(old)
+            if malformed == "MISSING":
+                old.pop(field)
+            else:
+                old[field] = malformed
+            replacement["ref"]["digest"] = "fixed"
+            replacement["supersedes"] = "buy-old"
+            snapshot["events"].append(replacement)
+            with self.subTest(field=field, malformed=malformed):
+                normalized = normalize(snapshot)
+                active = next(event for event in normalized["events"] if event["ref"]["id"] == "buy-old")
+                self.assertEqual(active["ref"]["digest"], "fixed")
+                self.assertEqual([event["ref"]["digest"] for event in active["_correctionProof"]], ["buy-old"])
+                self.assertEqual(canonical(normalized), canonical(normalize(normalized)))
+                report = calculate(snapshot)
+                self.assertEqual(report["totalRub"], "20")
+                self.assertEqual(report["holdings"][0]["basisRub"]["value"], "200")
+                self.assertEqual([report["metrics"][key]["value"] for key in ("openStart", "openEnd")], ["40", "60"])
+                self.assertEqual(canonical(calculate(normalized)), canonical(report))
+                permuted = deepcopy(snapshot)
+                permuted["events"] = list(reversed(permuted["events"])) + deepcopy(permuted["events"])
+                self.assertEqual(canonical(normalize(permuted)), canonical(normalized))
+                self.assertEqual(canonical(calculate(permuted)), canonical(report))
+
     def test_all_i4_metrics_boundary_money_and_remaining_lots(self):
         metric_names = (
             "closed", "openStart", "openEnd", "dividends", "coupons", "fees", "taxes",
