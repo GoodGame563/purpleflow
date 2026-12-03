@@ -10,7 +10,11 @@ test('папка с несколькими репозиториями: собр�
   // shop/ — не репозиторий: api и web — копии демо-проекта, docs — не участвует.
   const shop = path.join(box.root, 'shop');
   fs.mkdirSync(shop);
-  for (const name of ['api', 'web', 'docs']) execFileSync('git', ['clone', '-q', box.repo, path.join(shop, name)]);
+  const originalHeads: Record<string, string> = {};
+  for (const name of ['api', 'web', 'docs']) {
+    execFileSync('git', ['clone', '-q', box.repo, path.join(shop, name)]);
+    originalHeads[name] = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: path.join(shop, name), encoding: 'utf8' }).trim();
+  }
   const l = await launch(box);
   const { page } = l;
   try {
@@ -65,7 +69,11 @@ test('папка с несколькими репозиториями: собр�
     await expect.poll(() => inRepo('api')('show', `${branch}:src/math.js`)).toContain('mul');
     // Неотмеченный и рабочие папки пользователя не тронуты.
     expect(branchOf('docs')).toBe('');
-    expect(fs.readFileSync(path.join(shop, 'web/src/math.js'), 'utf8')).not.toContain('mul');
+    for (const name of ['api', 'web', 'docs']) {
+      expect(inRepo(name)('rev-parse', 'HEAD')).toBe(originalHeads[name]);
+      expect(inRepo(name)('status', '--porcelain')).toBe('');
+      expect(fs.readFileSync(path.join(shop, name, 'src/math.js'), 'utf8')).not.toContain('mul');
+    }
   } finally {
     await quit(l);
     box.cleanup();
