@@ -91,16 +91,27 @@ function validScope(scope: MailScope): boolean {
   return validMailboxName(scope.account, true) && validMailboxName(scope.folder);
 }
 
-function validWatermark(value: MailWatermark): boolean {
-  return validScope(value) && validValidity(value.validity) && validUid(value.through, true);
+function validWatermark(value: unknown): value is MailWatermark {
+  if (typeof value !== 'object' || value === null) return false;
+  const watermark = value as MailWatermark;
+  return validScope(watermark) && validValidity(watermark.validity) && validUid(watermark.through, true);
 }
 
-function validCursor(value: MailCursor): boolean {
-  return validWatermark(value) && validUid(value.nextUid) && value.nextUid <= value.through + 1;
+function validCursor(value: unknown): value is MailCursor {
+  if (typeof value !== 'object' || value === null) return false;
+  const cursor = value as MailCursor;
+  return validWatermark(cursor) && validUid(cursor.nextUid) && cursor.nextUid <= cursor.through + 1;
 }
 
 export function calculateMailWindow(scope: MailScope, start: MailStart, validity: string, uidNext: number): MailResult<MailWindow> {
-  if (!validScope(scope) || !validValidity(validity) || !validUid(uidNext) || uidNext > MAX_UID) {
+  if (
+    !validScope(scope) ||
+    typeof start !== 'object' ||
+    start === null ||
+    !validValidity(validity) ||
+    !validUid(uidNext) ||
+    uidNext > MAX_UID
+  ) {
     return { ok: false, code: 'INPUT' };
   }
 
@@ -176,6 +187,7 @@ export function normalizeMailItems(
       (item.messageId !== null && typeof item.messageId !== 'string') ||
       (item.inReplyTo !== null && typeof item.inReplyTo !== 'string') ||
       (item.plain !== null && typeof item.plain !== 'string') ||
+      (item.body === 'text' ? typeof item.plain !== 'string' : item.plain !== null) ||
       item.id !== mailId(scope.account, { folder: scope.folder, validity, uid: item.uid }) ||
       !item.flags.every((flag) => typeof flag === 'string') ||
       !item.from.every((address) => typeof address === 'string') ||
@@ -186,16 +198,17 @@ export function normalizeMailItems(
     if (!scanned || item.uid < scanned.lo || item.uid > scanned.hi) {
       return { ok: false, code: 'PROTOCOL' };
     }
-    const previous = byUid.get(item.uid);
-    if (previous && JSON.stringify(previous) !== JSON.stringify(item)) {
-      return { ok: false, code: 'PROTOCOL' };
-    }
-    byUid.set(item.uid, {
+    const normalized: MailItem = {
       ...item,
-      flags: [...new Set(item.flags)].sort((a, b) => a.localeCompare(b)),
+      flags: [...new Set(item.flags)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
       from: [...item.from],
       references: [...item.references],
-    });
+    };
+    const previous = byUid.get(item.uid);
+    if (previous && JSON.stringify(previous) !== JSON.stringify(normalized)) {
+      return { ok: false, code: 'PROTOCOL' };
+    }
+    byUid.set(item.uid, normalized);
   }
 
   return {
