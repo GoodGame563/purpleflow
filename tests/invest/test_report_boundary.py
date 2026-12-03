@@ -34,7 +34,7 @@ class ReportBoundaryTests(unittest.TestCase):
             self.assertEqual((code, stdout.getvalue(), stderr.getvalue()), (0, b'{"ok":true}', ""))
             calc.assert_called_once()
             calc.reset_mock()
-            code, out, err = self.run_worker(payload + b" ", limit, {"ok": True})
+            code, out, err = self.run_worker(payload + b" ", limit)
         self.assertEqual((code, out), (2, b""))
         self.assertEqual(err, "investment report input too large\n")
         calc.assert_not_called()
