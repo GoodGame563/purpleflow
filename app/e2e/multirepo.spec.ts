@@ -31,6 +31,7 @@ test('папка с несколькими репозиториями: собр�
       await page.screenshot({ path: path.join(box.root, '..', 'pf-multi-setup.png') });
     }
     await setup.getByRole('button', { name: /Создать проект/ }).click();
+    await expect(page.getByText('Этот проект уже подключён.')).toBeVisible();
     // Мастер: проект собран — подключаем и возвращаемся к задаче.
     await page.getByRole('button', { name: /Быстрое подключение|Подключить и создать задачу/ }).click();
     // Проект открыт по основному репозиторию, но называется по верхней папке.
@@ -44,7 +45,7 @@ test('папка с несколькими репозиториями: собр�
     >;
     const cfg = saved[path.join(shop, 'api')];
     expect(cfg.multiRepo).toEqual({ root: shop, repos: ['web'] });
-    expect(cfg.testCommand).toMatch(/^cd api && /);
+    expect(cfg.testCommand).toBe('cd api && npm test');
 
     await page.getByRole('radio', { name: 'Быстрая правка', exact: true }).click();
     await page.locator('#task').fill('Добавь функцию mul в src/math.js');

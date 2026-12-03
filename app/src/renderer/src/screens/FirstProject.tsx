@@ -47,7 +47,7 @@ export function FirstProjectScreen({ mode = 'first' }: { mode?: 'first' | 'add' 
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Папка уже подключена раньше — предлагаем просто открыть проект.
-  const [known, setKnown] = useState(false);
+  const known = Boolean(p?.cfg);
   // Сканирование, начатое для прошлой папки, не должно перезаписать команды новой.
   const current = useRef<string | null>(null);
 
@@ -68,10 +68,9 @@ export function FirstProjectScreen({ mode = 'first' }: { mode?: 'first' | 'add' 
     setError(null);
     try {
       current.current = dir;
-      const [x, list] = await Promise.all([loadProject(dir), bridge.core.listProjects().catch(() => [])]);
+      const x = await loadProject(dir);
       if (current.current !== dir) return;
       setP(x);
-      setKnown(Boolean(list.find((l) => l.path === dir)?.configured));
       setCmdJob('idle');
       setProfileJob('idle');
       setScanError(null);
