@@ -39,6 +39,8 @@ export type Kind = 'tool' | 'skill' | 'instruction' | 'memory';
 const DIGEST = /^[a-f\d]{64}$/;
 const SHA = /^(?:[a-f\d]{40}|[a-f\d]{64})$/;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const INSTRUCTION_REGISTRATION_FIELDS = ['digest', 'level', 'mandatory'] as const;
+const REQUIRED_INSTRUCTION_FIELDS = ['id', 'digest', 'level', 'required'] as const;
 
 function record(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`invalid ${label}`);
@@ -80,7 +82,10 @@ function validateMandatoryInstructionCatalog(registrations: Registrations): Requ
   for (const [rawId, rawRegistration] of registrations.instructions) {
     const id = string(rawId, 'instruction registration id', ID);
     const value = record(rawRegistration, `instruction registration ${id}`);
-    keys(value, ['digest', 'level', 'mandatory'], 'instruction registration');
+    keys(value, INSTRUCTION_REGISTRATION_FIELDS, 'instruction registration');
+    for (const field of INSTRUCTION_REGISTRATION_FIELDS) {
+      if (!Object.hasOwn(value, field)) throw new Error(`missing own instruction registration field: ${field}`);
+    }
     const digest = string(value.digest, `instruction registration ${id} digest`, DIGEST);
     const level = instructionLevel(value.level, `instruction registration ${id} level`);
     if (typeof value.mandatory !== 'boolean') throw new Error(`invalid instruction registration mandatory flag: ${id}`);
@@ -90,7 +95,10 @@ function validateMandatoryInstructionCatalog(registrations: Registrations): Requ
   const requiredById = new Map<string, RequiredInstruction>();
   const requiredInstructions = registrations.requiredInstructions.map((raw, index) => {
     const value = record(raw, `mandatory instruction ${index}`);
-    keys(value, ['id', 'digest', 'level', 'required'], 'mandatory instruction');
+    keys(value, REQUIRED_INSTRUCTION_FIELDS, 'mandatory instruction');
+    for (const field of REQUIRED_INSTRUCTION_FIELDS) {
+      if (!Object.hasOwn(value, field)) throw new Error(`missing own mandatory instruction field: ${field}`);
+    }
     if (value.required !== true) throw new Error('invalid mandatory instruction: required must be true');
     const reference = ref({ id: value.id, digest: value.digest }, 'mandatory instruction reference');
     const required: RequiredInstruction = {

@@ -468,6 +468,84 @@ test('mandatory catalog creation rejects malformed or inconsistent entries', () 
   }
 });
 
+test('catalog rejects absent own required fields at creation and current-catalog validation', () => {
+  const input: Policy = { ...policy(), tools: [] };
+  const required = requiredRule('own-required-rule', digestText('own required fixture'));
+  const validRegistrations = registrationsFor(input, { requiredInstructions: [required] });
+  const snapshot = freezePolicy(input, validRegistrations);
+
+  const requiredFields = ['id', 'digest', 'level', 'required'] as const;
+  for (const field of requiredFields) {
+    const registrations = registrationsFor(input, { requiredInstructions: [required] });
+    const entry = { ...required } as Record<string, unknown>;
+    delete entry[field];
+    (registrations.requiredInstructions as object[])[0] = entry;
+    assert.throws(() => freezePolicy(input, registrations), /missing own mandatory instruction field/);
+
+    let resolverCalls = 0;
+    assert.throws(() => {
+      validateRegistrations(snapshot, registrations);
+      resolveSelectedContext(snapshot, '1', {}, () => {
+        resolverCalls++;
+        return undefined;
+      });
+    }, /missing own mandatory instruction field/);
+    assert.equal(resolverCalls, 0);
+  }
+
+  const registrationFields = ['digest', 'level', 'mandatory'] as const;
+  for (const field of registrationFields) {
+    const registrations = registrationsFor(input, { requiredInstructions: [required] });
+    const entry: Record<string, unknown> = {
+      digest: required.digest,
+      level: required.level,
+      mandatory: true,
+    };
+    delete entry[field];
+    mutableInstructions(registrations).set(required.id, entry as never);
+    assert.throws(() => freezePolicy(input, registrations), /missing own instruction registration field/);
+
+    let resolverCalls = 0;
+    assert.throws(() => {
+      validateRegistrations(snapshot, registrations);
+      resolveSelectedContext(snapshot, '1', {}, () => {
+        resolverCalls++;
+        return undefined;
+      });
+    }, /missing own instruction registration field/);
+    assert.equal(resolverCalls, 0);
+  }
+});
+
+test('null-prototype records with all required own values normalize and resolve normally', () => {
+  const text = 'own-only required text\n🌱';
+  const required = requiredRule('null-proto-rule', digestText(text), 'project');
+  const input: Policy = { ...policy(), tools: [] };
+  const registrations = registrationsFor(input, { requiredInstructions: [required] });
+  const registration = Object.assign(Object.create(null), {
+    digest: required.digest,
+    level: required.level,
+    mandatory: true,
+  });
+  const requiredEntry = Object.assign(Object.create(null), required);
+  mutableInstructions(registrations).set(required.id, registration);
+  (registrations.requiredInstructions as object[])[0] = requiredEntry;
+
+  const snapshot = freezePolicy(input, registrations);
+  assert.deepEqual(snapshot.instructions, [{ id: required.id, digest: required.digest, level: required.level }]);
+  for (const field of ['id', 'digest', 'level']) assert.equal(Object.hasOwn(snapshot.instructions[0]!, field), true);
+  assert.ok(Object.isFrozen(snapshot.instructions) && Object.isFrozen(snapshot.instructions[0]));
+  assert.doesNotThrow(() => validateRegistrations(snapshot, registrations));
+
+  let resolverCalls = 0;
+  const resolved = resolveSelectedContext(snapshot, '1', { instructions: [] }, (_kind, source) => {
+    resolverCalls++;
+    return { ...source, text };
+  });
+  assert.equal(resolverCalls, 1);
+  assert.deepEqual(resolved.instructions, [{ id: required.id, digest: required.digest, level: required.level, text }]);
+});
+
 test('current mandatory catalog is checked before resolution and stale snapshots fail closed', () => {
   const emptyInput: Policy = { ...policy(), tools: [] };
   const regs = registrationsFor(emptyInput);
