@@ -14,7 +14,7 @@
 
 - Прочитать AGENTS.md и спецификации. Исходная база подготовки `96bdd24` ещё не содержит runtime P2a. Сверить пути с принятой веткой перед работой.
 - Текущий процесс проекта определяет исполнителей и контроль даже при отсутствии вспомогательных навыков. Luna 6 пишет в отдельной ветке/worktree, Sol 6.1 рецензирует, Terra 6.1 проверяет интерфейс, Astra 6.2 независимо аудирует тот же SHA. На часть максимум шесть циклов, включая первый.
-- Задачи 1–2 дают локальную основу P1. Задача 3 требует принятых P2a, P4, P5. Задача 4 использует P5 также для старых путей. Задачи 5–6 требуют P3. Не подменять отсутствующие зависимости параллельными реализациями.
+- Задачи 1–2 дают локальную основу P1. Задача 3 требует принятых P2a, P4, P5. Задача 4 использует P5 также для старых путей. Рабочие пути задач 5–6 требуют P3. Автономная часть 5а проверяет только данные и доступна до интеграции зависимостей. Не подменять отсутствующие зависимости параллельными реализациями.
 - В разработке использовать временные каталоги и локальные bare-репозитории, тестовые процессы и обезличенные ответы. Живые операции только в явно разрешённом контуре.
 - Все новые типы ниже предложены для будущей реализации. Блоки проверок — тела тестов или самостоятельные векторы. Добавить импорты из соседних модулей с расширением .js и `node:assert/strict`.
 - В каждом цикле запускать целевые тесты до изменения и после. До коммита просмотреть diff, проиндексировать только перечисленные изменённые файлы и проверить индекс. Затем передать SHA на независимые проверки.
@@ -220,6 +220,24 @@ assert.throws(() => requiredRoles(q,true))
 
 ### Task 4. Проверка прав и восстановление действий
 
+#### Граница исполнения на 03.12.2026
+
+Точки входа проверены на общей базе `8c37ad591c51abffccaa762a5af885d2fab459cb` (код `41616851dce8759ca1a915ed4a3b3c7598f8aabf`). Область P8 определяется [локальным контрактом](../../specs/project-integrations.md#контракт-ci-и-восстановление-p8-от-03122026), CODE-01/02, ADAPT-02/03, AUTO-02 и ACCEPT-08. В таблице — зависимости исполнения по задачам. Перед выдачей записать фактический базовый SHA и проверить наличие принятых зависимостей.
+
+| Когда | Что уже можно проверить | Условие следующего шага |
+| --- | --- | --- |
+| Немедленно, задача 5а | Чистые модели результата/корреляции GitHub, разбор ответов, политики и состояния как тестовые векторы. Только локальные данные, без транспорта, CLI, GUI, Kernel и привязки к графу | Отдельный source SHA, целевые тесты, Sol и независимая Astra. Следующие строки остаются открытыми |
+| Общее исполнение, задачи 4 и 5б | Реестр участников и seal P1, контекст P7, сохранённые решения P5 и журналы P3/P5 | P1 `fa90c7b` принят в исходной ветке, отсутствует в общей. Предыдущий выборочный перенос отклонён и остановлен. P3 service `1d8c5f4` принят в исходной ветке, общая офлайн-сборка `14c36cb` заморожена. Повторный перенос, временный реестр или самостоятельный журнал в P8 сюда не входят |
+| Внешний процесс, адаптерный пакет и фон | Транспорт в составе принятого P3 host, проверенная изоляция при выдаче агенту, принятый scheduler/executor P5/P6 | Windows Task A6 `6c7cf18` получила Astra FAIL 6/6. Седьмой цикл требует решения владельца. Перед запуском локального процесса нужны установленный owner и принятая привязка StopRef к исполнению. После остановки подтвердить завершение дерева, включая потомка с закрытым stdio. При отсутствии owner отказ до резервирования/старта и внешнего эффекта. Результат удалённого CI живёт независимо от локального процесса |
+| GUI и рабочий контур, задачи 5в и 6 | Только после предыдущих интеграций; P1 UI остановлен на 6/6, требуется отдельно принятая общая поверхность проекта | Отдельные свидетельства расширяемости, реального GitHub+Actions, реального GitLab и Terra на точной ревизии. Готовность ACCEPT-08 требует все соответствующие проверки |
+
+#### Проверенные точки входа общей базы
+
+- `core/src/forge.ts` (`resolveForge`, `forgeOfRun`, интерфейс `Forge`) определяет провайдера и обслуживает PR/MR. `core/src/github.ts` (`prReadiness`, `pushBranch`, `prStatus`, `mergePr`) и `core/src/gitlab.ts` (`mrReadiness`, `parsePages`, `mrStatus`, `mrMerge`) оставить источниками отображения PR. Сейчас rollup считает skipped/neutral успешными, а для GitLab отображаются manual/skipped. Для обязательного CI требуется отдельный результат конкретной попытки.
+- `core/src/services/pr.ts` (`openPr`, внутренний `openRepoPrs`, `mergePrOf`, `getPrStatus`) и `core/src/stages/finish.ts` (`stageFinish`, push после раунда) содержат прямые внешние действия. Старый `getPrStatus` записывает факт merge, в том числе пустой commit. Для выдачи свидетельства доставки потребовать проверенный фактический SHA. Локальный `merge` имеет отдельную область. Перечислить вызовы и проверить их через обычные входы после подключения посредника.
+- `core/src/model/api.ts`, `core/src/orchestrator.ts` (`dispatch`, `startHarnessRun`, `getPrStatus`) и `app/src/shared/ipc.ts` — поверхность API и allowlist. `core/src/model/harness.ts`, `core/src/harness-graph.ts` (`compileGraph`, `frontier`) и `core/src/harness.ts` обслуживают v1/v2. `core/src/code-workflow.ts` из предыдущего проектирования остаётся предлагаемым модулем P7. Ввод CI через принятый P7 не должен ослабить checks-only v2.
+- Только в исходном P3: `core/src/model/adapters.ts` (методы транспорта `preflight/execute/status`, сервисные `submit/get/decide/reconcile/retry/stop`), `core/src/adapters/service.ts` и `journal.ts`. При интеграции сопоставить операции CI с этим протоколом. Retry сверки после сбоя, доменный rerun провайдера и локальный stop — три разных действия.
+
 Изменить публичные методы, `core/src/kernel.ts`, `core/src/services/pr.ts`, `core/src/stages/finish.ts`, `app/src/renderer/src/screens/projects/common.tsx`, `app/src/renderer/src/screens/projects/Overview.tsx` и `app/src/renderer/src/screens/harness/RunDetails.tsx`.
 Создать `core/src/model/git-actions.ts`, `core/src/services/git-actions.ts`, `core/src/git-actions.test.ts`, `app/e2e/git-actions.spec.ts`.
 
@@ -252,7 +270,7 @@ assert.equal(decide({mode:'forbidden', scopes:['x']},'x'),'deny')
 ```
 
 - [ ] `C core/src/git-actions.test.ts` красный до появления политики.
-- [ ] Scope вычислять в ядре канонизацией полей P8. Payload и его хеш собирать из проверенного состояния. Nonce/ID действия хранить в P5. В GUI при создании и в настройках показать четыре режима и явные ref. Для фонового Ask сохранять ожидание. Подтверждение доступно только владельцу.
+- [ ] Scope вычислять в ядре канонизацией полей P8. Payload и его хеш собирать из проверенного состояния. Nonce/ID действия хранить в P5. Для каждого из четырёх действий показать три режима и область ref в мастере создания и настройках. Для фонового Ask сохранять ожидание. Подтверждение доступно только владельцу.
 - [ ] Проверить происхождение IPC для изменения политики и решения. Сравнивать версию с сохранённой под блокировкой. Устаревший digest или повтор расходования отклонять. После проверки схемы, точной цели и текущего доступа вычислять решение.
 
 ```ts
@@ -269,36 +287,67 @@ return rule.mode === 'automatic' ? 'allow' : 'wait'
 
 ### Task 5. GitHub и Actions
 
-Изменить `core/src/forge.ts`, `core/src/github.ts`, `core/src/services/git-actions.ts`, `core/src/services/pr.ts`, `core/src/code-workflow.ts`, `app/src/renderer/src/screens/harness/RunDetails.tsx`.
-Создать `core/src/model/ci.ts`, `core/src/github-actions.ts`, `core/src/github-actions.test.ts`. Расширить `core/src/github.test.ts` и `app/e2e/git-actions.spec.ts`.
+#### 5а. Локальный контракт и проверка свидетельства
 
-Вход — разрешённый GitIntent и сохранённые данные действия. Адаптеры P3 реализуют сообщения следующего контракта.
+Предлагаемые файлы первого кандидата — `core/src/model/ci.ts` (внутренний контракт), `core/src/github-actions.ts` (чистые функции разбора документированных полей), `core/src/github-actions.test.ts`. Область первых изменений ограничена этими файлами. Тестовые объекты передаются как данные. Запуск программ, сеть, P1/P3, экспорт из публичного API и изменение обработчиков v1/v2 для этого кандидата не требуются.
+
+Входы будущего порта ниже разделяют внутреннюю привязку и проекцию, видимую провайдеру. `attempt` — непрозрачный идентификатор попытки провайдера. В GitHub это точный десятичный `run_attempt`. `receipt` из ответа на start ещё не содержит проверенного результата. Внешние JSON-значения проходят проверку типов и безопасного представления числовых ID до преобразования в строки.
 
 ```ts
-type CiRef = {repoId:string; remoteId:string; sha:string; workflow:string; id:string; attempt:number}
-type CiResult = {ref:CiRef; state:'pending'|'running'|'passed'|'failed'|'unknown'; url:string}
+type CiTarget = Readonly<{
+  provider: string; host: string; remoteProjectId: string; workflowId: string
+  ref: string; sha: string; event: string
+}>
+type CiRequest = Readonly<{ target: CiTarget; key: string; inputs: Readonly<Record<string, string | boolean | number>> }>
+type CiRun = Readonly<{ target: CiTarget; id: string; attempt: string }>
+type CiLookup = { kind: 'receipt'; id: string } | { kind: 'rejected' | 'unknown'; reason: string }
+type CiState = 'queued' | 'running' | 'passed' | 'failed' | 'canceled' | 'unknown'
+type CiResult = Readonly<{ run: CiRun; state: CiState; testedSha: string; passedJobs: readonly string[]; complete: boolean }>
+type CiAvailability = { target: CiTarget; apiVersion: string; adapterVersion: string; available: boolean;
+  start: boolean; retry: boolean; cancel: boolean; writePermission: 'verified' | 'denied' | 'unknown'; reason?: string }
 interface CI {
-  ready(intent:GitIntent):Promise<string|null>
-  start(actionId:string):Promise<CiRef|null>
-  reconcile(actionId:string):Promise<CiRef|null>
-  read(ref:CiRef):Promise<CiResult>
+  availability(target: CiTarget): Promise<CiAvailability>
+  start(request: CiRequest): Promise<CiLookup>
+  reconcile(request: CiRequest): Promise<CiLookup>
+  status(run: CiRun): Promise<CiState>
+  result(run: CiRun): Promise<CiResult>
+  retry?(run: CiRun, actionKey: string): Promise<CiLookup>
+  cancel?(run: CiRun, actionKey: string): Promise<CiLookup>
 }
 ```
 
-- [ ] Проверить `confirms(expected:CiRef, result:CiResult):boolean` на одном успешном ответе и изменении каждого поля.
+В 5а сначала проверить поля исходного JSON, сопоставить их с ожидаемыми и только потом построить `CiRun`. Для `ref` использовать подтверждённый тип branch/tag и имя из доверенных сведений о dispatch; при неоднозначности не принимать. `testedSha` и признак полноты берутся из проверенного свидетельства checkout и завершённого обхода всех страниц. Подстановка поля из запроса вместо отсутствующего факта запрещена. Источники свидетельства в 5а — локальные тестовые объекты с явным происхождением. Проверка доверия в обычном исполнении остаётся в 5б. Набор обязательных работ и артефактов координатор закрепляет до запуска. Ссылку/ID на артефакт сверяет с run/attempt, а его содержимое и digest — с критерием. Одинаковое имя от другого запуска не годится.
 
 ```ts
-const ref = {repoId:'a',remoteId:'github.com/1',sha:'a'.repeat(40),workflow:'ci',id:'2',attempt:1}
-assert.equal(confirms(ref,{ref,state:'passed',url:''}),true)
-assert.equal(confirms(ref,{ref:{...ref,attempt:2},state:'passed',url:''}),false)
+const sha = 'a'.repeat(40)
+const target = { provider: 'github', host: 'github.com', remoteProjectId: '17',
+  workflowId: '61', ref: 'refs/tags/check-a', sha, event: 'workflow_dispatch' }
+const run = { target, id: '200', attempt: '1' }
+const result: CiResult = { run, testedSha: sha, state: 'passed', complete: true, passedJobs: ['unit'] }
+assert.equal(confirms(run, ['unit'], result), true)
+assert.equal(confirms(run, ['lint'], result), false)
+assert.equal(confirms(run, ['unit'], { ...result, run: { ...run, attempt: '2' } }), false)
 ```
 
-- [ ] `C core/src/github-actions.test.ts` красный до появления CI.
-- [ ] В Forge добавить чтение фактических refs/OID PR и защищённую доставку с ожидаемыми head/base. Заменить pushBranch на публикацию OID в единственный проверенный ref. Исключить побочные публикации gh и переход на другой хост. При невозможности серверной защиты показать причину блокировки.
-- [ ] Реализовать Actions через существующий процессный транспорт. Перед кодированием сверить официальную документацию версии API и CLI. При отсутствии возвращённого ID использовать заранее согласованный уникальный ключ в workflow и точную сверку. Несколько совпадений, потеря ключа или несовпадение SHA оставляют unknown. Только успешное завершение нужной попытки закрывает узел.
-- [ ] Вызовы проходят через P3/P5. Зарегистрировать второй тестовый CI из теста без изменений ядра. Показать ID, ссылку, попытку, фактический SHA, причину блокировки и способ восстановить вход. Проверить отменённый, skipped, истёкший и чужой результат.
-- [ ] `C core/src/github-actions.test.ts core/src/github.test.ts core/src/forge.test.ts core/src/pr.test.ts`, `E git-actions.spec.ts`. Inspect, `git commit -m "feat(github): bind Actions and PR receipts to approved revisions"`.
-- [ ] Отдельно провести живую приёмку GitHub по таблице спеки после разрешения владельца. Сохранить обезличенные свидетельства и версии в отчёте части. До этого отметка «проверено локально».
+- [ ] Сначала написать тест `confirms(expected: CiRun, required: readonly string[], actual: CiResult): boolean`. Вектор для требуемого job `unit`, SHA `'a'.repeat(40)`, remote project `17`, workflow `61`, run `200`, attempt `1`. Совпадение всех полей, `testedSha`, полного ответа и успеха обязательной работы даёт true. По одному менять host, remoteProjectId, provider, workflowId, event, ref, sha, id и attempt; каждое расхождение даёт false. Также false при пустом обязательном evidence, missing job, попытке 2 того же run, изменённом checkout SHA, `complete=false`, skipped/neutral/cancelled/timed_out и неизвестном conclusion.
+- [ ] Для разбора GitHub сохранить отдельные фикстуры реальной формы: dispatch HTTP 200 с `workflow_run_id`, ответ GET run с `repository.id/workflow_id/id/run_attempt/event/head_sha`, отдельный список jobs для попытки. Пустой ответ после POST, 200 с неверным ID и 204 от несовместимой версии возвращают unknown. Проверить идентичные названия в fork, PR merge SHA, две попытки одного run, дублирующееся имя обязательного job и обрыв второй страницы. Ожидается доказательство только для однозначной полностью прочитанной попытки.
+- [ ] Выполнить `C core/src/github-actions.test.ts` до и после реализации. Зафиксировать ожидаемый красный тест при отсутствии реализации и зелёный результат на кандидатном SHA. До коммита просмотреть diff, выполнить `npm run check`. Для существующих GitHub/GitLab PR-сводок сохранить поведение и запустить `C core/src/github.test.ts core/src/gitlab.test.ts core/src/forge.test.ts core/src/pr.test.ts`. Порог 5а — локальная валидация свидетельств GitHub. Производственный вызов и восстановление остаются в 5б.
+
+#### 5б. Доставка и восстановление через принятые сервисы
+
+Только после зависимостей задачи 4. Изменяемые существующие файлы — `core/src/forge.ts`, `core/src/github.ts`, `core/src/services/pr.ts`, `core/src/stages/finish.ts`. После их появления в общей базе использовать предложенные `core/src/services/git-actions.ts`, сервис графа P7 и хост адаптеров P3/P5. Расширить `core/src/github-actions.test.ts`, `core/src/github.test.ts`, `core/src/pr.test.ts` и предложенный `core/src/git-actions.test.ts`.
+
+- [ ] Писать `sending` и канонический digest один раз под контролем единственного владельца исполнения. После аварии повторно открыть профиль: GUI, CLI и расписание с прежним/новым ключом для того же смысла дают одну внешнюю отправку. Убить тестовый core после локального принятия вне его профиля до чтения ответа. По `reconcile` вернуть исходный ID или unknown. Проверить также аварию между записью результата и обновлением графа: один результат и одно завершение узла. Независимый receipt допускается привязать только к точному исходному локальному контексту.
+- [ ] Для чтения run/attempt/jobs использовать утверждённые host, repo и версию API. Локальный транспорт проверяет точный HTTP method/path/body/заголовок версии, ветку или тег, отдельные Actions read/write. Для 401, 403 forbidden, 403 rate limit, 429, частичного 5xx и 404 показать разные причины в зависимости от контекста ответа. На `Retry-After` и reset не читать раньше указанного времени, в том числе после рестарта. Смена учётной записи, репозитория, host/порта или cross-origin redirect блокирует продолжение с прежним разрешением.
+- [ ] Сверка потерянного ID проверяет точный маркер подготовленного workflow, исходную identity и активную попытку. Тесты: одно совпадение только на второй странице, два разных ID с тем же маркером, цикл Link, граница 1000, исчезновение страницы, чужой host и ложная выдача сразу после принятия. В первом случае связывается первоначальная запись, в остальных — unknown при нуле новых POST. Прерванный локальный subprocess не меняет удалённый run в canceled.
+- [ ] При push проверить фактический единственный push URL и точный OID:ref. Путь PR/finish не имеет скрытого push. При merge проверить head и базу на сервере согласно локальной спеке. Устаревший head/base или невозможная атомарная гарантия блокируют вызов. Для двух repo проверить отдельно факт доставки каждого и восстановление второй операции. В P7 сменить SHA только второго участника между получением CI и записью узла: отчёт первого остаётся в истории, общий кандидат требует нового свидетельства. Нужен также отказ при подмене run/stage/execution либо версии criteria. Одинаковая конфигурация в v1/v2 сохраняет прежнюю совместимость.
+- [ ] После интеграции принять сторонний **локальный тестовый CI** через пользовательскую установку описанного P3 пакета, повторно на неизменном бинарнике Harness. Предлагаемый стенд в `app/e2e/fixtures/ci-package/`: манифест и маленький процесс с внешним хранилищем ключей. Выполнить availability/start/status/result через обычную регистрацию. Один пакет объявляет cancel/retry недоступными; второй сценарий с заявленными возможностями проверяет независимый допуск и подтверждает фактический исход после команды. Без отдельного права число внешних вызовов равно нулю. Подмена DI в unit-тесте не закрывает этот критерий.
+- [ ] `C core/src/github-actions.test.ts core/src/github.test.ts core/src/forge.test.ts core/src/pr.test.ts core/src/git-actions.test.ts core/src/pipeline.test.ts`, `npm run check` и регрессия нового интеграционного SHA. Каждое законченное изменение отдельно коммитить и отдавать на Sol/Astra с фактическими доказательствами.
+
+#### 5в. Живой GitHub и GUI
+
+- [ ] На разрешённом владельцем тестовом GitHub.com project/workflow с неизменяемым ref доказать одно фактическое принятие и связанный run/attempt, требуемые jobs, проверенный checkout SHA и журнал Harness. Для проверки невозможности принять stale выбрать ранее успешный чужой SHA/attempt. Зафиксировать SHA Harness, host, дату, версии API/CLI, ссылку и несекретные ID, ожидаемые/фактические SHA и факт отказа. Запуск, права на push, PR или merge требуют собственных разрешений. Недоступное действие оставить открытым в матрице.
+- [ ] В `app/src/renderer/src/screens/projects/Overview.tsx`, принятом мастере P1 и `app/src/renderer/src/screens/harness/RunDetails.tsx` реализовать представление правил, pending Ask, run/attempt, stale/unknown, частичной доставки и переподключения. Для нового `app/e2e/git-actions.spec.ts` и существующего `multirepo.spec.ts` выполнить E после сборки. Terra 6.1 проверяет мышь, клавиатуру, видимость области и действия в реальном Electron на том же SHA. Четыре независимых выбора при создании и после рестарта, ручное и фоновое исполнение, отзыв Ask и потеря авторизации обязательны. Сохранить отчёт и скриншоты. До живого CI и Terra матрица указывает отдельные открытые критерии.
 
 ### Task 6. GitLab и совместная доставка
 
