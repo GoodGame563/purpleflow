@@ -2,9 +2,7 @@
   "schema": 1,
   "normalizer": "history-1",
   "env": "sandbox",
-  "accounts": [
-    "acct-fx"
-  ],
+  "accounts": ["acct-fx"],
   "a": {
     "at": "2025-12-31T21:00:00Z",
     "cash": [

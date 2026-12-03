@@ -2,9 +2,7 @@
   "schema": 1,
   "normalizer": "history-1",
   "env": "sandbox",
-  "accounts": [
-    "acct-a"
-  ],
+  "accounts": ["acct-a"],
   "a": {
     "at": "2026-01-01T03:30:00Z",
     "cash": [
