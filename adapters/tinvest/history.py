@@ -354,6 +354,7 @@ def _normalize(snapshot: dict) -> dict:
     for raw in events:
         event = dict(raw)
         event["ref"] = _ref(event.get("ref"))
+        acquisition_problem = None
         if "supersedes" in event:
             if not isinstance(event["supersedes"], str) or not event["supersedes"]:
                 raise ValueError("event.supersedes must be a non-empty digest")
@@ -374,10 +375,31 @@ def _normalize(snapshot: dict) -> dict:
         if not isinstance(event.get("sequence"), str) or not _SEQUENCE.fullmatch(event["sequence"]):
             raise ValueError("event sequence must be a canonical non-negative integer string")
         event["cash"] = decimal_text(dec(event.get("cash")))
-        if "quantity" in event:
-            event["quantity"] = decimal_text(dec(event["quantity"]))
-        if "price" in event:
-            event["price"] = decimal_text(dec(event["price"]))
+        if event["kind"] == "fill":
+            for field in ("uid", "quantity", "price"):
+                value = event.get(field)
+                valid = isinstance(value, str) and bool(value.strip())
+                if valid and field != "uid":
+                    try:
+                        number = dec(value)
+                        valid = number.is_finite() and (number != 0 if field == "quantity" else number > 0)
+                    except (ValueError, DecimalException):
+                        valid = False
+                if not valid:
+                    if field == "price" and isinstance(value, str):
+                        try:
+                            if dec(value).is_finite() and dec(value) <= 0:
+                                issues.append(f"unsupported non-positive ordinary share execution price for {event['ref']['id']}")
+                        except (ValueError, DecimalException):
+                            pass
+                    acquisition_problem = f"fill {event['ref']['id']} has invalid or missing {field}"
+                    break
+            if acquisition_problem:
+                event["acquisitionIssue"] = acquisition_problem
+                issues.append(acquisition_problem)
+        for field in ("quantity", "price"):
+            if field in event and not acquisition_problem:
+                event[field] = decimal_text(dec(event[field]))
         if event["kind"] == "securityTransfer":
             for field in ("link", "uid"):
                 if not isinstance(event.get(field), str) or not event[field]:
@@ -387,8 +409,9 @@ def _normalize(snapshot: dict) -> dict:
             if dec(event["cash"]) != 0:
                 issues.append(f"securityTransfer {event['ref']['id']} requires zero cash")
         if event["kind"] == "fill":
-            if not event.get("uid") or "quantity" not in event or "price" not in event:
-                raise ValueError("fill requires uid, signed quantity and price")
+            if acquisition_problem:
+                normalized_events.append(event)
+                continue
             qty, price, cash = dec(event["quantity"]), dec(event["price"]), dec(event["cash"])
             if qty.is_zero():
                 raise ValueError("fill quantity must be non-zero")

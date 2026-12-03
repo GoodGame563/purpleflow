@@ -687,6 +687,10 @@ def replay(snapshot: dict) -> dict:
         ctx.prec = 160
         ctx.traps[Inexact] = True
         issues = list(normalized["issues"])
+        acquisition_issues = [e["acquisitionIssue"] for e in normalized["events"] if e.get("acquisitionIssue")]
+        if acquisition_issues:
+            return {"closed": None, "closedRefs": [], "lots": {}, "startPositions": {},
+                    "endPositions": {}, "issues": sorted(set(issues + acquisition_issues))}
         if normalized.get("versionConflicts"):
             issues.append("ambiguous fact versions prevent FIFO replay")
             return {"closed": None, "closedRefs": [], "lots": {}, "startPositions": {},
@@ -1022,8 +1026,10 @@ def _calculate(snapshot: dict) -> dict:
         return _ambiguous_version_report(normalized, digest)
     malformed_transfer_issues = [issue for issue in normalized["issues"]
                                  if issue.startswith("invalid securityTransfer proof shape")]
-    if malformed_transfer_issues:
-        return _evidence_refusal_report(normalized, digest, malformed_transfer_issues)
+    acquisition_issues = [e["acquisitionIssue"] for e in normalized["events"] if e.get("acquisitionIssue")]
+    refusal_issues = malformed_transfer_issues + acquisition_issues
+    if refusal_issues:
+        return _evidence_refusal_report(normalized, digest, refusal_issues)
     with localcontext() as ctx:
         ctx.prec = 160
         ctx.traps[Inexact] = True

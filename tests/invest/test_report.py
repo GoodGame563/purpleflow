@@ -86,6 +86,33 @@ class HandCheckedExamples(unittest.TestCase):
     def setUpClass(cls):
         cls.expected = load("expected")
 
+    def test_invalid_fill_acquisition_fields_refuse_then_restore(self):
+        invalids = {
+            "uid": ["", None, 7],
+            "quantity": ["0", "NaN", None, 2],
+            "price": ["not-a-decimal", "Infinity", None, 100],
+        }
+        for field, values in invalids.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    snapshot = preopening_transfer_snapshot()
+                    fill = snapshot["events"][0]
+                    saved = fill[field]
+                    fill[field] = value
+                    report = calculate(snapshot)
+                    self.assertIsNone(report["totalRub"])
+                    self.assertIsNone(report["displayTotalRub"])
+                    self.assertTrue(all(m["value"] is None and m["displayRub"] is None for m in report["metrics"].values()))
+                    self.assertEqual(report["holdings"], [])
+                    state = replay(snapshot)
+                    self.assertIsNone(state["closed"])
+                    self.assertEqual(state["lots"], {})
+                    self.assertTrue(any(field in reason and "buy-old" in reason for reason in report["issues"]))
+                    fill[field] = saved
+                    restored = calculate(snapshot)
+                    self.assertEqual(restored["totalRub"], "20")
+                    self.assertEqual(restored["holdings"][0]["basisRub"]["value"], "200")
+
     def test_all_i4_metrics_boundary_money_and_remaining_lots(self):
         metric_names = (
             "closed", "openStart", "openEnd", "dividends", "coupons", "fees", "taxes",
