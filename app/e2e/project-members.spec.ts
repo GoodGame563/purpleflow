@@ -145,9 +145,88 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     expect(await registry.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
     expect(await scroller.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+    const probeRoleLabels = async (end: boolean) => {
+      const expectedLabels = ['Этап', ...stages];
+      const headers = [
+        registry.getByRole('columnheader', { name: 'Этап', exact: true }),
+        ...stages.map((name) => registry.getByRole('rowheader', { name, exact: true })),
+      ];
+      for (const [index, header] of headers.entries()) {
+        await expect(header).toHaveText(expectedLabels[index]);
+        const probe = await header.evaluate((el, right) => {
+          const port = el.closest<HTMLElement>('.project-access-scroll')!;
+          el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+          port.scrollLeft = right ? port.scrollWidth - port.clientWidth : 0;
+          const left = port.getBoundingClientRect().left + port.clientLeft;
+          const limit = left + port.clientWidth;
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const fragments = Array.from(range.getClientRects(), (rect) => {
+            const y = (rect.top + rect.bottom) / 2;
+            return {
+              x: rect.left,
+              end: rect.right,
+              visible: rect.width > 0 && [rect.left + 1, rect.right - 1].every((x) => el.contains(document.elementFromPoint(x, y))),
+            };
+          });
+          return {
+            left,
+            limit,
+            offset: port.scrollLeft,
+            max: port.scrollWidth - port.clientWidth,
+            fragments,
+          };
+        }, end);
+        expect(probe.offset).toBe(end ? probe.max : 0);
+        expect(probe.fragments.length).toBeGreaterThan(0);
+        for (const fragment of probe.fragments)
+          expect(
+            fragment.x >= probe.left - 0.5 && fragment.end <= probe.limit + 0.5 && fragment.visible,
+            JSON.stringify({ label: expectedLabels[index], end, probe }),
+          ).toBe(true);
+      }
+    };
+    const probeControls = async (end: boolean, checkActionability: boolean) => {
+      const roots = end ? [child, secondRepo, thirdRepo] : [child, secondRepo];
+      for (const stage of stages) {
+        for (const root of roots) {
+          const field = registry.getByRole('combobox', { name: `${stage}, ${root}`, exact: true });
+          const access = await field.evaluate((el, right) => {
+            const port = el.closest<HTMLElement>('.project-access-scroll')!;
+            el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+            port.scrollLeft = right ? port.scrollWidth - port.clientWidth : 0;
+            const rect = el.getBoundingClientRect();
+            const portRect = port.getBoundingClientRect();
+            const y = (rect.top + rect.bottom) / 2;
+            return {
+              visible: rect.left >= portRect.left + port.clientLeft && rect.right <= portRect.left + port.clientLeft + port.clientWidth,
+              hit: [rect.left + 1, (rect.left + rect.right) / 2, rect.right - 1].every((x) => document.elementFromPoint(x, y) === el),
+            };
+          }, end);
+          expect(access.visible && access.hit, JSON.stringify({ stage, root, end, access })).toBe(true);
+          if (checkActionability && (!end || root === thirdRepo)) await field.click({ trial: true, timeout: 5000 });
+        }
+      }
+    };
+    const originalTheme = await page.locator('html').getAttribute('data-theme');
+    try {
+      for (const theme of ['graphite', 'black']) {
+        await page.evaluate((id) => (document.documentElement.dataset.theme = id), theme);
+        await probeRoleLabels(false);
+        await probeRoleLabels(true);
+        const checkActionability = theme === 'graphite';
+        await probeControls(false, checkActionability);
+        await probeControls(true, checkActionability);
+      }
+    } finally {
+      await page.evaluate((id) => {
+        if (id === null) delete document.documentElement.dataset.theme;
+        else document.documentElement.dataset.theme = id;
+      }, originalTheme);
+    }
     const controlHeights = await controls.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
     expect(Math.min(...controlHeights)).toBeGreaterThanOrEqual(32);
-    const originalTheme = await page.locator('html').getAttribute('data-theme');
+    const currentTheme = await page.locator('html').getAttribute('data-theme');
     try {
       for (const theme of ['graphite', 'black']) {
         await page.evaluate((id) => (document.documentElement.dataset.theme = id), theme);
@@ -184,7 +263,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await page.evaluate((id) => {
         if (id === null) delete document.documentElement.dataset.theme;
         else document.documentElement.dataset.theme = id;
-      }, originalTheme);
+      }, currentTheme);
     }
     const removeLast = registry.getByRole('button', { name: `Удалить участника ${thirdRepo}` });
     await removeLast.focus();
@@ -223,15 +302,45 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     expect(await registry.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
 
-    await registry.getByLabel(`Исполнитель, ${secondRepo}`).selectOption('write');
+    const permissionValues = ['none', 'read', 'write'] as const;
+    const stageIds = ['planner', 'executor', 'checks', 'reviewer', 'visual', 'auditor'];
+    const expectedPermissions: Record<string, (typeof permissionValues)[number]> = {};
+    for (const [stageIndex, stage] of stages.entries()) {
+      for (const [repoIndex, root] of [child, secondRepo, thirdRepo].entries()) {
+        const key = `${stage}, ${root}`;
+        const value = permissionValues[(stageIndex + repoIndex) % permissionValues.length];
+        expectedPermissions[key] = value;
+        await registry.getByRole('combobox', { name: key, exact: true }).selectOption(value);
+      }
+    }
     await registry.getByRole('button', { name: 'Сохранить права' }).click();
     await expect(registry).toContainText('Права этапов сохранены');
     const saved = JSON.parse(fs.readFileSync(path.join(box.profile, 'data', 'project-members.json'), 'utf8')) as {
       projects: { members: { root: string; repoId: string }[]; access: Record<string, Record<string, string>> }[];
     };
     const savedChild = saved.projects.find((p) => p.members.some((m) => m.root === child));
-    expect(savedChild?.access.executor?.[savedChild.members.find((m) => m.root === secondRepo)!.repoId]).toBe('write');
+    expect(savedChild).toBeDefined();
     expect(savedChild?.members).toHaveLength(3);
+    for (const [key, value] of Object.entries(expectedPermissions)) {
+      const [stage, root] = key.split(', ');
+      const member = savedChild!.members.find((entry) => entry.root === root)!;
+      expect(savedChild!.access[stageIds[stages.indexOf(stage)]]?.[member.repoId] ?? 'none', key).toBe(value);
+    }
+
+    const projectSelector = registry.getByLabel('Зарегистрированный проект');
+    const currentProjectId = await projectSelector.inputValue();
+    const otherProjectId = await projectSelector
+      .locator('option')
+      .evaluateAll(
+        (options, current) => (options as HTMLOptionElement[]).find((option) => option.value && option.value !== current)?.value,
+        currentProjectId,
+      );
+    expect(otherProjectId).toBeDefined();
+    await projectSelector.selectOption(otherProjectId!);
+    await projectSelector.selectOption(currentProjectId);
+    await expect(registry.locator('.project-registry-member')).toHaveCount(3);
+    for (const [key, value] of Object.entries(expectedPermissions))
+      await expect(registry.getByRole('combobox', { name: key, exact: true })).toHaveValue(value);
 
     await registry.getByRole('button', { name: `Удалить участника ${thirdRepo}` }).click();
     await expect(registry).toContainText('Состав проекта обновлён');

@@ -496,6 +496,18 @@
   font-weight: 600;
   overflow-wrap: anywhere;
 }
+.project-access-row > [role='rowheader'],
+.project-access-row.is-head > [role='columnheader']:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  justify-self: start;
+  background-color: var(--bg-3);
+}
+.project-access-row > [role='rowheader'] {
+  width: min-content;
+  overflow-wrap: anywhere;
+}
 .project-access-row > [role='cell'] {
   min-width: 0;
 }
