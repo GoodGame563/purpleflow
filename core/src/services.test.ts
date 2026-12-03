@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { emptyUsage } from './agents/common.js';
 import { checkCommand, detectProjectCommands } from './detect.js';
 import { decide } from './gates.js';
@@ -15,7 +16,15 @@ import { applyPending } from './services/control.js';
 import { cleanStorage, getStorage } from './services/disk.js';
 import { attachmentsBlock, saveAttachments } from './services/attachments.js';
 import { testConnection } from './services/connection.js';
-import { detectCommandsAI, getKnowledge, removeKnowledgeLesson, saveKnowledgeProfile, updateKnowledge } from './services/projects.js';
+import {
+  detectCommandsAI,
+  getKnowledge,
+  knowledgeBlock,
+  learn,
+  removeKnowledgeLesson,
+  saveKnowledgeProfile,
+  updateKnowledge,
+} from './services/projects.js';
 import { getPreview, startPreview, stopPreview } from './services/preview.js';
 import { RunStore } from './store.js';
 import type { CoreSettings, RunFile } from './types.js';
@@ -59,6 +68,83 @@ test('Knowledge: removing a selected lesson preserves a refreshed profile and re
     lessons: [latest, other],
   });
   assert.deepEqual(removeKnowledgeLesson(k, repo, target).lessons, [latest, other]);
+});
+
+test('Knowledge: learn retains history and bounds both prompts', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-lesson-history-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, 'project');
+  const settings = { toolPaths: {}, models: {}, proxy: { baseUrl: '', apiKey: '' } } as unknown as CoreSettings;
+  const prompts: string[] = [];
+  let duringReply = () => {};
+  let reply: string[] = [];
+  const open = () =>
+    new Kernel({
+      dataDir: root,
+      promptsDir: path.dirname(fileURLToPath(new URL('../prompts/lessons.md', import.meta.url))),
+      env: {},
+      getSettings: () => settings,
+      runners: {
+        claude: async ({ prompt }) => {
+          prompts.push(prompt);
+          duringReply();
+          return { ok: true, text: JSON.stringify({ lessons: reply }), usage: emptyUsage() };
+        },
+      },
+    });
+  const k = open();
+  t.mock.method(k, 'hasTool', async (name: string) => name === 'claude');
+  t.mock.method(k, 'tools', async () => ({ git: '', claude: 'fixture-only', codex: '', opencode: '', agy: '', openspec: '' }));
+  const run = {
+    id: 'lesson-run',
+    changeId: 'c',
+    projectPath: repo,
+    worktreePath: repo,
+    worktreeRemoved: true,
+    createdAt: '2026-01-01',
+    attempts: [],
+    reviews: [],
+    tests: [],
+    gates: [{ at: '2026-01-02', decision: 'reject', gate: 'gate1', comment: 'fixture feedback' }],
+  } as unknown as RunFile;
+  k.store.save(run);
+  assert.equal(k.backgroundCurrent(run.id, k.backgroundToken(run.id)), true);
+  const old = Array.from({ length: 41 }, (_, i) => ({
+    text: 'fixture-rule-' + String(i).padStart(3, '0'),
+    at: '2026-01-01',
+    runId: 'source-' + i,
+  }));
+  updateKnowledge(k, repo, () => ({ profile: 'fixture profile', profileAt: '2026-01-03', lessons: old }));
+  const projected = (text: string) => text.split(/\r?\n/).filter((line) => line.startsWith('- fixture-rule-'));
+  const expected = old.slice(-40).map((row) => '- ' + row.text);
+  const initialBlock = knowledgeBlock(k, run);
+  reply = [old[0].text.toUpperCase(), 'fixture-rule-fresh'];
+  duringReply = () => {
+    removeKnowledgeLesson(k, repo, old[3]);
+  };
+  await learn(k, run);
+  assert.equal(prompts.length, 1);
+  const saved = getKnowledge(open(), repo);
+  const retained = old.filter((_, i) => i !== 3);
+  assert.equal(saved.lessons?.length, 41);
+  assert.deepEqual(saved.lessons?.slice(0, -1), retained);
+  const last = saved.lessons!.at(-1)!;
+  assert.equal(last.text, 'fixture-rule-fresh');
+  assert.equal(last.runId, run.id);
+  assert.equal(new Date(last.at).toISOString(), last.at);
+  assert.deepEqual(saved, { profile: 'fixture profile', profileAt: '2026-01-03', lessons: [...retained, last] });
+  assert.deepEqual(projected(initialBlock), expected);
+  assert.deepEqual(projected(prompts[0]), expected);
+  assert.ok(prompts[0].includes('fixture feedback'));
+  assert.ok(initialBlock.includes('fixture profile'));
+
+  duringReply = () => {
+    k.cancelBackground(run.id);
+  };
+  reply = ['fixture-rule-stale'];
+  await learn(k, run);
+  assert.equal(prompts.length, 2);
+  assert.deepEqual(getKnowledge(open(), repo), saved);
 });
 
 test('saveAttachments: выход из каталога и странные имена не проходят, порядок сохраняется', (t) => {

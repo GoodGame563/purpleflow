@@ -57,10 +57,15 @@ export function updateKnowledge(k: Kernel, repo: string, fn: (kn: ProjectKnowled
   k.store.writeProject(key, { ...cfg, knowledge: fn(cfg.knowledge ?? {}) });
 }
 
+const LESSON_CONTEXT_LIMIT = 40;
+
 /** Блок для системного промпта агентов. */
 export function knowledgeBlock(k: Kernel, run: RunFile): string {
   const kn = knowledgeOf(k, run.projectPath);
-  const lessons = kn.lessons?.map((l) => `- ${l.text}`).join('\n');
+  const lessons = kn.lessons
+    ?.slice(-LESSON_CONTEXT_LIMIT)
+    .map((l) => `- ${l.text}`)
+    .join('\n');
   const related = reposBlock(run) + relatedBlock(k, run.projectPath);
   if (!kn.profile && !lessons) return related;
   return (
@@ -228,7 +233,14 @@ export async function learn(k: Kernel, run: RunFile) {
   if (!digest.trim()) return;
   const known = knowledgeOf(k, run.projectPath).lessons ?? [];
   const res = await service(k, {
-    prompt: k.prompts.render('lessons.md', { known: known.map((l) => `- ${l.text}`).join('\n') || '(пока нет)', digest }),
+    prompt: k.prompts.render('lessons.md', {
+      known:
+        known
+          .slice(-LESSON_CONTEXT_LIMIT)
+          .map((l) => `- ${l.text}`)
+          .join('\n') || '(пока нет)',
+      digest,
+    }),
     group: `${run.id}:learn`,
     owner: { id: run.id, token },
     timeoutMs: 3 * 60_000,
@@ -242,10 +254,10 @@ export async function learn(k: Kernel, run: RunFile) {
   const fresh = lessons.map((t) => t.trim()).filter((t) => !seen.has(t.toLowerCase()));
   if (!fresh.length) return;
   const at = new Date().toISOString();
-  // Не больше 40 уроков: старые уходят первыми.
+  // Сохраняем полную историю; ограничиваем только контекст при построении промпта.
   updateKnowledge(k, run.projectPath, (kn) => ({
     ...kn,
-    lessons: [...(kn.lessons ?? []), ...fresh.map((text) => ({ text, at, runId: run.id }))].slice(-40),
+    lessons: [...(kn.lessons ?? []), ...fresh.map((text) => ({ text, at, runId: run.id }))],
   }));
   k.log(run, c.violet(`✦ уроки для следующих прогонов (+${fresh.length}):\n`) + fresh.map((t) => `  • ${t}`).join('\n') + '\n');
 }
