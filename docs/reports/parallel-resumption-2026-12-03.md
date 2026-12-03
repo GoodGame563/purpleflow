@@ -1,5 +1,13 @@
 # Параллельное продолжение Harness, 03.12.2026
 
+## Уточнение 04.12.2026: UI15 и Vault4 возвращены на завершение приёмки
+
+UI15 `f26301315122cd809c44fafd4e3be865134494da`, tree `89c20c8dd726cc4c1750c57e6003003922cffe42`, содержит два логических коммита: `12bb452` component и `f263013` тесты. Actual Electron r3 завершён 2 PASS, PID 20160, exit 0; основные расширенные сценарии занимают 2,2 минуты, общий лимит этого теста явно поднят до 180 секунд при прежнем expect=20 секунд. Sol15 не нашёл нового дефекта production, но итог REQUEST_CHANGES по неполноте обязательного плана `9a3e028`: недостающие отдельные create/attach interleavings, read ABA, полный stale-list matrix, B-save readback и отрицательные контроли. Отчёт `reviews/p1-ui15-sol.md`, SHA256 `830F39CF2E171BD5F45A27974C4B4BD6409732A7798AB7E26318FC1FB96A24C4`. ROOT повторно прочитал исходный план и финальный отчёт. Astra готовит source16/16, последний цикл существующего разрешения; код до FULLREAD нового плана не назначен. Неполные факты не заменены PASS.
+
+Vault4 `be62c929daae1c88950cce2207b4fd0f5b61647e`, tree `f1f69d4e136ed31d64ee1855bafbf992509d6b1a`, закрывает пустое credential value, имеет 24 обычных PASS и scoped Sol4 8 PASS. Astra4 REQUEST_CHANGES по тестовому metadata reader: он принимает некорректные SemVer. Отчёт `reviews/p3-vault-a-astra-4.md`, SHA256 `9BF0128B2D933DF685BD7C5ADF8D91ADA32AF0E58D3FF6EBEFC1AD78955770F4`. DPAPI на source4 отменён до запуска. ROOT прочитал и принял test-only source5/6 план `fc55ea9`; Luna реализует один тестовый путь в отдельной ветке, production blob `5da82eb3d0c9e52eaa6fce1adbc2359189eaefa4` закреплён неизменным. Свежие source5 DPAPI, Sol5/Astra5 и точные общие full gates остаются впереди.
+
+Desktop source3 имеет частичный Task1 коммит `17a4a8321e67bbbc458289aed7eeb4664959043b`: общий production/fixture bootstrap со slot и abort, scoped проверки и fixture build прошли. ROOT до выдачи нативного pin обнаружил потерю unconditional killAll при shutdown без private slot (Orchestrator.close его не заменяет) и недостаточное доказательство pending recover. Luna исправляет это в том же незавершённом source3; actual шесть init cases пока не запускались. Runtime FIFO статически исправляет найденные FD alias/cleanup дефекты; rebuild столкнулся с 30-секундным WSL as --version timeout, failure сохранён, состояние проверяется до повторного запуска. Gate и кандидатные интерпретаторы не квалифицированы. Общая ветка остаётся `580777f`, все ACCEPT-01–18 открыты.
+
 ## Следующая контрольная точка 04.12.2026: независимое ревью и исправляющие циклы
 
 Общая опубликованная база остаётся чистой `580777f` / tree `53b99cf12b22b0510b1125ac12db99ffbb424ea5`; непринятые кандидаты в неё не добавлены. Продолжаются четыре независимые реализации.
