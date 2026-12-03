@@ -18,11 +18,25 @@ import {
 const h = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const signer = '5BE8A3F6C8A5C01D106C0AD820B1A390B168D356';
 
+function assertBootstrapSyntax(filename: string, source: string): void {
+  const result = ts.transpileModule(source, {
+    fileName: filename,
+    reportDiagnostics: true,
+    compilerOptions: { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext },
+  });
+  const errors = (result.diagnostics ?? []).filter((item) => item.category === ts.DiagnosticCategory.Error);
+  assert.deepEqual(
+    errors.map((item) => item.code),
+    [],
+    'bootstrap TypeScript source must parse cleanly',
+  );
+}
+
 function exactBootstrapPython(): string {
   const filename = fileURLToPath(new URL('../scripts/bootstrap-isolated-runtime.ts', import.meta.url));
   const source = readFileSync(filename, 'utf8');
+  assertBootstrapSyntax(filename, source);
   const file = ts.createSourceFile(filename, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  assert.deepEqual(file.parseDiagnostics, [], 'bootstrap TypeScript source must parse cleanly');
   let template: ts.TemplateExpression | undefined;
   const visit = (node: ts.Node) => {
     if (
@@ -555,6 +569,7 @@ finally:
 });
 
 test('all package walkers retain opened descriptors across owner-allocation and close failures', () => {
+  assert.throws(() => assertBootstrapSyntax('invalid-bootstrap.ts', 'const broken = ;'), /bootstrap TypeScript source must parse cleanly/);
   const source = exactBootstrapPython();
   const probe = String.raw`
 import ast, errno, json, os, shutil, stat, sys, tempfile
@@ -585,6 +600,26 @@ for kind in ('ordinary','strict','directory','symlink'):
  value=fn(*args)
  if index is not None: os.close(value[index])
  assert inventory()==baseline,(kind,'positive control leaked descriptors')
+ first_hits=[]; root_opens=[]; first_held=None
+ def first_allocation(frame,event,arg):
+  if event=='call':
+   if frame.f_code is ns['open_package_root'].__code__:
+    root_opens.append(1)
+   if frame.f_code is ns['FDLease'].__init__.__code__ and frame.f_back.f_code is fn.__code__:
+    first_hits.append(('root_fd' in frame.f_back.f_locals,len(root_opens)))
+    raise MemoryError('first direct root lease')
+  return first_allocation
+ try:
+  sys.settrace(first_allocation)
+  try: fn(*args)
+  except MemoryError as error: first_held=(error,error.__traceback__)
+ finally: sys.settrace(None)
+ assert first_held is not None and str(first_held[0])=='first direct root lease',kind
+ assert first_hits==[(False,0)] and root_opens==[],(kind,first_hits,root_opens)
+ assert inventory()==baseline,(kind,'first allocation changed open descriptors')
+ ns['close_stage'](pinned)
+ assert inventory()==initial,(kind,'first allocation leaked after close_stage')
+ shutil.rmtree(base); base,initial,pinned,parent,(name,args,index)=fixture(kind); fn=ns[name]; baseline=inventory()
  # Simulate failure constructing a subsequent lease after the root fd was returned.
  hits=[]; held=None
  def allocation_fault(frame,event,arg):
