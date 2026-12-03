@@ -306,6 +306,42 @@ test('Harness graph grants bind commands, arguments, permissions, timeouts and r
   const changedRole = structuredClone(g);
   changedRole.stages[0].role = 'auditor';
   assert.notEqual(graphGrant(g), graphGrant(changedRole));
+
+  const scoped = structuredClone(g);
+  if (scoped.stages[0].kind !== 'program') throw new Error('Program expected');
+  scoped.stages[0].pageImport = { version: 1, sourceId: 'source', accountId: 'account', streamId: 'stream' };
+  assert.notEqual(graphGrant(g), graphGrant(scoped), 'page import scope participates in the executable grant');
+  const changedScope = structuredClone(scoped);
+  if (changedScope.stages[0].kind !== 'program') throw new Error('Program expected');
+  changedScope.stages[0].pageImport!.sourceId = 'other-source';
+  assert.notEqual(graphGrant(scoped), graphGrant(changedScope));
+});
+
+test('pageImport is closed v2 program metadata and execution refuses without an installed owner', async (t) => {
+  const { service, project } = fixture(t);
+  const workflow = graph(['a']);
+  const stage = workflow.stages[0];
+  if (stage.kind !== 'program') throw new Error('Program expected');
+  stage.pageImport = { version: 1, sourceId: 'source', accountId: 'account', streamId: 'stream' };
+  assert.deepEqual(validateHarnessWorkflow(workflow), workflow);
+
+  for (const invalid of [
+    { ...workflow, stages: [{ ...stage, pageImport: { ...stage.pageImport, extra: true } }] },
+    { ...workflow, stages: [{ ...stage, pageImport: { ...stage.pageImport, version: 2 } }] },
+    { ...workflow, stages: [{ ...stage, pageImport: { ...stage.pageImport, streamId: '' } }] },
+    { ...workflow, stages: [{ ...externalStage('external'), pageImport: stage.pageImport }] },
+    { ...workflow, version: 1, stages: [{ ...stage, pageImport: stage.pageImport }] },
+  ]) {
+    assert.throws(() => validateHarnessWorkflow(invalid));
+  }
+
+  await service.saveWorkflow(project, workflow);
+  assert.equal((await service.list(project)).length, 0);
+  await assert.rejects(
+    service.start(project, 'Synthetic page import', workflow),
+    (error: unknown) => error instanceof Error && (error as Error & { code?: string }).code === 'OWNER_UNAVAILABLE',
+  );
+  assert.equal((await service.list(project)).length, 0, 'refusal occurs before run creation or command launch');
 });
 
 test('Harness graph frontier joins branches, propagates skips, and counts bounded returns across cycles', () => {

@@ -9,10 +9,18 @@ export interface HarnessProfile {
 }
 
 export type HarnessStage = { id: string; title: string; role: HarnessRole; timeoutMs: number } & (
-  | { kind: 'program'; command: string; args: string[]; isolation: 'trusted-host' | 'project-only' }
+  | {
+      kind: 'program';
+      command: string;
+      args: string[];
+      isolation: 'trusted-host' | 'project-only';
+      pageImport?: PageImport;
+    }
   | { kind: 'agent'; adapter: 'codex'; profile: HarnessProfile; isolation: 'read-only' | 'project-only' }
   | { kind: 'external'; profile: HarnessProfile }
 );
+
+export type PageImport = { version: 1; sourceId: string; accountId: string; streamId: string };
 
 export interface HarnessLinear {
   version: 1;

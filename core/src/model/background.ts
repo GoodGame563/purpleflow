@@ -1,3 +1,5 @@
+import type { HarnessGraph } from './harness.js';
+
 /** Persistent background scheduling and import journal contracts. */
 export type BackgroundClaim = {
   scheduleId: string;
@@ -15,6 +17,36 @@ export type BackgroundPage = {
 
 export type BackgroundImportCheckpoint = { passId: string; cursor: string | null };
 
+export type WirePage = {
+  records: { id: string; version: string; value: unknown }[];
+  nextCursor: string | null;
+  done: boolean;
+};
+
+/** Durable data receipt only; it does not prove that the local command stopped. */
+export type PageCommitReceipt = {
+  executionId: string;
+  passId: string;
+  pageNo: number;
+  receiptDigest: string;
+  done: boolean;
+  recordCount: number;
+  insertedCount: number;
+};
+
+export interface BackgroundPages {
+  openPass(claim: BackgroundClaim, executionId: string, stream: string): BackgroundImportCheckpoint;
+  commitPage(
+    claim: BackgroundClaim,
+    executionId: string,
+    pageNo: number,
+    stream: string,
+    passId: string,
+    previous: string | null,
+    wire: WirePage,
+  ): PageCommitReceipt;
+}
+
 export type BackgroundSchedule = {
   id: string;
   revision: number;
@@ -23,6 +55,32 @@ export type BackgroundSchedule = {
   periodMs: number;
   timeZone: string;
 };
+
+export type BackgroundSnapshot = {
+  project: string;
+  request: string;
+  workflow: HarnessGraph;
+  baseSha: string;
+  digest: string;
+};
+
+export type BackgroundScheduleState = {
+  schedule: BackgroundSchedule;
+  nextDue: number;
+  activeRunId: string | null;
+  pending: boolean;
+  paused: boolean;
+  reason: string | null;
+};
+
+export interface BackgroundBindings {
+  bind(schedule: BackgroundSchedule, expectedRevision: number | null, snapshot: BackgroundSnapshot): void;
+  states(): BackgroundScheduleState[];
+  snapshot(id: string, revision: number): BackgroundSnapshot;
+  activeClaims(): BackgroundClaim[];
+  claimCurrent(id: string, revision: number, now: number, trigger: 'timer' | 'manual'): BackgroundClaim | null;
+  adoptAfterReview(expected: BackgroundClaim): BackgroundClaim;
+}
 
 export type ParticipationSource = { project: string; kind: 'adapter' | 'graph' | 'schedule'; id: string };
 
@@ -87,6 +145,8 @@ export interface ParticipationStore {
 }
 
 export interface BackgroundJournal {
+  readonly bindings: BackgroundBindings;
+  readonly pages: BackgroundPages;
   addSchedule(schedule: BackgroundSchedule): void;
   updateSchedule(schedule: BackgroundSchedule): void;
   setEnabled(scheduleId: string, enabled: boolean): void;

@@ -2,13 +2,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import type { BackgroundClaim, BackgroundJournal, BackgroundPage, BackgroundSchedule, ParticipationStore } from '../model/background.js';
+import type {
+  BackgroundBindings,
+  BackgroundClaim,
+  BackgroundJournal,
+  BackgroundPage,
+  BackgroundPages,
+  BackgroundSchedule,
+  ParticipationStore,
+} from '../model/background.js';
 import { assertStoredParticipationBlocker, createParticipationStore } from './participation.js';
+import { createBackgroundBindings } from './bindings.js';
+import { createBackgroundPages } from './pages.js';
 import { dueSlot } from './schedule.js';
 import { validatePage } from './import.js';
 
 const MINUTE = 60_000;
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 function safeInteger(value: number, label: string): void {
   if (!Number.isSafeInteger(value)) throw new RangeError(`${label} must be a safe integer`);
@@ -28,6 +38,10 @@ function canonicalJson(value: unknown): string {
     .sort()
     .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
     .join(',')}}`;
+}
+
+function graphExecutionKey(runId: string, executionId: string): string {
+  return JSON.stringify([runId, executionId]);
 }
 
 function validateSchedule(schedule: BackgroundSchedule): void {
@@ -60,6 +74,8 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
   private readonly db: DatabaseSync;
   private readonly currentGeneration: string;
   readonly participation: ParticipationStore;
+  readonly bindings: BackgroundBindings;
+  readonly pages: BackgroundPages;
   private closed = false;
 
   constructor(
@@ -85,10 +101,16 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       this.db.exec('PRAGMA synchronous=FULL');
       this.db.exec('PRAGMA busy_timeout=5000');
       const currentVersion = Number(this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0);
-      if (currentVersion !== 0 && currentVersion !== 1 && currentVersion !== 2 && currentVersion !== SCHEMA_VERSION) {
+      if (
+        currentVersion !== 0 &&
+        currentVersion !== 1 &&
+        currentVersion !== 2 &&
+        currentVersion !== 3 &&
+        currentVersion !== SCHEMA_VERSION
+      ) {
         throw new Error(`Unsupported background journal schema ${currentVersion}`);
       }
-      if (currentVersion === SCHEMA_VERSION) {
+      if (currentVersion === 3 || currentVersion === SCHEMA_VERSION) {
         const recoveryRows = this.db
           .prepare("SELECT blocker_json FROM participation_requests WHERE state IN ('applying','uncertain')")
           .all() as { blocker_json: unknown }[];
@@ -96,6 +118,13 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       }
       this.db.exec('BEGIN IMMEDIATE');
       backgroundTransactionOpen = true;
+      if (
+        currentVersion === SCHEMA_VERSION &&
+        ['schedule_snapshots', 'claim_bindings', 'claim_import_passes', 'graph_page_receipts'].some((table) => !this.hasTable(table))
+      ) {
+        throw new Error('Schema 4 background import tables are incomplete; explicit repair is required');
+      }
+      if (this.hasTable('claim_import_passes')) this.assertNoDuplicateGraphExecutions();
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS schedules (
@@ -173,6 +202,36 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           state TEXT NOT NULL CHECK(state='queued'),
           PRIMARY KEY(request_id,channel)
         );
+        CREATE TABLE IF NOT EXISTS schedule_snapshots (
+          schedule_id TEXT NOT NULL REFERENCES schedules(id), revision INTEGER NOT NULL,
+          project TEXT NOT NULL, request TEXT NOT NULL, workflow_json TEXT NOT NULL,
+          base_sha TEXT NOT NULL, digest TEXT NOT NULL,
+          PRIMARY KEY(schedule_id,revision)
+        );
+        CREATE TABLE IF NOT EXISTS claim_bindings (
+          run_id TEXT PRIMARY KEY REFERENCES claims(run_id), schedule_id TEXT NOT NULL,
+          revision INTEGER NOT NULL, snapshot_digest TEXT NOT NULL,
+          state TEXT NOT NULL CHECK(state IN ('claimed','running','issued','waiting','passed','paused','quarantined')),
+          reason TEXT,
+          FOREIGN KEY(schedule_id,revision) REFERENCES schedule_snapshots(schedule_id,revision)
+        );
+        CREATE TABLE IF NOT EXISTS claim_import_passes (
+          run_id TEXT NOT NULL REFERENCES claims(run_id), execution_id TEXT NOT NULL,
+          stream TEXT NOT NULL, pass_id TEXT NOT NULL, generation TEXT NOT NULL,
+          PRIMARY KEY(run_id,execution_id,stream),
+          FOREIGN KEY(stream,pass_id) REFERENCES import_passes(stream,pass_id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS one_graph_execution_per_import_pass ON claim_import_passes(pass_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS one_stream_per_graph_execution ON claim_import_passes(run_id,execution_id);
+        CREATE TABLE IF NOT EXISTS graph_page_receipts (
+          run_id TEXT NOT NULL REFERENCES claims(run_id), execution_id TEXT NOT NULL,
+          page_no INTEGER NOT NULL CHECK(page_no>=1), stream TEXT NOT NULL, pass_id TEXT NOT NULL,
+          previous_cursor TEXT, next_cursor TEXT, receipt_digest TEXT NOT NULL,
+          done INTEGER NOT NULL CHECK(done IN (0,1)), record_count INTEGER NOT NULL CHECK(record_count>=0),
+          inserted_count INTEGER NOT NULL CHECK(inserted_count>=0),
+          PRIMARY KEY(run_id,execution_id,page_no),
+          FOREIGN KEY(stream,pass_id) REFERENCES import_passes(stream,pass_id)
+        );
         PRAGMA user_version=${SCHEMA_VERSION};
       `);
       if (currentVersion === 1) {
@@ -184,6 +243,9 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           this.db.exec('ALTER TABLE import_passes ADD COLUMN owner_generation TEXT');
         }
       }
+      this.assertGraphImportBindings();
+      this.assertUniqueIndex('one_graph_execution_per_import_pass', ['pass_id']);
+      this.assertUniqueIndex('one_stream_per_graph_execution', ['run_id', 'execution_id']);
       this.db.exec('COMMIT');
       backgroundTransactionOpen = false;
       this.currentGeneration = randomUUID();
@@ -203,6 +265,17 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           .run();
       });
       this.participation = createParticipationStore(this.db, this.transaction.bind(this), this.assertCurrentGeneration.bind(this));
+      this.bindings = createBackgroundBindings(this.db, this.transaction.bind(this), this.assertCurrentGeneration.bind(this), {
+        insert: (schedule) => this.insertScheduleRow(schedule),
+        update: (schedule, expectedRevision) => this.updateScheduleRow(schedule, expectedRevision),
+        claim: (id, revision, now, trigger) => this.claimRow(id, revision, now, trigger),
+      });
+      this.pages = createBackgroundPages(this.db, this.transaction.bind(this), {
+        validateStream: this.validateStream.bind(this),
+        requireCurrentClaim: this.requireBoundCurrentClaim.bind(this),
+        beginImport: (claim, stream) => this.beginImportInTransaction(claim, stream),
+        page: (claim, stream, passId, previous, page) => this.pageInTransaction(claim, stream, passId, previous, page),
+      });
     } catch (error) {
       const cleanupErrors: unknown[] = [];
       if (openedDb) {
@@ -269,59 +342,274 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     return this.currentGeneration;
   }
 
+  private hasTable(table: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));
+  }
+
+  private assertNoDuplicateGraphExecutions(): void {
+    const duplicate = this.db
+      .prepare(
+        `SELECT run_id,execution_id FROM claim_import_passes
+         GROUP BY run_id,execution_id HAVING COUNT(*)>1 LIMIT 1`,
+      )
+      .get() as { run_id: string; execution_id: string } | undefined;
+    if (duplicate) throw new Error('Duplicate graph execution page bindings require explicit repair');
+  }
+
+  private assertUniqueIndex(name: string, columns: string[]): void {
+    const indexes = this.db.prepare("PRAGMA index_list('claim_import_passes')").all() as {
+      name: string;
+      unique: number;
+      partial: number;
+    }[];
+    const index = indexes.find((row) => row.name === name);
+    if (!index || index.unique !== 1 || index.partial !== 0) {
+      throw new Error(`Background index ${name} is missing or incompatible`);
+    }
+    const details = this.db.prepare(`PRAGMA index_info('${name}')`).all() as { seqno: number; name: string | null }[];
+    const actual = details.sort((left, right) => left.seqno - right.seqno).map((column) => column.name);
+    if (actual.length !== columns.length || actual.some((column, i) => column !== columns[i])) {
+      throw new Error(`Background index ${name} has incompatible columns`);
+    }
+  }
+
+  private assertGraphImportBindings(): void {
+    const bindingViolations = this.db.prepare("PRAGMA foreign_key_check('claim_import_passes')").all();
+    const receiptViolations = this.db.prepare("PRAGMA foreign_key_check('graph_page_receipts')").all();
+    if (bindingViolations.length || receiptViolations.length) {
+      throw new Error('Background import bindings contain broken foreign-key references');
+    }
+
+    const passes = this.db
+      .prepare(
+        `SELECT p.run_id,p.execution_id,p.stream,p.pass_id,p.generation,
+                i.done AS pass_done,i.owner_run_id,i.owner_generation,
+                c.generation AS claim_generation,b.run_id AS binding_run
+         FROM claim_import_passes p
+         LEFT JOIN import_passes i ON i.stream=p.stream AND i.pass_id=p.pass_id
+         LEFT JOIN claims c ON c.run_id=p.run_id
+         LEFT JOIN claim_bindings b ON b.run_id=p.run_id
+         ORDER BY p.run_id,p.execution_id`,
+      )
+      .all() as {
+      run_id: string;
+      execution_id: string;
+      stream: string;
+      pass_id: string;
+      generation: string;
+      pass_done: number | null;
+      owner_run_id: string | null;
+      owner_generation: string | null;
+      claim_generation: string | null;
+      binding_run: string | null;
+    }[];
+    const boundExecutions = new Set<string>();
+    const passBindings = new Map<string, (typeof passes)[number]>();
+    for (const row of passes) {
+      const key = graphExecutionKey(row.run_id, row.execution_id);
+      if (boundExecutions.has(key)) throw new Error('Duplicate graph execution page bindings require explicit repair');
+      boundExecutions.add(key);
+      if (
+        typeof row.run_id !== 'string' ||
+        !row.run_id ||
+        row.run_id.length > 512 ||
+        typeof row.execution_id !== 'string' ||
+        !row.execution_id ||
+        row.execution_id.length > 512 ||
+        typeof row.pass_id !== 'string' ||
+        !row.pass_id ||
+        row.pass_id.length > 512 ||
+        typeof row.generation !== 'string' ||
+        !row.generation ||
+        typeof row.stream !== 'string' ||
+        row.stream.length > 4096 ||
+        (row.pass_done !== 0 && row.pass_done !== 1) ||
+        typeof row.owner_run_id !== 'string' ||
+        typeof row.owner_generation !== 'string' ||
+        typeof row.claim_generation !== 'string' ||
+        typeof row.binding_run !== 'string' ||
+        row.owner_run_id !== row.run_id ||
+        row.owner_generation !== row.generation ||
+        (row.pass_done === 0 && row.claim_generation !== row.generation) ||
+        row.binding_run !== row.run_id
+      ) {
+        throw new Error('Graph execution page binding is incomplete or inconsistent');
+      }
+      this.validateStream(row.stream);
+      passBindings.set(graphExecutionKey(row.run_id, row.execution_id), row);
+    }
+
+    const receiptRows = this.db
+      .prepare(
+        `SELECT r.run_id,r.execution_id,r.page_no,r.stream,r.pass_id,r.previous_cursor,r.next_cursor,
+                r.receipt_digest,r.done,r.record_count,r.inserted_count,
+                p.run_id AS binding_run,p.stream AS binding_stream,p.pass_id AS binding_pass,
+                i.done AS pass_done
+         FROM graph_page_receipts r
+         LEFT JOIN claim_import_passes p ON p.run_id=r.run_id AND p.execution_id=r.execution_id
+         LEFT JOIN import_passes i ON i.stream=r.stream AND i.pass_id=r.pass_id
+         ORDER BY r.run_id,r.execution_id,r.page_no`,
+      )
+      .all() as {
+      run_id: string;
+      execution_id: string;
+      page_no: number;
+      stream: string;
+      pass_id: string;
+      previous_cursor: string | null;
+      next_cursor: string | null;
+      receipt_digest: string;
+      done: number;
+      record_count: number;
+      inserted_count: number;
+      binding_run: string | null;
+      binding_stream: string | null;
+      binding_pass: string | null;
+      pass_done: number | null;
+    }[];
+    const lastByExecution = new Map<string, (typeof receiptRows)[number]>();
+    for (const row of receiptRows) {
+      const key = graphExecutionKey(row.run_id, row.execution_id);
+      const binding = passBindings.get(key);
+      const previous = lastByExecution.get(key);
+      if (
+        !binding ||
+        row.binding_run !== row.run_id ||
+        row.binding_stream !== binding.stream ||
+        row.binding_pass !== binding.pass_id ||
+        row.stream !== binding.stream ||
+        row.pass_id !== binding.pass_id ||
+        (row.pass_done !== 0 && row.pass_done !== 1) ||
+        !Number.isSafeInteger(row.page_no) ||
+        row.page_no < 1 ||
+        !Number.isSafeInteger(row.record_count) ||
+        row.record_count < 0 ||
+        !Number.isSafeInteger(row.inserted_count) ||
+        row.inserted_count < 0 ||
+        row.inserted_count > row.record_count ||
+        (row.previous_cursor !== null && typeof row.previous_cursor !== 'string') ||
+        (row.next_cursor !== null && typeof row.next_cursor !== 'string') ||
+        (typeof row.previous_cursor === 'string' && Buffer.byteLength(row.previous_cursor, 'utf8') > 16 * 1024) ||
+        (typeof row.next_cursor === 'string' && Buffer.byteLength(row.next_cursor, 'utf8') > 16 * 1024) ||
+        (row.done !== 0 && row.done !== 1) ||
+        typeof row.receipt_digest !== 'string' ||
+        !/^[a-f0-9]{64}$/u.test(row.receipt_digest) ||
+        (previous && (previous.done === 1 || row.page_no !== previous.page_no + 1 || row.previous_cursor !== previous.next_cursor)) ||
+        (!previous && row.page_no !== 1)
+      ) {
+        throw new Error('Graph page receipt does not match its execution binding');
+      }
+      this.validateStream(row.stream);
+      lastByExecution.set(key, row);
+    }
+    for (const [key, pass] of passBindings) {
+      const lastReceipt = lastByExecution.get(key);
+      if ((pass.pass_done === 1) !== (lastReceipt?.done === 1)) {
+        throw new Error('Graph import pass completion does not match its page receipts');
+      }
+      if (lastReceipt?.done === 1 && lastReceipt.pass_done !== 1) {
+        throw new Error('Terminal graph page receipt is not reflected in its import pass');
+      }
+    }
+  }
+
+  private insertScheduleRow(schedule: BackgroundSchedule): void {
+    this.db
+      .prepare(
+        `INSERT INTO schedules(id,revision,enabled,first_due,next_due,period_ms,time_zone)
+         VALUES(?,?,?,?,?,?,?)`,
+      )
+      .run(
+        schedule.id,
+        schedule.revision,
+        Number(schedule.enabled),
+        schedule.firstDue,
+        schedule.firstDue,
+        schedule.periodMs,
+        schedule.timeZone,
+      );
+  }
+
+  private updateScheduleRow(schedule: BackgroundSchedule, expectedRevision?: number): void {
+    const row = this.db.prepare('SELECT revision,first_due,period_ms,next_due,pending FROM schedules WHERE id=?').get(schedule.id) as
+      { revision: number; first_due: number; period_ms: number; next_due: number; pending: number } | undefined;
+    if (!row) throw new Error('Schedule not found');
+    if (expectedRevision !== undefined && row.revision !== expectedRevision) throw new Error('Schedule revision changed');
+    if (schedule.revision <= row.revision) throw new Error('Schedule revision must increase');
+    const gridChanged = row.first_due !== schedule.firstDue || row.period_ms !== schedule.periodMs;
+    let nextDue = row.next_due;
+    let pending = schedule.enabled ? row.pending : 0;
+    if (gridChanged) {
+      const maximum = this.db.prepare('SELECT MAX(slot) AS slot FROM claims WHERE schedule_id=?').get(schedule.id) as {
+        slot: number | null;
+      };
+      if (maximum.slot !== null) nextDue = dueSlot(schedule.firstDue, schedule.periodMs, maximum.slot)?.nextDue ?? schedule.firstDue;
+      else nextDue = schedule.firstDue;
+      pending = 0;
+    }
+    this.db
+      .prepare(
+        `UPDATE schedules SET revision=?,enabled=?,first_due=?,next_due=?,period_ms=?,time_zone=?,pending=?
+         WHERE id=?`,
+      )
+      .run(
+        schedule.revision,
+        Number(schedule.enabled),
+        schedule.firstDue,
+        nextDue,
+        schedule.periodMs,
+        schedule.timeZone,
+        pending,
+        schedule.id,
+      );
+  }
+
+  private claimRow(scheduleId: string, revision: number, now: number, trigger: 'timer' | 'manual'): BackgroundClaim | null {
+    safeInteger(now, 'now');
+    if (now < 0) throw new RangeError('now must be a UTC millisecond instant');
+    const row = this.db
+      .prepare('SELECT revision,enabled,next_due,period_ms,active_run_id,pending,paused FROM schedules WHERE id=?')
+      .get(scheduleId) as ScheduleRow | undefined;
+    if (!row || row.revision !== revision || !row.enabled || row.paused) return null;
+    if (row.active_run_id) {
+      if (trigger === 'timer' && now >= row.next_due) this.db.prepare('UPDATE schedules SET pending=1 WHERE id=?').run(scheduleId);
+      return null;
+    }
+
+    let slot: number;
+    let nextDue = row.next_due;
+    if (trigger === 'manual' || row.pending) {
+      const due = dueSlot(row.next_due, row.period_ms, now);
+      if (due) ({ slot, nextDue } = due);
+      else if (row.pending) {
+        slot = row.next_due;
+        nextDue = row.next_due + row.period_ms;
+        safeInteger(nextDue, 'next due');
+      } else slot = now;
+    } else {
+      const due = dueSlot(row.next_due, row.period_ms, now);
+      if (!due) return null;
+      ({ slot, nextDue } = due);
+    }
+    const runId = randomUUID();
+    this.db
+      .prepare('INSERT INTO claims(run_id,schedule_id,revision,slot,generation) VALUES(?,?,?,?,?)')
+      .run(runId, scheduleId, row.revision, slot, this.currentGeneration);
+    this.db.prepare('UPDATE schedules SET active_run_id=?,next_due=?,pending=0 WHERE id=?').run(runId, nextDue, scheduleId);
+    return { scheduleId, revision: row.revision, runId, slot, generation: this.currentGeneration };
+  }
+
   addSchedule(schedule: BackgroundSchedule): void {
     validateSchedule(schedule);
     this.transaction(() => {
-      this.db
-        .prepare(
-          `INSERT INTO schedules(id,revision,enabled,first_due,next_due,period_ms,time_zone)
-        VALUES(?,?,?,?,?,?,?)`,
-        )
-        .run(
-          schedule.id,
-          schedule.revision,
-          Number(schedule.enabled),
-          schedule.firstDue,
-          schedule.firstDue,
-          schedule.periodMs,
-          schedule.timeZone,
-        );
+      this.insertScheduleRow(schedule);
     });
   }
 
   updateSchedule(schedule: BackgroundSchedule): void {
     validateSchedule(schedule);
     this.transaction(() => {
-      const row = this.db.prepare('SELECT revision,first_due,period_ms,next_due,pending FROM schedules WHERE id=?').get(schedule.id) as
-        { revision: number; first_due: number; period_ms: number; next_due: number; pending: number } | undefined;
-      if (!row) throw new Error('Schedule not found');
-      if (schedule.revision <= row.revision) throw new Error('Schedule revision must increase');
-      const gridChanged = row.first_due !== schedule.firstDue || row.period_ms !== schedule.periodMs;
-      let nextDue = row.next_due;
-      let pending = schedule.enabled ? row.pending : 0;
-      if (gridChanged) {
-        const maximum = this.db.prepare('SELECT MAX(slot) AS slot FROM claims WHERE schedule_id=?').get(schedule.id) as {
-          slot: number | null;
-        };
-        if (maximum.slot !== null) nextDue = dueSlot(schedule.firstDue, schedule.periodMs, maximum.slot)?.nextDue ?? schedule.firstDue;
-        else nextDue = schedule.firstDue;
-        pending = 0;
-      }
-      this.db
-        .prepare(
-          `UPDATE schedules SET revision=?,enabled=?,first_due=?,next_due=?,period_ms=?,time_zone=?,pending=?
-        WHERE id=?`,
-        )
-        .run(
-          schedule.revision,
-          Number(schedule.enabled),
-          schedule.firstDue,
-          nextDue,
-          schedule.periodMs,
-          schedule.timeZone,
-          pending,
-          schedule.id,
-        );
+      this.updateScheduleRow(schedule);
     });
   }
 
@@ -351,38 +639,9 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     safeInteger(now, 'now');
     if (now < 0) throw new RangeError('now must be a UTC millisecond instant');
     return this.transaction(() => {
-      const row = this.db
-        .prepare('SELECT revision,enabled,next_due,period_ms,active_run_id,pending,paused FROM schedules WHERE id=?')
-        .get(scheduleId) as ScheduleRow | undefined;
-      if (!row || !row.enabled || row.paused) return null;
-      if (row.active_run_id) {
-        if (trigger === 'timer' && now >= row.next_due) {
-          this.db.prepare('UPDATE schedules SET pending=1 WHERE id=?').run(scheduleId);
-        }
-        return null;
-      }
-
-      let slot: number;
-      let nextDue = row.next_due;
-      if (trigger === 'manual' || row.pending) {
-        const due = dueSlot(row.next_due, row.period_ms, now);
-        if (due) ({ slot, nextDue } = due);
-        else if (row.pending) {
-          slot = row.next_due;
-          nextDue = row.next_due + row.period_ms;
-          safeInteger(nextDue, 'next due');
-        } else slot = now;
-      } else {
-        const due = dueSlot(row.next_due, row.period_ms, now);
-        if (!due) return null;
-        ({ slot, nextDue } = due);
-      }
-      const runId = randomUUID();
-      this.db
-        .prepare('INSERT INTO claims(run_id,schedule_id,revision,slot,generation) VALUES(?,?,?,?,?)')
-        .run(runId, scheduleId, row.revision, slot, this.currentGeneration);
-      this.db.prepare('UPDATE schedules SET active_run_id=?,next_due=?,pending=0 WHERE id=?').run(runId, nextDue, scheduleId);
-      return { scheduleId, revision: row.revision, runId, slot, generation: this.currentGeneration };
+      const current = this.db.prepare('SELECT revision FROM schedules WHERE id=?').get(scheduleId) as { revision: number } | undefined;
+      if (!current) return null;
+      return this.claimRow(scheduleId, current.revision, now, trigger);
     });
   }
 
@@ -407,6 +666,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         throw new Error('Active claim not found in the current generation');
       }
       this.db.prepare('UPDATE claims SET outcome=? WHERE run_id=?').run(outcome, runId);
+      this.db.prepare('UPDATE claim_bindings SET state=? WHERE run_id=?').run(outcome, runId);
       this.db
         .prepare(
           `UPDATE schedules SET active_run_id=NULL,
@@ -420,125 +680,127 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
 
   beginImport(claim: BackgroundClaim, stream: string): { passId: string; cursor: string | null } {
     this.validateStream(stream);
-    return this.transaction(() => {
-      this.requireCurrentClaim(claim);
-      this.db
-        .prepare('INSERT OR IGNORE INTO streams(stream,cursor,done,generation) VALUES(?,NULL,0,?)')
-        .run(stream, this.currentGeneration);
-      const cursor = (this.db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string | null }).cursor;
-      const active = this.db
-        .prepare(
-          `SELECT p.pass_id,p.done,p.owner_run_id,p.owner_generation FROM current_imports c
-          JOIN import_passes p ON p.stream=c.stream AND p.pass_id=c.pass_id WHERE c.stream=?`,
-        )
-        .get(stream) as { pass_id: string; done: number; owner_run_id: string | null; owner_generation: string | null } | undefined;
-      if (active && !active.done) {
-        if (active.owner_run_id !== claim.runId || active.owner_generation !== claim.generation) {
-          throw new Error('Import stream is busy or requires explicit recovery');
-        }
-        return { passId: active.pass_id, cursor };
-      }
+    return this.transaction(() => this.beginImportInTransaction(claim, stream));
+  }
 
-      const passId = randomUUID();
-      this.db
-        .prepare('INSERT INTO import_passes(stream,pass_id,done,owner_run_id,owner_generation) VALUES(?,?,0,?,?)')
-        .run(stream, passId, claim.runId, claim.generation);
-      this.db
-        .prepare(
-          `INSERT INTO current_imports(stream,pass_id) VALUES(?,?)
+  private beginImportInTransaction(claim: BackgroundClaim, stream: string): { passId: string; cursor: string | null } {
+    this.requireCurrentClaim(claim);
+    this.db.prepare('INSERT OR IGNORE INTO streams(stream,cursor,done,generation) VALUES(?,NULL,0,?)').run(stream, this.currentGeneration);
+    const cursor = (this.db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string | null }).cursor;
+    const active = this.db
+      .prepare(
+        `SELECT p.pass_id,p.done,p.owner_run_id,p.owner_generation FROM current_imports c
+          JOIN import_passes p ON p.stream=c.stream AND p.pass_id=c.pass_id WHERE c.stream=?`,
+      )
+      .get(stream) as { pass_id: string; done: number; owner_run_id: string | null; owner_generation: string | null } | undefined;
+    if (active && !active.done) {
+      if (active.owner_run_id !== claim.runId || active.owner_generation !== claim.generation) {
+        throw new Error('Import stream is busy or requires explicit recovery');
+      }
+      return { passId: active.pass_id, cursor };
+    }
+
+    const passId = randomUUID();
+    this.db
+      .prepare('INSERT INTO import_passes(stream,pass_id,done,owner_run_id,owner_generation) VALUES(?,?,0,?,?)')
+      .run(stream, passId, claim.runId, claim.generation);
+    this.db
+      .prepare(
+        `INSERT INTO current_imports(stream,pass_id) VALUES(?,?)
           ON CONFLICT(stream) DO UPDATE SET pass_id=excluded.pass_id`,
-        )
-        .run(stream, passId);
-      this.db.prepare('INSERT INTO cursor_history(stream,pass_id,cursor_key) VALUES(?,?,?)').run(stream, passId, this.cursorKey(cursor));
-      this.db.prepare('UPDATE streams SET done=0,generation=? WHERE stream=?').run(this.currentGeneration, stream);
-      return { passId, cursor };
-    });
+      )
+      .run(stream, passId);
+    this.db.prepare('INSERT INTO cursor_history(stream,pass_id,cursor_key) VALUES(?,?,?)').run(stream, passId, this.cursorKey(cursor));
+    this.db.prepare('UPDATE streams SET done=0,generation=? WHERE stream=?').run(this.currentGeneration, stream);
+    return { passId, cursor };
   }
 
   page(claim: BackgroundClaim, stream: string, passId: string, previous: string | null, page: BackgroundPage): number {
     this.validateStream(stream);
     validatePage(page);
-    return this.transaction(() => {
-      this.requireCurrentClaim(claim);
-      const pass = this.db
-        .prepare('SELECT done,owner_run_id,owner_generation FROM import_passes WHERE stream=? AND pass_id=?')
-        .get(stream, passId) as { done: number; owner_run_id: string | null; owner_generation: string | null } | undefined;
-      if (!pass) throw new Error('Import pass does not exist');
-      if (pass.owner_run_id !== claim.runId || pass.owner_generation !== claim.generation) {
-        throw new Error('Import pass does not belong to this claim and generation');
-      }
-      const previousKey = this.cursorKey(previous);
-      const checkpoint = page.done ? previous : page.nextCursor;
-      const checkpointKey = this.cursorKey(checkpoint);
-      const recordsHash = createHash('sha256').update(canonicalJson(page.records)).digest('hex');
+    return this.transaction(() => this.pageInTransaction(claim, stream, passId, previous, page));
+  }
 
-      const receipt = this.db
-        .prepare(
-          `SELECT checkpoint_key,done,records_hash FROM page_receipts
+  private pageInTransaction(claim: BackgroundClaim, stream: string, passId: string, previous: string | null, page: BackgroundPage): number {
+    this.requireCurrentClaim(claim);
+    const pass = this.db
+      .prepare('SELECT done,owner_run_id,owner_generation FROM import_passes WHERE stream=? AND pass_id=?')
+      .get(stream, passId) as { done: number; owner_run_id: string | null; owner_generation: string | null } | undefined;
+    if (!pass) throw new Error('Import pass does not exist');
+    if (pass.owner_run_id !== claim.runId || pass.owner_generation !== claim.generation) {
+      throw new Error('Import pass does not belong to this claim and generation');
+    }
+    const previousKey = this.cursorKey(previous);
+    const checkpoint = page.done ? previous : page.nextCursor;
+    const checkpointKey = this.cursorKey(checkpoint);
+    const recordsHash = createHash('sha256').update(canonicalJson(page.records)).digest('hex');
+
+    const receipt = this.db
+      .prepare(
+        `SELECT checkpoint_key,done,records_hash FROM page_receipts
           WHERE stream=? AND pass_id=? AND previous_key=?`,
-        )
-        .get(stream, passId, previousKey) as { checkpoint_key: string; done: number; records_hash: string } | undefined;
-      if (receipt) {
-        if (receipt.checkpoint_key !== checkpointKey || receipt.done !== Number(page.done) || receipt.records_hash !== recordsHash) {
-          throw new Error('Page replay conflicts with its durable receipt');
-        }
-        this.verifyPageValues(stream, page);
-        return 0;
+      )
+      .get(stream, passId, previousKey) as { checkpoint_key: string; done: number; records_hash: string } | undefined;
+    if (receipt) {
+      if (receipt.checkpoint_key !== checkpointKey || receipt.done !== Number(page.done) || receipt.records_hash !== recordsHash) {
+        throw new Error('Page replay conflicts with its durable receipt');
       }
-      const currentPass = this.db.prepare('SELECT pass_id FROM current_imports WHERE stream=?').get(stream) as
-        { pass_id: string } | undefined;
-      if (currentPass?.pass_id !== passId) throw new Error('Import pass is no longer current');
-      if (pass.done) throw new Error('Import pass is already complete');
-      const state = this.db.prepare('SELECT cursor,done FROM streams WHERE stream=?').get(stream) as
-        { cursor: string | null; done: number } | undefined;
-      const currentCursor = state?.cursor ?? null;
-      if (currentCursor !== previous) throw new Error('Import cursor changed');
+      this.verifyPageValues(stream, page);
+      return 0;
+    }
+    const currentPass = this.db.prepare('SELECT pass_id FROM current_imports WHERE stream=?').get(stream) as
+      { pass_id: string } | undefined;
+    if (currentPass?.pass_id !== passId) throw new Error('Import pass is no longer current');
+    if (pass.done) throw new Error('Import pass is already complete');
+    const state = this.db.prepare('SELECT cursor,done FROM streams WHERE stream=?').get(stream) as
+      { cursor: string | null; done: number } | undefined;
+    const currentCursor = state?.cursor ?? null;
+    if (currentCursor !== previous) throw new Error('Import cursor changed');
 
-      if (!page.done) {
-        const loop = this.db
-          .prepare('SELECT 1 FROM cursor_history WHERE stream=? AND pass_id=? AND cursor_key=?')
-          .get(stream, passId, this.cursorKey(page.nextCursor));
-        if (loop) throw new Error('Import cursor loop detected');
+    if (!page.done) {
+      const loop = this.db
+        .prepare('SELECT 1 FROM cursor_history WHERE stream=? AND pass_id=? AND cursor_key=?')
+        .get(stream, passId, this.cursorKey(page.nextCursor));
+      if (loop) throw new Error('Import cursor loop detected');
+    }
+
+    this.db
+      .prepare('INSERT OR IGNORE INTO streams(stream,cursor,done,generation) VALUES(?,?,0,?)')
+      .run(stream, currentCursor, this.currentGeneration);
+
+    const insert = this.db.prepare('INSERT OR IGNORE INTO records(stream,record_id,version,value_json) VALUES(?,?,?,?)');
+    let inserted = 0;
+    for (const record of page.records) {
+      if (!record.id || !record.version) throw new TypeError('Record id and version are required');
+      const value = canonicalJson(record.value);
+      const result = insert.run(stream, record.id, record.version, value);
+      if (result.changes === 1) inserted++;
+      else {
+        const existing = this.db
+          .prepare('SELECT value_json FROM records WHERE stream=? AND record_id=? AND version=?')
+          .get(stream, record.id, record.version) as { value_json: string } | undefined;
+        if (!existing || existing.value_json !== value) throw new Error('Conflicting value for an existing record version');
       }
-
-      this.db
-        .prepare('INSERT OR IGNORE INTO streams(stream,cursor,done,generation) VALUES(?,?,0,?)')
-        .run(stream, currentCursor, this.currentGeneration);
-
-      const insert = this.db.prepare('INSERT OR IGNORE INTO records(stream,record_id,version,value_json) VALUES(?,?,?,?)');
-      let inserted = 0;
-      for (const record of page.records) {
-        if (!record.id || !record.version) throw new TypeError('Record id and version are required');
-        const value = canonicalJson(record.value);
-        const result = insert.run(stream, record.id, record.version, value);
-        if (result.changes === 1) inserted++;
-        else {
-          const existing = this.db
-            .prepare('SELECT value_json FROM records WHERE stream=? AND record_id=? AND version=?')
-            .get(stream, record.id, record.version) as { value_json: string } | undefined;
-          if (!existing || existing.value_json !== value) throw new Error('Conflicting value for an existing record version');
-        }
-      }
-      this.db
-        .prepare(
-          `INSERT INTO streams(stream,cursor,done,generation) VALUES(?,?,?,?)
+    }
+    this.db
+      .prepare(
+        `INSERT INTO streams(stream,cursor,done,generation) VALUES(?,?,?,?)
         ON CONFLICT(stream) DO UPDATE SET cursor=excluded.cursor,done=excluded.done,generation=excluded.generation`,
-        )
-        .run(stream, checkpoint, Number(page.done), this.currentGeneration);
-      if (!page.done) {
-        this.db
-          .prepare('INSERT INTO cursor_history(stream,pass_id,cursor_key) VALUES(?,?,?)')
-          .run(stream, passId, this.cursorKey(page.nextCursor));
-      }
-      this.db.prepare('UPDATE import_passes SET done=? WHERE stream=? AND pass_id=?').run(Number(page.done), stream, passId);
+      )
+      .run(stream, checkpoint, Number(page.done), this.currentGeneration);
+    if (!page.done) {
       this.db
-        .prepare(
-          `INSERT INTO page_receipts(stream,pass_id,previous_key,checkpoint_key,done,records_hash)
+        .prepare('INSERT INTO cursor_history(stream,pass_id,cursor_key) VALUES(?,?,?)')
+        .run(stream, passId, this.cursorKey(page.nextCursor));
+    }
+    this.db.prepare('UPDATE import_passes SET done=? WHERE stream=? AND pass_id=?').run(Number(page.done), stream, passId);
+    this.db
+      .prepare(
+        `INSERT INTO page_receipts(stream,pass_id,previous_key,checkpoint_key,done,records_hash)
           VALUES(?,?,?,?,?,?)`,
-        )
-        .run(stream, passId, previousKey, checkpointKey, Number(page.done), recordsHash);
-      return inserted;
-    });
+      )
+      .run(stream, passId, previousKey, checkpointKey, Number(page.done), recordsHash);
+    return inserted;
   }
 
   private validateStream(stream: string): void {
@@ -579,6 +841,32 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     ) {
       throw new Error('Stale background claim or generation');
     }
+  }
+
+  private requireBoundCurrentClaim(claim: BackgroundClaim): string {
+    this.requireCurrentClaim(claim);
+    const binding = this.db
+      .prepare(
+        `SELECT b.snapshot_digest,v.digest,v.project,v.request,v.workflow_json,v.base_sha FROM claim_bindings b
+         JOIN schedule_snapshots v ON v.schedule_id=b.schedule_id AND v.revision=b.revision
+         WHERE b.run_id=? AND b.schedule_id=? AND b.revision=?`,
+      )
+      .get(claim.runId, claim.scheduleId, claim.revision) as
+      { snapshot_digest: string; digest: string; project: string; request: string; workflow_json: string; base_sha: string } | undefined;
+    if (!binding) throw new Error('Page import requires a verified bound claim');
+    let workflow: unknown;
+    try {
+      workflow = JSON.parse(binding.workflow_json);
+    } catch {
+      throw new Error('Page import claim snapshot is corrupt');
+    }
+    const snapshotDigest = createHash('sha256')
+      .update(canonicalJson({ project: binding.project, request: binding.request, workflow, baseSha: binding.base_sha }))
+      .digest('hex');
+    if (binding.digest !== snapshotDigest || binding.snapshot_digest !== snapshotDigest) {
+      throw new Error('Page import requires a verified bound claim');
+    }
+    return snapshotDigest;
   }
 
   private cursorKey(cursor: string | null): string {

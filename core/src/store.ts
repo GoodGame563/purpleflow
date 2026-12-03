@@ -11,10 +11,20 @@ interface IndexEntry {
   createdAt: string;
 }
 
-export function writeAtomic(file: string, data: string) {
+export function writeAtomic(file: string, data: string, options: { flush?: boolean } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, data);
+  if (options.flush) {
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeFileSync(fd, data);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } else {
+    fs.writeFileSync(tmp, data);
+  }
   fs.renameSync(tmp, file);
 }
 

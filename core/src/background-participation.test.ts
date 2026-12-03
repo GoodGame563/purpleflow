@@ -93,7 +93,7 @@ afterEach(() => {
 
 test('observe is idempotent for a normalized source version and stores only fixed DTO fields', () => {
   const j = journal();
-  assert.equal(Number(rawDb(j).prepare('PRAGMA user_version').get()?.user_version), 3);
+  assert.equal(Number(rawDb(j).prepare('PRAGMA user_version').get()?.user_version), 4);
   const p = j.participation;
   const first = p.observe(source, 7, blocker(), 10)!;
   const repeated = p.observe({ ...source }, 7, blocker(), 11)!;
@@ -554,24 +554,33 @@ function createVersionOneDb(dir: string): void {
   db.close();
 }
 
-test('schema 1 migrates to schema 3 and repeated reopen keeps all required tables', () => {
+test('schema 1 migrates to schema 4 and repeated reopen keeps all required tables', () => {
   const dir = tempDir();
   createVersionOneDb(dir);
   const j = journal(dir);
   const db = rawDb(j);
-  assert.equal(Number(db.prepare('PRAGMA user_version').get()?.user_version), 3);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get()?.user_version), 4);
   const tableNames = new Set(
     (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((row) => row.name),
   );
-  for (const table of ['participation_heads', 'participation_requests', 'participation_decisions', 'participation_deliveries']) {
+  for (const table of [
+    'participation_heads',
+    'participation_requests',
+    'participation_decisions',
+    'participation_deliveries',
+    'schedule_snapshots',
+    'claim_bindings',
+    'claim_import_passes',
+    'graph_page_receipts',
+  ]) {
     assert.ok(tableNames.has(table));
   }
   closeJournal(j);
   const reopened = journal(dir);
-  assert.equal(Number(rawDb(reopened).prepare('PRAGMA user_version').get()?.user_version), 3);
+  assert.equal(Number(rawDb(reopened).prepare('PRAGMA user_version').get()?.user_version), 4);
 });
 
-test('failed schema 2 to 3 migration rolls back version, tables, cursors, and active Task1 claim', () => {
+test('failed schema 2 to 4 migration rolls back version, tables, cursors, and active Task1 claim', () => {
   const dir = tempDir();
   const originalJournal = journal(dir);
   originalJournal.addSchedule({ id: 'schedule-1', revision: 1, enabled: true, firstDue: 60_000, periodMs: 60_000, timeZone: 'UTC' });
@@ -583,7 +592,7 @@ test('failed schema 2 to 3 migration rolls back version, tables, cursors, and ac
 
   const db = new DatabaseSync(path.join(dir, 'background.sqlite'));
   db.exec(
-    'DROP TABLE participation_deliveries; DROP TABLE participation_decisions; DROP TABLE participation_heads; DROP TABLE participation_requests; PRAGMA user_version=2;',
+    'DROP TABLE graph_page_receipts; DROP TABLE claim_import_passes; DROP TABLE claim_bindings; DROP TABLE schedule_snapshots; DROP TABLE participation_deliveries; DROP TABLE participation_decisions; DROP TABLE participation_heads; DROP TABLE participation_requests; PRAGMA user_version=2;',
   );
   db.close();
 
@@ -594,7 +603,7 @@ test('failed schema 2 to 3 migration rolls back version, tables, cursors, and ac
     ...descriptor,
     value: function (this: DatabaseSync, sql: string) {
       const result = originalExec.call(this, sql);
-      if (sql.includes('CREATE TABLE IF NOT EXISTS participation_requests') && sql.includes('PRAGMA user_version=3')) {
+      if (sql.includes('CREATE TABLE IF NOT EXISTS participation_requests') && sql.includes('PRAGMA user_version=4')) {
         throw new Error('injected post-migration failure');
       }
       return result;
@@ -617,6 +626,43 @@ test('failed schema 2 to 3 migration rolls back version, tables, cursors, and ac
   verify.close();
 
   const recovered = journal(dir);
-  assert.equal(Number(rawDb(recovered).prepare('PRAGMA user_version').get()?.user_version), 3);
+  assert.equal(Number(rawDb(recovered).prepare('PRAGMA user_version').get()?.user_version), 4);
   assert.throws(() => recovered.finish(claim.runId, 'passed'), /generation/i);
+});
+
+test('schema 3 to 4 migration rejects a corrupt applying blocker before any write', () => {
+  const dir = tempDir();
+  const original = journal(dir);
+  const request = original.participation.observe(source, 1, blocker(), 10)!;
+  original.participation.reserve(request.ref, 'owner', hash('policy-1'), 'deny', 11);
+  closeJournal(original);
+
+  const file = path.join(dir, 'background.sqlite');
+  const legacy = new DatabaseSync(file);
+  const savedBlocker = legacy.prepare('SELECT blocker_json FROM participation_requests WHERE id=?').get(request.ref.id)?.blocker_json as
+    string | undefined;
+  assert.equal(typeof savedBlocker, 'string');
+  legacy.exec(
+    'DROP TABLE graph_page_receipts; DROP TABLE claim_import_passes; DROP TABLE claim_bindings; DROP TABLE schedule_snapshots; PRAGMA user_version=3;',
+  );
+  legacy.prepare('UPDATE participation_requests SET blocker_json=? WHERE id=?').run('null', request.ref.id);
+  legacy.close();
+
+  const before = fs.readFileSync(file);
+  assert.throws(
+    () => new SqliteBackgroundJournal(dir),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as Error & { code?: string }).code, 'PARTICIPATION_BLOCKER_CORRUPT');
+      return true;
+    },
+  );
+  assert.deepEqual(fs.readFileSync(file), before);
+
+  const restore = new DatabaseSync(file);
+  restore.prepare('UPDATE participation_requests SET blocker_json=? WHERE id=?').run(savedBlocker!, request.ref.id);
+  restore.close();
+  const migrated = journal(dir);
+  assert.equal(Number(rawDb(migrated).prepare('PRAGMA user_version').get()?.user_version), 4);
+  assert.equal(migrated.participation.list(source.project, 12)[0].state, 'uncertain');
 });

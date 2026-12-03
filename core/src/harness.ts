@@ -76,7 +76,23 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
       text(s.command, 'command', 10000);
       strings(s.args, 'arguments');
       if (!['trusted-host', 'project-only'].includes(String(s.isolation))) throw new Error('Invalid program isolation');
+      if (Object.hasOwn(s, 'pageImport')) {
+        if (value.version !== 2 || s.pageImport === null || typeof s.pageImport !== 'object' || Array.isArray(s.pageImport))
+          throw new Error('Page import is available only on v2 graph programs');
+        const pageImport = s.pageImport as Record<string, unknown>;
+        const keys = Object.keys(pageImport).sort();
+        if (keys.join(',') !== 'accountId,sourceId,streamId,version') throw new Error('Invalid page import fields');
+        if (
+          pageImport.version !== 1 ||
+          [pageImport.sourceId, pageImport.accountId, pageImport.streamId].some(
+            (id) => typeof id !== 'string' || !id.trim() || id.length > 512 || id.includes('\0'),
+          )
+        ) {
+          throw new Error('Invalid page import scope');
+        }
+      }
     } else if (s.kind === 'external' || s.kind === 'agent') {
+      if (Object.hasOwn(s, 'pageImport')) throw new Error('Page import is available only on graph programs');
       profile(s.profile);
       if (s.kind === 'agent' && (s.adapter !== 'codex' || !['read-only', 'project-only'].includes(String(s.isolation))))
         throw new Error('Invalid agent adapter or isolation');
@@ -145,7 +161,22 @@ export function defaultHarnessWorkflow(): HarnessWorkflow {
 export function graphGrant(g: HarnessGraph): string {
   return JSON.stringify([
     g.version,
-    g.stages.map((s) => [s.id, s.role, s.kind, s.kind === 'program' ? [s.command, s.args, s.isolation, s.timeoutMs] : null]),
+    g.stages.map((s) => [
+      s.id,
+      s.role,
+      s.kind,
+      s.kind === 'program'
+        ? s.pageImport
+          ? [
+              s.command,
+              s.args,
+              s.isolation,
+              s.timeoutMs,
+              [s.pageImport.version, s.pageImport.sourceId, s.pageImport.accountId, s.pageImport.streamId],
+            ]
+          : [s.command, s.args, s.isolation, s.timeoutMs]
+        : null,
+    ]),
     g.edges.map((e) => [e.from, e.to, e.on, e.maxReturns ?? null]),
   ]);
 }
@@ -918,6 +949,11 @@ export class HarnessService {
     text(request, 'request', 100000);
     const project = await this.project(projectPath);
     const config = validateHarnessWorkflow(workflow ?? (await this.getWorkflow(project)));
+    if (config.version === 2 && config.stages.some((stage) => stage.kind === 'program' && stage.pageImport)) {
+      const error = new Error('OWNER_UNAVAILABLE: graph page imports require an installed local owner') as Error & { code: string };
+      error.code = 'OWNER_UNAVAILABLE';
+      throw error;
+    }
     this.checkProgramTrust(project, config);
     const rev = await this.revision(project);
     if (!rev.clean) throw new Error('Project must have a clean committed revision before starting');
