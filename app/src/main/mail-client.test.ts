@@ -54,7 +54,7 @@ async function createCertificates(): Promise<{
   // This child-only hook shortens the production timeout in isolated workers; production code stays at 60 seconds.
   await writeFile(
     sessionTimeoutHook,
-    "const realSetTimeout = globalThis.setTimeout; globalThis.setTimeout = (callback, delay, ...args) => realSetTimeout(callback, delay === 60000 ? 3000 : delay, ...args);\n",
+    'const realSetTimeout = globalThis.setTimeout; globalThis.setTimeout = (callback, delay, ...args) => realSetTimeout(callback, delay === 60000 ? 3000 : delay, ...args);\n',
   );
   await writeFile(
     join(temporaryRoot, 'ca.cnf'),
@@ -218,8 +218,8 @@ async function runMutationWorker(fixture: ImapFixture): Promise<Record<string, u
   const script = [
     "import { createInterface } from 'node:readline';",
     "import { mailReader } from './app/src/main/mail-client.ts';",
-    "const lines=createInterface({input:process.stdin}); const iterator=lines[Symbol.asyncIterator]();",
-    "const request=JSON.parse((await iterator.next()).value); const controller=new AbortController();",
+    'const lines=createInterface({input:process.stdin}); const iterator=lines[Symbol.asyncIterator]();',
+    'const request=JSON.parse((await iterator.next()).value); const controller=new AbortController();',
     "const pending=mailReader.page(request.endpoint,request.login,'INBOX',request.start,controller.signal);",
     "process.stdout.write('READY\\n'); await iterator.next(); lines.close();",
     "request.endpoint.account='changed-account'; request.endpoint.user='changed-user@example.test';",
@@ -228,18 +228,27 @@ async function runMutationWorker(fixture: ImapFixture): Promise<Record<string, u
   ].join('\n');
   const env = { ...process.env, NODE_EXTRA_CA_CERTS: caPath };
   const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
-    cwd: process.cwd(), env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+    cwd: process.cwd(),
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
   });
   let stdout = '';
   let stderr = '';
   const killTimer = setTimeout(() => child.kill(), 8000);
-  child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
-  child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
-  child.stdin.write(JSON.stringify({
-    endpoint: { account: 'original-account', host: '127.0.0.1', port: fixture.port, user: fakeUser },
-    login: { kind: 'app-password', value: fakePassword },
-    start: { kind: 'full' },
-  }) + '\n');
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    stderr += chunk;
+  });
+  child.stdin.write(
+    JSON.stringify({
+      endpoint: { account: 'original-account', host: '127.0.0.1', port: fixture.port, user: fakeUser },
+      login: { kind: 'app-password', value: fakePassword },
+      start: { kind: 'full' },
+    }) + '\n',
+  );
   const started = Date.now();
   while (!stdout.includes('READY\n')) {
     if (Date.now() - started > 6000) throw new Error(`mutation-worker-not-ready; stderr length ${stderr.length}`);
@@ -501,7 +510,10 @@ test('empty UID snapshot avoids FETCH and changed UIDVALIDITY resets the cursor'
   });
   try {
     const read = await runWorker(changedEmpty, {
-      mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
     });
     assert.deepEqual(read.result, { ok: false, code: 'CHANGED' });
     assert.equal(changedEmpty.commands.filter((command) => command === 'EXAMINE').length, 2);
@@ -599,12 +611,14 @@ test('page rejects metadata drift, changed mailbox generation, and mismatched bo
     {
       options: {
         uidNext: 2,
-        messages: [{
-          uid: 1,
-          headers: 'Subject: Size mismatch\r\n\r\n',
-          bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 6 1)',
-          bodyParts: { '1': Buffer.from('short') },
-        }],
+        messages: [
+          {
+            uid: 1,
+            headers: 'Subject: Size mismatch\r\n\r\n',
+            bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 6 1)',
+            bodyParts: { '1': Buffer.from('short') },
+          },
+        ],
       },
       expected: 'CHANGED',
       bodyRequest: true,
@@ -612,12 +626,14 @@ test('page rejects metadata drift, changed mailbox generation, and mismatched bo
     {
       options: {
         uidNext: 2,
-        messages: [{
-          uid: 1,
-          headers: 'Subject: Size mismatch\r\n\r\n',
-          bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 4 1)',
-          bodyParts: { '1': Buffer.from('short') },
-        }],
+        messages: [
+          {
+            uid: 1,
+            headers: 'Subject: Size mismatch\r\n\r\n',
+            bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 4 1)',
+            bodyParts: { '1': Buffer.from('short') },
+          },
+        ],
       },
       expected: 'CHANGED',
       bodyRequest: true,
@@ -649,18 +665,23 @@ test('flag ordering is normalized but changed UID disappearance rejects the page
   const reordered = await startImapFixture({
     ...certificate,
     password: fakePassword,
-    messages: [{
-      uid: 1,
-      flags: ['\\Seen', '\\Answered'],
-      headers: 'Subject: Flags\r\n\r\n',
-      bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 4 1)',
-      bodyParts: { '1': Buffer.from('same') },
-    }],
+    messages: [
+      {
+        uid: 1,
+        flags: ['\\Seen', '\\Answered'],
+        headers: 'Subject: Flags\r\n\r\n',
+        bodyStructure: '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 4 1)',
+        bodyParts: { '1': Buffer.from('same') },
+      },
+    ],
     flagsAfterSummary: ['\\Answered', '\\Seen'],
   });
   try {
     const read = await runWorker(reordered, {
-      mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
     });
     const page = valueOf<{ items: Array<{ flags: string[] }> }>(read.result);
     assert.deepEqual(page.items[0]?.flags, ['\\Answered', '\\Seen']);
@@ -675,7 +696,10 @@ test('flag ordering is normalized but changed UID disappearance rejects the page
   });
   try {
     const read = await runWorker(vanished, {
-      mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
     });
     assert.equal(read.result.ok, false);
     assert.deepEqual(vanished.seenMutations, []);
@@ -692,16 +716,22 @@ test('named MIME branches are skipped while a neighboring unlabelled text part i
   const fixture = await startImapFixture({
     ...certificate,
     password: fakePassword,
-    messages: [{
-      uid: 1,
-      headers: 'Subject: MIME names\r\n\r\n',
-      bodyStructure: '(("TEXT" "PLAIN" ("CHARSET" "UTF-8" "FILENAME" "named.txt") NIL NIL "8BIT" 5 1)("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 5 2) "MIXED" ("BOUNDARY" "n") NIL NIL)',
-      bodyParts: { '1': Buffer.from('named'), '2': Buffer.from('clean') },
-    }],
+    messages: [
+      {
+        uid: 1,
+        headers: 'Subject: MIME names\r\n\r\n',
+        bodyStructure:
+          '(("TEXT" "PLAIN" ("CHARSET" "UTF-8" "FILENAME" "named.txt") NIL NIL "8BIT" 5 1)("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "8BIT" 5 2) "MIXED" ("BOUNDARY" "n") NIL NIL)',
+        bodyParts: { '1': Buffer.from('named'), '2': Buffer.from('clean') },
+      },
+    ],
   });
   try {
     const read = await runWorker(fixture, {
-      mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
     });
     const page = valueOf<{ items: Array<{ plain: string | null }> }>(read.result);
     assert.equal(page.items[0]?.plain?.trim(), 'clean');
@@ -717,16 +747,21 @@ test('named MIME branches are skipped while a neighboring unlabelled text part i
     const parentNamed = await startImapFixture({
       ...certificate,
       password: fakePassword,
-      messages: [{
-        uid: 1,
-        headers: 'Subject: Parent name\r\n\r\n',
-        bodyStructure,
-        bodyParts: { '1': Buffer.from('hidden') },
-      }],
+      messages: [
+        {
+          uid: 1,
+          headers: 'Subject: Parent name\r\n\r\n',
+          bodyStructure,
+          bodyParts: { '1': Buffer.from('hidden') },
+        },
+      ],
     });
     try {
       const read = await runWorker(parentNamed, {
-        mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+        mode: 'page',
+        folder: 'INBOX',
+        start: { kind: 'full' },
+        login: { kind: 'app-password', value: fakePassword },
       });
       const page = valueOf<{ items: Array<{ body: string }> }>(read.result);
       assert.equal(page.items[0]?.body, 'no-plain');
@@ -842,17 +877,14 @@ test('abort at handshake, greeting, and FETCH barriers closes both peers before 
   for (const stage of ['handshake', 'greeting', 'fetch'] as const) {
     const fixture = await startImapFixture({ ...certificate, password: fakePassword, barriers: [stage] });
     try {
-      const readPromise = runWorker(
-        fixture,
-        {
-          mode: stage === 'fetch' ? 'page' : 'list',
-          folder: 'INBOX',
-          start: { kind: 'full' },
-          login: { kind: 'app-password', value: fakePassword },
-          endpoint: stage === 'handshake' ? { host: 'localhost' } : undefined,
-          abortAfterMs: stage === 'fetch' ? 5000 : 500,
-        },
-      );
+      const readPromise = runWorker(fixture, {
+        mode: stage === 'fetch' ? 'page' : 'list',
+        folder: 'INBOX',
+        start: { kind: 'full' },
+        login: { kind: 'app-password', value: fakePassword },
+        endpoint: stage === 'handshake' ? { host: 'localhost' } : undefined,
+        abortAfterMs: stage === 'fetch' ? 5000 : 500,
+      });
       await fixture.waitForBarrier(stage);
       const read = await readPromise;
       assert.deepEqual(read.result, { ok: false, code: 'CANCELLED' });
@@ -992,7 +1024,12 @@ test('raw and base64 echoes of a short password and an escaped LOGIN value are r
     },
   ];
   for (const scenario of cases) {
-    const fixture = await startImapFixture({ ...certificate, password: scenario.secret, echoFolder: scenario.echoFolder, authMechanism: scenario.authMechanism });
+    const fixture = await startImapFixture({
+      ...certificate,
+      password: scenario.secret,
+      echoFolder: scenario.echoFolder,
+      authMechanism: scenario.authMechanism,
+    });
     try {
       const read = await runWorker(fixture, {
         mode: 'list',
@@ -1016,11 +1053,14 @@ test('MIME selector excludes every case-insensitive name parameter and rejects m
   for (const dispositionParameters of dispositionParams) {
     assert.deepEqual(selectPlainTextPart({ type: 'text/plain', part: '1', dispositionParameters, size: 4 }), { kind: 'none' });
   }
-  assert.deepEqual(selectPlainTextPart({
-    type: 'multipart/mixed',
-    parameters: { filename: 'parent.txt' },
-    childNodes: [{ type: 'text/plain', part: '1.1', size: 4 }],
-  }), { kind: 'none' });
+  assert.deepEqual(
+    selectPlainTextPart({
+      type: 'multipart/mixed',
+      parameters: { filename: 'parent.txt' },
+      childNodes: [{ type: 'text/plain', part: '1.1', size: 4 }],
+    }),
+    { kind: 'none' },
+  );
   assert.deepEqual(selectPlainTextPart({ type: 'text/plain', part: '1' }), { kind: 'invalid' });
   assert.deepEqual(selectPlainTextPart({ type: 'text/plain', part: '1', size: 1.5 }), { kind: 'invalid' });
 });
@@ -1058,7 +1098,10 @@ test('LIST enforces 256 folders in list and page before EXAMINE', async () => {
     const listed = await runWorker(allowed, { mode: 'list', login: { kind: 'app-password', value: fakePassword } });
     assert.equal(listed.result.ok, true);
     const page = await runWorker(allowed, {
-      mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
     });
     assert.equal(page.result.ok, true);
     assert.equal(allowed.commands.filter((command) => command === 'EXAMINE').length, 2);
@@ -1066,12 +1109,19 @@ test('LIST enforces 256 folders in list and page before EXAMINE', async () => {
     await allowed.close();
   }
 
-  const denied = await startImapFixture({ ...certificate, password: fakePassword, folders: ['INBOX', ...Array.from({ length: 256 }, (_, index) => `Folder ${index}`)] });
+  const denied = await startImapFixture({
+    ...certificate,
+    password: fakePassword,
+    folders: ['INBOX', ...Array.from({ length: 256 }, (_, index) => `Folder ${index}`)],
+  });
   try {
     const listed = await runWorker(denied, { mode: 'list', login: { kind: 'app-password', value: fakePassword } });
     assert.deepEqual(listed.result, { ok: false, code: 'LIMIT' });
     const page = await runWorker(denied, {
-      mode: 'page', folder: 'INBOX', start: { kind: 'full' }, login: { kind: 'app-password', value: fakePassword },
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
     });
     assert.deepEqual(page.result, { ok: false, code: 'LIMIT' });
     assert.equal(denied.commands.includes('EXAMINE'), false);

@@ -267,29 +267,29 @@ function validStartSnapshot(value: MailStart, scope: MailScope): boolean {
     const since = value.since;
     return Boolean(
       since &&
-        validFolder(since.folder) &&
-        typeof since.account === 'string' &&
-        since.account.length > 0 &&
-        since.account.length <= 256 &&
-        validValidity(since.validity) &&
-        validUid(since.through, true) &&
-        since.account === scope.account &&
-        sameFolder(since.folder, scope.folder),
+      validFolder(since.folder) &&
+      typeof since.account === 'string' &&
+      since.account.length > 0 &&
+      since.account.length <= 256 &&
+      validValidity(since.validity) &&
+      validUid(since.through, true) &&
+      since.account === scope.account &&
+      sameFolder(since.folder, scope.folder),
     );
   }
   const cursor = value.cursor;
   return Boolean(
     cursor &&
-      validFolder(cursor.folder) &&
-      typeof cursor.account === 'string' &&
-      cursor.account.length > 0 &&
-      cursor.account.length <= 256 &&
-      validValidity(cursor.validity) &&
-      validUid(cursor.through, true) &&
-      validUid(cursor.nextUid) &&
-      cursor.nextUid <= cursor.through + 1 &&
-      cursor.account === scope.account &&
-      sameFolder(cursor.folder, scope.folder),
+    validFolder(cursor.folder) &&
+    typeof cursor.account === 'string' &&
+    cursor.account.length > 0 &&
+    cursor.account.length <= 256 &&
+    validValidity(cursor.validity) &&
+    validUid(cursor.through, true) &&
+    validUid(cursor.nextUid) &&
+    cursor.nextUid <= cursor.through + 1 &&
+    cursor.account === scope.account &&
+    sameFolder(cursor.folder, scope.folder),
   );
 }
 
@@ -432,7 +432,10 @@ function normalizeFlags(flags: readonly string[]): string[] {
 }
 
 function sameFlags(left: readonly string[], right: readonly string[]): boolean {
-  return isDeepStrictEqual(normalizeFlags(left).map((flag) => flag.toLowerCase()), normalizeFlags(right).map((flag) => flag.toLowerCase()));
+  return isDeepStrictEqual(
+    normalizeFlags(left).map((flag) => flag.toLowerCase()),
+    normalizeFlags(right).map((flag) => flag.toLowerCase()),
+  );
 }
 
 function validParameters(value: unknown): boolean {
@@ -460,7 +463,8 @@ function validBodyStructure(value: unknown): value is MessageStructureObject {
       (node.size !== undefined && (!Number.isSafeInteger(node.size) || (node.size as number) < 0)) ||
       !validParameters(node.parameters) ||
       !validParameters(node.dispositionParameters)
-    ) return false;
+    )
+      return false;
     if (node.childNodes !== undefined) {
       if (!Array.isArray(node.childNodes) || node.childNodes.length + visited > 128) return false;
       for (const child of node.childNodes) stack.push({ node: child, depth: current.depth + 1 });
@@ -469,11 +473,7 @@ function validBodyStructure(value: unknown): value is MessageStructureObject {
   return true;
 }
 
-async function listFolders(
-  client: ImapFlow,
-  assertLive: () => void,
-  inspect: (value: unknown) => void,
-): Promise<MailFolder[]> {
+async function listFolders(client: ImapFlow, assertLive: () => void, inspect: (value: unknown) => void): Promise<MailFolder[]> {
   const folders = await client.list();
   assertLive();
   inspect(folders);
@@ -594,7 +594,10 @@ function makeReader(): MailReader {
         // Closing the dedicated transport is authoritative.
       }
       if (transportState.socket && !transportState.socket.destroyed) transportState.socket.destroy();
-      await pending.then(() => undefined, () => undefined);
+      await pending.then(
+        () => undefined,
+        () => undefined,
+      );
       if (transportState.socket) await transportState.socket.closeCompleted;
       client.off('error', onClientError);
     }
@@ -624,7 +627,8 @@ function makeReader(): MailReader {
         !validFolder(requestFolder) ||
         !requestStart ||
         !validStartSnapshot(requestStart, { account: requestEndpoint.account, folder: requestFolder })
-      ) return Promise.resolve({ ok: false, code: 'INPUT' });
+      )
+        return Promise.resolve({ ok: false, code: 'INPUT' });
       return run(requestEndpoint, requestLogin, signal, async (client, requestEndpoint, _login, assertLive, inspect) => {
         const folders = await listFolders(client, assertLive, inspect);
         const selectedFolder = folders.find((entry) => sameFolder(entry.path, requestFolder));
@@ -661,115 +665,120 @@ function makeReader(): MailReader {
           const { through, scanned, next, reset } = window.value;
           const items: MailItem[] = [];
           if (scanned) {
-          const listed = await client.fetchAll(
-            `${scanned.lo}:${scanned.hi}`,
-            { uid: true, flags: true, internalDate: true, bodyStructure: true },
-            { uid: true },
-          );
-          assertLive();
-          inspect(listed);
-          if (!Array.isArray(listed) || listed.length > MAX_MESSAGES_PER_PAGE) throw new MailProtocolError('LIMIT');
-
-          const seen = new Set<number>();
-          for (const summary of listed) {
-            assertLive();
-            inspect(summary);
-            if (!Number.isInteger(summary.uid) || summary.uid < scanned.lo || summary.uid > scanned.hi) {
-              throw new MailProtocolError('PROTOCOL');
-            }
-            const summaryFlags = flagsFrom(summary.flags);
-            if (!summaryFlags || !validMessageDate(summary.internalDate) || !validBodyStructure(summary.bodyStructure)) {
-              throw new MailProtocolError('PROTOCOL');
-            }
-            if (seen.has(summary.uid)) throw new MailProtocolError('PROTOCOL');
-            seen.add(summary.uid);
-
-            const full = await client.fetchOne(
-              summary.uid,
-              {
-                uid: true,
-                flags: true,
-                internalDate: true,
-                bodyStructure: true,
-                headers: MAIL_HEADER_FIELDS,
-              },
+            const listed = await client.fetchAll(
+              `${scanned.lo}:${scanned.hi}`,
+              { uid: true, flags: true, internalDate: true, bodyStructure: true },
               { uid: true },
             );
             assertLive();
-            inspect(full);
-            if (full === false) throw new MailProtocolError('CHANGED');
-            const fullFlags = flagsFrom(full.flags);
-            if (full.uid !== summary.uid || !fullFlags || !validMessageDate(full.internalDate) || !validBodyStructure(full.bodyStructure)) {
-              throw new MailProtocolError('PROTOCOL');
-            }
-            if (
-              !sameFlags(summaryFlags, fullFlags) ||
-              !isDeepStrictEqual(summary.bodyStructure, full.bodyStructure) ||
-              messageDate(summary.internalDate) !== messageDate(full.internalDate)
-            ) {
-              throw new MailProtocolError('CHANGED');
-            }
-            if (!Buffer.isBuffer(full.headers)) throw new MailProtocolError('PROTOCOL');
-            if (full.headers.byteLength > MAIL_MAX_HEADER_BYTES) throw new MailProtocolError('LIMIT');
+            inspect(listed);
+            if (!Array.isArray(listed) || listed.length > MAX_MESSAGES_PER_PAGE) throw new MailProtocolError('LIMIT');
 
-            let metadata: Awaited<ReturnType<typeof decodeMailHeaders>>;
-            try {
-              metadata = await decodeMailHeaders(full.headers);
+            const seen = new Set<number>();
+            for (const summary of listed) {
               assertLive();
-              inspect(metadata);
-            } catch {
-              throw new MailProtocolError('PROTOCOL');
-            }
-            const selection = selectPlainTextPart(full.bodyStructure);
-            let body: MailItem['body'] = 'no-plain';
-            let plain: string | null = null;
-            if (selection.kind === 'invalid') {
-              throw new MailProtocolError('PROTOCOL');
-            } else if (selection.kind === 'unsupported') {
-              body = 'unsupported';
-            } else if (selection.kind === 'selected') {
-              const selectedPart = selection.part;
-              if (selectedPart.size !== null && selectedPart.size > MAIL_MAX_BODY_BYTES) {
-                body = 'too-large';
-              } else {
-                const partFetch = await client.fetchOne(
-                  summary.uid,
-                  {
-                    uid: true,
-                    bodyParts: [{ key: selectedPart.key, maxLength: MAIL_MAX_BODY_BYTES }],
-                  },
-                  { uid: true },
-                );
-                assertLive();
-                inspect(partFetch);
-                if (partFetch === false || partFetch.uid !== summary.uid) {
-                  throw new MailProtocolError('CHANGED');
-                }
-                const encoded = partFetch.bodyParts?.get(selectedPart.key);
-                if (!Buffer.isBuffer(encoded)) throw new MailProtocolError('PROTOCOL');
-                if (encoded.byteLength !== selectedPart.size) {
-                  throw new MailProtocolError('CHANGED');
-                }
-                const decoded = await decodePlainTextPart(selectedPart, encoded);
-                assertLive();
-                inspect(decoded);
-                body = decoded.body;
-                plain = decoded.plain;
+              inspect(summary);
+              if (!Number.isInteger(summary.uid) || summary.uid < scanned.lo || summary.uid > scanned.hi) {
+                throw new MailProtocolError('PROTOCOL');
               }
-            }
+              const summaryFlags = flagsFrom(summary.flags);
+              if (!summaryFlags || !validMessageDate(summary.internalDate) || !validBodyStructure(summary.bodyStructure)) {
+                throw new MailProtocolError('PROTOCOL');
+              }
+              if (seen.has(summary.uid)) throw new MailProtocolError('PROTOCOL');
+              seen.add(summary.uid);
 
-            const flags = flagsFrom(full.flags);
-            if (!flags) throw new MailProtocolError('PROTOCOL');
-            items.push({
-              id: mailId(requestEndpoint.account, { folder: selectedFolder.path, validity: initialValidity, uid: summary.uid }),
-              uid: summary.uid,
-              flags: normalizeFlags(flags),
-              ...metadata,
-              date: metadata.date ?? messageDate(full.internalDate),
-              plain,
-              body,
-            });
-          }
+              const full = await client.fetchOne(
+                summary.uid,
+                {
+                  uid: true,
+                  flags: true,
+                  internalDate: true,
+                  bodyStructure: true,
+                  headers: MAIL_HEADER_FIELDS,
+                },
+                { uid: true },
+              );
+              assertLive();
+              inspect(full);
+              if (full === false) throw new MailProtocolError('CHANGED');
+              const fullFlags = flagsFrom(full.flags);
+              if (
+                full.uid !== summary.uid ||
+                !fullFlags ||
+                !validMessageDate(full.internalDate) ||
+                !validBodyStructure(full.bodyStructure)
+              ) {
+                throw new MailProtocolError('PROTOCOL');
+              }
+              if (
+                !sameFlags(summaryFlags, fullFlags) ||
+                !isDeepStrictEqual(summary.bodyStructure, full.bodyStructure) ||
+                messageDate(summary.internalDate) !== messageDate(full.internalDate)
+              ) {
+                throw new MailProtocolError('CHANGED');
+              }
+              if (!Buffer.isBuffer(full.headers)) throw new MailProtocolError('PROTOCOL');
+              if (full.headers.byteLength > MAIL_MAX_HEADER_BYTES) throw new MailProtocolError('LIMIT');
+
+              let metadata: Awaited<ReturnType<typeof decodeMailHeaders>>;
+              try {
+                metadata = await decodeMailHeaders(full.headers);
+                assertLive();
+                inspect(metadata);
+              } catch {
+                throw new MailProtocolError('PROTOCOL');
+              }
+              const selection = selectPlainTextPart(full.bodyStructure);
+              let body: MailItem['body'] = 'no-plain';
+              let plain: string | null = null;
+              if (selection.kind === 'invalid') {
+                throw new MailProtocolError('PROTOCOL');
+              } else if (selection.kind === 'unsupported') {
+                body = 'unsupported';
+              } else if (selection.kind === 'selected') {
+                const selectedPart = selection.part;
+                if (selectedPart.size !== null && selectedPart.size > MAIL_MAX_BODY_BYTES) {
+                  body = 'too-large';
+                } else {
+                  const partFetch = await client.fetchOne(
+                    summary.uid,
+                    {
+                      uid: true,
+                      bodyParts: [{ key: selectedPart.key, maxLength: MAIL_MAX_BODY_BYTES }],
+                    },
+                    { uid: true },
+                  );
+                  assertLive();
+                  inspect(partFetch);
+                  if (partFetch === false || partFetch.uid !== summary.uid) {
+                    throw new MailProtocolError('CHANGED');
+                  }
+                  const encoded = partFetch.bodyParts?.get(selectedPart.key);
+                  if (!Buffer.isBuffer(encoded)) throw new MailProtocolError('PROTOCOL');
+                  if (encoded.byteLength !== selectedPart.size) {
+                    throw new MailProtocolError('CHANGED');
+                  }
+                  const decoded = await decodePlainTextPart(selectedPart, encoded);
+                  assertLive();
+                  inspect(decoded);
+                  body = decoded.body;
+                  plain = decoded.plain;
+                }
+              }
+
+              const flags = flagsFrom(full.flags);
+              if (!flags) throw new MailProtocolError('PROTOCOL');
+              items.push({
+                id: mailId(requestEndpoint.account, { folder: selectedFolder.path, validity: initialValidity, uid: summary.uid }),
+                uid: summary.uid,
+                flags: normalizeFlags(flags),
+                ...metadata,
+                date: metadata.date ?? messageDate(full.internalDate),
+                plain,
+                body,
+              });
+            }
           }
 
           if (changed || !unchangedMailbox(client, initialValidity, initialExists)) throw new MailProtocolError('CHANGED');

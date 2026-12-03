@@ -15,10 +15,7 @@ export type SelectedTextPart = {
 };
 
 export type PlainTextSelection =
-  | { kind: 'selected'; part: SelectedTextPart }
-  | { kind: 'none' }
-  | { kind: 'unsupported' }
-  | { kind: 'invalid' };
+  { kind: 'selected'; part: SelectedTextPart } | { kind: 'none' } | { kind: 'unsupported' } | { kind: 'invalid' };
 
 export type MailHeaders = Pick<MailItem, 'date' | 'from' | 'subject' | 'messageId' | 'references' | 'inReplyTo'>;
 

@@ -108,17 +108,19 @@ export async function startImapFixture(options: ImapFixtureOptions): Promise<Ima
     {
       key: options.key,
       cert: options.cert,
-      ...((options.handshakeDelayMs || barrierMap.has('handshake'))
-        ? { SNICallback: (_servername: string, callback: (error: Error | null, context?: tls.SecureContext) => void) => {
-            const context = tls.createSecureContext({ key: options.key, cert: options.cert });
-            const barrier = barrierMap.get('handshake');
-            if (barrier) {
-              barrier.reach();
-              void barrier.released.then(() => callback(null, context));
-            } else {
-              setTimeout(() => callback(null, context), options.handshakeDelayMs).unref?.();
-            }
-          } }
+      ...(options.handshakeDelayMs || barrierMap.has('handshake')
+        ? {
+            SNICallback: (_servername: string, callback: (error: Error | null, context?: tls.SecureContext) => void) => {
+              const context = tls.createSecureContext({ key: options.key, cert: options.cert });
+              const barrier = barrierMap.get('handshake');
+              if (barrier) {
+                barrier.reach();
+                void barrier.released.then(() => callback(null, context));
+              } else {
+                setTimeout(() => callback(null, context), options.handshakeDelayMs).unref?.();
+              }
+            },
+          }
         : {}),
     },
     (socket) => {
@@ -138,7 +140,9 @@ export async function startImapFixture(options: ImapFixtureOptions): Promise<Ima
         seenMutations,
         barrierMap,
         () => authPayload,
-        (value) => { authPayload = value; },
+        (value) => {
+          authPayload = value;
+        },
         greetingBarrier,
       );
     },
@@ -169,7 +173,9 @@ export async function startImapFixture(options: ImapFixtureOptions): Promise<Ima
     requestedBodyParts,
     bodyRequestModes,
     seenMutations,
-    get closeCount() { return closeCount; },
+    get closeCount() {
+      return closeCount;
+    },
     waitForBarrier(stage) {
       const barrier = barrierMap.get(stage);
       if (!barrier) throw new Error('fixture-barrier-not-configured');
@@ -278,7 +284,9 @@ function handleConnection(
           selected = value;
         },
         getExamineCount: () => examineCount,
-        incrementExamineCount: () => { examineCount += 1; },
+        incrementExamineCount: () => {
+          examineCount += 1;
+        },
         setChallengeHandler: (handler) => {
           challengeHandler = handler;
         },
@@ -325,7 +333,9 @@ function handleCommand(
 
   switch (command) {
     case 'CAPABILITY':
-      send(`* CAPABILITY IMAP4rev1 ${options.authMechanism === 'NONE' ? '' : options.authMechanism ? `AUTH=${options.authMechanism} AUTH=PLAIN` : 'AUTH=PLAIN AUTH=XOAUTH2'}`.trim());
+      send(
+        `* CAPABILITY IMAP4rev1 ${options.authMechanism === 'NONE' ? '' : options.authMechanism ? `AUTH=${options.authMechanism} AUTH=PLAIN` : 'AUTH=PLAIN AUTH=XOAUTH2'}`.trim(),
+      );
       okay('OK CAPABILITY completed');
       return;
     case 'AUTHENTICATE': {
@@ -376,7 +386,9 @@ function handleCommand(
         no('NO authentication required');
         return;
       }
-      for (const path of state.options.folders ?? [state.options.echoFolder ?? (state.options.echoAuthPayload ? state.getAuthPayload() : state.folder)]) {
+      for (const path of state.options.folders ?? [
+        state.options.echoFolder ?? (state.options.echoAuthPayload ? state.getAuthPayload() : state.folder),
+      ]) {
         send(`* ${command} (\\HasNoChildren) "/" ${quote(path)}`);
       }
       okay(`OK ${command} completed`);
@@ -391,12 +403,10 @@ function handleCommand(
         return;
       }
       state.incrementExamineCount();
-      const currentValidity = state.getExamineCount() > 1
-        ? options.uidValidityAfterSecondExamine ?? options.uidValidity ?? 17
-        : options.uidValidity ?? 17;
-      const currentUidNext = state.getExamineCount() > 1
-        ? options.uidNextAfterSecondExamine ?? options.uidNext ?? 2
-        : options.uidNext ?? 2;
+      const currentValidity =
+        state.getExamineCount() > 1 ? (options.uidValidityAfterSecondExamine ?? options.uidValidity ?? 17) : (options.uidValidity ?? 17);
+      const currentUidNext =
+        state.getExamineCount() > 1 ? (options.uidNextAfterSecondExamine ?? options.uidNext ?? 2) : (options.uidNext ?? 2);
       state.setSelected(true);
       send('* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)');
       send('* OK [PERMANENTFLAGS ()] read-only fixture');
@@ -439,7 +449,11 @@ function handleCommand(
                 if (first && state.options.flagsAfterSummary) first.flags = state.options.flagsAfterSummary;
                 if (first && state.options.bodyStructureAfterSummary) first.bodyStructure = state.options.bodyStructureAfterSummary;
                 if (state.options.vanishedUid !== undefined) {
-                  state.messages.splice(0, state.messages.length, ...state.messages.filter((entry) => entry.uid !== state.options.vanishedUid));
+                  state.messages.splice(
+                    0,
+                    state.messages.length,
+                    ...state.messages.filter((entry) => entry.uid !== state.options.vanishedUid),
+                  );
                 }
               }
             }
