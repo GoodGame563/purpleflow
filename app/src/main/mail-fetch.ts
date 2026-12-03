@@ -202,9 +202,10 @@ function findPart(root: MessageStructureObject, key: string): MessageStructureOb
   const stack = [root];
   while (stack.length) {
     const current = stack.pop()!;
-    const currentPart = current.part ?? (current.childNodes ? '' : '1');
+    const forwarded = current.type.toLowerCase() === 'message/rfc822';
+    const currentPart = current.part ?? (forwarded || !current.childNodes ? '1' : '');
     if (currentPart === key) return current;
-    stack.push(...(current.childNodes ?? []));
+    if (!forwarded) stack.push(...(current.childNodes ?? []));
   }
   return undefined;
 }

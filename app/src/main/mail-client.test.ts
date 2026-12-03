@@ -969,6 +969,62 @@ test('raw zero and one octets remain distinct per UID and part', async () => {
   }
 });
 
+test('message/rfc822 wrapper is matched before its enclosed text', async () => {
+  const certificate = {
+    key: await readFile(join(temporaryRoot, 'server.key')),
+    cert: await readFile(join(temporaryRoot, 'server.pem')),
+  };
+  const inner = '("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "7BIT" 1 1)';
+  const envelope = '(NIL NIL NIL NIL NIL NIL NIL NIL NIL NIL)';
+  const forwarded = {
+    uid: 1,
+    headers: 'Subject: forwarded\r\n\r\n',
+    bodyStructure: `("MESSAGE" "RFC822" NIL NIL NIL "7BIT" 100 ${envelope} ${inner} 3)`,
+    bodyParts: { '1': Buffer.from('x') },
+  };
+  const fixture = await startImapFixture({ ...certificate, password: fakePassword, uidNext: 2, uidValidity: 17, messages: [forwarded] });
+  try {
+    const read = await runWorker(fixture, {
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
+    });
+    const page = valueOf<{ scanned: unknown; next: unknown; items: { body: string; plain: string | null }[] }>(read.result);
+    assert.deepEqual(
+      page.items.map(({ body, plain }) => ({ body, plain })),
+      [{ body: 'no-plain', plain: null }],
+    );
+    assert.deepEqual(page.scanned, { lo: 1, hi: 1 });
+    assert.equal(page.next, null);
+    assert.deepEqual(fixture.requestedBodyParts, []);
+    await fixture.waitForClosed();
+  } finally {
+    await fixture.close();
+  }
+
+  const invalid = { ...forwarded, uid: 2, bodyStructure: inner.replace(' 1 1)', ' UNKNOWN 1)') };
+  const mixed = await startImapFixture({
+    ...certificate,
+    password: fakePassword,
+    uidNext: 3,
+    uidValidity: 17,
+    messages: [forwarded, invalid],
+  });
+  try {
+    const read = await runWorker(mixed, {
+      mode: 'page',
+      folder: 'INBOX',
+      start: { kind: 'full' },
+      login: { kind: 'app-password', value: fakePassword },
+    });
+    assert.deepEqual(read.result, { ok: false, code: 'PROTOCOL' });
+    assert.deepEqual(mixed.requestedBodyParts, []);
+    await mixed.waitForClosed();
+  } finally {
+    await mixed.close();
+  }
+});
 test('all window rows validate before any part is fetched and nested part keys stay exact', async () => {
   const certificate = {
     key: await readFile(join(temporaryRoot, 'server.key')),
