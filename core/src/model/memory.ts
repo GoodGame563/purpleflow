@@ -45,6 +45,20 @@ export interface MemoryLease {
   token: string;
 }
 
+/** Kernel-selected sources and exact versions visible to one short-lived session. */
+export interface ReadWindow {
+  ownSaved: boolean;
+  connected: string[];
+  exact: MemoryRef[];
+}
+
+export interface MemoryLabels {
+  origin: MemoryDependency[];
+  requires: MemoryDependency[];
+}
+
+export type Labels = MemoryLabels;
+
 export interface MemoryPage {
   items: MemoryItem[];
   next?: string;

@@ -2,6 +2,7 @@
 
 import type { AgentKind } from './settings.js';
 import type { TokenUsage } from './run.js';
+import type { MemoryLabels } from './memory.js';
 
 /** Состояние вызова инструмента: выполняется, успешно, с ошибкой. */
 export type ToolStatus = 'running' | 'ok' | 'error';
@@ -129,6 +130,8 @@ export interface ChatMessage {
   turns?: number;
   durationMs?: number;
   info?: ChatTurnInfo;
+  /** Private kernel provenance for strict-session output; absent on legacy history. */
+  memoryLabels?: MemoryLabels;
 }
 
 /** Скилл или команда для «/» в чате. */
@@ -218,6 +221,8 @@ export interface ChatFile {
   titling?: boolean;
   /** Папка проекта; нет — чат без проекта, агент работает во временной папке чата. */
   projectPath?: string;
+  /** Strict routing is irreversible after protected input is used; absent means a legacy owner chat. */
+  memoryRoute?: { mode: 'strict'; attempt: string; protected: boolean };
   agent: AgentKind;
   /** Пусто — модель по умолчанию для этого агента из настроек. */
   model: string;

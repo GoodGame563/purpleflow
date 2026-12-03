@@ -105,6 +105,7 @@ interface InstructionEvaluation {
   key: string;
   revision: number;
   actionFingerprint: string;
+  pendingQuestion?: InstructionQuestion;
 }
 
 export interface InstructionQuestion {
@@ -134,6 +135,8 @@ export interface InstructionService {
   createSnapshot(rev: number, request: InstructionSnapshotRequest): { rev: number; id: string };
   getSnapshot(id: string): InstructionSnapshot;
   gate(action: InstructionAction): InstructionGate;
+  /** Runs final synchronous owner checks, then commits the already-evaluated decision without more callbacks. */
+  guarded(action: InstructionAction, finalize: () => boolean): InstructionGate;
   answer(rev: number, question: string, allowOnce: boolean): number;
   /** Durably consumes a ready decision before the caller starts the external effect. */
   consume(action: InstructionAction): number;
@@ -507,7 +510,13 @@ export function createInstructionService(options: InstructionServiceOptions): In
     const snapshot = snapshotFor(action);
     const effectHash = hash(canonical(action.effect));
     const key = actionKey(snapshot, action, effectHash);
-    const result = (gate: InstructionGate): InstructionEvaluation => ({ gate, key, revision, actionFingerprint: callerFingerprint });
+    const result = (gate: InstructionGate, pendingQuestion?: InstructionQuestion): InstructionEvaluation => ({
+      gate,
+      key,
+      revision,
+      actionFingerprint: callerFingerprint,
+      ...(pendingQuestion ? { pendingQuestion } : {}),
+    });
     if (state.consumed.includes(key)) return result({ state: 'denied', reason: 'action-already-consumed' });
     const prior = state.questions.find((question) => question.id === key);
     if (prior?.status === 'pending') return result({ state: 'waiting', question: clone(prior) });
@@ -562,9 +571,7 @@ export function createInstructionService(options: InstructionServiceOptions): In
         affectedActions: [...new Set(unique.flatMap((conflict) => conflict.affectedActions))],
         status: 'pending',
       };
-      const nextRev = transact(revision, (next) => next.questions.push(question));
-      if (nextRev !== revision + 1) return result({ state: 'unavailable', reason: 'instruction-question-commit-failed' });
-      return result({ state: 'waiting', question: clone(question) });
+      return result({ state: 'waiting', question: clone(question) }, question);
     } catch (error) {
       return result({ state: 'unavailable', reason: `invalid-instruction-analysis: ${(error as Error).message}` });
     }
@@ -678,9 +685,47 @@ export function createInstructionService(options: InstructionServiceOptions): In
     },
     gate(action) {
       try {
-        return evaluate(action).gate;
+        const evaluation = evaluate(action);
+        if (evaluation.pendingQuestion) {
+          transact(evaluation.revision, (next) => {
+            if (next.questions.some((question) => question.id === evaluation.key)) throw new Error('Instruction question already exists');
+            next.questions.push(clone(evaluation.pendingQuestion!));
+          });
+        }
+        return evaluation.gate;
       } catch (error) {
         return { state: 'unavailable', reason: `instruction-gate-failed: ${(error as Error).message}` };
+      }
+    },
+    guarded(action, finalize) {
+      try {
+        const evaluation = evaluate(action);
+        if (evaluation.gate.state !== 'ready' && evaluation.gate.state !== 'waiting') return evaluation.gate;
+        let accepted: boolean;
+        try {
+          accepted = finalize();
+        } catch (error) {
+          return { state: 'unavailable', reason: `instruction-guard-failed: ${(error as Error).message}` };
+        }
+        if (!accepted) return { state: 'unavailable', reason: 'instruction-guard-rejected' };
+        if (state.rev !== evaluation.revision) return { state: 'unavailable', reason: 'instruction-state-changed-before-commit' };
+        if (canonical(action) !== evaluation.actionFingerprint)
+          return { state: 'unavailable', reason: 'instruction-action-changed-before-commit' };
+        if (evaluation.pendingQuestion) {
+          transact(evaluation.revision, (next) => {
+            if (next.questions.some((question) => question.id === evaluation.key)) throw new Error('Instruction question already exists');
+            next.questions.push(clone(evaluation.pendingQuestion!));
+          });
+          return evaluation.gate;
+        }
+        if (evaluation.gate.state !== 'ready') return evaluation.gate;
+        transact(evaluation.revision, (next) => {
+          if (next.consumed.includes(evaluation.key)) throw new Error('Instruction action authorization was already consumed');
+          next.consumed.push(evaluation.key);
+        });
+        return { state: 'ready' };
+      } catch (error) {
+        return { state: 'unavailable', reason: `instruction-guard-failed: ${(error as Error).message}` };
       }
     },
     answer(rev, questionId, allowOnce) {

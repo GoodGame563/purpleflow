@@ -486,7 +486,7 @@ export class Orchestrator implements CoreApi {
     turn.catch(() => {});
   }
   async answerChatPermission(id: string, requestId: string, answer: 'once' | 'always' | 'deny') {
-    chat.answerChatPermission(id, requestId, answer);
+    chat.answerChatPermission(this.kernel, id, requestId, answer);
   }
   stopChat(id: string) {
     return chat.stopChat(this.kernel, id);

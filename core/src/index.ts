@@ -23,15 +23,18 @@ export { detectForge, parseRemote } from './forge.js';
 export { setDesignBridge } from './designbridge.js';
 export type {
   Grant,
+  Labels,
   Item,
   Lease,
   MemoryEntry,
   MemoryGrant,
   MemoryItem,
   MemoryLease,
+  MemoryLabels,
   MemoryPage,
   MemoryRef,
   MemoryRegistry,
+  ReadWindow,
   Ref,
 } from './model/memory.js';
 export type { MemoryRuntime } from './services/memory.js';
