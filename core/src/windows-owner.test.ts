@@ -1689,6 +1689,82 @@ test(
     const helperPath = join(repositoryRoot, 'app', 'native-bin', 'win32-x64', 'ProcessOwner.exe');
     const nodeExe = process.execPath;
     const scriptPath = join(cwd, 'native-drain-matrix.py');
+    const manifestPath = process.env.PURPLEFLOW_OWNER_ARTIFACT_MANIFEST;
+    const pinnedManifestSha256 = process.env.PURPLEFLOW_OWNER_ARTIFACT_MANIFEST_SHA256;
+    const hashFile = (path: string) => createHash('sha256').update(readFileSync(path)).digest('hex').toUpperCase();
+    let expectedOwnerSha256 = 'BAA176ECF7A64AC204B18C74A8D8A7879D4A31124F80D3DB058702F9D8A6D79B';
+    const protectedBlobs = {
+      'core/src/proc.ts': 'd54ac6ed17326885e365df905c053e756cc2328d',
+      'core/src/windows-owner.ts': '1f33fa0eaba31ffbf22bb83dff6ccf6502e7449e',
+      'core/src/windows-receipts.ts': 'fbdf0394edbf5b6d5cdf07b57f105737ba13d0fb',
+      'core/src/adapters/transport.ts': '43ca1f4ab4dd13d356385943200ec8ed34656991',
+      'core/native/windows/ProcessOwner.cs': 'ce035d157083003fe171c369d5d56bd44e5cfe5d',
+    };
+    let manifest:
+      | {
+          candidateGitSha: string;
+          testSourceSha256: string;
+          nativeSourceSha256: string;
+          buildScriptSha256: string;
+          helperPath: string;
+          helperSha256: string;
+          exitCode: number;
+          protectedBlobs: Record<string, string>;
+        }
+      | undefined;
+    assert.equal(
+      Boolean(manifestPath),
+      Boolean(pinnedManifestSha256),
+      'artifact manifest path and pinned digest must be supplied together',
+    );
+    if (manifestPath && pinnedManifestSha256) {
+      assert.match(pinnedManifestSha256, /^[A-F0-9]{64}$/i, 'invalid pinned artifact manifest digest');
+      const manifestBytes = readFileSync(manifestPath);
+      assert.equal(
+        createHash('sha256').update(manifestBytes).digest('hex').toUpperCase(),
+        pinnedManifestSha256.toUpperCase(),
+        'artifact manifest digest mismatch',
+      );
+      manifest = JSON.parse(manifestBytes.toString('utf8')) as NonNullable<typeof manifest>;
+      assert.ok(manifest, 'empty artifact manifest');
+      const gitHead = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: repositoryRoot, encoding: 'utf8', windowsHide: true });
+      assert.equal(gitHead.status, 0, `unable to identify qualified Git candidate: ${gitHead.stderr}`);
+      assert.equal(manifest.candidateGitSha, gitHead.stdout.trim(), 'artifact manifest belongs to a different source candidate');
+      assert.equal(manifest.testSourceSha256, hashFile(fileURLToPath(import.meta.url)), 'artifact manifest test source mismatch');
+      assert.equal(
+        manifest.nativeSourceSha256,
+        hashFile(join(repositoryRoot, 'core/native/windows/ProcessOwner.cs')),
+        'artifact manifest native source mismatch',
+      );
+      assert.equal(
+        manifest.buildScriptSha256,
+        hashFile(join(repositoryRoot, 'scripts/build-windows-owner.mjs')),
+        'artifact manifest build script mismatch',
+      );
+      assert.equal(manifest.helperPath, resolve(helperPath), 'artifact manifest helper path mismatch');
+      assert.equal(manifest.exitCode, 0, 'artifact manifest does not describe a successful build');
+      assert.match(manifest.helperSha256, /^[A-F0-9]{64}$/i, 'artifact manifest has an invalid helper digest');
+      assert.deepEqual(manifest.protectedBlobs, protectedBlobs, 'artifact manifest protected production blobs mismatch');
+      const tree = spawnSync('git', ['ls-tree', 'HEAD', ...Object.keys(protectedBlobs)], {
+        cwd: repositoryRoot,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      assert.equal(tree.status, 0, `unable to verify protected Git blobs: ${tree.stderr}`);
+      const actualBlobs = Object.fromEntries(
+        tree.stdout
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map((line) => {
+            const [metadata, path] = line.split('\t');
+            return [path, metadata?.split(' ')[2]];
+          }),
+      );
+      assert.deepEqual(actualBlobs, protectedBlobs, 'qualified source candidate changed a protected production blob');
+      expectedOwnerSha256 = manifest.helperSha256.toUpperCase();
+    }
+    assert.equal(hashFile(helperPath), expectedOwnerSha256, 'built helper does not match the qualified artifact digest');
     const script = String.raw`import ctypes, hashlib, json, os, struct, subprocess, sys, tempfile, time, uuid
 from pathlib import Path
 
@@ -1697,10 +1773,12 @@ NODE = Path(sys.argv[2]).resolve()
 SYNCHRONIZE = 0x00100000
 QUERY_LIMITED_INFORMATION = 0x00001000
 WAIT_OBJECT_0 = 0
-EXPECTED_OWNER_SHA256 = 'BAA176ECF7A64AC204B18C74A8D8A7879D4A31124F80D3DB058702F9D8A6D79B'
+EXPECTED_OWNER_SHA256 = sys.argv[3].upper()
 k32 = ctypes.WinDLL('kernel32', use_last_error=True)
 k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
 k32.OpenProcess.restype = ctypes.c_void_p
+k32.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_ulong)]
+k32.QueryFullProcessImageNameW.restype = ctypes.c_int
 k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
 k32.WaitForSingleObject.restype = ctypes.c_uint32
 k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
@@ -1733,8 +1811,21 @@ def outer_snapshot(job):
     return {'active': outer_active(job), 'assigned': assigned, 'listed': listed, 'pids': pids}
 
 def assert_live_pair(state, helper_pid, root_pid):
-    assert state['active'] == state['assigned'] == state['listed'] == 2, state
-    assert set(state['pids']) == {helper_pid, root_pid}, state
+    images = {}
+    for pid in state['pids']:
+        handle = k32.OpenProcess(QUERY_LIMITED_INFORMATION, 0, pid)
+        if not handle:
+            images[pid] = 'OpenProcess failed: %s' % ctypes.get_last_error()
+            continue
+        try:
+            image = ctypes.create_unicode_buffer(32768)
+            size = ctypes.c_ulong(len(image))
+            images[pid] = image.value if k32.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)) else 'image query failed: %s' % ctypes.get_last_error()
+        finally:
+            k32.CloseHandle(handle)
+    detail = {'state': state, 'images': images}
+    assert state['active'] == state['assigned'] == state['listed'] == 2, detail
+    assert set(state['pids']) == {helper_pid, root_pid}, detail
 
 def frame(kind, body=b''):
     return struct.pack('<BI', kind, len(body)) + body
@@ -1936,8 +2027,13 @@ for receipt in (False, True):
         run_trial(channel, 5001, True, receipt)
         run_trial(channel, 5001, True, receipt, split=True)
 `;
-    writeFileSync(scriptPath, script, 'utf8');
-    const result = spawnSync('C:\\Python312\\python.exe', [scriptPath, helperPath, nodeExe], {
+    const scriptBytes = Buffer.from(script, 'utf8');
+    writeFileSync(scriptPath, scriptBytes);
+    assert.deepEqual(readFileSync(scriptPath), scriptBytes, 'written Python matrix differs from the verified source template');
+    const embeddedScriptSha256 = createHash('sha256').update(scriptBytes).digest('hex').toUpperCase();
+    assert.equal(hashFile(scriptPath), embeddedScriptSha256, 'written Python matrix hash differs from its source template');
+    console.log('WINDOWS_OWNER_MATRIX_SCRIPT_SHA256', embeddedScriptSha256);
+    const result = spawnSync('C:\\Python312\\python.exe', [scriptPath, helperPath, nodeExe, expectedOwnerSha256], {
       cwd,
       windowsHide: true,
       shell: false,
