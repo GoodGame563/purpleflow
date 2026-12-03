@@ -308,9 +308,9 @@ test('bootstrap package roots require pinned private Linux directories and rejec
 import ast, json, os, shutil, stat, sys, tempfile
 source=json.load(sys.stdin)['source']
 tree=ast.parse(source,filename='bootstrap-isolated-runtime.ts embedded Python')
-names={'fail','verify_tree','same_stat_identity','same_directory_identity','open_flags','open_base_directory','verify_stage','pin_stage','register_apt','create_apt','verify_apt','check_stage_directory_tree','register_package_root','close_stage','open_package_root','check_package_directory','check_package_directory_tree','package_hardlink_count','ubuntu_package_directory','ubuntu_package_file','ubuntu_package_symlink'}
-body=[node for node in tree.body if isinstance(node,(ast.Import,ast.ImportFrom)) or isinstance(node,ast.FunctionDef) and node.name in names]
-assert names=={node.name for node in body if isinstance(node,ast.FunctionDef)}, names
+names={'fail','verify_tree','same_stat_identity','same_directory_identity','open_flags','open_base_directory','verify_stage','pin_stage','register_apt','create_apt','verify_apt','check_stage_directory_tree','register_package_root','close_stage','open_package_root','check_package_directory','check_package_directory_tree','package_hardlink_count','ubuntu_package_directory','ubuntu_package_file','ubuntu_package_symlink','FDLease','close_owned','close_owned_many'}
+body=[node for node in tree.body if isinstance(node,(ast.Import,ast.ImportFrom)) or isinstance(node,(ast.FunctionDef,ast.ClassDef)) and node.name in names]
+assert names=={node.name for node in body if isinstance(node,(ast.FunctionDef,ast.ClassDef))}, names
 assert 'PACKAGE_ROOT_MODES' not in source, 'obsolete unbound mode registry must not remain'
 functions={node.name:node for node in tree.body if isinstance(node,ast.FunctionDef)}
 python_bootstrap=functions['python_bootstrap']; boot_calls={node.func.id for node in ast.walk(python_bootstrap) if isinstance(node,ast.Call) and isinstance(node.func,ast.Name)}
@@ -458,6 +458,216 @@ finally:
   ]);
 });
 
+test('open_package_root owns its descriptor across validation failures and close_stage', () => {
+  const source = exactBootstrapPython();
+  const probe = String.raw`
+import ast, json, os, shutil, stat, sys, tempfile
+source=json.load(sys.stdin)['source']
+tree=ast.parse(source,filename='bootstrap-isolated-runtime.ts embedded Python')
+names={'fail','same_stat_identity','same_directory_identity','open_flags','open_base_directory','verify_stage','pin_stage','register_apt','create_apt','verify_apt','register_package_root','close_stage','open_package_root','check_package_directory','check_package_directory_tree','FDLease','close_owned','close_owned_many'}
+body=[node for node in tree.body if isinstance(node,(ast.Import,ast.ImportFrom)) or isinstance(node,(ast.FunctionDef,ast.ClassDef)) and node.name in names]
+assert names=={node.name for node in body if isinstance(node,(ast.FunctionDef,ast.ClassDef))}, names
+tmp=tempfile.mkdtemp(prefix='harness-task1-cycle6-root-fd-',dir=os.path.expanduser('~'))
+base=os.path.join(tmp,'base'); os.mkdir(base,0o700); ns={'BASE':base,'PACKAGE_ROOTS':{}}
+def inventory():
+ result={}
+ for name in os.listdir('/proc/self/fd'):
+  try:
+   fd=int(name); info=os.fstat(fd); result[fd]=(info.st_dev,info.st_ino,stat.S_IFMT(info.st_mode))
+  except (OSError,ValueError): pass
+ return result
+try:
+ exec(compile(ast.Module(body=body,type_ignores=[]),'current-root-owner.py','exec'),ns)
+ stage=os.path.join(base,'stage'); os.mkdir(stage,0o700); pinned=ns['pin_stage'](stage); ns['create_apt'](pinned)
+ root=os.path.join(stage,'apt','extract-test'); os.mkdir(root,0o700)
+ ns['register_package_root'](pinned,{'name':'test','digest':'a'*64,'rootMode':0o700})
+ registered={pinned[key] for key in ('base_fd','stage_fd','apt_fd')}; stage_baseline=inventory(); cases=[]
+ class InjectedBase(BaseException): pass
+ failures=[('BaseException',InjectedBase()),('SystemExit',SystemExit('injected SystemExit')),('OSError',OSError('injected OSError'))]
+ for label,fault in failures:
+  for attempt in range(3):
+   target=[None]; caught=[None]; real_open=os.open; real_fstat=os.fstat
+   def tracked_open(path,*args,**kwargs):
+    fd=real_open(path,*args,**kwargs)
+    if path=='extract-test' and kwargs.get('dir_fd')==pinned['apt_fd']: target[0]=fd
+    return fd
+   def tracked_fstat(fd):
+    if fd==target[0]: raise fault
+    return real_fstat(fd)
+   os.open=tracked_open; os.fstat=tracked_fstat
+   try:
+    try: ns['open_package_root'](root,0o700)
+    except BaseException as error: caught[0]=error
+   finally: os.open=real_open; os.fstat=real_fstat
+   after_call=inventory()
+   if caught[0] is not fault: raise AssertionError('injection did not fire at opened package-root fstat: '+label)
+   if target[0] is None: raise AssertionError('injection did not observe the actual root open: '+label)
+   cases.append({'label':label,'attempt':attempt+1,'targetFd':target[0],'targetIdentity':after_call.get(target[0]),'sameAsStageBaseline':stage_baseline==after_call,'openDescriptors':{fd:value for fd,value in after_call.items() if fd not in stage_baseline}})
+ ns['close_stage'](pinned); after_stage_close=inventory(); expected_after_stage_close={fd:value for fd,value in stage_baseline.items() if fd not in registered}
+ leaked=[fd for fd in after_stage_close if fd not in expected_after_stage_close]
+ for fd in leaked: os.close(fd)
+ stage=os.path.join(base,'success-stage'); os.mkdir(stage,0o700); pinned=ns['pin_stage'](stage); ns['create_apt'](pinned)
+ root=os.path.join(stage,'apt','extract-test'); os.mkdir(root,0o700); ns['register_package_root'](pinned,{'name':'test','digest':'c'*64,'rootMode':0o700})
+ success_baseline=inventory(); fd,info=ns['open_package_root'](root,0o700); live=inventory(); live_identity=live.get(fd); expected_identity=(info.st_dev,info.st_ino,stat.S_IFMT(info.st_mode)); os.close(fd); after_caller_close=inventory(); success_registered={pinned[key] for key in ('base_fd','stage_fd','apt_fd')}; ns['close_stage'](pinned); after_success_stage_close=inventory()
+ print(json.dumps({'cases':cases,'afterStageClose':after_stage_close,'expectedAfterStageClose':expected_after_stage_close,'success':{'fd':fd,'liveIdentity':live_identity,'expectedIdentity':expected_identity,'fdWasLive':fd in live,'sameAfterCallerClose':after_caller_close==success_baseline,'afterStageClose':after_success_stage_close,'expectedAfterStageClose':{fd:value for fd,value in success_baseline.items() if fd not in success_registered}},'uid':os.geteuid(),'platform':os.uname().sysname},sort_keys=True))
+finally:
+ try:
+  if 'pinned' in locals(): ns['close_stage'](pinned)
+ finally: shutil.rmtree(tmp)
+`;
+  const output = execFileSync('wsl.exe', ['--distribution', 'Ubuntu', '--cd', '/', '--exec', '/usr/bin/python3', '-I', '-c', probe], {
+    encoding: 'utf8',
+    input: Buffer.from(JSON.stringify({ source })),
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  const result = JSON.parse(output) as {
+    cases: { label: string; attempt: number; sameAsStageBaseline: boolean; openDescriptors: Record<string, unknown> }[];
+    afterStageClose: Record<string, unknown>;
+    expectedAfterStageClose: Record<string, unknown>;
+    success: {
+      fdWasLive: boolean;
+      liveIdentity: number[];
+      expectedIdentity: number[];
+      sameAfterCallerClose: boolean;
+      afterStageClose: Record<string, unknown>;
+      expectedAfterStageClose: Record<string, unknown>;
+    };
+    uid: number;
+    platform: string;
+  };
+  assert.equal(result.platform, 'Linux');
+  assert.equal(result.uid, 1000);
+  assert.equal(result.cases.length, 9);
+  for (const item of result.cases) {
+    assert.equal(
+      item.sameAsStageBaseline,
+      true,
+      `${item.label} attempt ${item.attempt} left descriptors open: ${JSON.stringify(item.openDescriptors)}`,
+    );
+  }
+  assert.deepEqual(result.afterStageClose, result.expectedAfterStageClose, 'repeated root refusals survived close_stage');
+  assert.equal(result.success.fdWasLive, true, 'successful root descriptor was not live at handoff');
+  assert.deepEqual(result.success.liveIdentity, result.success.expectedIdentity);
+  assert.equal(result.success.sameAfterCallerClose, true, 'caller close did not restore descriptor baseline');
+  assert.deepEqual(result.success.afterStageClose, result.success.expectedAfterStageClose);
+});
+
+test('archive indexing reaps its child and closes both pipes on parser failure', () => {
+  const source = exactBootstrapPython();
+  const probe = String.raw`
+import ast, hashlib, json, os, shutil, stat, subprocess, sys, tarfile, tempfile, time
+source=json.load(sys.stdin)['source']
+tree=ast.parse(source,filename='bootstrap-isolated-runtime.ts embedded Python')
+names={'fail','sha','archive_tree_index'}
+body=[node for node in tree.body if isinstance(node,(ast.Import,ast.ImportFrom)) or isinstance(node,ast.FunctionDef) and node.name in names]
+assert names=={node.name for node in body if isinstance(node,ast.FunctionDef)}, names
+ns={'MAX_TOTAL':1024*1024,'UBUNTU_SIGNER':'fixture-signer'}
+exec(compile(ast.Module(body=body,type_ignores=[]),'current-archive-owner.py','exec'),ns)
+def inventory():
+ result={}
+ for name in os.listdir('/proc/self/fd'):
+  try:
+   fd=int(name); info=os.fstat(fd); result[fd]=(info.st_dev,info.st_ino,stat.S_IFMT(info.st_mode))
+  except (OSError,ValueError): pass
+ return result
+tmp=tempfile.mkdtemp(prefix='harness-task1-cycle6-pipes-',dir=os.path.expanduser('~')); archive=os.path.join(tmp,'synthetic.deb'); open(archive,'xb').write(b'fixture')
+package={'name':'fixture','version':'1.0','digest':ns['sha'](archive),'signer':'fixture-signer','path':archive}; baseline=inventory(); children=[]; original_run=subprocess.run; original_popen=subprocess.Popen; original_tar_open=tarfile.open
+class InjectedParserFailure(BaseException): pass
+fault=InjectedParserFailure('injected tar parser exception')
+def metadata_run(args,**kwargs):
+ field=args[-1]
+ return type('Completed',(),{'stdout':{'Package':'fixture\n','Version':'1.0\n','Architecture':'amd64\n'}[field]})()
+def tracked_popen(args,**kwargs):
+ child=original_popen([sys.executable,'-c','import os,time;os.write(1,b"not a tar archive");time.sleep(30)'],**kwargs); children.append(child); time.sleep(0.15)
+ assert child.poll() is None,'synthetic child exited before parser fault'
+ return child
+def parser_failure(*args,**kwargs): raise fault
+try:
+ subprocess.run=metadata_run; subprocess.Popen=tracked_popen; tarfile.open=parser_failure
+ try: ns['archive_tree_index'](package)
+ except BaseException as error: caught=error
+ else: raise AssertionError('injected archive parser failure was not propagated')
+ child=children[0]; after=inventory()
+ print(json.dumps({'exceptionType':type(caught).__name__,'sameException':caught is fault,'childPid':child.pid,'childReturnCode':child.returncode,'stdoutClosed':child.stdout.closed,'stderrClosed':child.stderr.closed,'fdBaselineRestored':baseline==after,'extraFds':{fd:value for fd,value in after.items() if fd not in baseline},'uid':os.geteuid(),'platform':os.uname().sysname},sort_keys=True))
+finally:
+ subprocess.run=original_run; subprocess.Popen=original_popen; tarfile.open=original_tar_open
+ for child in children:
+  if child.poll() is None: child.kill(); child.wait()
+  child.stdout.close(); child.stderr.close()
+ shutil.rmtree(tmp)
+`;
+  const output = execFileSync('wsl.exe', ['--distribution', 'Ubuntu', '--cd', '/', '--exec', '/usr/bin/python3', '-I', '-c', probe], {
+    encoding: 'utf8',
+    input: Buffer.from(JSON.stringify({ source })),
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  const result = JSON.parse(output) as {
+    exceptionType: string;
+    sameException: boolean;
+    childReturnCode: number | null;
+    stdoutClosed: boolean;
+    stderrClosed: boolean;
+    fdBaselineRestored: boolean;
+    extraFds: Record<string, unknown>;
+    uid: number;
+    platform: string;
+  };
+  assert.equal(result.platform, 'Linux');
+  assert.equal(result.uid, 1000);
+  assert.equal(result.exceptionType, 'InjectedParserFailure');
+  assert.equal(result.sameException, true);
+  assert.notEqual(result.childReturnCode, null, 'archive subprocess was not reaped');
+  assert.equal(result.stdoutClosed, true);
+  assert.equal(result.stderrClosed, true);
+  assert.equal(result.fdBaselineRestored, true, JSON.stringify(result.extraFds));
+});
+
+test('FDLease close and release never close a descriptor after ownership has moved', () => {
+  const source = exactBootstrapPython();
+  const probe = String.raw`
+import ast, json, os, shutil, tempfile
+source=json.load(__import__('sys').stdin)['source']; tree=ast.parse(source)
+names={'fail','FDLease'}
+body=[node for node in tree.body if isinstance(node,(ast.Import,ast.ImportFrom)) or isinstance(node,(ast.FunctionDef,ast.ClassDef)) and node.name in names]
+assert names=={node.name for node in body if isinstance(node,(ast.FunctionDef,ast.ClassDef))}
+ns={}; exec(compile(ast.Module(body=body,type_ignores=[]),'current-FDLease-transfer.py','exec'),ns)
+tmp=tempfile.mkdtemp(prefix='harness-task1-cycle6-fd-transfer-',dir=os.path.expanduser('~'))
+try:
+ first_path=os.path.join(tmp,'first'); second_path=os.path.join(tmp,'second')
+ with open(first_path,'xb') as f:f.write(b'first')
+ with open(second_path,'xb') as f:f.write(b'second')
+ owner=ns['FDLease'](); first=owner.acquire(os.open(first_path,os.O_RDONLY)); first_info=os.fstat(first)
+ owner.close(); assert owner.fd is None
+ second=os.open(second_path,os.O_RDONLY); assert second==first,('descriptor number was not reused',first,second)
+ second_info=os.fstat(second); owner.close(); after_idempotent=os.fstat(second)
+ assert (second_info.st_dev,second_info.st_ino)==(after_idempotent.st_dev,after_idempotent.st_ino)
+ owner2=ns['FDLease'](); moved=owner2.acquire(os.open(first_path,os.O_RDONLY)); released=owner2.release(); assert moved==released and owner2.fd is None
+ owner2.close(); released_info=os.fstat(released); assert (released_info.st_dev,released_info.st_ino)==(first_info.st_dev,first_info.st_ino)
+ os.close(released); os.close(second)
+ print(json.dumps({'reusedDescriptor':first,'staleClosePreservedSentinel':True,'releaseTransferredExactlyOnce':True,'uid':os.geteuid(),'platform':os.uname().sysname},sort_keys=True))
+finally: shutil.rmtree(tmp)
+`;
+  const output = execFileSync('wsl.exe', ['--distribution', 'Ubuntu', '--cd', '/', '--exec', '/usr/bin/python3', '-I', '-c', probe], {
+    encoding: 'utf8',
+    input: Buffer.from(JSON.stringify({ source })),
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  const result = JSON.parse(output) as {
+    reusedDescriptor: number;
+    staleClosePreservedSentinel: boolean;
+    releaseTransferredExactlyOnce: boolean;
+    uid: number;
+    platform: string;
+  };
+  assert.equal(result.platform, 'Linux');
+  assert.equal(result.uid, 1000);
+  assert.equal(result.staleClosePreservedSentinel, true);
+  assert.equal(result.releaseTransferredExactlyOnce, true);
+});
+
 test('cross-package alias rejects target symlink segments before opening them and closes every fd', () => {
   const source = exactBootstrapPython();
   const probe = String.raw`
@@ -467,9 +677,9 @@ candidate_info=os.stat(candidate_root,follow_symlinks=False)
 assert stat.S_ISDIR(candidate_info.st_mode) and candidate_info.st_uid==os.geteuid() and stat.S_IMODE(candidate_info.st_mode)==0o700,'read-only signed candidate root ownership/mode differs'
 candidate_identity=(candidate_info.st_dev,candidate_info.st_ino,candidate_info.st_uid,stat.S_IMODE(candidate_info.st_mode))
 tree=ast.parse(source,filename='bootstrap-isolated-runtime.ts embedded Python')
-names={'fail','sha','same_stat_identity','same_directory_identity','open_flags','open_base_directory','verify_stage','pin_stage','register_apt','create_apt','verify_apt','check_stage_directory_tree','register_package_root','close_stage','open_package_root','check_package_directory','check_package_directory_tree','package_hardlink_count','ubuntu_package_directory','ubuntu_package_file','ubuntu_package_regular_file','ubuntu_package_symlink','archive_tree_index','add_file','materialize_cross_package_alias'}
-body=[node for node in tree.body if isinstance(node,(ast.Import,ast.ImportFrom)) or isinstance(node,ast.FunctionDef) and node.name in names]
-assert names=={node.name for node in body if isinstance(node,ast.FunctionDef)}, names
+names={'fail','sha','same_stat_identity','same_directory_identity','open_flags','open_base_directory','verify_stage','pin_stage','register_apt','create_apt','verify_apt','check_stage_directory_tree','register_package_root','close_stage','open_package_root','check_package_directory','check_package_directory_tree','package_hardlink_count','ubuntu_package_directory','ubuntu_package_file','ubuntu_package_regular_file','ubuntu_package_symlink','archive_tree_index','add_file','add_opened_file','materialize_cross_package_alias','FDLease','close_owned','close_owned_many'}
+body=[node for node in tree.body if isinstance(node,(ast.Import,ast.ImportFrom)) or isinstance(node,(ast.FunctionDef,ast.ClassDef)) and node.name in names]
+assert names=={node.name for node in body if isinstance(node,(ast.FunctionDef,ast.ClassDef))}, names
 tmp=tempfile.mkdtemp(prefix='harness-cycle5-alias-',dir=os.path.expanduser('~')); base=os.path.join(tmp,'base'); os.mkdir(base,0o700)
 stdlib='libpython3.12-stdlib'; minimal='libpython3.12-minimal'; version='3.12.3-1ubuntu0.18'; signer='F6ECB3762474EDA9D21B7022871920D1991BC93C'
 ns={'BASE':base,'PACKAGE_ROOTS':{},'PYTHON_VERSION':version,'UBUNTU_SIGNER':signer,'MAX_TOTAL':512*1024*1024}
