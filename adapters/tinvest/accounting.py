@@ -1424,14 +1424,46 @@ def _calculate(snapshot: dict) -> dict:
         }
 
 
-def main() -> int:
+_REPORT_IO_LIMIT = 64 * 1024 * 1024
+
+
+def _reject_json_number(_: str):
+    raise ValueError("unsupported JSON number")
+
+
+def _run_report(stdin, stdout, stderr, *, limit: int) -> int:
+    """Run the private byte protocol, keeping failures fixed and input private."""
     try:
-        snapshot = json.loads(sys.stdin.buffer.read().decode("utf-8"), parse_float=lambda _: (_ for _ in ()).throw(ValueError("binary JSON numbers are not allowed")))
-        sys.stdout.buffer.write(canonical(calculate(snapshot)))
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            block = stdin.read(limit - size + 1)
+            if not block:
+                break
+            size += len(block)
+            if size > limit:
+                stderr.write("investment report input too large\n")
+                return 2
+            chunks.append(block)
+
+        snapshot = json.loads(
+            b"".join(chunks).decode("utf-8"),
+            parse_float=_reject_json_number,
+            parse_constant=_reject_json_number,
+        )
+        output = canonical(calculate(snapshot))
+        if len(output) > limit:
+            stderr.write("investment report output too large\n")
+            return 2
+        stdout.write(output)
         return 0
-    except Exception as exc:  # CLI returns a stable, private-safe error with non-zero status.
-        sys.stderr.write(f"investment report unavailable: {type(exc).__name__}: {exc}\n")
+    except Exception:
+        stderr.write("investment report unavailable\n")
         return 2
+
+
+def main() -> int:
+    return _run_report(sys.stdin.buffer, sys.stdout.buffer, sys.stderr, limit=_REPORT_IO_LIMIT)
 
 
 if __name__ == "__main__":
