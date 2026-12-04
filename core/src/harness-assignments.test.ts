@@ -482,7 +482,7 @@ test('B1 SHA normal begin matches the physical selected member rather than membe
   assert.match(row.message!, /^Рабочая копия назначена;/);
   const leases = await f
     .reopen()
-    .allocate({ ...f.target, projectPath: f.two, runId: run.id, executionId: row.executionId! }, row.assignment!);
+    .allocate({ ...f.target, projectPath: f.two, expectedStageSha: row.sha!, runId: run.id, executionId: row.executionId! }, row.assignment!);
   assert.equal(leases.length, 1);
   assert.equal(leases[0].repoId, selected.repoId);
   assert.equal(leases[0].base, row.sha);
