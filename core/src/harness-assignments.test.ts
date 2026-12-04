@@ -171,7 +171,17 @@ test(
     const invocation = path.join(f.root, 'SYNTHETIC-codex-invocation.cmd');
     fs.writeFileSync(invocation, 'SYNTHETIC fixture only; never executed');
     let calls = 0;
-    let outcome: 'success' | 'turnFailed' | 'callbackError' | 'missingTerminal' | 'held' = 'success';
+    let outcome: 'success' | 'turnFailed' | 'callbackError' | 'missingTerminal' | 'held' | 'stopAtCommitCheck' = 'success';
+    let holdCommitCheck = false;
+    let enterCommitCheck = () => {};
+    let releaseCommitCheck = () => {};
+    const atCommitCheck = new Promise<void>((resolve) => {
+      enterCommitCheck = resolve;
+    });
+    const commitCheckReleased = new Promise<void>((resolve) => {
+      releaseCommitCheck = resolve;
+    });
+    t.after(() => releaseCommitCheck());
     let releaseRunner = () => {};
     let runnerEntered = () => {};
     const held = new Promise<void>((resolve) => {
@@ -196,6 +206,7 @@ test(
           assert.notEqual(o.cwd, f.one);
           assert.notEqual(o.cwd, f.two);
           fs.writeFileSync(path.join(o.cwd, 'agent-change.txt'), 'SYNTHETIC runner wrote selected lease\n');
+          if (outcome === 'stopAtCommitCheck') holdCommitCheck = true;
           if (outcome === 'held') {
             runnerEntered();
             await held;
@@ -315,6 +326,31 @@ test(
     );
     assert.equal(await f.git.head(stoppedIssue.leases[0].path), stoppedIssue.leases[0].base);
     assert.equal(fs.existsSync(path.join(f.data, 'harness', 'executions', `${stoppedRow.executionId}.completed.json`)), false);
+    const realClean = f.git.cleanWorktree.bind(f.git);
+    const realCommit = f.git.commitAll.bind(f.git);
+    let coordinatorCalls = 0;
+    f.git.cleanWorktree = async (dir) => {
+      if (holdCommitCheck) {
+        holdCommitCheck = false;
+        enterCommitCheck();
+        await commitCheckReleased;
+      }
+      return realClean(dir);
+    };
+    f.git.commitAll = async (...args) => {
+      coordinatorCalls++;
+      return realCommit(...args);
+    };
+    outcome = 'stopAtCommitCheck';
+    const lateStopService = new HarnessService(f.data, f.env, f.reopen(), backend());
+    const late = await lateStopService.begin(f.two, 'Synthetic stop during final cleanWorktree await', config);
+    await atCommitCheck;
+    const lateStopped = lateStopService.stop(late.id);
+    releaseCommitCheck();
+    const lateResult = await lateStopped;
+    assert.equal(lateResult.status, 'interrupted');
+    assert.equal(coordinatorCalls, 0, 'stop during the final clean check prevents commitAll initiation');
+    assert.equal(lateResult.attempts[0].stages[0].agentExecution, undefined);
     const beforeRevoked = calls;
     k.tools = async () => {
       const acl = f.members.getProjectAccess(f.project.projectId);

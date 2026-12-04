@@ -163,6 +163,7 @@ export function harnessPurpleFlowCodex(
       if (ctl.cancelled) throw new Error('Execution stopped; changes retained in its lease');
       if (!(await git.cleanWorktree(lease.path))) {
         if (runtime.access !== 'builtin-workspace-write') throw new Error('Read-only execution changed its lease');
+        if (ctl.cancelled) throw new Error('Execution stopped before coordinator commit; changes retained in its lease');
         await git.commitAll(lease.path, `Harness: ${input.request.slice(0, 120)} (coordinator commit)`);
         commitActor = 'coordinator';
       }
