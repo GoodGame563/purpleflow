@@ -1664,6 +1664,18 @@ export class HarnessService {
         }
       }
     }
+    if (
+      joint.phase !== 'passed' &&
+      (run.status === 'passed' ||
+        run.status === 'waiting' ||
+        run.candidateSha !== undefined ||
+        Object.hasOwn(joint, 'receipt') ||
+        this.stages(run).some(
+          (row) =>
+            row.status === 'passed' || row.status === 'waiting' || Object.hasOwn(row, 'jointCheck') || Object.hasOwn(row, 'evidence'),
+        ))
+    )
+      throw new Error('Joint terminal state requires the active successful check receipt');
     if (joint.phase === 'preparing') {
       const rows = this.stages(run);
       if (Object.keys(joint).sort().join(',') !== 'checkExecutionId,cycle,phase')

@@ -794,3 +794,39 @@ test('D2 actual timeout, lost-output write callback and confirmed nonzero persis
     }
   }
 });
+
+for (const phase of ['prepared', 'issued'] as const)
+  test(`D3 ${phase} cannot become success by changing only stored run status`, async (t) => {
+    const f = await jointFixture(t);
+    const config = structuredClone(f.jointWorkflow);
+    const stage = config.stages[0];
+    if (stage.kind !== 'program') throw new Error('program');
+    stage.args = ['-e', phase === 'prepared' ? 'process.exit(7)' : 'setTimeout(()=>{},10000)'];
+    stage.timeoutMs = phase === 'issued' ? 100 : 10000;
+    await f.service.saveWorkflow(f.one, config);
+    const run = await f.service.start(f.one, `D3 ${phase}`, config, f.selection);
+    assert.equal(run.joint?.phase, phase);
+    assert.equal(run.status, phase === 'prepared' ? 'failed' : 'interrupted');
+    assert.equal((await f.open().get(run.id))?.status, run.status);
+    const file = path.join(f.data, 'harness', 'runs', `${run.id}.json`),
+      original = fs.readFileSync(file, 'utf8');
+    for (const status of ['passed', 'waiting'] as const) {
+      const corrupt = JSON.parse(original);
+      corrupt.status = status;
+      const bytes = JSON.stringify(corrupt);
+      fs.writeFileSync(file, bytes);
+      await assert.rejects(f.open().get(run.id));
+      await assert.rejects(f.open().retry(run.id));
+      assert.equal(fs.readFileSync(file, 'utf8'), bytes);
+    }
+    fs.writeFileSync(file, original);
+    assert.equal((await f.open().get(run.id))?.status, run.status);
+    if (phase === 'issued') {
+      await f.service.saveWorkflow(f.one, f.jointWorkflow);
+      const complete = await f.start();
+      assert.equal(complete.status, 'waiting');
+      const accepted = await f.open().evidence(complete.id, 'joint-report', f.evidence(complete));
+      assert.equal(accepted.status, 'passed');
+      assert.equal((await f.open().get(complete.id))?.status, 'passed');
+    }
+  });
