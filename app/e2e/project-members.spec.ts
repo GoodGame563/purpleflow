@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { expect, test, type Locator } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { launch, makeSandbox, quit } from './harness';
 import {
   installRegistryGateMain,
@@ -89,6 +89,29 @@ async function choosePermission(control: Locator, level: UI16Level): Promise<voi
   await list.getByRole('option', { name: PERMISSION_LABEL[level], exact: true }).click();
   await expect(control).toHaveText(PERMISSION_LABEL[level]);
   await expect(control).toHaveAttribute('aria-expanded', 'false');
+}
+
+async function openProjectsGrid(page: Page): Promise<void> {
+  const registry = page.locator('.project-registry');
+  const button = page.getByRole('button', { name: 'Проекты', exact: true });
+  const all = page.getByRole('menu', { name: 'Последние проекты' }).getByRole('menuitem', { name: 'Все проекты' });
+  const grid = page.locator('.project-grid');
+  let route = 'pending';
+  await button.click();
+  await expect
+    .poll(async () => {
+      route =
+        (await button.getAttribute('aria-expanded')) === 'true' && (await all.isVisible())
+          ? 'menu'
+          : (await grid.isVisible()) && (await registry.count()) === 0
+            ? 'grid'
+            : 'pending';
+      return route;
+    })
+    .not.toBe('pending');
+  if (route === 'menu') await all.click();
+  await expect(registry).toHaveCount(0);
+  await expect(grid).toBeVisible();
 }
 
 async function ui16Bound<T>(work: () => Promise<T>, timeout: number, phase: string): Promise<T> {
@@ -873,9 +896,7 @@ for (const origin of ['create', 'attach'] as const) {
       await f.select(f.a);
       const beforeB = ui16Stored(f, f.b.id);
       const action = await ui16StartAction(f, origin, name);
-      await f.l.page.getByRole('button', { name: 'Проекты', exact: true }).click();
-      const menu = f.l.page.getByRole('menu', { name: 'Последние проекты' });
-      await menu.getByRole('menuitem', { name: 'Все проекты' }).click();
+      await openProjectsGrid(f.l.page);
       const card = f.l.page.locator('.project-card:not(.is-add)').filter({ hasText: 'ui16-project-b' });
       await expect(card).toBeVisible();
       await card.click();
@@ -1156,27 +1177,6 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     await page.getByRole('button', { name: 'Настроить вручную' }).click();
     await page.getByRole('tab', { name: /Обзор/ }).click();
     const registry = page.locator('.project-registry');
-    const openProjectsGrid = async () => {
-      const button = page.getByRole('button', { name: 'Проекты', exact: true });
-      const all = page.getByRole('menu', { name: 'Последние проекты' }).getByRole('menuitem', { name: 'Все проекты' });
-      const grid = page.locator('.project-grid');
-      let route = 'pending';
-      await button.click();
-      await expect
-        .poll(async () => {
-          route =
-            (await button.getAttribute('aria-expanded')) === 'true' && (await all.isVisible())
-              ? 'menu'
-              : (await grid.isVisible()) && (await registry.count()) === 0
-                ? 'grid'
-                : 'pending';
-          return route;
-        })
-        .not.toBe('pending');
-      if (route === 'menu') await all.click();
-      await expect(registry).toHaveCount(0);
-      await expect(grid).toBeVisible();
-    };
     await expect(registry).toContainText('Проекты Harness');
     await expect(registry.getByRole('button', { name: 'Подключить текущую папку' })).toBeVisible();
     await expect(registry.getByRole('button', { name: 'Добавить репозиторий' })).toBeDisabled();
@@ -1798,7 +1798,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     try {
       await raceSelector.selectOption(pair.a.projectId);
       await expect.poll(gateIsHeld).toBe(true);
-      await openProjectsGrid();
+      await openProjectsGrid(page);
       await expect(registry).toHaveCount(0);
       await releaseGate();
       const childCardForUnmount = page.locator('.project-card:not(.is-add)').filter({ hasText: 'harness-child' });
@@ -2261,7 +2261,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     await registry.getByRole('button', { name: `Удалить участника ${thirdRepo}` }).click();
     await expect(registry).toContainText('Состав проекта обновлён');
     await expect(registry.locator('.project-registry-member')).toHaveCount(2);
-    await openProjectsGrid();
+    await openProjectsGrid(page);
     const firstGrid = page.locator('.project-grid');
     await expect(firstGrid).toBeVisible();
     await firstGrid.evaluate(async (el) =>
@@ -2314,7 +2314,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     await reopenedRegistry.getByRole('button', { name: 'Сохранить права' }).click();
     await expect(reopenedRegistry.getByRole('alert')).toContainText('Права проекта уже изменились; обновите список');
 
-    await openProjectsGrid();
+    await openProjectsGrid(page);
     const grid = page.locator('.project-grid');
     await expect(grid).toBeVisible();
     await grid.evaluate(async (el) =>
