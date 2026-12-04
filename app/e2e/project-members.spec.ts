@@ -2047,6 +2047,39 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       });
       const pickerOpen = () => picker.evaluate((el) => el.matches(':open'));
 
+      // Deterministic handler contract, complementary to Terra's actual OS input.
+      // A native closing keyup can be observed outside React's delegated root.
+      // These untrusted events do not establish native popup acceptance.
+      await picker.selectOption('read');
+      await picker.dispatchEvent('pointerdown', { button: 0 });
+      await picker.evaluate((el: HTMLSelectElement) => {
+        el.value = 'write';
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await expect(picker).toHaveValue('write');
+      // Closing keydown must not erase the opening draft before the cancel keyup.
+      await picker.dispatchEvent('keydown', { key: 'Escape' });
+      await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true })));
+      await expect(picker).toHaveValue('read');
+      // A trailing native change from that consumed cancel cannot resurrect write.
+      await picker.evaluate((el: HTMLSelectElement) => {
+        el.value = 'write';
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await expect(picker).toHaveValue('read');
+      expect(fs.readFileSync(persistedPath, 'utf8')).toBe(persistedBeforePicker);
+
+      // Native Enter and pointer-option confirmation both close with button -1.
+      await picker.dispatchEvent('pointerdown', { button: 0 });
+      await picker.evaluate((el: HTMLSelectElement) => {
+        el.value = 'write';
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        el.dispatchEvent(new MouseEvent('click', { button: -1, bubbles: true }));
+      });
+      await expect(picker).toHaveValue('write');
+      await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true })));
+      await expect(picker).toHaveValue('write');
+
       // Closed keyboard navigation is a commit, and a later closed Escape must not
       // roll it back using a stale opening snapshot.
       await picker.selectOption('none');

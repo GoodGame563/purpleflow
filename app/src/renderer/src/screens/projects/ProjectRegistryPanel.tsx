@@ -25,40 +25,96 @@ function PermissionSelect({
   onLevel: (level: ProjectAccessLevel) => void;
   disabled: boolean;
 }) {
-  const openingValue = useRef<ProjectAccessLevel | null>(null);
+  type Interaction = { opening: ProjectAccessLevel; label: string; element: HTMLSelectElement };
+  const element = useRef<HTMLSelectElement | null>(null);
+  const interaction = useRef<Interaction | null>(null);
+  const cancelled = useRef<Interaction | null>(null);
+  const detach = useRef<(() => void) | null>(null);
+  const alive = useRef(false);
+  const latest = useRef({ label, value, onLevel, disabled });
+  latest.current = { label, value, onLevel, disabled };
+  const finish = useCallback(() => {
+    detach.current?.();
+    detach.current = null;
+    interaction.current = null;
+  }, []);
+  const invalidate = useCallback(() => {
+    finish();
+    cancelled.current = null;
+  }, [finish]);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      invalidate();
+    };
+  }, [invalidate]);
+  useEffect(() => invalidate, [label, disabled, invalidate]);
+
+  const owns = (session: Interaction) =>
+    alive.current &&
+    !latest.current.disabled &&
+    session.label === latest.current.label &&
+    session.element === element.current &&
+    session.element.isConnected;
+  const begin = (target: HTMLSelectElement) => {
+    if (!alive.current || disabled || target !== element.current) return;
+    if (interaction.current && owns(interaction.current)) return;
+    invalidate();
+    const session: Interaction = { opening: value, label, element: target };
+    interaction.current = session;
+    const cancel = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || interaction.current !== session) return;
+      const eventTarget = event.target as HTMLSelectElement | null;
+      if (eventTarget?.tagName === 'SELECT' && eventTarget !== target) {
+        invalidate();
+        return;
+      }
+      if (!owns(session)) {
+        invalidate();
+        return;
+      }
+      finish();
+      // A late native change belongs to this cancelled gesture, not a new edit.
+      cancelled.current = session;
+      latest.current.onLevel(session.opening);
+    };
+    // Native popup keyup need not bubble through React's delegated root.
+    // This listener exists only for this select's active gesture and consumes no command.
+    window.addEventListener('keyup', cancel, { capture: true, passive: true });
+    detach.current = () => window.removeEventListener('keyup', cancel, true);
+  };
   return (
     <select
+      ref={element}
       aria-label={label}
       value={value}
       disabled={disabled}
       onPointerDown={(event) => {
-        if (event.button === 0) openingValue.current = value;
+        if (event.button === 0) begin(event.currentTarget);
       }}
       onKeyDown={(event) => {
-        if (event.currentTarget.matches(':open')) return;
         const opens =
           (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) ||
           event.key === 'F4' ||
           event.key === ' ' ||
           event.key === 'Enter';
-        openingValue.current = opens ? value : null;
+        if (opens) begin(event.currentTarget);
+        else if (!interaction.current && event.key !== 'Escape') cancelled.current = null;
       }}
-      onKeyUp={(event) => {
-        const start = openingValue.current;
-        // The native popup can still match :open during the Escape keyup that
-        // carries its final input/change event. Reconcile that cancel signal first.
-        if (event.key === 'Escape' && start !== null) {
-          openingValue.current = null;
-          onLevel(start);
+      onClick={(event) => {
+        // Windows native Enter and option clicks deliver this closing click;
+        // the opening pointer click has button 0 and must retain the snapshot.
+        if (event.nativeEvent.button === -1 && interaction.current && owns(interaction.current)) invalidate();
+      }}
+      onBlur={finish}
+      onChange={(event) => {
+        if (!alive.current || latest.current.disabled || event.currentTarget !== element.current || !event.currentTarget.isConnected)
           return;
-        }
-        if (event.currentTarget.matches(':open')) return;
-        openingValue.current = null;
+        const cancelledSession = cancelled.current;
+        if (cancelledSession && owns(cancelledSession)) latest.current.onLevel(cancelledSession.opening);
+        else latest.current.onLevel(event.currentTarget.value as ProjectAccessLevel);
       }}
-      onBlur={() => {
-        openingValue.current = null;
-      }}
-      onChange={(event) => onLevel(event.currentTarget.value as ProjectAccessLevel)}
     >
       {LEVELS.map((level) => (
         <option key={level} value={level}>
