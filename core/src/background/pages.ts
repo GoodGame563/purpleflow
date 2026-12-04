@@ -66,6 +66,7 @@ type JobCheckpointPass = {
   job_run_id: string | null;
   job_execution_id: string | null;
   job_pass_id: string | null;
+  stage_id: string | null;
   project: string | null;
   scope_json: string | null;
   job_generation: string | null;
@@ -77,6 +78,7 @@ function assertJobCheckpointLineage(
   db: DatabaseSync,
   claim: BackgroundClaim,
   executionId: string,
+  stageId: string,
   stream: string,
   job: JobPass,
 ): string | null {
@@ -87,7 +89,7 @@ function assertJobCheckpointLineage(
     .prepare(
       `SELECT p.stream,p.pass_id,p.done,p.owner_run_id,p.owner_generation,
               c.run_id,c.execution_id,c.generation AS bound_generation,
-              j.run_id AS job_run_id,j.execution_id AS job_execution_id,j.pass_id AS job_pass_id,
+              j.run_id AS job_run_id,j.execution_id AS job_execution_id,j.pass_id AS job_pass_id,j.stage_id,
               j.project,j.scope_json,j.generation AS job_generation
        FROM import_passes p LEFT JOIN claim_import_passes c ON c.stream=p.stream AND c.pass_id=p.pass_id
        LEFT JOIN job_passes j ON j.run_id=c.run_id AND j.execution_id=c.execution_id
@@ -105,6 +107,9 @@ function assertJobCheckpointLineage(
   for (let index = 0; index < passes.length; index++) {
     const pass = passes[index]!;
     latestPass = pass;
+    if (pass.stage_id !== null && pass.stage_id !== stageId) {
+      throw new Error('Job checkpoint lineage belongs to a different registered stage');
+    }
     if (
       pass.job_run_id === null ||
       pass.run_id === null ||
@@ -195,6 +200,108 @@ function assertJobCheckpointLineage(
     throw new Error('Shared import cursor does not match the admitted job receipt chain');
   }
   return checkpoint;
+}
+
+/** A completed execution may be reopened only as a read-only replay handle.
+ * Its paired P6/job receipt chain proves the original starting cursor; this
+ * does not authorize advancing the stream owned by a later execution. */
+function completedReplayCursor(
+  db: DatabaseSync,
+  claim: BackgroundClaim,
+  stageId: string,
+  executionId: string,
+  stream: string,
+  job: JobPass,
+  passId: string,
+): string | null {
+  const binding = db
+    .prepare(
+      `SELECT c.stream,c.pass_id,c.generation AS bound_generation,j.stage_id,j.project,j.scope_json,
+            j.rule_version,j.rules_json,j.generation AS job_generation,p.done,p.owner_run_id,p.owner_generation
+     FROM claim_import_passes c JOIN job_passes j USING(run_id,execution_id)
+     JOIN import_passes p ON p.stream=c.stream AND p.pass_id=c.pass_id
+     WHERE c.run_id=? AND c.execution_id=?`,
+    )
+    .get(claim.runId, executionId) as
+    | {
+        stream: string;
+        pass_id: string;
+        bound_generation: string;
+        stage_id: string;
+        project: string;
+        scope_json: string;
+        rule_version: string;
+        rules_json: string;
+        job_generation: string;
+        done: number;
+        owner_run_id: string;
+        owner_generation: string;
+      }
+    | undefined;
+  if (
+    !binding ||
+    binding.stream !== stream ||
+    binding.pass_id !== passId ||
+    binding.stage_id !== stageId ||
+    binding.project !== job.projectId ||
+    binding.scope_json !== canonicalJson(job.scope) ||
+    binding.rule_version !== job.ruleVersion ||
+    binding.rules_json !== canonicalJson(job.rules) ||
+    binding.bound_generation !== claim.generation ||
+    binding.job_generation !== claim.generation ||
+    binding.owner_run_id !== claim.runId ||
+    binding.owner_generation !== claim.generation ||
+    binding.done !== 1
+  )
+    throw new Error('Completed job replay binding is inconsistent');
+
+  const receipts = db
+    .prepare(
+      `SELECT g.page_no,g.stream,g.pass_id,g.previous_cursor,g.next_cursor,g.done,
+            r.pass_id AS job_pass_id,r.next_cursor AS job_next_cursor
+     FROM graph_page_receipts g LEFT JOIN job_batch_receipts r
+       ON r.run_id=g.run_id AND r.execution_id=g.execution_id AND r.page_no=g.page_no
+     WHERE g.run_id=? AND g.execution_id=? ORDER BY g.page_no`,
+    )
+    .all(claim.runId, executionId) as {
+    page_no: number;
+    stream: string;
+    pass_id: string;
+    previous_cursor: string | null;
+    next_cursor: string | null;
+    done: number;
+    job_pass_id: string | null;
+    job_next_cursor: string | null;
+  }[];
+  const jobCount = Number(
+    (
+      db.prepare('SELECT count(*) AS count FROM job_batch_receipts WHERE run_id=? AND execution_id=?').get(claim.runId, executionId) as {
+        count: number;
+      }
+    ).count,
+  );
+  if (!receipts.length || jobCount !== receipts.length) throw new Error('Completed job replay receipts are incomplete');
+  let cursor: string | null = null;
+  let terminal = false;
+  for (let i = 0; i < receipts.length; i++) {
+    const receipt = receipts[i]!;
+    if (
+      receipt.page_no !== i + 1 ||
+      receipt.stream !== stream ||
+      receipt.pass_id !== passId ||
+      receipt.job_pass_id !== passId ||
+      receipt.job_next_cursor !== receipt.next_cursor ||
+      receipt.previous_cursor !== cursor ||
+      receipt.done !== Number(receipt.next_cursor === null) ||
+      terminal
+    ) {
+      throw new Error('Completed job replay receipt chain is inconsistent');
+    }
+    cursor = receipt.next_cursor ?? receipt.previous_cursor;
+    terminal = receipt.done === 1;
+  }
+  if (!terminal) throw new Error('Completed job replay has no terminal receipt');
+  return receipts[0]!.previous_cursor;
 }
 
 function exactKeys(value: object, keys: string[], label: string): void {
@@ -427,7 +534,6 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         ) {
           throw new Error('Job source, account, and stream are not registered in the bound graph');
         }
-        const lineageCursor = assertJobCheckpointLineage(db, claim, executionId, stream, job);
         const rulesJson = canonicalJson(job.rules);
         projectJobQueue({ projectId: job.projectId, events: [], ruleVersion: job.ruleVersion, rules: job.rules, manual: [] });
         const registeredRules = db
@@ -462,8 +568,15 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
             existing.generation !== claim.generation
           )
             throw new Error('Job pass binding changed');
-          const checkpoint = db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string | null } | undefined;
           const current = db.prepare('SELECT pass_id FROM current_imports WHERE stream=?').get(stream) as { pass_id: string } | undefined;
+          if (existing.done === 1 && current?.pass_id !== existing.pass_id) {
+            return {
+              passId: existing.pass_id,
+              cursor: completedReplayCursor(db, claim, stageId, executionId, stream, job, existing.pass_id),
+            };
+          }
+          const lineageCursor = assertJobCheckpointLineage(db, claim, executionId, stageId, stream, job);
+          const checkpoint = db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string | null } | undefined;
           const cursor = checkpoint?.cursor ?? null;
           if (current?.pass_id === existing.pass_id && cursor === lineageCursor) {
             return { passId: existing.pass_id, cursor };
@@ -481,6 +594,7 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         }
         if (db.prepare('SELECT 1 FROM claim_import_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
           throw new Error('Execution is already bound to a generic import pass');
+        const lineageCursor = assertJobCheckpointLineage(db, claim, executionId, stageId, stream, job);
         const checkpoint = hooks.beginJobImport(claim, stream, { runId: claim.runId, executionId, stageId });
         if (checkpoint.cursor !== lineageCursor) throw new Error('Job checkpoint changed before its pass was opened');
         const owner = db.prepare('SELECT 1 FROM claim_import_passes WHERE pass_id=?').get(checkpoint.passId);

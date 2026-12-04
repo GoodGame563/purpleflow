@@ -606,6 +606,112 @@ test('job batches, checkpoint, receipt, rule history, and queue projection commi
   assert.throws(() => reopened.pages.openJobPass(claim, 'import', 'stale-after-restore', pass()), /stale|generation/i);
 });
 
+test('equal pageImport tuples cannot transfer checkpoints across registered stages', () => {
+  const { journal, claim } = fixture(projectId, [scope, scope]);
+  const first = journal.pages.openJobPass(claim, 'import', 'stage-a-run', pass());
+  const firstPage: Batch = { stream, seq: 0, next: 'stage-a-cursor', items: [], coverage: 'partial' };
+  journal.pages.commitJobPage(claim, 'stage-a-run', 1, first.passId, null, firstPage);
+  const terminal: Batch = { stream, seq: 1, next: null, items: [], coverage: 'partial' };
+  journal.pages.commitJobPage(claim, 'stage-a-run', 2, first.passId, 'stage-a-cursor', terminal);
+  const capture = (source = journal) => {
+    const db = dbOf(source);
+    return {
+      streams: db.prepare('SELECT stream,cursor,done FROM streams ORDER BY stream').all(),
+      imports: db.prepare('SELECT stream,pass_id,done FROM import_passes ORDER BY stream,pass_id').all(),
+      current: db.prepare('SELECT stream,pass_id FROM current_imports ORDER BY stream').all(),
+      bindings: db.prepare('SELECT run_id,execution_id,stream,pass_id,generation FROM claim_import_passes ORDER BY execution_id').all(),
+      jobs: db.prepare('SELECT run_id,execution_id,stage_id,stream,pass_id,generation FROM job_passes ORDER BY execution_id').all(),
+      graph: db
+        .prepare(
+          'SELECT run_id,execution_id,page_no,pass_id,previous_cursor,next_cursor,done FROM graph_page_receipts ORDER BY execution_id,page_no',
+        )
+        .all(),
+      batches: db
+        .prepare('SELECT run_id,execution_id,page_no,pass_id,next_cursor FROM job_batch_receipts ORDER BY execution_id,page_no')
+        .all(),
+    };
+  };
+  const before = capture();
+  assert.throws(() => journal.pages.openJobPass(claim, 'import-1', 'stage-b-run', pass()), /stage|lineage/i);
+  assert.deepEqual(capture(), before, 'refusal leaves cursor, ownership and receipt history unchanged');
+  assert.equal(journal.pages.readJobQueue(projectId).cards.length, 0);
+  const restarted = reopen(journal);
+  assert.deepEqual(capture(restarted), before, 'restart preserves refused handoff state');
+  const recoveredClaim = restarted.bindings.adoptAfterReview(claim);
+  const sameStage = restarted.pages.openJobPass(recoveredClaim, 'import', 'stage-a-next-run', pass());
+  assert.equal(sameStage.cursor, 'stage-a-cursor', 'same-stage execution inherits the last proven partial cursor');
+});
+
+test('completed historical pass reopens only for exact replay while successor owns continuation', () => {
+  const { journal, claim } = fixture();
+  const first = journal.pages.openJobPass(claim, 'import', 'history-a', pass());
+  const aFirst: Batch = { stream, seq: 0, next: 'history-cursor-1', items: [vacancy()], coverage: 'partial' };
+  const aTerminal: Batch = { stream, seq: 1, next: null, items: [], coverage: 'partial' };
+  journal.pages.commitJobPage(claim, 'history-a', 1, first.passId, null, aFirst);
+  journal.pages.commitJobPage(claim, 'history-a', 2, first.passId, 'history-cursor-1', aTerminal);
+  const successor = journal.pages.openJobPass(claim, 'import', 'history-b', pass(rulesV2, 'rules-2'));
+  assert.equal(successor.cursor, 'history-cursor-1');
+  const beforeAReplay = dbOf(journal).prepare('SELECT * FROM graph_page_receipts ORDER BY execution_id,page_no').all();
+  const historicalA = journal.pages.openJobPass(claim, 'import', 'history-a', pass());
+  assert.deepEqual(historicalA, { passId: first.passId, cursor: null });
+  assert.equal(journal.pages.commitJobPage(claim, 'history-a', 1, historicalA.passId, null, aFirst).state, 'replay');
+  assert.equal(journal.pages.commitJobPage(claim, 'history-a', 2, historicalA.passId, 'history-cursor-1', aTerminal).state, 'replay');
+  assert.deepEqual(dbOf(journal).prepare('SELECT * FROM graph_page_receipts ORDER BY execution_id,page_no').all(), beforeAReplay);
+
+  const bFirst: Batch = { stream, seq: 0, next: 'history-b-cursor', items: [], coverage: 'partial' };
+  journal.pages.commitJobPage(claim, 'history-b', 1, successor.passId, 'history-cursor-1', bFirst);
+  const captureLiveState = () => ({
+    streams: dbOf(journal).prepare('SELECT * FROM streams ORDER BY stream').all(),
+    imports: dbOf(journal).prepare('SELECT * FROM import_passes ORDER BY stream,pass_id').all(),
+    current: dbOf(journal).prepare('SELECT * FROM current_imports ORDER BY stream').all(),
+    bindings: dbOf(journal).prepare('SELECT * FROM claim_import_passes ORDER BY execution_id').all(),
+    jobs: dbOf(journal).prepare('SELECT * FROM job_passes ORDER BY execution_id').all(),
+    graph: dbOf(journal).prepare('SELECT * FROM graph_page_receipts ORDER BY execution_id,page_no').all(),
+    batches: dbOf(journal).prepare('SELECT * FROM job_batch_receipts ORDER BY execution_id,page_no').all(),
+    queue: journal.pages.readJobQueue(projectId),
+  });
+  const afterBReceipt = captureLiveState();
+  const historicalAfterB = journal.pages.openJobPass(claim, 'import', 'history-a', pass());
+  assert.deepEqual(historicalAfterB, { passId: first.passId, cursor: null });
+  assert.equal(journal.pages.commitJobPage(claim, 'history-a', 2, historicalAfterB.passId, 'history-cursor-1', aTerminal).state, 'replay');
+  assert.throws(
+    () =>
+      journal.pages.commitJobPage(claim, 'history-a', 2, historicalAfterB.passId, 'history-cursor-1', { ...aTerminal, next: 'altered' }),
+    /replay conflicts/i,
+  );
+  assert.throws(
+    () =>
+      journal.pages.commitJobPage(claim, 'history-a', 2, historicalAfterB.passId, 'history-cursor-1', {
+        ...aTerminal,
+        coverage: 'complete',
+      }),
+    /replay conflicts/i,
+  );
+  assert.throws(
+    () => journal.pages.commitJobPage(claim, 'history-a', 3, historicalAfterB.passId, null, { ...aTerminal, seq: 2 }),
+    /page|receipt|replay/i,
+  );
+  const changedManual: SiteManual = {
+    seq: 1,
+    event: { scope: { projectId, ...scope }, id: 'msg-1' },
+    version: 'r1',
+    reason: 'Changed replay command',
+    action: 'unlink',
+  };
+  assert.throws(
+    () => journal.pages.commitJobPage(claim, 'history-a', 2, historicalAfterB.passId, 'history-cursor-1', aTerminal, [changedManual]),
+    /replay conflicts/i,
+  );
+  assert.throws(
+    () => journal.pages.commitJobPage(claim, 'history-a', 2, successor.passId, 'history-cursor-1', aTerminal),
+    /claim|binding|replay|execution/i,
+  );
+  assert.deepEqual(captureLiveState(), afterBReceipt, 'historical denials and replay preserve B and the database');
+  const bNext: Batch = { stream, seq: 1, next: null, items: [], coverage: 'partial' };
+  assert.equal(journal.pages.commitJobPage(claim, 'history-b', 2, successor.passId, 'history-b-cursor', bNext).state, 'stored');
+  assert.equal(Number(dbOf(journal).prepare('SELECT count(*) AS n FROM graph_page_receipts WHERE execution_id=?').get('history-b')?.n), 2);
+});
+
 test('registered project and source account stream bindings fence imports and queue reads', () => {
   const otherAccount: SiteScope = { ...scope, accountId: 'second-account' };
   const otherStream: SiteScope = { ...scope, streamId: 'jobs-second' };
