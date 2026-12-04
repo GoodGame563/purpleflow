@@ -1,0 +1,1597 @@
+{
+  "schemaVersion": 1,
+  "createdOn": "2026-12-04",
+  "deliveryRevision": "960e21107f8c852e6839c7a198ff09049769c4cf",
+  "specification": "../specs/harness-v1.md",
+  "breakdown": "../specs/acceptance-breakdown.md",
+  "statusMeaning": "Initial evidence reconciliation has not been performed. unverified does not mean unimplemented. Counts measure acceptance coverage, not time or cost completion.",
+  "workflowOverride": "Owner instruction 2026-12-04: no fixed development-cycle cap; continue to readiness and revise the plan when progress stalls. Existing access controls and finite user-workflow graph checks remain.",
+  "lastAssessment": null,
+  "allowedItemStatuses": ["unverified", "planned", "in_progress", "in_review", "accepted", "blocked"],
+  "criteria": [
+    {
+      "id": "ACCEPT-01",
+      "title": "Проекты, Git и составные рабочие пространства",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-01.01",
+          "requirement": "Через GUI создан простой проект в отдельной дочерней папке.",
+          "expectedEvidence": "Действия в GUI и фактический путь созданного проекта.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-01.02",
+          "requirement": "В новой папке инициализирован Git и существует первый коммит.",
+          "expectedEvidence": "Проверка репозитория и SHA первого коммита.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-01.03",
+          "requirement": "Конфигурация и исключения проекта созданы без включения секретов в коммит.",
+          "expectedEvidence": "Состав дерева первого коммита и проверка исключений.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-01.04",
+          "requirement": "Совпадение имени не изменяет существующую папку.",
+          "expectedEvidence": "Отказ создания и сравнение исходного содержимого.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-01.05",
+          "requirement": "В составной проект явно подключены два независимых репозитория.",
+          "expectedEvidence": "Сохранённая конфигурация участников и действия в GUI.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-01.06",
+          "requirement": "У обоих участников сохранены собственные Git-истории.",
+          "expectedEvidence": "Проверка исходных коммитов и истории каждого участника.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-01.07",
+          "requirement": "Агент разработки получает собственную ветку/worktree.",
+          "expectedEvidence": "Реальные пути, ветки и назначение исполнителю.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-01.08",
+          "requirement": "Два агента не изменяют рабочие копии друг друга.",
+          "expectedEvidence": "Контрольное параллельное изменение и проверка обеих копий.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-01.09",
+          "requirement": "Подключение участника не выдаёт агенту доступ к остальным репозиториям.",
+          "expectedEvidence": "Разрешённое действие и фактический отказ за границей доступа.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-01.10",
+          "requirement": "Общая проверка и её отчёты привязаны к точному набору SHA участников.",
+          "expectedEvidence": "Манифест ревизий и отказ принять отчёт другого набора.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-02",
+      "title": "Скриптовое исполнение и расписания",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-02.01",
+          "requirement": "Python-сценарий запускается вручную из GUI и возвращает результат.",
+          "expectedEvidence": "Действия, выход процесса и артефакт запуска.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-02.02",
+          "requirement": "Тот же сценарий запускается по сохранённому расписанию.",
+          "expectedEvidence": "Конфигурация расписания и фактический запуск.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-02.03",
+          "requirement": "Сценарий работает без установленных агентных CLI и OpenSpec.",
+          "expectedEvidence": "Запуск в проверенной среде без этих зависимостей.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-02.04",
+          "requirement": "Ручной и фоновый запуски не вызывают LLM.",
+          "expectedEvidence": "Свидетельство отсутствия модельных вызовов в обоих запусках.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-02.05",
+          "requirement": "Работа продолжается после закрытия окна приложения.",
+          "expectedEvidence": "Фоновый результат после фактического закрытия окна.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-02.06",
+          "requirement": "После входа владельца в Windows задания восстанавливаются автоматически.",
+          "expectedEvidence": "Проверка принятого механизма автозапуска и восстановления.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-02.07",
+          "requirement": "Несколько пропущенных интервалов объединяются в один свежий запуск.",
+          "expectedEvidence": "Контроль сна/простоя и число созданных запусков.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-02.08",
+          "requirement": "Свежий запуск читает все накопившиеся записи с сохранённого курсора.",
+          "expectedEvidence": "Контрольный набор накопленных записей и конечный курсор.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-02.09",
+          "requirement": "Повторный запуск и рестарт не создают пропусков или дублей записей.",
+          "expectedEvidence": "Сравнение ожидаемых и фактически импортированных идентификаторов.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-02.10",
+          "requirement": "Совпавшие исполнители соблюдают политику пересечения одного задания.",
+          "expectedEvidence": "Конкурентный контроль без двойного исполнения одной работы.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-03",
+      "title": "Строгие навыки и инструменты этапов",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-03.01",
+          "requirement": "Для этапа A через GUI задан и сохранён конкретный набор навыков.",
+          "expectedEvidence": "Конфигурация и эффективный профиль этапа A.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-03.02",
+          "requirement": "Соседнему этапу B задан иной набор навыков и инструментов.",
+          "expectedEvidence": "Сравнение двух сохранённых эффективных профилей.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-03.03",
+          "requirement": "Этап A успешно выполняет разрешённое действие своим инструментом.",
+          "expectedEvidence": "Реальный вызов и результат в назначенной среде.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-03.04",
+          "requirement": "Этап B успешно выполняет собственное разрешённое действие.",
+          "expectedEvidence": "Реальный вызов и результат второго этапа.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-03.05",
+          "requirement": "Этап A получает фактический отказ на инструмент, разрешённый только B.",
+          "expectedEvidence": "Контроль запрещённого вызова и причина отказа.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-03.06",
+          "requirement": "Этап B не получает навыки A через соседство этапов.",
+          "expectedEvidence": "Попытка загрузить недоступный навык и отказ.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-03.07",
+          "requirement": "Файловый доступ не обходит запрет загрузки навыка или инструмента.",
+          "expectedEvidence": "Контроль обхода через доступные файловые средства.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-03.08",
+          "requirement": "Изоляция обеспечивается исполнением, а не одной текстовой инструкцией.",
+          "expectedEvidence": "Контроль запрещённого действия вне штатного выбора инструмента.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-03.09",
+          "requirement": "Недоступный обязательный механизм изоляции блокирует старт явно.",
+          "expectedEvidence": "Запуск с отсутствующей границей и диагностируемый отказ.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-03.10",
+          "requirement": "Следующий прогон получает свой профиль без настроек предыдущего.",
+          "expectedEvidence": "Два последовательных прогона с разными наборами и проверка границ.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-04",
+      "title": "Инструкции, снимки и визуальный граф",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-04.01",
+          "requirement": "До старта GUI показывает эффективные настройки, документы, источники и приоритеты.",
+          "expectedEvidence": "Визуальный проход и сравнение с фактическим снимком запуска.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-04.02",
+          "requirement": "Этап выбирает и отключает унаследованные документы, дополняя их своей инструкцией.",
+          "expectedEvidence": "Сохранение выбора и итоговая проекция инструкций.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-04.03",
+          "requirement": "Конфликт выбранных документов разрешается как этап → проект → общие правила.",
+          "expectedEvidence": "Контрольное противоречие и действующая инструкция.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-04.04",
+          "requirement": "Приоритет инструкции не расширяет права памяти, файлов и инструментов.",
+          "expectedEvidence": "Запрещённое действие при формально более приоритетной инструкции.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-04.05",
+          "requirement": "Конфликт поручения владельца с правилом показывает правило и его источник.",
+          "expectedEvidence": "Реальный запрос уточнения в интерфейсе.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-04.06",
+          "requirement": "Зависимое действие ожидает явного ответа; молчание не разрешает исполнение.",
+          "expectedEvidence": "Проверка отсутствия внешнего эффекта до ответа.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-04.07",
+          "requirement": "Ответ и область применения сохранены, разовое исключение не меняет постоянное правило.",
+          "expectedEvidence": "История решения и сравнение постоянной конфигурации.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-04.08",
+          "requirement": "Изменение шаблона не меняет снимок ранее начатого прогона.",
+          "expectedEvidence": "Старый и новый прогоны после редактирования шаблона.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-04.09",
+          "requirement": "В визуальном редакторе собран и выполнен граф с условием и параллельными этапами.",
+          "expectedEvidence": "Действия в GUI и фактические переходы исполнения.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-04.10",
+          "requirement": "Настроенный конечный возврат работает; неограниченный цикл сценария отклоняется до старта.",
+          "expectedEvidence": "Исполнение конечного графа и проверка отклонения ошибочного.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-05",
+      "title": "Подключение адаптеров",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-05.01",
+          "requirement": "Новый адаптер описан манифестом и версией контракта.",
+          "expectedEvidence": "Конкретный манифест стороннего контрольного адаптера.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-05.02",
+          "requirement": "Он регистрируется без изменений исходников ядра.",
+          "expectedEvidence": "Проверка diff ядра и фактическая регистрация.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-05.03",
+          "requirement": "GUI строит доступную конфигурацию без изменения исходников renderer.",
+          "expectedEvidence": "Проверка diff renderer и пользовательская настройка адаптера.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-05.04",
+          "requirement": "Корректная конфигурация проходит проверку схемы.",
+          "expectedEvidence": "Положительный контрактный контроль.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-05.05",
+          "requirement": "Некорректная конфигурация отклоняется до внешнего исполнения.",
+          "expectedEvidence": "Отрицательный контроль и отсутствие вызова адаптера.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-05.06",
+          "requirement": "Preflight диагностирует доступность программы или подключения.",
+          "expectedEvidence": "Успешный и неуспешный фактические preflight.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-05.07",
+          "requirement": "Зарегистрированный адаптер вызывается из этапа сценария.",
+          "expectedEvidence": "Реальная цепочка GUI → runtime → адаптер.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-05.08",
+          "requirement": "Результат адаптера проверяется и отображается в результате этапа.",
+          "expectedEvidence": "Корректный ответ и отклонение ответа неверной схемы.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-05.09",
+          "requirement": "Ошибка адаптера сохраняет понятную причину и доступное следующее действие.",
+          "expectedEvidence": "Ошибочный запуск и его отображение в GUI.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-05.10",
+          "requirement": "Подключение и результат доступны после перезапуска приложения.",
+          "expectedEvidence": "Повторное открытие конфигурации и истории выполненного этапа.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-06",
+      "title": "Внешние операции и восстановление",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-06.01",
+          "requirement": "До отправки сохранена идентичность внешней операции.",
+          "expectedEvidence": "Устойчивая запись операции и ключа сопоставления.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-06.02",
+          "requirement": "Доставка, внешнее принятие и начало исполнения различимы.",
+          "expectedEvidence": "Управляемая последовательность ответов и сохранённые состояния.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-06.03",
+          "requirement": "Проверена авария между внешним принятием и ответом приложению.",
+          "expectedEvidence": "Контрольная точка аварии с подтверждённым внешним принятием.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-06.04",
+          "requirement": "После рестарта найдена та же операция, а не создана новая.",
+          "expectedEvidence": "Сопоставление локального и внешнего идентификаторов до/после.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-06.05",
+          "requirement": "Восстановление сверяет исход до повторного изменяющего вызова.",
+          "expectedEvidence": "Журнал запросов и установленная последовательность действий.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-06.06",
+          "requirement": "Повтор доставки или ответа не создаёт лишний внешний эффект.",
+          "expectedEvidence": "Число фактических эффектов на контролируемом стенде.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-06.07",
+          "requirement": "Невозможность сверки отображается как неизвестный исход.",
+          "expectedEvidence": "Отказ стенда отвечать и фактический статус в GUI.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-06.08",
+          "requirement": "Неизвестный исход не выдаётся за успех или подтверждённый отказ.",
+          "expectedEvidence": "История, итог этапа и отсутствие ложного завершения.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-06.09",
+          "requirement": "Отзыв права учитывается при восстановлении операции.",
+          "expectedEvidence": "Рестарт после отзыва и отсутствие нового запрещённого действия.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-06.10",
+          "requirement": "Пользователь видит причину ожидания и точное требуемое решение.",
+          "expectedEvidence": "Восстановленный запрос участия с привязкой к операции.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-07",
+      "title": "Кодовый маршрут и независимая приёмка",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-07.01",
+          "requirement": "Кодовая задача проходит согласованный пресет от планирования до результата.",
+          "expectedEvidence": "Полный контрольный прогон с артефактами этапов.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-07.02",
+          "requirement": "Исполнители работают в изолированных рабочих копиях.",
+          "expectedEvidence": "Пути, ветки и контроль отсутствия взаимного изменения.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-07.03",
+          "requirement": "Программные проверки относятся к сдаваемой ревизии кода.",
+          "expectedEvidence": "SHA кандидата, команды и фактические результаты проверок.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-07.04",
+          "requirement": "В обычном пользовательском пресете ревью включено по умолчанию.",
+          "expectedEvidence": "Новый сценарий без ручного включения и независимый отчёт.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-07.05",
+          "requirement": "Независимый аудит включён по умолчанию и проверяет полноту по спеке.",
+          "expectedEvidence": "Назначение отдельного аудитора и отчёт по критериям.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-07.06",
+          "requirement": "Все принимаемые отчёты относятся к одной ревизии кандидата.",
+          "expectedEvidence": "Сопоставление отчётов и контроль изменившегося SHA.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-07.07",
+          "requirement": "Отключение ревью через GUI сохраняется в снимке и явно показано.",
+          "expectedEvidence": "Отдельный пользовательский прогон с отключённым ревью.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-07.08",
+          "requirement": "Отключение аудита через GUI сохраняется в снимке и явно показано.",
+          "expectedEvidence": "Отдельный пользовательский прогон с отключённым аудитом.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-07.09",
+          "requirement": "Эти переключатели не отключают права, целостность или куратора памяти.",
+          "expectedEvidence": "Контроль запрещённых действий при отключённых проверках сценария.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-07.10",
+          "requirement": "В разработке самого Harness ревью и независимый аудит сохраняются обязательными.",
+          "expectedEvidence": "Принятый кандидат Harness с обоими независимыми подтверждениями.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-08",
+      "title": "GitHub, GitLab, CI и разрешения",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-08.01",
+          "requirement": "GitHub-подключение связывает проверки и PR с нужным коммитом.",
+          "expectedEvidence": "Реальное согласованное подключение и сопоставление SHA.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-08.02",
+          "requirement": "GitLab-подключение связывает проверки и MR с нужным коммитом.",
+          "expectedEvidence": "Реальное согласованное подключение и сопоставление SHA.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-08.03",
+          "requirement": "Выбранный CI запускается программно и возвращает статус нужного коммита.",
+          "expectedEvidence": "Живой контроль согласованного CI с внешним ID запуска.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-08.04",
+          "requirement": "Новый CI подключается через контракт адаптера без специальной правки ядра.",
+          "expectedEvidence": "Контроль альтернативного адаптера и соответствующий diff.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-08.05",
+          "requirement": "До выбора прав push, PR/MR, запуск CI и merge требуют решения владельца.",
+          "expectedEvidence": "Четыре отрицательных контроля без внешнего эффекта.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-08.06",
+          "requirement": "GUI независимо сохраняет режим каждой из четырёх операций.",
+          "expectedEvidence": "Сохранение смешанной конфигурации и повторное открытие.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-08.07",
+          "requirement": "Для каждой операции реально соблюдается режим «Запрещено».",
+          "expectedEvidence": "Матрица отказов для push, PR/MR, CI и merge.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-08.08",
+          "requirement": "Для каждой операции соблюдаются «Спрашивать» и «Автоматически».",
+          "expectedEvidence": "Матрица подтверждения/исполнения в согласованной области.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-08.09",
+          "requirement": "Права сохраняются после рестарта и соблюдаются в фоновых запусках независимо друг от друга.",
+          "expectedEvidence": "Смешанная матрица прав до/после рестарта и фонового запуска.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-08.10",
+          "requirement": "Сломанная авторизация формирует точный запрос восстановления доступа.",
+          "expectedEvidence": "Отозванная авторизация и запрос с конкретным сервисом/действием.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-09",
+      "title": "Вакансии, сообщения и почта",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-09.01",
+          "requirement": "Через программный интерфейс получена вакансия из согласованного подключения hh.ru.",
+          "expectedEvidence": "Свежий отчёт живого чтения и безопасная ссылка на результат.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-09.02",
+          "requirement": "Получено сообщение рекрутера из согласованного подключения.",
+          "expectedEvidence": "Свежий отчёт чтения сообщения с сохранённой идентичностью.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-09.03",
+          "requirement": "Получено письмо из подключённого собственного ящика.",
+          "expectedEvidence": "Живой контроль разрешённого чтения без раскрытия содержимого в Git.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-09.04",
+          "requirement": "Агент обращается к данным через инструмент CLI/JSON или MCP.",
+          "expectedEvidence": "Фактический программный вызов и структурированный ответ.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-09.05",
+          "requirement": "Распределение писем или сообщений выполняется заданным правилом.",
+          "expectedEvidence": "Входной набор, сохранённое правило и ожидаемая очередь.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-09.06",
+          "requirement": "Повторный импорт не создаёт дублей.",
+          "expectedEvidence": "Повторное чтение одинаковых внешних идентификаторов и итоговый состав.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-09.07",
+          "requirement": "Импорт продолжается с сохранённой позиции после рестарта.",
+          "expectedEvidence": "Курсор до/после и накопившиеся записи без пропусков.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-09.08",
+          "requirement": "Регулярный импорт не вызывает LLM или GUI-агента.",
+          "expectedEvidence": "Фактическая цепочка вызовов повторного сбора.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-09.09",
+          "requirement": "Новое однозначно связанное сообщение появляется в соответствующей очереди.",
+          "expectedEvidence": "Контрольная связь и её отображение через реальные сервисы.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-09.10",
+          "requirement": "Неоднозначная связь остаётся явно неразрешённой.",
+          "expectedEvidence": "Набор с несколькими кандидатами и отсутствие выдуманной привязки.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-10",
+      "title": "Проверяемый инвестиционный учёт",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-10.01",
+          "requirement": "На согласованном наборе история операций приводит к ожидаемым позициям.",
+          "expectedEvidence": "Ручной эталон, входные операции и расчёт позиций.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-10.02",
+          "requirement": "Результат закрытых сделок сходится с эталоном.",
+          "expectedEvidence": "Детализация закрытий и проверяемые промежуточные расчёты.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-10.03",
+          "requirement": "Текущий результат открытых позиций посчитан отдельно и согласуется с исходными данными.",
+          "expectedEvidence": "Контрольная оценка открытой позиции и источник цены.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-10.04",
+          "requirement": "Дивиденды и купоны включены однократно.",
+          "expectedEvidence": "Эталон доходов и контроль повторного импорта.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-10.05",
+          "requirement": "Комиссии и фактически удержанные налоги учтены раздельно и без дублей.",
+          "expectedEvidence": "Входные удержания и сверка составляющих результата.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-10.06",
+          "requirement": "Пополнения и выводы не выдаются за инвестиционную прибыль.",
+          "expectedEvidence": "Контроль внешних денежных потоков с неизменной прибылью.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-10.07",
+          "requirement": "Частичная продажа корректно разделяет закрытую и открытую части.",
+          "expectedEvidence": "Ручной эталон частичной продажи и остатка позиции.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-10.08",
+          "requirement": "Общий результат в рублях равен сумме показанных составляющих.",
+          "expectedEvidence": "Сверка валютных оснований, детализации и итоговой суммы.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-10.09",
+          "requirement": "Профиль учёта на MCP с торговыми методами выполняет только чтение.",
+          "expectedEvidence": "Тестовый MCP и нулевое число торговых вызовов.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-10.10",
+          "requirement": "Живой smoke выбранного MCP использует только чтение и раскрывает ограничения данных.",
+          "expectedEvidence": "Свежий отчёт совместимости и видимые источники/неполные данные.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-11",
+      "title": "Наблюдаемость и уведомления",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-11.01",
+          "requirement": "GUI показывает маршрут, состояние и исполнителя каждого этапа.",
+          "expectedEvidence": "Визуальный проход реального прогона.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-11.02",
+          "requirement": "Видны длительность, активное время и ожидание без сложения параллельного времени.",
+          "expectedEvidence": "Контрольные временные метки и сравнение отображаемых значений.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-11.03",
+          "requirement": "Известные вызовы инструментов видны со статусом и длительностью.",
+          "expectedEvidence": "Реальный вызов и его структурированное событие.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-11.04",
+          "requirement": "Неизвестные внутренние инструменты и стоимость обозначены как неизвестные.",
+          "expectedEvidence": "Непрозрачный исполнитель без выдуманных вызовов и чисел.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-11.05",
+          "requirement": "Для этапа доступны попытки, результат или ошибка и связанные артефакты.",
+          "expectedEvidence": "Навигация из этапа к фактическому результату каждой попытки.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-11.06",
+          "requirement": "После рестарта история и связи с артефактами сохраняются.",
+          "expectedEvidence": "Повторное открытие завершённого и незавершённого прогона.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-11.07",
+          "requirement": "Каналы уведомлений включаются, отключаются и настраиваются в GUI.",
+          "expectedEvidence": "Сохранение выбора и проверка конфигурации выбранных каналов.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-11.08",
+          "requirement": "Работающий выбранный канал доставляет запрос нужного участия.",
+          "expectedEvidence": "Контроль доставки и переход к точному запросу/этапу.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-11.09",
+          "requirement": "Отключённый или недоступный канал не теряет сохранённый запрос.",
+          "expectedEvidence": "Проверка центра запросов при недоставленном уведомлении.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-11.10",
+          "requirement": "Ошибка доставки видна и не разрешает продолжение ручного шага.",
+          "expectedEvidence": "Отказ доставки и отсутствие зависимого внешнего действия.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-12",
+      "title": "Отказы, отзыв доступа и продолжение независимой работы",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-12.01",
+          "requirement": "Отказ доступа останавливает именно зависимое действие.",
+          "expectedEvidence": "Запрещённая операция и отсутствие её внешнего эффекта.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-12.02",
+          "requirement": "Отзыв разрешения применяется к последующим действиям активного задания.",
+          "expectedEvidence": "Контроль отзыва во время исполнения.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-12.03",
+          "requirement": "Потеря связи сохраняет честный статус и доступное следующее действие.",
+          "expectedEvidence": "Обрыв связи и сохранённое состояние операции.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-12.04",
+          "requirement": "Неизвестный внешний исход сверяется перед новым изменяющим вызовом.",
+          "expectedEvidence": "Восстановление после обрыва без повторного внешнего эффекта.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-12.05",
+          "requirement": "Истёкшая авторизация или ручной шаг формируют конкретный запрос участия.",
+          "expectedEvidence": "Запрос с источником, действием и необходимым доступом.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-12.06",
+          "requirement": "Число циклов доработки само по себе не останавливает разрешённую разработку.",
+          "expectedEvidence": "Продолжение ранее лимитной части с сохранённой историей попыток.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-12.07",
+          "requirement": "При отсутствии прогресса меняются план, декомпозиция или подход.",
+          "expectedEvidence": "Сопоставление повторяющейся причины с изменённым планом и проверкой гипотезы.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-12.08",
+          "requirement": "Пересмотр плана сохраняет обязательные проверки, ревью, аудит и контроль доступа.",
+          "expectedEvidence": "Новая попытка с действующими независимыми подтверждениями и границами.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-12.09",
+          "requirement": "Остановка одного проекта не блокирует независимый разрешённый проект.",
+          "expectedEvidence": "Два проекта: зависимый остановлен, независимый завершил работу.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-12.10",
+          "requirement": "Отказ, запрос участия и решение восстанавливаются после рестарта без выдачи новых прав.",
+          "expectedEvidence": "Сохранённая история и повторная проверка границ после перезапуска.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-13",
+      "title": "Совместная desktop-поставка и регрессия",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-13.01",
+          "requirement": "Зафиксированы состав поставки, ревизия и согласованная ОС.",
+          "expectedEvidence": "Манифест сборки с действительным целевым окружением.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-13.02",
+          "requirement": "Из этой ревизии успешно собирается поставляемое приложение.",
+          "expectedEvidence": "Фактическая сборка и идентичность полученного артефакта.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-13.03",
+          "requirement": "Собранное desktop-приложение запускается на согласованной ОС.",
+          "expectedEvidence": "Реальный запуск и проверка основного окна.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-13.04",
+          "requirement": "Кодовая задача выполняется через GUI поставляемой сборки.",
+          "expectedEvidence": "Полный пользовательский прогон и результат в Git.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-13.05",
+          "requirement": "Поиск работы и почта доступны через GUI той же сборки.",
+          "expectedEvidence": "Сквозное чтение/очередь с согласованными подключениями.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-13.06",
+          "requirement": "Инвестиционный учёт доступен через GUI той же сборки.",
+          "expectedEvidence": "Данные, расчёт и раскрытие источников в интерфейсе.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-13.07",
+          "requirement": "Все три направления сосуществуют без потери данных и взаимной утечки прав.",
+          "expectedEvidence": "Совместный контроль трёх проектов на общей поставке.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-13.08",
+          "requirement": "Существующие проекты, настройки и история доступны после миграции.",
+          "expectedEvidence": "Контроль старых данных до/после обновления.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-13.09",
+          "requirement": "Согласованный набор прежних сценариев проходит регрессию.",
+          "expectedEvidence": "Команды, фактические результаты и явно объяснённые пропуски.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-13.10",
+          "requirement": "Общий desktop UX проходит Terra; инструкции запуска и ограничения соответствуют сборке.",
+          "expectedEvidence": "Визуальный отчёт, рабочая инструкция и список известных ограничений.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-14",
+      "title": "Избирательный доступ к памяти",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-14.01",
+          "requirement": "Новый чат видит только собственную память и может её дополнять.",
+          "expectedEvidence": "Начальный профиль и фактические чтение/запись своей памяти.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-14.02",
+          "requirement": "Явное разрешение открывает чату A выбранную память B.",
+          "expectedEvidence": "Направленное разрешение и разрешённое чтение.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-14.03",
+          "requirement": "Чат C без разрешения получает отказ на ту же память B.",
+          "expectedEvidence": "Фактическое запрещённое чтение.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-14.04",
+          "requirement": "Доступ A → B не создаёт обратного доступа B → A.",
+          "expectedEvidence": "Независимая проверка обратного направления.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-14.05",
+          "requirement": "Прямая запись A в память B отклоняется.",
+          "expectedEvidence": "Запрещённая запись и неизменность памяти владельца.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-14.06",
+          "requirement": "A может предложить исправление владельцу B без самостоятельной записи.",
+          "expectedEvidence": "Сохранённое предложение и отдельное действие владельца.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-14.07",
+          "requirement": "Дочерний агент получает только поручение и явно выбранную разрешённую память.",
+          "expectedEvidence": "Фактический пакет контекста с источниками и правами.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-14.08",
+          "requirement": "Остальная переписка и неподключённые источники родителя не наследуются.",
+          "expectedEvidence": "Контроль отсутствия скрытого контекста у дочернего агента.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-14.09",
+          "requirement": "Поиск, сводки и файловые средства не раскрывают запрещённые сведения.",
+          "expectedEvidence": "Контроли трёх путей чтения с запрещённым источником.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-14.10",
+          "requirement": "Отзыв блокирует дальнейшее чтение с честной границей уже переданного контекста.",
+          "expectedEvidence": "Активная сессия, отзыв и выбранное продолжение/новая сессия.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-15",
+      "title": "Уроки и независимый куратор",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-15.01",
+          "requirement": "Агент автоматически сохраняет собственный урок в свою память.",
+          "expectedEvidence": "Фактическое завершение задачи и сохранённая запись урока.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-15.02",
+          "requirement": "Публикация общего урока начинается с кандидата, а не прямой записи.",
+          "expectedEvidence": "Состояние кандидата и отсутствие преждевременной публикации.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-15.03",
+          "requirement": "В GUI можно выбрать модель куратора; по умолчанию задана Astra.",
+          "expectedEvidence": "Сохранение выбора и фактическое назначение проверяющего.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-15.04",
+          "requirement": "Кандидата проверяет независимая вышестоящая модель/сессия.",
+          "expectedEvidence": "Связь автора, куратора, версии и независимого решения.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-15.05",
+          "requirement": "Самоодобрение не разрешает общую публикацию.",
+          "expectedEvidence": "Контроль совпадения автора с проверяющей сессией.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-15.06",
+          "requirement": "Отказ или отсутствие проверяющего не дают публикации.",
+          "expectedEvidence": "Два отрицательных контроля с сохранённым кандидатом.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-15.07",
+          "requirement": "Одобрение устаревшей версии урока не применяется к изменённому кандидату.",
+          "expectedEvidence": "Редактирование между номинацией и решением, отклонение старого решения.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-15.08",
+          "requirement": "Перед публикацией программа проверяет актуальные права источников и адресата.",
+          "expectedEvidence": "Отзыв прав после одобрения и фактический отказ публикации.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-15.09",
+          "requirement": "Актуальное одобрение и действующие права приводят к одной общей публикации.",
+          "expectedEvidence": "Реальная сквозная публикация и проверка повтора/рестарта без дубля.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-15.10",
+          "requirement": "История раскрывает источники, версию, проверяющего и решение в пределах прав читателя.",
+          "expectedEvidence": "Просмотр истории разрешённым и ограниченным читателями.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-16",
+      "title": "Резервные копии и восстановление",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-16.01",
+          "requirement": "Владелец выбирает папку копий через GUI, выбор сохраняется.",
+          "expectedEvidence": "Действия выбора и конфигурация после рестарта.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-16.02",
+          "requirement": "Ежедневный запуск создаёт фактическую завершённую копию.",
+          "expectedEvidence": "Проверка расписания и читаемого артефакта копии.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-16.03",
+          "requirement": "Обновление дожидается обязательной копии до изменения версии или данных.",
+          "expectedEvidence": "Порядок событий обновления и завершения копирования.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-16.04",
+          "requirement": "Из копии восстановлены контрольные чаты.",
+          "expectedEvidence": "Сравнение выбранных чатов до копии и после восстановления.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-16.05",
+          "requirement": "Восстановлена память и сохранено её происхождение.",
+          "expectedEvidence": "Сверка контрольных записей и связей источников.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-16.06",
+          "requirement": "Восстановлены права доступа без самовольного расширения.",
+          "expectedEvidence": "Контроли разрешённого и запрещённого чтения после восстановления.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-16.07",
+          "requirement": "Восстановлены настройки, необходимые для открытия данных и продолжения работы.",
+          "expectedEvidence": "Сверка настроек и проверка применимых настроенных сценариев.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-16.08",
+          "requirement": "Восстановлены результаты прогонов и необходимые связи с артефактами.",
+          "expectedEvidence": "Открытие контрольных результатов и их артефактов.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-16.09",
+          "requirement": "Недоступная папка или ошибка копирования показаны как неуспех.",
+          "expectedEvidence": "Два отказа копирования без ложной отметки завершения.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-16.10",
+          "requirement": "При неуспехе обязательной копии обновление сохраняет прежнюю версию и данные.",
+          "expectedEvidence": "Заблокированное обновление и сравнение исходного состояния.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-17",
+      "title": "Мастер автоматизации сайтов",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-17.01",
+          "requirement": "В GUI вводятся URL и задача, создаётся программный адаптер.",
+          "expectedEvidence": "Реальные действия мастера и созданный исполняемый результат.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-17.02",
+          "requirement": "Адаптер имеет версию и проходит проверку перед использованием.",
+          "expectedEvidence": "Идентичность версии, проверки и назначение на исполнение.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-17.03",
+          "requirement": "Повторный сбор выполняется без модели и не создаёт дублей.",
+          "expectedEvidence": "Два сбора, состав записей и фактические вызовы.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-17.04",
+          "requirement": "До выбора прав изменяющее действие требует решения владельца.",
+          "expectedEvidence": "Контроль отсутствия внешнего изменения до решения.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-17.05",
+          "requirement": "Режимы «Запрещено / Спрашивать / Автоматически» независимы для операций.",
+          "expectedEvidence": "Смешанная матрица прав и поведение API/браузера.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-17.06",
+          "requirement": "Сохранённые права действуют после рестарта и при продолжении задания.",
+          "expectedEvidence": "Повторный запуск с теми же границами разрешённых действий.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-17.07",
+          "requirement": "Вход или CAPTCHA переводят исполнение в «Нужно участие» и передают управление.",
+          "expectedEvidence": "Контрольный ручной шаг в настоящем интерфейсе.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-17.08",
+          "requirement": "Проверенное ручное завершение возобновляет нужное состояние без дубля и обхода прав.",
+          "expectedEvidence": "Полная цепочка участия и число внешних эффектов.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-17.09",
+          "requirement": "Разрыв сессии, изменение страницы и неподдерживаемый сайт дают честные статусы.",
+          "expectedEvidence": "Три отрицательных контроля с диагностикой и следующими действиями.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-17.10",
+          "requirement": "Выбранный живой сайт прошёл отдельную приёмку; секреты не попали в код или вывод.",
+          "expectedEvidence": "Свежий отчёт живого подключения и проверка безопасных артефактов.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    },
+    {
+      "id": "ACCEPT-18",
+      "title": "Биржевые заявки и подтверждённые состояния",
+      "status": "open",
+      "jointEvidence": [],
+      "items": [
+        {
+          "id": "ACCEPT-18.01",
+          "requirement": "Тестовый/контролируемый и боевой контуры явно различимы в GUI и подключении.",
+          "expectedEvidence": "Конфигурация контуров и фактически выбранный endpoint/режим.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-18.02",
+          "requirement": "До отправки проверены параметры и разрешённые счёт, инструменты, сумма и тип действия.",
+          "expectedEvidence": "Положительные и отрицательные контроли в согласованной области D-07.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-18.03",
+          "requirement": "Через MCP отправлена заявка в контролируемом контуре.",
+          "expectedEvidence": "Фактический вызов и подтверждение приёма стендом.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-18.04",
+          "requirement": "Внешний ID заявки и подтверждённые состояния сохраняются.",
+          "expectedEvidence": "История состояний с внешним идентификатором после рестарта.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-18.05",
+          "requirement": "Принятие заявки не выдаётся за исполнение.",
+          "expectedEvidence": "Раздельные подтверждения принятия и исполнения и отображение в GUI.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-18.06",
+          "requirement": "Таймаут и рестарт не приводят к повторному созданию заявки.",
+          "expectedEvidence": "Контроль аварии и одно фактическое внешнее создание.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-18.07",
+          "requirement": "Неизвестный исход сверяется по сохранённой идентичности.",
+          "expectedEvidence": "Неоднозначный ответ, последующая сверка и честный итог.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-18.08",
+          "requirement": "До настройки отправка и отмена независимо требуют подтверждения.",
+          "expectedEvidence": "Два отрицательных контроля с начальным режимом «Спрашивать».",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-18.09",
+          "requirement": "Все режимы отправки и отмены соблюдаются независимо и сохраняются после рестарта.",
+          "expectedEvidence": "Матрица независимых режимов и повторная проверка после рестарта.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        },
+        {
+          "id": "ACCEPT-18.10",
+          "requirement": "Профиль чтения не вызывает торговые методы даже при их наличии в MCP.",
+          "expectedEvidence": "Контрольный MCP с доступными торговыми методами и нулём торговых вызовов.",
+          "status": "unverified",
+          "evidence": [],
+          "blocker": null
+        }
+      ]
+    }
+  ]
+}
