@@ -2072,7 +2072,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     await registry.getByRole('button', { name: 'Сохранить права' }).click();
     await expect(registry).toContainText('Права этапов сохранены');
     const persistedPath = path.join(box.profile, 'data', 'project-members.json');
-    const persistedBeforePicker = fs.readFileSync(persistedPath, 'utf8');
+    let persistedBeforePicker = fs.readFileSync(persistedPath, 'utf8');
     await choosePermission(picker, 'read');
     const activeOption = async (popup: Locator) => {
       const id = await picker.getAttribute('aria-activedescendant');
@@ -2107,7 +2107,43 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await expect(picker).toHaveText('Чтение');
       await expect(neighbor).toHaveText(neighborText!);
       expect(fs.readFileSync(persistedPath, 'utf8')).toBe(persistedBeforePicker);
+      if (opener === 'pointer') {
+        // Persist immediately after cancel/blur, before any other permission edit.
+        await registry.getByRole('button', { name: 'Сохранить права' }).click();
+        await expect(registry).toContainText('Права этапов сохранены');
+        const disk = JSON.parse(fs.readFileSync(persistedPath, 'utf8')) as {
+          projects: { members: { root: string; repoId: string }[]; access: Record<string, Record<string, string>> }[];
+        };
+        const project = disk.projects.find((entry) => entry.members.some((member) => member.root === child))!;
+        const member = project.members.find((entry) => entry.root === secondRepo)!;
+        expect(project.access.planner?.[member.repoId]).toBe('read');
+        const selector = registry.getByLabel('Зарегистрированный проект');
+        const selected = await selector.inputValue();
+        const alternate = await selector
+          .locator('option')
+          .evaluateAll(
+            (options, current) => (options as HTMLOptionElement[]).find((option) => option.value && option.value !== current)?.value,
+            selected,
+          );
+        expect(alternate).toBeDefined();
+        await selector.selectOption(alternate!);
+        await selector.selectOption(selected);
+        await expect(picker).toHaveText('Чтение');
+        persistedBeforePicker = fs.readFileSync(persistedPath, 'utf8');
+      }
     }
+    // One held Enter gesture opens only; repeated keydowns cannot confirm.
+    await picker.focus();
+    await page.keyboard.down('Enter');
+    await permissionList(picker);
+    await picker.press('ArrowDown');
+    await page.keyboard.down('Enter');
+    await page.keyboard.down('Enter');
+    await expect(picker).toHaveAttribute('aria-expanded', 'true');
+    await expect(picker).toHaveText('Чтение');
+    await page.keyboard.up('Enter');
+    await picker.press('Escape');
+    await expect(picker).toHaveText('Чтение');
     await picker.click();
     let popup = await permissionList(picker);
     await picker.press('Home');
@@ -2116,7 +2152,11 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     await picker.press('End');
     await picker.press('ArrowDown');
     await expect(await activeOption(popup)).toHaveText('Запись');
-    await picker.press('Enter');
+    await page.keyboard.down('Enter');
+    await expect(picker).toHaveText('Запись');
+    await page.keyboard.down('Enter');
+    await expect(picker).toHaveAttribute('aria-expanded', 'false');
+    await page.keyboard.up('Enter');
     await expect(picker).toHaveText('Запись');
     await expect(picker).toBeFocused();
     await picker.press('Escape');

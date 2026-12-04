@@ -80,6 +80,10 @@ function PermissionSelect({
     if (!alive.current || latest.current.disabled || label !== latest.current.label || event.currentTarget !== trigger.current) return;
     // Leave modified application/system commands (notably Alt+F4) untouched.
     if (event.ctrlKey || event.metaKey || (event.altKey && event.key !== 'ArrowDown') || (event.shiftKey && event.key !== 'Tab')) return;
+    if (event.key === 'Enter' && (event.repeat || handledKey.current === 'Enter')) {
+      event.preventDefault();
+      return;
+    }
     if (!open) {
       if ((event.altKey && event.key === 'ArrowDown') || ['Enter', ' ', 'F4'].includes(event.key)) {
         event.preventDefault();
