@@ -14,7 +14,7 @@ import type {
   SkillHit,
 } from './chat.js';
 import type { GitGraph } from './git.js';
-import type { HarnessEvidence, HarnessRun, HarnessWorkflow } from './harness.js';
+import type { HarnessEvidence, HarnessProducerSelection, HarnessRun, HarnessWorkflow } from './harness.js';
 import type { MergeCheck, PrDetails, PrStatus } from './pr.js';
 import type {
   AiCommands,
@@ -71,7 +71,12 @@ export interface CoreApi {
   getHarnessWorkflow(projectPath: string): Promise<HarnessWorkflow>;
   previewHarnessWorkflow(workflow: HarnessWorkflow): Promise<string[]>;
   saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow): Promise<HarnessWorkflow>;
-  startHarnessRun(projectPath: string, request: string, workflow?: HarnessWorkflow): Promise<HarnessRun>;
+  startHarnessRun(
+    projectPath: string,
+    request: string,
+    workflow?: HarnessWorkflow,
+    selection?: HarnessProducerSelection,
+  ): Promise<HarnessRun>;
   listHarnessRuns(projectPath: string): Promise<HarnessRun[]>;
   getHarnessRun(id: string): Promise<HarnessRun | null>;
   recordHarnessEvidence(id: string, stageId: string, evidence: HarnessEvidence): Promise<HarnessRun>;

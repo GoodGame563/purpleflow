@@ -47,6 +47,7 @@ function EvidenceForm({
         verdict: 'pass',
         summary: '',
         artifacts: [],
+        ...(run.joint ? { joint: { checkExecutionId: '', pins: [] } } : {}),
       },
       null,
       2,
@@ -75,6 +76,12 @@ function EvidenceForm({
         Вставьте JSON из реальной сессии исполнителя. actor — её уникальный ID, sha — полный коммит. Ядро сверяет цикл, ревизию и
         независимость участников; содержание и условия внешней работы требуют проверки аудитором.
       </p>
+      {run.joint && run.joint.phase !== 'preparing' && (
+        <div className="harness-note">
+          <p>Ожидаемый совместный набор (перенесите фактическую привязку из отчёта):</p>
+          <pre>{JSON.stringify({ checkExecutionId: run.joint.checkExecutionId, pins: run.joint.pins }, null, 2)}</pre>
+        </div>
+      )}
       {quarantined && (
         <p className="harness-error" role="status">
           Передача отчёта отключена: состояние этого прогона находится в карантине
@@ -133,6 +140,14 @@ export function RunDetails({
         )}
       </div>
       <p className="harness-request">{run.request}</p>
+      <p className="harness-meta">
+        {run.joint ? `Совместный набор · проверка ${run.joint.checkExecutionId}` : 'Одиночная ревизия (single)'}
+      </p>
+      {run.joint && run.status !== 'running' && (run.joint.phase === 'issued' || run.status === 'interrupted') && (
+        <p className="harness-error" role="status">
+          Исход совместной программы неизвестен. Автоматический повтор недоступен; требуется сверка выполненных действий.
+        </p>
+      )}
       <div className="harness-meta">
         Создан {date(run.createdAt)} · обновлён {date(run.updatedAt)}
       </div>
@@ -171,23 +186,25 @@ export function RunDetails({
           </details>
         </aside>
       )}
-      {['failed', 'blocked', 'interrupted'].includes(run.status) && !(run.status === 'interrupted' && run.workflow.version === 2) && (
-        <div className="harness-retry">
-          <Button
-            icon={<RotateCcw size={15} />}
-            disabled={!selectionReady || run.cycle >= 6 || Boolean(run.quarantineReason)}
-            busy={busy}
-            onClick={retry}
-          >
-            Новый цикл
-          </Button>
-          <span className="harness-meta">
-            {run.cycle >= 6
-              ? 'Достигнут предел шести циклов. Нужен разбор результатов'
-              : 'Повторит исходный снимок сценария с причинами предыдущего отказа'}
-          </span>
-        </div>
-      )}
+      {['failed', 'blocked', 'interrupted'].includes(run.status) &&
+        !(run.status === 'interrupted' && run.workflow.version === 2) &&
+        !(run.joint && (run.joint.phase === 'issued' || run.status === 'interrupted')) && (
+          <div className="harness-retry">
+            <Button
+              icon={<RotateCcw size={15} />}
+              disabled={!selectionReady || run.cycle >= 6 || Boolean(run.quarantineReason)}
+              busy={busy}
+              onClick={retry}
+            >
+              Новый цикл
+            </Button>
+            <span className="harness-meta">
+              {run.cycle >= 6
+                ? 'Достигнут предел шести циклов. Нужен разбор результатов'
+                : 'Повторит исходный снимок сценария с причинами предыдущего отказа'}
+            </span>
+          </div>
+        )}
       {run.status === 'interrupted' && run.workflow.version === 2 && (
         <p className="harness-error" role="status">
           Неизвестный исход остановил граф. Сверьте эффекты вручную перед отдельным запуском; автоматический повтор недоступен

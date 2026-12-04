@@ -7,6 +7,9 @@ import { redactDiagnostics } from './redact.js';
 import { trace } from './trace.js';
 import type {
   HarnessEvidence,
+  HarnessProducerSelection,
+  HarnessJointCandidate,
+  HarnessJointReceipt,
   HarnessGraph,
   HarnessProfile,
   HarnessRole,
@@ -16,7 +19,9 @@ import type {
   HarnessWorkflow,
 } from './model/harness.js';
 import { compileGraph, frontier, returnPath } from './harness-graph.js';
-import type { HarnessAssignments } from './services/harness-assignments.js';
+import { jointPins, sameJointPins, type HarnessAssignments, type VerifiedProducer } from './services/harness-assignments.js';
+import type { HarnessCodex } from './services/harness-codex.js';
+import { pinKey } from './services/snapshots.js';
 
 const roles: HarnessRole[] = ['planner', 'executor', 'checks', 'reviewer', 'visual', 'auditor'];
 const now = () => new Date().toISOString();
@@ -208,6 +213,7 @@ export class HarnessService {
     dataDir: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly assignments?: HarnessAssignments,
+    private readonly codex?: HarnessCodex,
   ) {
     this.dir = path.join(dataDir, 'harness', 'runs');
     fs.mkdirSync(this.dir, { recursive: true });
@@ -564,6 +570,7 @@ export class HarnessService {
       )
     )
       throw new Error('Invalid persisted graph execution ID');
+    this.validateJoint(run);
     this.validateGraphRun(run);
     return run;
   }
@@ -783,7 +790,16 @@ export class HarnessService {
       delete run.ownerPid;
       this.save(run);
     }
-    if (run.candidateSha && run.status === 'waiting') {
+    if (run.joint && run.status === 'waiting') {
+      try {
+        await this.withProducers(run, async () => {
+          await this.checkJoint(run);
+        });
+      } catch (error) {
+        return { ...run, quarantineReason: `Joint candidate stale: ${(error as Error).message}` };
+      }
+    }
+    if (!run.joint && run.candidateSha && run.status === 'waiting') {
       const rev = await this.revision(run.projectPath);
       if (rev.sha !== run.candidateSha || !rev.clean) {
         const invalid = result ?? this.stages(run).at(-1)!;
@@ -947,7 +963,12 @@ export class HarnessService {
     };
   }
 
-  private async prepare(projectPath: string, request: string, workflow?: HarnessWorkflow): Promise<HarnessRun> {
+  private async prepare(
+    projectPath: string,
+    request: string,
+    workflow?: HarnessWorkflow,
+    selection?: HarnessProducerSelection,
+  ): Promise<HarnessRun> {
     text(request, 'request', 100000);
     const project = await this.project(projectPath);
     const config = validateHarnessWorkflow(workflow ?? (await this.getWorkflow(project)));
@@ -955,6 +976,18 @@ export class HarnessService {
       const error = new Error('OWNER_UNAVAILABLE: graph page imports require an installed local owner') as Error & { code: string };
       error.code = 'OWNER_UNAVAILABLE';
       throw error;
+    }
+    if (selection !== undefined) {
+      this.validateSelection(selection);
+      if (
+        config.version !== 1 ||
+        config.stages.length !== 2 ||
+        config.stages[0].kind !== 'program' ||
+        config.stages[0].role !== 'checks' ||
+        config.stages[0].isolation !== 'trusted-host' ||
+        config.stages[1].kind !== 'external'
+      )
+        throw new Error('Joint selection requires trusted checks followed by an external report');
     }
     this.checkProgramTrust(project, config);
     const rev = await this.revision(project);
@@ -971,12 +1004,15 @@ export class HarnessService {
       updatedAt: now(),
       baseSha: rev.sha,
       ownerPid: process.pid,
+      ...(selection !== undefined
+        ? { selection: structuredClone(selection), joint: { phase: 'preparing' as const, cycle: 1, checkExecutionId: randomUUID() } }
+        : {}),
     };
   }
 
   /** Desktop start: persist its ID before running in the living core host. */
-  async begin(projectPath: string, request: string, workflow?: HarnessWorkflow): Promise<HarnessRun> {
-    const run = await this.prepare(projectPath, request, workflow);
+  async begin(projectPath: string, request: string, workflow?: HarnessWorkflow, selection?: HarnessProducerSelection): Promise<HarnessRun> {
+    const run = await this.prepare(projectPath, request, workflow, selection);
     if (run.workflow.version === 2) return this.graphStep(run.id, async () => {}, run);
     this.save(run);
     const task = this.locked(run.id, () => this.drive(run))
@@ -997,8 +1033,8 @@ export class HarnessService {
   }
 
   /** Settled internal API for deterministic callers; desktop uses begin. */
-  async start(projectPath: string, request: string, workflow?: HarnessWorkflow): Promise<HarnessRun> {
-    const run = await this.prepare(projectPath, request, workflow);
+  async start(projectPath: string, request: string, workflow?: HarnessWorkflow, selection?: HarnessProducerSelection): Promise<HarnessRun> {
+    const run = await this.prepare(projectPath, request, workflow, selection);
     if (run.workflow.version === 2) {
       await this.graphStep(run.id, async () => {}, run);
       return this.settleGraph(run.id);
@@ -1011,6 +1047,7 @@ export class HarnessService {
 
   private async drive(run: HarnessRun): Promise<HarnessRun> {
     try {
+      if (run.joint) return await this.advanceJoint(run);
       if (run.workflow.version === 2) throw new Error('Harness graph execution is not available yet');
       return await this.advance(run);
     } catch (error) {
@@ -1025,6 +1062,7 @@ export class HarnessService {
     projectPath: string,
     runId: string,
     emit: (event: NonNullable<HarnessStageResult['events']>[number]) => void,
+    childEnv: NodeJS.ProcessEnv = this.env,
   ): Promise<Awaited<ReturnType<typeof runProc>>> {
     let emitError: Error | undefined;
     const pending = { stdout: '', stderr: '' };
@@ -1058,7 +1096,7 @@ export class HarnessService {
     };
     const output = await runProc(stage.command, stage.args, {
       cwd: projectPath,
-      env: this.env,
+      env: childEnv,
       timeoutMs: stage.timeoutMs,
       group: `harness-${runId}`,
       onStdout: (content) => chunk('stdout', content),
@@ -1536,6 +1574,362 @@ export class HarnessService {
     }
   }
 
+  private validateSelection(value: unknown): asserts value is HarnessProducerSelection {
+    object(value);
+    if (Object.keys(value).join(',') !== 'producers' || !Array.isArray(value.producers) || !value.producers.length)
+      throw new Error('Expected nonempty producer references');
+    const runs = new Set<string>(),
+      executions = new Set<string>();
+    for (const ref of value.producers) {
+      object(ref);
+      if (Object.keys(ref).sort().join(',') !== 'executionId,runId') throw new Error('Producer selection contains authority fields');
+      text(ref.runId, 'producer run ID', 80);
+      text(ref.executionId, 'producer execution ID', 80);
+      if (!idPattern.test(ref.runId) || !idPattern.test(ref.executionId) || runs.has(ref.runId) || executions.has(ref.executionId))
+        throw new Error('Duplicate or invalid producer');
+      runs.add(ref.runId);
+      executions.add(ref.executionId);
+    }
+  }
+
+  private validateJoint(run: HarnessRun): void {
+    if (run.selection === undefined && run.joint === undefined) return;
+    this.validateSelection(run.selection);
+    const joint = run.joint;
+    if (
+      !joint ||
+      joint.cycle !== run.cycle ||
+      !idPattern.test(joint.checkExecutionId) ||
+      run.workflow.version !== 1 ||
+      run.workflow.stages.length !== 2 ||
+      run.workflow.stages[0].kind !== 'program' ||
+      run.workflow.stages[0].role !== 'checks' ||
+      run.workflow.stages[0].isolation !== 'trusted-host' ||
+      run.workflow.stages[1].kind !== 'external'
+    )
+      throw new Error('Invalid persisted joint generation');
+    if (joint.phase === 'preparing') return;
+    if (
+      !['prepared', 'issued', 'passed'].includes(joint.phase) ||
+      pinKey(jointPins(joint.pins)) !== joint.key ||
+      !Object.hasOwn(joint.pins, joint.primaryRepoId) ||
+      !Number.isSafeInteger(joint.memberVersion) ||
+      !Number.isSafeInteger(joint.accessVersion)
+    )
+      throw new Error('Invalid joint candidate');
+    jointPins(joint.sourcePins);
+    if (Object.keys(joint.sourcePins).sort().join(',') !== Object.keys(joint.pins).sort().join(','))
+      throw new Error('Incomplete joint source pins');
+    if (
+      !Array.isArray(joint.producers) ||
+      joint.producers.length !== run.selection.producers.length ||
+      joint.producers.some(
+        (p, index) =>
+          p.runId !== run.selection!.producers[index].runId ||
+          p.executionId !== run.selection!.producers[index].executionId ||
+          !Number.isSafeInteger(p.cycle) ||
+          p.cycle < 1,
+      )
+    )
+      throw new Error('Invalid joint producer generation');
+    if (joint.phase === 'passed') {
+      const receipt = joint.receipt,
+        row = this.stages(run)[0];
+      if (
+        !receipt ||
+        receipt.exitCode !== 0 ||
+        receipt.cycle !== joint.cycle ||
+        receipt.checkExecutionId !== joint.checkExecutionId ||
+        receipt.key !== joint.key ||
+        !sameJointPins(jointPins(receipt.pins), joint.pins) ||
+        row.status !== 'passed' ||
+        row.executionId !== joint.checkExecutionId ||
+        row.exitCode !== 0 ||
+        row.sha !== joint.pins[joint.primaryRepoId] ||
+        run.candidateSha !== joint.pins[joint.primaryRepoId] ||
+        !receipt.finishedAt ||
+        !this.sameJointReceipt(row.jointCheck, receipt)
+      )
+        throw new Error('Invalid joint program receipt');
+    }
+  }
+
+  private sameJointReceipt(a: HarnessJointReceipt | undefined, b: HarnessJointReceipt | undefined): boolean {
+    return (
+      !!a &&
+      !!b &&
+      a.checkExecutionId === b.checkExecutionId &&
+      a.cycle === b.cycle &&
+      a.key === b.key &&
+      a.exitCode === b.exitCode &&
+      a.finishedAt === b.finishedAt &&
+      sameJointPins(jointPins(a.pins), jointPins(b.pins))
+    );
+  }
+
+  private async withProducers<T>(run: HarnessRun, fn: () => Promise<T>): Promise<T> {
+    this.validateSelection(run.selection);
+    const ids = run.selection.producers.map((p) => p.runId).sort();
+    if (ids.includes(run.id)) throw new Error('Joint check cannot produce itself');
+    // Only ordinary executor runs may be producers, so this ordering cannot form a joint-run lock cycle.
+    for (const id of ids) if (this.load(id)?.selection !== undefined) throw new Error('Joint checks are not producers');
+    const acquire = (index: number): Promise<T> => (index === ids.length ? fn() : this.locked(ids[index], () => acquire(index + 1)));
+    return acquire(0);
+  }
+
+  private async jointCandidate(run: HarnessRun): Promise<HarnessJointCandidate> {
+    const joint = run.joint;
+    if (!joint || !this.assignments?.resolveJoint || !this.codex) throw new Error('Verified joint producers unavailable');
+    const producers: VerifiedProducer[] = [];
+    for (const ref of run.selection!.producers) {
+      const producer = this.load(ref.runId);
+      const attempt = producer?.attempts.at(-1);
+      const matching = attempt?.stages.filter((s) => s.executionId === ref.executionId) ?? [];
+      if (matching.length !== 1) throw new Error('Producer lacks a verified unambiguous active execution identity');
+      const row = matching[0];
+      const stage = producer?.workflow.stages.find((s) => s.id === row?.stageId);
+      const completion = row?.agentExecution;
+      if (
+        !producer ||
+        producer.selection ||
+        producer.workflow.version !== 1 ||
+        attempt?.cycle !== producer.cycle ||
+        stage?.kind !== 'agent' ||
+        stage.role !== 'executor' ||
+        stage.adapter !== 'codex' ||
+        row?.status !== 'passed' ||
+        row.unknown ||
+        !row.assignment ||
+        !completion ||
+        completion.backend !== 'core-issued-codex-v1' ||
+        completion.runId !== producer.id ||
+        completion.executionId !== ref.executionId ||
+        completion.cycle !== producer.cycle ||
+        completion.exitCode !== 0 ||
+        completion.stop !== 'verified' ||
+        !(await this.codex.verifyCompletion(producer.id, ref.executionId, completion, producer.cycle))
+      )
+        throw new Error('Producer lacks a verified successful active agent execution');
+      producers.push({ ...ref, cycle: producer.cycle, assignment: row.assignment });
+    }
+    return this.assignments.resolveJoint({
+      projectPath: run.projectPath,
+      runId: run.id,
+      cycle: run.cycle,
+      checkExecutionId: joint.checkExecutionId,
+      producers,
+    });
+  }
+
+  private sameCandidate(a: HarnessJointCandidate, b: HarnessJointCandidate): boolean {
+    return (
+      a.projectId === b.projectId &&
+      a.memberVersion === b.memberVersion &&
+      a.accessVersion === b.accessVersion &&
+      a.checkExecutionId === b.checkExecutionId &&
+      a.cycle === b.cycle &&
+      a.primaryRepoId === b.primaryRepoId &&
+      a.key === b.key &&
+      sameJointPins(a.pins, b.pins) &&
+      sameJointPins(a.sourcePins, b.sourcePins) &&
+      JSON.stringify(a.producers) === JSON.stringify(b.producers)
+    );
+  }
+
+  private async checkJoint(run: HarnessRun): Promise<HarnessJointCandidate> {
+    if (!run.joint || run.joint.phase === 'preparing' || !this.assignments?.verifyJointCheck)
+      throw new Error('Joint check has no sealed candidate');
+    const candidate = await this.jointCandidate(run);
+    if (!this.sameCandidate(run.joint, candidate)) throw new Error('Joint producers changed; a new check is required');
+    await this.assignments.verifyJointCheck(candidate);
+    return candidate;
+  }
+
+  private assertJointCurrent(run: HarnessRun): void {
+    const current = this.load(run.id);
+    if (
+      !current ||
+      current.cycle !== run.cycle ||
+      current.status !== run.status ||
+      current.ownerPid !== run.ownerPid ||
+      JSON.stringify(current.workflow) !== JSON.stringify(run.workflow) ||
+      JSON.stringify(current.joint) !== JSON.stringify(run.joint) ||
+      current.joint?.checkExecutionId !== run.joint?.checkExecutionId ||
+      JSON.stringify(current.selection) !== JSON.stringify(run.selection)
+    )
+      throw new Error('Joint active generation changed during validation');
+  }
+
+  private async advanceJoint(run: HarnessRun): Promise<HarnessRun> {
+    return this.withProducers(run, async () => {
+      const [program, external] = run.workflow.stages;
+      const [check, report] = this.stages(run);
+      if (
+        program.kind !== 'program' ||
+        external.kind !== 'external' ||
+        !this.assignments?.allocateJoint ||
+        !this.assignments.withJointAuthority
+      )
+        throw new Error('Joint checks unavailable');
+      if (check.status !== 'passed') {
+        if (run.status !== 'running' && run.joint?.phase === 'preparing') {
+          run.status = 'running';
+          run.ownerPid = process.pid;
+          this.save(run);
+        }
+        if (run.joint?.phase !== 'preparing') throw new Error('Joint execution is not replayable');
+        const candidate = await this.jointCandidate(run);
+        this.assertJointCurrent(run);
+        run.joint = { ...candidate, phase: 'prepared' };
+        check.executionId = candidate.checkExecutionId;
+        this.save(run);
+        const leases = await this.assignments.allocateJoint(run.id, candidate);
+        await this.checkJoint(run);
+        const primary = leases.find((lease) => lease.repoId === candidate.primaryRepoId);
+        if (
+          !primary ||
+          leases.length !== Object.keys(candidate.pins).length ||
+          new Set(leases.map((lease) => lease.repoId)).size !== leases.length ||
+          leases.some((lease) => lease.executionId !== candidate.checkExecutionId || lease.base !== candidate.pins[lease.repoId])
+        )
+          throw new Error('Incomplete joint read leases');
+        this.checkProgramTrust(run.projectPath, run.workflow);
+        this.assertJointCurrent(run);
+        check.status = 'running';
+        check.startedAt = now();
+        check.sha = candidate.pins[candidate.primaryRepoId];
+        check.tools = [program.command];
+        check.events = [];
+        run.joint = { ...candidate, phase: 'issued' };
+        this.save(run); // Durable issue precedes the only actual program dispatch.
+        const emit = (entry: NonNullable<HarnessStageResult['events']>[number]) => {
+          check.events!.push(entry);
+          if (check.events!.length > 500) check.events!.shift();
+          this.save(run);
+        };
+        const output = await this.executeProgram(program, primary.path, run.id, emit, {
+          ...this.env,
+          HARNESS_CHECK_MEMBERS: JSON.stringify({
+            version: 1,
+            executionId: candidate.checkExecutionId,
+            key: candidate.key,
+            members: [...leases]
+              .sort((a, b) => a.repoId.localeCompare(b.repoId))
+              .map((lease) => ({ repoId: lease.repoId, oid: candidate.pins[lease.repoId], path: lease.path })),
+          }),
+        });
+        check.durationMs = output.durationMs;
+        check.exitCode = output.code;
+        check.stdout = output.stdout;
+        check.stderr = output.stderr;
+        if (
+          output.code !== 0 ||
+          output.timedOut ||
+          output.killed ||
+          output.spawnError ||
+          output.limitExceeded ||
+          output.encodingError ||
+          output.callbackError
+        ) {
+          if (
+            output.code !== null &&
+            !output.timedOut &&
+            !output.killed &&
+            !output.spawnError &&
+            !output.limitExceeded &&
+            !output.encodingError &&
+            !output.callbackError
+          )
+            run.joint = { ...candidate, phase: 'prepared' };
+          this.fail(run, check, output.spawnError ?? 'Joint program did not succeed', 'failed');
+          return run;
+        }
+        await this.checkJoint(run);
+        await this.assignments.withJointAuthority(candidate, () => {
+          this.assertJointCurrent(run);
+          const receipt = {
+            checkExecutionId: candidate.checkExecutionId,
+            cycle: candidate.cycle,
+            key: candidate.key,
+            pins: candidate.pins,
+            exitCode: 0 as const,
+            finishedAt: now(),
+          };
+          check.status = 'passed';
+          check.finishedAt = receipt.finishedAt;
+          check.jointCheck = receipt;
+          run.joint = { ...candidate, phase: 'passed', receipt };
+          run.candidateSha = candidate.pins[candidate.primaryRepoId];
+          report.executionId = randomUUID();
+          report.status = 'waiting';
+          report.startedAt = now();
+          report.sha = run.candidateSha;
+          run.status = 'waiting';
+          delete run.ownerPid;
+          this.save(run);
+        });
+      }
+      return run;
+    });
+  }
+
+  private async acceptJointEvidence(id: string, stageId: string, evidence: HarnessEvidence): Promise<HarnessRun> {
+    const run = this.load(id);
+    if (!run) throw new Error('Harness run not found');
+    return this.withProducers(run, async () => {
+      const joint = run.joint,
+        result = this.stages(run)[1],
+        stage = run.workflow.stages[1];
+      if (
+        !joint ||
+        joint.phase !== 'passed' ||
+        !joint.receipt ||
+        run.status !== 'waiting' ||
+        stage.kind !== 'external' ||
+        stage.id !== stageId ||
+        result.status !== 'waiting' ||
+        evidence.cycle !== run.cycle ||
+        evidence.model !== stage.profile.model ||
+        evidence.effort !== stage.profile.effort ||
+        (evidence.executionId !== undefined && evidence.executionId !== result.executionId)
+      )
+        throw new Error('Stale or unexpected joint evidence');
+      object(evidence.joint);
+      const received = jointPins(evidence.joint.pins);
+      if (
+        Object.keys(evidence.joint).some((key) => !['checkExecutionId', 'pins', 'key'].includes(key)) ||
+        evidence.joint.checkExecutionId !== joint.checkExecutionId ||
+        (evidence.joint.key !== undefined && evidence.joint.key !== pinKey(received)) ||
+        !sameJointPins(received, joint.pins) ||
+        evidence.sha !== joint.pins[joint.primaryRepoId]
+      )
+        throw new Error('Report does not bind the exact checked joint candidate');
+      const candidate = await this.checkJoint(run);
+      if (!this.assignments?.withJointAuthority) throw new Error('Joint authority unavailable');
+      return this.assignments.withJointAuthority(candidate, () => {
+        this.assertJointCurrent(run);
+        const current = this.load(id)!;
+        if (
+          this.stages(current)[1].status !== 'waiting' ||
+          current.joint?.phase !== 'passed' ||
+          !this.sameJointReceipt(current.joint.receipt, joint.receipt)
+        )
+          throw new Error('Joint receipt changed during validation');
+        result.evidence = structuredClone(evidence);
+        result.artifacts = [...evidence.artifacts];
+        result.tools = [];
+        result.sha = evidence.sha;
+        result.finishedAt = now();
+        result.message = `Declared external evidence: ${evidence.summary}`;
+        result.status = evidence.verdict === 'pass' ? 'passed' : 'failed';
+        run.status = evidence.verdict === 'pass' ? 'passed' : 'failed';
+        delete run.ownerPid;
+        this.save(run);
+        return run;
+      });
+    });
+  }
+
   private async advance(run: HarnessRun): Promise<HarnessRun> {
     run.status = 'running';
     run.ownerPid = process.pid;
@@ -1653,6 +2047,8 @@ export class HarnessService {
       throw new Error('Passing external evidence requires at least one nonempty artifact');
     const snapshot = this.load(id);
     if (!snapshot) throw new Error('Harness run not found');
+    if (snapshot.joint) return this.locked(id, async () => this.acceptJointEvidence(id, stageId, evidence));
+    if (evidence.joint !== undefined) throw new Error('Single-revision run cannot accept joint evidence');
     if (snapshot.workflow.version === 2) {
       return this.graphStep(id, async (run) => {
         if (!evidence.executionId || run.stop || run.cycle !== evidence.cycle) throw new Error('Stale or unexpected graph receipt');
@@ -1757,6 +2153,8 @@ export class HarnessService {
       const run = this.load(id);
       if (!run) throw new Error('Harness run not found');
       await this.inspect(run);
+      if (run.joint?.phase === 'issued' || (run.joint && run.status === 'interrupted'))
+        throw new Error('Unknown joint program outcome; no replay');
       if (!['failed', 'blocked', 'interrupted'].includes(run.status)) throw new Error('Only failed, blocked or interrupted runs can retry');
       if (run.cycle >= 6) throw new Error('Six cycles exhausted; user decision required');
       this.checkProgramTrust(run.projectPath, run.workflow);
@@ -1766,6 +2164,7 @@ export class HarnessService {
       run.baseSha = rev.sha;
       delete run.candidateSha;
       run.attempts.push(this.attempt(run.workflow, run.cycle));
+      if (run.joint) run.joint = { phase: 'preparing', cycle: run.cycle, checkExecutionId: randomUUID() };
       this.save(run);
       return this.drive(run);
     });

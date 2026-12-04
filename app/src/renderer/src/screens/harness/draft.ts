@@ -264,6 +264,7 @@ export function parseEvidence(text: string): HarnessEvidence {
     verdict: v.verdict,
     summary: required('summary'),
     artifacts: v.artifacts as string[],
+    ...(Object.hasOwn(v, 'joint') ? { joint: v.joint as HarnessEvidence['joint'] } : {}),
     ...(typeof v.executionId === 'string' && v.executionId.trim() ? { executionId: v.executionId.trim() } : {}),
   };
 }

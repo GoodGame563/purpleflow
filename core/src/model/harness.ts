@@ -1,3 +1,4 @@
+import type { AgentExecutionRecord } from '../services/harness-codex.js';
 import type { Grants, Pins } from './snapshot.js';
 
 export type HarnessRole = 'planner' | 'executor' | 'checks' | 'reviewer' | 'visual' | 'auditor';
@@ -51,6 +52,7 @@ export interface HarnessEvidence {
   summary: string;
   artifacts: string[];
   executionId?: string;
+  joint?: HarnessJointEvidence;
 }
 
 export interface HarnessStageResult {
@@ -58,6 +60,8 @@ export interface HarnessStageResult {
   status: 'pending' | 'running' | 'waiting' | 'passed' | 'failed' | 'blocked' | 'skipped';
   executionId?: string;
   ownerPid?: number;
+  agentExecution?: AgentExecutionRecord;
+  jointCheck?: HarnessJointReceipt;
   /** Persisted coordinator authority, never a worker input or a launch receipt. */
   assignment?: {
     projectId: string;
@@ -99,6 +103,8 @@ export interface HarnessRun {
   candidateSha?: string;
   baseSha?: string;
   ownerPid?: number;
+  selection?: HarnessProducerSelection;
+  joint?: HarnessJointState;
 }
 
 /** Content-addressed authority captured for one isolated stage (P4). */
@@ -116,3 +122,22 @@ export type IsolatedPolicy = Readonly<{
   memory: readonly (IsolatedRef & Readonly<{ sourceId: string; grantId: string }>)[];
   instructions: readonly (IsolatedRef & Readonly<{ level: 'stage' | 'project' | 'global' }>)[];
 }>;
+
+export type HarnessProducerSelection = { producers: readonly { runId: string; executionId: string }[] };
+export type HarnessJointEvidence = { checkExecutionId: string; pins: Pins | readonly { repoId: string; oid: string }[]; key?: string };
+export type HarnessJointCandidate = {
+  projectId: string;
+  memberVersion: number;
+  accessVersion: number;
+  sourcePins: Pins;
+  pins: Pins;
+  key: string;
+  primaryRepoId: string;
+  producers: readonly { runId: string; executionId: string; cycle: number }[];
+  checkExecutionId: string;
+  cycle: number;
+};
+export type HarnessJointReceipt = { checkExecutionId: string; cycle: number; key: string; pins: Pins; exitCode: 0; finishedAt: string };
+export type HarnessJointState =
+  | { phase: 'preparing'; cycle: number; checkExecutionId: string }
+  | (HarnessJointCandidate & { phase: 'prepared' | 'issued' | 'passed'; receipt?: HarnessJointReceipt });

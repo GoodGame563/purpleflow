@@ -14,7 +14,7 @@ import { Kernel } from './kernel.js';
 import { HarnessService, validateHarnessWorkflow } from './harness.js';
 import { harnessAssignments } from './services/harness-assignments.js';
 import { compileGraph } from './harness-graph.js';
-import type { HarnessEvidence, HarnessWorkflow } from './model/harness.js';
+import type { HarnessEvidence, HarnessProducerSelection, HarnessWorkflow } from './model/harness.js';
 import type { CoreOptions, Listener } from './runtime.js';
 import { getAttachment } from './services/attachments.js';
 import * as chat from './services/chat.js';
@@ -99,8 +99,8 @@ export class Orchestrator implements CoreApi {
   saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow) {
     return this.harness.saveWorkflow(projectPath, workflow);
   }
-  startHarnessRun(projectPath: string, request: string, workflow?: HarnessWorkflow) {
-    return this.harness.begin(projectPath, request, workflow);
+  startHarnessRun(projectPath: string, request: string, workflow?: HarnessWorkflow, selection?: HarnessProducerSelection) {
+    return this.harness.begin(projectPath, request, workflow, selection);
   }
   listHarnessRuns(projectPath: string) {
     return this.harness.list(projectPath);

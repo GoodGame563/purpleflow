@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { HarnessCodex, AgentExecutionRecord } from './services/harness-codex.js';
 import { Git } from './git.js';
 import { HarnessService, defaultHarnessWorkflow } from './harness.js';
 import type { HarnessRun, HarnessWorkflow } from './model/harness.js';
@@ -290,4 +291,329 @@ test('B1 SHA normal begin matches the physical selected member rather than membe
   assert.equal(leases.length, 1);
   assert.equal(leases[0].repoId, selected.repoId);
   assert.equal(leases[0].base, row.sha);
+});
+
+// SYNTHETIC producer provenance only: no CLI/native issuer is exercised here.
+// The snapshots and trusted Node program below are real; actual B2 pair acceptance is separate.
+async function jointFixture(t: TestContext) {
+  const f = await fixture(t);
+  const ids = f.project.members.map((member) => member.repoId);
+  const access = f.members.getProjectAccess(f.project.projectId);
+  await f.members.saveProjectAccess(f.project.projectId, f.project.version, access.accessVersion, {
+    executor: Object.fromEntries(ids.map((id) => [id, 'write' as const])),
+    checks: Object.fromEntries(ids.map((id) => [id, 'read' as const])),
+  });
+  const selection = { producers: [] as { runId: string; executionId: string }[] };
+  const originals = [f.g(f.one, 'rev-parse', 'HEAD'), f.g(f.two, 'rev-parse', 'HEAD')];
+  for (let index = 0; index < 2; index++) {
+    const runId = `synthetic-producer-${index}`,
+      executionId = `synthetic-agent-${index}`;
+    const target = { ...f.target, runId, executionId };
+    const scope = await f.reopen().capture(target);
+    const leases = await f.reopen().allocate(target, scope);
+    const lease = leases.find((item) => item.repoId === ids[index])!;
+    fs.writeFileSync(path.join(lease.path, 'README.md'), `candidate ${index}\n`);
+    f.g(lease.path, 'add', '.');
+    f.g(lease.path, 'commit', '-q', '-m', 'synthetic agent candidate');
+    const record: AgentExecutionRecord = {
+      backend: 'core-issued-codex-v1',
+      runId,
+      executionId,
+      cycle: 1,
+      profileId: 'synthetic-profile',
+      attemptId: executionId,
+      ownerId: 'synthetic-owner',
+      executableSha256: 'a'.repeat(64),
+      leaseDigest: 'b'.repeat(64),
+      exitCode: 0,
+      stop: 'verified',
+      finishedAt: new Date().toISOString(),
+    };
+    const run: HarnessRun = {
+      id: runId,
+      projectPath: f.one,
+      request: 'SYNTHETIC producer receipt fixture',
+      workflow: workflow(),
+      cycle: 1,
+      status: 'passed',
+      attempts: [
+        {
+          cycle: 1,
+          stages: [
+            {
+              stageId: 'my-real-stage',
+              status: 'passed',
+              executionId,
+              assignment: scope,
+              agentExecution: record,
+              tools: [],
+              artifacts: [],
+            },
+          ],
+        },
+      ],
+      createdAt: record.finishedAt,
+      updatedAt: record.finishedAt,
+    };
+    const dir = path.join(f.data, 'harness', 'runs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${runId}.json`), JSON.stringify(run));
+    fs.writeFileSync(path.join(f.root, `${executionId}.synthetic-receipt.json`), JSON.stringify(record));
+    selection.producers.push({ runId, executionId });
+  }
+  const backend: HarnessCodex = {
+    async execute() {
+      throw new Error('D tests must not issue an agent');
+    },
+    async stop() {},
+    async verifyCompletion(runId, executionId, record, cycle) {
+      return (
+        record.runId === runId &&
+        record.cycle === cycle &&
+        fs.readFileSync(path.join(f.root, `${executionId}.synthetic-receipt.json`), 'utf8') === JSON.stringify(record)
+      );
+    },
+  };
+  const marker = path.join(f.root, 'actual-check-count');
+  const program = `const fs=require('node:fs');const assert=require('node:assert/strict');const m=JSON.parse(process.env.HARNESS_CHECK_MEMBERS);assert.equal(m.version,1);assert.equal(m.members.length,2);const expected=${JSON.stringify(Object.fromEntries(ids.map((id, i) => [id, `candidate ${i}\n`])))};for(const item of m.members){assert.equal(fs.readFileSync(require('node:path').join(item.path,'README.md'),'utf8'),expected[item.repoId]);}fs.appendFileSync(${JSON.stringify(marker)},${JSON.stringify('checked\n')});console.log(JSON.stringify(m.members.map(({repoId,oid})=>({repoId,oid}))));`;
+  const external = defaultHarnessWorkflow().stages[0];
+  assert.equal(external.kind, 'external');
+  const jointWorkflow: HarnessWorkflow = {
+    version: 1,
+    name: 'Real two-member Node check, synthetic producers',
+    stages: [
+      {
+        id: 'check-both',
+        title: 'Read both leases',
+        kind: 'program',
+        role: 'checks',
+        isolation: 'trusted-host',
+        timeoutMs: 10000,
+        command: process.execPath,
+        args: ['-e', program],
+      },
+      { ...external, id: 'joint-report', title: 'Joint receipt' },
+    ],
+  };
+  const open = () => new HarnessService(f.data, f.env, f.reopen(), backend);
+  const service = open();
+  await service.saveWorkflow(f.one, jointWorkflow);
+  const start = () => service.start(f.one, 'Check both actual leases', jointWorkflow, selection);
+  const evidence = (run: HarnessRun) => {
+    assert.ok(run.joint && run.joint.phase === 'passed');
+    if (external.kind !== 'external') throw new Error('profile');
+    return {
+      cycle: run.cycle,
+      actor: 'independent-external-session',
+      model: external.profile.model,
+      effort: external.profile.effort,
+      sha: run.candidateSha!,
+      verdict: 'pass' as const,
+      summary: 'Actual program read both leases',
+      artifacts: ['check.stdout'],
+      joint: { checkExecutionId: run.joint.checkExecutionId, pins: run.joint.pins },
+    };
+  };
+  return { ...f, ids, originals, selection, backend, marker, jointWorkflow, open, service, start, evidence };
+}
+
+test('D joint actual Node reads BOTH committed read leases; synthetic producer receipts survive fresh service without replay', async (t) => {
+  const f = await jointFixture(t);
+  const run = await f.start();
+  assert.equal(run.status, 'waiting', JSON.stringify(run.attempts[0].stages[0]));
+  assert.ok(run.joint && run.joint.phase === 'passed');
+  assert.deepEqual(
+    JSON.parse(run.attempts[0].stages[0].stdout!),
+    f.ids
+      .slice()
+      .sort()
+      .map((repoId) => ({ repoId, oid: run.joint!.phase !== 'preparing' ? run.joint!.pins[repoId] : '' })),
+  );
+  assert.deepEqual([f.g(f.one, 'rev-parse', 'HEAD'), f.g(f.two, 'rev-parse', 'HEAD')], f.originals);
+  const reopened = f.open();
+  assert.equal((await reopened.get(run.id))?.status, 'waiting');
+  const passed = await reopened.evidence(run.id, 'joint-report', f.evidence(run));
+  assert.equal(passed.status, 'passed');
+  assert.equal((await f.open().get(run.id))?.status, 'passed');
+  assert.equal(fs.readFileSync(f.marker, 'utf8'), 'checked\n');
+  const journal = JSON.parse(fs.readFileSync(path.join(f.data, 'project-leases.json'), 'utf8'));
+  const binding = journal.entries.find(
+    (entry: { binding: { executionId: string } }) => entry.binding.executionId === run.joint!.checkExecutionId,
+  ).binding;
+  assert.equal(binding.stageId, 'checks');
+  assert.deepEqual(binding.grants, Object.fromEntries(f.ids.map((id) => [id, 'read'])));
+});
+
+test('D joint rejects incomplete, wrong-second-OID, duplicate, foreign-check and old-cycle reports without touching waiting bytes', async (t) => {
+  const f = await jointFixture(t);
+  const run = await f.start();
+  assert.equal(run.status, 'waiting');
+  const file = path.join(f.data, 'harness', 'runs', `${run.id}.json`),
+    before = fs.readFileSync(file, 'utf8');
+  const good = f.evidence(run);
+  const negatives = [
+    { ...good, joint: undefined },
+    { ...good, joint: { ...good.joint, pins: { [f.ids[0]]: good.joint.pins[f.ids[0]] } } },
+    { ...good, joint: { ...good.joint, pins: { ...good.joint.pins, [f.ids[1]]: 'f'.repeat(40) } } },
+    {
+      ...good,
+      joint: {
+        ...good.joint,
+        pins: [
+          ...Object.entries(good.joint.pins).map(([repoId, oid]) => ({ repoId, oid })),
+          { repoId: f.ids[0], oid: good.joint.pins[f.ids[0]] },
+        ],
+      },
+    },
+    { ...good, joint: { ...good.joint, pins: { ...good.joint.pins, extra: 'f'.repeat(40) } } },
+    { ...good, joint: { ...good.joint, checkExecutionId: 'foreign-check' } },
+    { ...good, joint: { ...good.joint, key: 'wrong-key' } },
+    { ...good, cycle: 2 },
+  ];
+  for (const bad of negatives) {
+    await assert.rejects(f.open().evidence(run.id, 'joint-report', bad));
+    assert.equal(fs.readFileSync(file, 'utf8'), before);
+  }
+  assert.equal(fs.readFileSync(f.marker, 'utf8'), 'checked\n');
+  assert.equal((await f.open().evidence(run.id, 'joint-report', good)).status, 'passed');
+});
+
+test('D joint stale producer cycle is rejected after restart without receipt mutation or program replay', async (t) => {
+  const f = await jointFixture(t);
+  const run = await f.start();
+  assert.equal(run.status, 'waiting');
+  const file = path.join(f.data, 'harness', 'runs', `${run.id}.json`),
+    before = fs.readFileSync(file, 'utf8');
+  const producer = path.join(f.data, 'harness', 'runs', `${f.selection.producers[0].runId}.json`);
+  const changed = JSON.parse(fs.readFileSync(producer, 'utf8'));
+  changed.cycle = 2;
+  changed.attempts.push({ cycle: 2, stages: [{ stageId: 'my-real-stage', status: 'pending' }] });
+  fs.writeFileSync(producer, JSON.stringify(changed));
+  assert.ok((await f.open().get(run.id))?.quarantineReason);
+  await assert.rejects(f.open().evidence(run.id, 'joint-report', f.evidence(run)), /verified/);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.equal(fs.readFileSync(f.marker, 'utf8'), 'checked\n');
+});
+
+test('D joint selection and provenance fail closed: empty, duplicate, blocked B1, forged completion, unavailable issuer', async (t) => {
+  const f = await jointFixture(t);
+  await assert.rejects(f.service.start(f.one, 'empty selection', f.jointWorkflow, { producers: [] }), /nonempty/);
+  await assert.rejects(
+    f.service.start(f.one, 'duplicate selection', f.jointWorkflow, { producers: [f.selection.producers[0], f.selection.producers[0]] }),
+    /Duplicate/,
+  );
+  const file = path.join(f.data, 'harness', 'runs', `${f.selection.producers[0].runId}.json`),
+    original = fs.readFileSync(file, 'utf8');
+  const blocked = JSON.parse(original);
+  blocked.status = 'blocked';
+  blocked.attempts[0].stages[0].status = 'blocked';
+  delete blocked.attempts[0].stages[0].agentExecution;
+  fs.writeFileSync(file, JSON.stringify(blocked));
+  const b1 = await f.start();
+  assert.equal(b1.status, 'blocked');
+  assert.match(b1.attempts[0].stages[0].message!, /verified/);
+  fs.writeFileSync(file, original);
+  const forged = JSON.parse(original);
+  forged.attempts[0].stages[0].agentExecution.ownerId = 'renderer-forgery';
+  fs.writeFileSync(file, JSON.stringify(forged));
+  const invalid = await f.start();
+  assert.equal(invalid.status, 'blocked');
+  assert.match(invalid.attempts[0].stages[0].message!, /verified/);
+  fs.writeFileSync(file, original);
+  const unavailable = new HarnessService(f.data, f.env, f.reopen());
+  assert.equal((await unavailable.start(f.one, 'no issuer', f.jointWorkflow, f.selection)).status, 'blocked');
+  assert.equal(fs.existsSync(f.marker), false);
+});
+
+test('D joint rejects overlapping changed repositories despite two valid WRITE grants', async (t) => {
+  const f = await jointFixture(t);
+  const file = path.join(f.data, 'harness', 'runs', `${f.selection.producers[1].runId}.json`);
+  const producer = JSON.parse(fs.readFileSync(file, 'utf8')) as HarnessRun;
+  const leases = await f.reopen().allocate({ ...f.target, ...f.selection.producers[1] }, producer.attempts[0].stages[0].assignment!);
+  const lease = leases.find((item) => item.repoId === f.ids[0])!;
+  fs.writeFileSync(path.join(lease.path, 'overlap.txt'), 'second producer also changed first repo');
+  f.g(lease.path, 'add', '.');
+  f.g(lease.path, 'commit', '-q', '-m', 'overlap');
+  const run = await f.start();
+  assert.equal(run.status, 'blocked');
+  assert.match(run.attempts[0].stages[0].message!, /write/);
+  assert.equal(fs.existsSync(f.marker), false);
+});
+
+test('D joint dirty read lease and ACL revocation reject report without mutating waiting receipt', async (t) => {
+  const f = await jointFixture(t);
+  const run = await f.start();
+  assert.equal(run.status, 'waiting');
+  const file = path.join(f.data, 'harness', 'runs', `${run.id}.json`),
+    before = fs.readFileSync(file, 'utf8');
+  const journal = JSON.parse(fs.readFileSync(path.join(f.data, 'project-leases.json'), 'utf8'));
+  const check = journal.entries.find(
+    (entry: { binding: { executionId: string } }) => entry.binding.executionId === run.joint!.checkExecutionId,
+  );
+  const artifact = path.join(check.leases[0].path, 'dirty-fixture.txt');
+  fs.writeFileSync(artifact, 'uncommitted contamination');
+  assert.ok((await f.open().get(run.id))?.quarantineReason);
+  await assert.rejects(f.open().evidence(run.id, 'joint-report', f.evidence(run)));
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  fs.unlinkSync(artifact); // Only this test's known temporary artifact, never a dependency/source path.
+  const access = f.members.getProjectAccess(f.project.projectId);
+  await f.members.saveProjectAccess(f.project.projectId, f.project.version, access.accessVersion, {
+    executor: Object.fromEntries(f.ids.map((id) => [id, 'write' as const])),
+    checks: { [f.ids[0]]: 'read' },
+  });
+  await assert.rejects(f.open().evidence(run.id, 'joint-report', f.evidence(run)));
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.equal(fs.readFileSync(f.marker, 'utf8'), 'checked\n');
+});
+
+test('D joint second producer iteration changes only second OID; old report is rejected and concurrent new reports settle once', async (t) => {
+  const f = await jointFixture(t);
+  const old = await f.start();
+  const ref = f.selection.producers[1];
+  const producerFile = path.join(f.data, 'harness', 'runs', `${ref.runId}.json`);
+  const producer = JSON.parse(fs.readFileSync(producerFile, 'utf8')) as HarnessRun;
+  const executionId = 'synthetic-agent-second-cycle';
+  const target = { ...f.target, runId: ref.runId, executionId };
+  const scope = await f.reopen().capture(target);
+  const leases = await f.reopen().allocate(target, scope);
+  const lease = leases.find((item) => item.repoId === f.ids[1])!;
+  fs.writeFileSync(path.join(lease.path, 'README.md'), 'candidate 1\n');
+  fs.writeFileSync(path.join(lease.path, 'second-iteration.txt'), 'new independent second candidate');
+  f.g(lease.path, 'add', '.');
+  f.g(lease.path, 'commit', '-q', '-m', 'synthetic second iteration');
+  const record: AgentExecutionRecord = {
+    ...producer.attempts[0].stages[0].agentExecution!,
+    executionId,
+    attemptId: executionId,
+    cycle: 2,
+    finishedAt: new Date().toISOString(),
+  };
+  producer.cycle = 2;
+  producer.attempts.push({
+    cycle: 2,
+    stages: [
+      { stageId: 'my-real-stage', status: 'passed', executionId, assignment: scope, agentExecution: record, tools: [], artifacts: [] },
+    ],
+  });
+  fs.writeFileSync(producerFile, JSON.stringify(producer));
+  fs.writeFileSync(path.join(f.root, `${executionId}.synthetic-receipt.json`), JSON.stringify(record));
+  f.selection.producers[1] = { runId: ref.runId, executionId };
+  const current = await f.start();
+  assert.equal(old.status, 'waiting');
+  assert.equal(current.status, 'waiting');
+  assert.equal(old.candidateSha, current.candidateSha);
+  assert.notEqual(old.joint!.checkExecutionId, current.joint!.checkExecutionId);
+  assert.ok(old.joint?.phase === 'passed' && current.joint?.phase === 'passed');
+  assert.equal(old.joint.pins[f.ids[0]], current.joint.pins[f.ids[0]]);
+  assert.notEqual(old.joint.pins[f.ids[1]], current.joint.pins[f.ids[1]]);
+  const before = fs.readFileSync(path.join(f.data, 'harness', 'runs', `${current.id}.json`), 'utf8');
+  await assert.rejects(f.open().evidence(current.id, 'joint-report', f.evidence(old)), /exact checked/);
+  assert.equal(fs.readFileSync(path.join(f.data, 'harness', 'runs', `${current.id}.json`), 'utf8'), before);
+  const result = await Promise.allSettled([
+    f.open().evidence(current.id, 'joint-report', f.evidence(current)),
+    f.open().evidence(current.id, 'joint-report', f.evidence(current)),
+  ]);
+  assert.equal(result.filter((item) => item.status === 'fulfilled').length, 1);
+  assert.equal(result.filter((item) => item.status === 'rejected').length, 1);
+  assert.equal(fs.readFileSync(f.marker, 'utf8'), 'checked\nchecked\n');
 });

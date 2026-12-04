@@ -29,6 +29,31 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [stageId, setStageId] = useState('');
   const [request, setRequest] = useState('');
   const [runs, setRuns] = useState<HarnessRun[] | null>(null);
+  const [producerIds, setProducerIds] = useState<string[]>([]);
+  useEffect(() => setProducerIds([]), [project]);
+  const producerChoices = (runs ?? []).flatMap((item) => {
+    if (item.quarantineReason || item.selection) return [];
+    const attempt = item.attempts.at(-1);
+    if (attempt?.cycle !== item.cycle) return [];
+    return attempt.stages.flatMap((row) => {
+      const stage = item.workflow.stages.find((s) => s.id === row.stageId);
+      const record = row.agentExecution;
+      return stage?.kind === 'agent' &&
+        stage.role === 'executor' &&
+        row.status === 'passed' &&
+        !row.unknown &&
+        row.assignment &&
+        row.executionId &&
+        record?.backend === 'core-issued-codex-v1' &&
+        record.exitCode === 0 &&
+        record.stop === 'verified' &&
+        record.runId === item.id &&
+        record.executionId === row.executionId &&
+        record.cycle === item.cycle
+        ? [{ runId: item.id, executionId: row.executionId, title: item.request }]
+        : [];
+    });
+  });
   const [runId, setRunId] = useState('');
   const [run, setRun] = useState<HarnessRun | null>(null);
   const [selectionEpoch, setSelectionEpoch] = useState(0);
@@ -349,7 +374,20 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       if (!operations.current.isCurrentSelection(operation) || !operations.current.canStart()) {
         throw new Error('Проверка выбранного прогона завершилась. Запустите действие ещё раз');
       }
-      const next = await bridge.core.startHarnessRun(operation.project, request.trim(), buildWorkflow(draft));
+      const next = await bridge.core.startHarnessRun(
+        operation.project,
+        request.trim(),
+        buildWorkflow(draft),
+        producerIds.length
+          ? {
+              producers: producerIds.map((id) => {
+                const choice = producerChoices.find((p) => p.executionId === id);
+                if (!choice) throw new Error('Выбранный производитель больше не подтверждён');
+                return { runId: choice.runId, executionId: choice.executionId };
+              }),
+            }
+          : undefined,
+      );
       if (mounted.current && operations.current.isCurrentSelection(operation)) {
         acceptRun(next, operation, requestToken, true);
         setNotice('Прогон создан с текущими параметрами');
@@ -683,6 +721,29 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                 <p className="harness-note" role="status">
                   Загрузка истории…
                 </p>
+              )}
+              {producerChoices.length > 0 && (
+                <fieldset disabled={busy}>
+                  <legend>Производители совместной проверки</legend>
+                  <p className="harness-note">
+                    Выберите завершённые исполнения, затем запустите линейную проверку программой и внешний отчёт. Ядро повторно проверит
+                    происхождение и права.
+                  </p>
+                  {producerChoices.map((choice) => (
+                    <label key={choice.executionId}>
+                      <input
+                        type="checkbox"
+                        checked={producerIds.includes(choice.executionId)}
+                        onChange={(event) =>
+                          setProducerIds((ids) =>
+                            event.target.checked ? [...ids, choice.executionId] : ids.filter((id) => id !== choice.executionId),
+                          )
+                        }
+                      />
+                      {choice.title} · {choice.executionId}
+                    </label>
+                  ))}
+                </fieldset>
               )}
               <div className="harness-history-layout">
                 <div>
