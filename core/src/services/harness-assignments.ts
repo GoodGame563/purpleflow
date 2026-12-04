@@ -234,7 +234,8 @@ export function harnessAssignments(services: {
           members.verifyMember(member);
           pins[member.repoId] = (await git.head(member.root)).toLowerCase();
           const right = stages.executor?.[member.repoId];
-          if (right === 'read' || right === 'write') grants[member.repoId] = target.isolation === 'read-only' ? 'read' : right;
+          if (member.repoId === selected.repoId && (right === 'read' || right === 'write'))
+            grants[member.repoId] = target.isolation === 'read-only' ? 'read' : right;
         }
         pinKey(pins);
         if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(target.expectedStageSha)) throw new Error('Нужна полная ожидаемая ревизия этапа');

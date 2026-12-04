@@ -151,6 +151,35 @@ test('B1 read-only capture downgrades write and reopened allocation keeps the sa
   assert.equal(await f.git.currentBranch(again[0].path), null);
 });
 
+test('B1 limits each assignment to its selected physical member even when executor ACL permits both', async (t) => {
+  const f = await fixture(t);
+  const [first, selected] = f.project.members;
+  const access = f.members.getProjectAccess(f.project.projectId);
+  await f.members.saveProjectAccess(f.project.projectId, f.project.version, access.accessVersion, {
+    executor: { [first.repoId]: 'write', [selected.repoId]: 'write' },
+  });
+  const target = { ...f.target, projectPath: f.two, expectedStageSha: await f.git.head(f.two) };
+  const port = f.reopen();
+  const scope = await port.capture(target);
+  assert.deepEqual(scope.grants, { [selected.repoId]: 'write' });
+  assert.deepEqual(scope.pins, { [first.repoId]: await f.git.head(f.one), [selected.repoId]: await f.git.head(f.two) });
+  const leases = await port.allocate(target, scope);
+  assert.deepEqual(
+    leases.map((lease) => lease.repoId),
+    [selected.repoId],
+  );
+  assert.equal(leases[0].base, scope.pins[selected.repoId]);
+  const readScope = await port.capture({ ...target, executionId: 'selected-read', isolation: 'read-only' });
+  assert.deepEqual(readScope.grants, { [selected.repoId]: 'read' });
+  assert.deepEqual(readScope.pins, scope.pins);
+});
+
+test('B1 denies a selected member without a grant instead of using another permitted member', async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(f.reopen().capture({ ...f.target, projectPath: f.two, expectedStageSha: await f.git.head(f.two) }), /ни один/);
+  assert.equal(fs.existsSync(path.join(f.data, 'project-leases.json')), false);
+});
+
 test('B1 revoked ACL rejects reopened allocation both before and after the first bind without a new lease', async (t) => {
   for (const bound of [false, true]) {
     const f = await fixture(t);
