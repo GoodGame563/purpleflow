@@ -25,7 +25,7 @@ function PermissionSelect({
   onLevel: (level: ProjectAccessLevel) => void;
   disabled: boolean;
 }) {
-  type Interaction = { opening: ProjectAccessLevel; label: string; element: HTMLSelectElement };
+  type Interaction = { opening: ProjectAccessLevel; preview: ProjectAccessLevel; label: string; element: HTMLSelectElement };
   const element = useRef<HTMLSelectElement | null>(null);
   const interaction = useRef<Interaction | null>(null);
   const cancelled = useRef<Interaction | null>(null);
@@ -61,7 +61,7 @@ function PermissionSelect({
     if (!alive.current || disabled || target !== element.current) return;
     if (interaction.current && owns(interaction.current)) return;
     invalidate();
-    const session: Interaction = { opening: value, label, element: target };
+    const session: Interaction = { opening: value, preview: value, label, element: target };
     interaction.current = session;
     const cancel = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || interaction.current !== session) return;
@@ -115,11 +115,19 @@ function PermissionSelect({
       onChange={(event) => {
         if (!alive.current || latest.current.disabled || event.currentTarget !== element.current || !event.currentTarget.isConnected)
           return;
+        const next = event.currentTarget.value as ProjectAccessLevel;
         const cancelledSession = cancelled.current;
+        cancelled.current = null;
         if (cancelledSession && owns(cancelledSession)) {
-          cancelled.current = null;
-          latest.current.onLevel(cancelledSession.opening);
-        } else latest.current.onLevel(event.currentTarget.value as ProjectAccessLevel);
+          if (next === cancelledSession.opening) return;
+          if (next === cancelledSession.preview) {
+            latest.current.onLevel(cancelledSession.opening);
+            return;
+          }
+        }
+        const active = interaction.current;
+        if (active && owns(active)) active.preview = next;
+        latest.current.onLevel(next);
       }}
     >
       {LEVELS.map((level) => (

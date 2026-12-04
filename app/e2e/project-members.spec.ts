@@ -2087,6 +2087,18 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await expect(picker).toHaveValue('none');
       expect(fs.readFileSync(persistedPath, 'utf8')).toBe(persistedBeforePicker);
 
+      // No tail need arrive: a distinct same-focus change is a fresh edit immediately.
+      await picker.selectOption('read');
+      await picker.dispatchEvent('pointerdown', { button: 0 });
+      await picker.evaluate((el: HTMLSelectElement) => {
+        el.value = 'write';
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true })));
+      await expect(picker).toHaveValue('read');
+      await picker.selectOption('none');
+      await expect(picker).toHaveValue('none');
+
       // Native Enter and pointer-option confirmation both close with button -1.
       await picker.dispatchEvent('pointerdown', { button: 0 });
       await picker.evaluate((el: HTMLSelectElement) => {
