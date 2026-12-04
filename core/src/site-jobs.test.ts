@@ -1616,3 +1616,205 @@ test('unknown journal schema refuses a nonempty profile without logical changes'
   assert.equal(verify.prepare('SELECT cursor FROM streams WHERE stream=?').get(generic)?.cursor, 'kept-cursor');
   verify.close();
 });
+
+function captureJobPersistence(journal: SqliteBackgroundJournal): unknown {
+  const db = dbOf(journal);
+  const tables = [
+    'schedules',
+    'claims',
+    'claim_bindings',
+    'schedule_snapshots',
+    'streams',
+    'current_imports',
+    'import_passes',
+    'claim_import_passes',
+    'page_receipts',
+    'cursor_history',
+    'graph_page_receipts',
+    'records',
+    'job_passes',
+    'job_batch_receipts',
+    'job_event_admissions',
+    'job_event_heads',
+    'job_rules',
+    'job_rule_heads',
+    'job_manual',
+    'job_decisions',
+    'job_current_decisions',
+    'job_stream_coverage',
+  ];
+  return {
+    rows: tables.map((table) => [table, db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()]),
+    queue: journal.pages.readJobQueue(projectId),
+  };
+}
+
+function seedHistoricalJobPrefix(populatedSuccessor: boolean) {
+  const { journal, claim } = fixture();
+  const seed = journal.pages.openJobPass(claim, 'import', 'prefix-p', pass());
+  journal.pages.commitJobPage(claim, 'prefix-p', 1, seed.passId, null, {
+    stream,
+    seq: 0,
+    next: 'prefix-c0',
+    items: [],
+    coverage: 'partial',
+  });
+  journal.pages.commitJobPage(claim, 'prefix-p', 2, seed.passId, 'prefix-c0', {
+    stream,
+    seq: 1,
+    next: null,
+    items: [],
+    coverage: 'partial',
+  });
+  const original = journal.pages.openJobPass(claim, 'import', 'prefix-a', pass());
+  assert.equal(original.cursor, 'prefix-c0');
+  const first: Batch = { stream, seq: 0, next: 'prefix-c1', items: [vacancy()], coverage: 'partial' };
+  const terminal: Batch = { stream, seq: 1, next: null, items: [], coverage: 'partial' };
+  journal.pages.commitJobPage(claim, 'prefix-a', 1, original.passId, original.cursor, first);
+  journal.pages.commitJobPage(claim, 'prefix-a', 2, original.passId, 'prefix-c1', terminal);
+  const successor = journal.pages.openJobPass(claim, 'import', 'prefix-b', pass(rulesV2, 'rules-2'));
+  if (populatedSuccessor)
+    journal.pages.commitJobPage(claim, 'prefix-b', 1, successor.passId, 'prefix-c1', {
+      stream,
+      seq: 0,
+      next: 'prefix-b1',
+      items: [],
+      coverage: 'partial',
+    });
+  return { journal, claim, seed, original, successor, first, terminal };
+}
+
+for (const populatedSuccessor of [false, true]) {
+  test(`historical replay proves its nonnull starting cursor with successor populated=${populatedSuccessor}`, () => {
+    const { journal, claim, original, successor, first, terminal } = seedHistoricalJobPrefix(populatedSuccessor);
+    const before = captureJobPersistence(journal);
+    const replay = journal.pages.openJobPass(claim, 'import', 'prefix-a', pass());
+    assert.deepEqual(replay, { passId: original.passId, cursor: 'prefix-c0' });
+    assert.equal(journal.pages.commitJobPage(claim, 'prefix-a', 1, replay.passId, replay.cursor, first).state, 'replay');
+    assert.equal(journal.pages.commitJobPage(claim, 'prefix-a', 2, replay.passId, 'prefix-c1', terminal).state, 'replay');
+    assert.deepEqual(captureJobPersistence(journal), before, 'lookup and exact replay are read-only');
+    const refused = [
+      () => journal.pages.commitJobPage(claim, 'prefix-a', 1, replay.passId, 'unproven-cursor', first),
+      () => journal.pages.commitJobPage(claim, 'prefix-a', 1, replay.passId, replay.cursor, { ...first, items: [vacancy('altered')] }),
+      () => journal.pages.commitJobPage(claim, 'prefix-a', 2, replay.passId, 'prefix-c1', { ...terminal, coverage: 'complete' }),
+      () =>
+        journal.pages.commitJobPage(claim, 'prefix-a', 2, replay.passId, 'prefix-c1', terminal, [
+          {
+            seq: 1,
+            event: { scope: { projectId, ...scope }, id: 'vac-1' },
+            version: 'r1',
+            action: 'unlink',
+            reason: 'Different operation',
+          },
+        ]),
+      () => journal.pages.commitJobPage(claim, 'prefix-a', 3, replay.passId, null, { ...terminal, seq: 2 }),
+      () => journal.pages.commitJobPage(claim, 'prefix-a', 2, successor.passId, 'prefix-c1', terminal),
+      () => journal.pages.openJobPass(claim, 'unregistered-stage', 'prefix-a', pass()),
+      () => journal.pages.openJobPass(claim, 'import', 'prefix-a', pass(rulesV2, 'rules-2')),
+      () => journal.pages.openJobPass({ ...claim, generation: 'stale-generation' }, 'import', 'prefix-a', pass()),
+    ];
+    for (const attempt of refused) {
+      assert.throws(attempt);
+      assert.deepEqual(captureJobPersistence(journal), before, 'refusal preserves B and all persisted job state');
+    }
+    const pageNo = populatedSuccessor ? 2 : 1;
+    const previous = populatedSuccessor ? 'prefix-b1' : 'prefix-c1';
+    assert.equal(
+      journal.pages.commitJobPage(claim, 'prefix-b', pageNo, successor.passId, previous, {
+        stream,
+        seq: pageNo - 1,
+        next: null,
+        items: [],
+        coverage: 'partial',
+      }).state,
+      'stored',
+    );
+    const restored = reopen(journal);
+    assert.equal(dbOf(restored).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor, previous);
+    assert.equal(restored.pages.readJobQueue(projectId).cards[0]?.status, 'reviewed');
+  });
+}
+
+for (const corruption of ['first-cursor', 'paired-next', 'missing-counterpart', 'ordinal'] as const) {
+  test(`synthetic stored-integrity ${corruption} refuses historical prefix replay without mutation`, () => {
+    const { journal, claim } = seedHistoricalJobPrefix(true);
+    const db = dbOf(journal);
+    if (corruption === 'first-cursor')
+      db.prepare('UPDATE graph_page_receipts SET previous_cursor=? WHERE execution_id=? AND page_no=1').run('forged-cX', 'prefix-a');
+    if (corruption === 'paired-next')
+      db.prepare('UPDATE job_batch_receipts SET next_cursor=? WHERE execution_id=? AND page_no=1').run('forged-cX', 'prefix-a');
+    if (corruption === 'missing-counterpart')
+      db.prepare('DELETE FROM graph_page_receipts WHERE execution_id=? AND page_no=1').run('prefix-a');
+    if (corruption === 'ordinal') db.prepare('UPDATE graph_page_receipts SET page_no=9 WHERE execution_id=? AND page_no=1').run('prefix-a');
+    const before = captureJobPersistence(journal);
+    assert.throws(() => journal.pages.openJobPass(claim, 'import', 'prefix-a', pass()), /receipt|checkpoint|lineage/i);
+    assert.deepEqual(captureJobPersistence(journal), before, 'integrity refusal is read-only');
+  });
+}
+
+test('synthetic missing predecessor stage refuses live lineage reads and separately fails startup integrity', () => {
+  const { journal, claim, seed } = seedHistoricalJobPrefix(false);
+  dbOf(journal).prepare('UPDATE job_passes SET stage_id=NULL WHERE pass_id=?').run(seed.passId);
+  const before = captureJobPersistence(journal);
+  assert.throws(() => journal.pages.openJobPass(claim, 'import', 'prefix-a', pass()), /stage/i);
+  assert.throws(() => journal.pages.openJobPass(claim, 'import', 'prefix-b', pass(rulesV2, 'rules-2')), /stage/i);
+  assert.deepEqual(captureJobPersistence(journal), before, 'live missing-stage refusal changes no rows');
+  const directory = (journal as unknown as { dataDir: string }).dataDir;
+  journal.close();
+  assert.throws(() => new SqliteBackgroundJournal(directory), /registered project, scope, or generation/i);
+});
+
+for (const populatedSuccessor of [false, true]) {
+  test(`reviewed recovery permits only exact historical replay across generations with successor populated=${populatedSuccessor}`, () => {
+    const seeded = seedHistoricalJobPrefix(populatedSuccessor);
+    const recovered = reopen(seeded.journal);
+    const claim = recovered.bindings.adoptAfterReview(seeded.claim);
+    assert.notEqual(claim.generation, seeded.claim.generation);
+    const before = captureJobPersistence(recovered);
+    assert.throws(() => recovered.pages.openJobPass(seeded.claim, 'import', 'prefix-a', pass()), /stale|generation/i);
+    assert.throws(
+      () => recovered.pages.commitJobPage(seeded.claim, 'prefix-a', 1, seeded.original.passId, 'prefix-c0', seeded.first),
+      /stale|generation/i,
+    );
+    const old = recovered.pages.openJobPass(claim, 'import', 'prefix-a', pass());
+    assert.deepEqual(old, { passId: seeded.original.passId, cursor: 'prefix-c0' });
+    assert.equal(recovered.pages.commitJobPage(claim, 'prefix-a', 1, old.passId, old.cursor, seeded.first).state, 'replay');
+    assert.equal(recovered.pages.commitJobPage(claim, 'prefix-a', 2, old.passId, 'prefix-c1', seeded.terminal).state, 'replay');
+    assert.deepEqual(captureJobPersistence(recovered), before);
+    const denied = [
+      () => recovered.pages.commitJobPage(claim, 'prefix-a', 1, old.passId, old.cursor, { ...seeded.first, next: 'different' }),
+      () =>
+        recovered.pages.commitJobPage(claim, 'prefix-a', 2, old.passId, 'prefix-c1', seeded.terminal, [
+          { seq: 1, event: { scope: { projectId, ...scope }, id: 'vac-1' }, version: 'r1', action: 'unlink', reason: 'Different command' },
+        ]),
+      () => recovered.pages.commitJobPage(claim, 'prefix-a', 3, old.passId, null, { ...seeded.terminal, seq: 2 }),
+      () => recovered.pages.commitJobPage(claim, 'prefix-a', 2, seeded.successor.passId, 'prefix-c1', seeded.terminal),
+      () => recovered.pages.openJobPass({ ...claim, runId: 'other-run' }, 'import', 'prefix-a', pass()),
+      () => recovered.pages.openJobPass(claim, 'other-stage', 'prefix-a', pass()),
+    ];
+    for (const attempt of denied) {
+      assert.throws(attempt);
+      assert.deepEqual(captureJobPersistence(recovered), before);
+    }
+    assert.equal(
+      dbOf(recovered).prepare('SELECT generation FROM job_passes WHERE pass_id=?').get(old.passId)?.generation,
+      seeded.claim.generation,
+      'historical pass is never adopted or regranted',
+    );
+    const pageNo = populatedSuccessor ? 2 : 1;
+    const previous = populatedSuccessor ? 'prefix-b1' : 'prefix-c1';
+    assert.equal(
+      recovered.pages.commitJobPage(claim, 'prefix-b', pageNo, seeded.successor.passId, previous, {
+        stream,
+        seq: pageNo - 1,
+        next: null,
+        items: [],
+        coverage: 'partial',
+      }).state,
+      'stored',
+    );
+    const again = reopen(recovered);
+    assert.equal(dbOf(again).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor, previous);
+    assert.equal(again.pages.readJobQueue(projectId).cards[0]?.status, 'reviewed');
+  });
+}
