@@ -138,7 +138,7 @@
         }
       }
     },
-{
+    {
       "baselineCommit": "d4df1c3bcdf1c0f1cbdfce7450b0f196be73e277",
       "path": "docs/reports/acceptance-progress.json",
       "sha256": "BBF8B0FFA5771D0588114F54C3EBE0C92C0D8CF9F7036048BA66B44D8B206EF3",
@@ -203,6 +203,9 @@
     ],
     "carriedForward": {
       "fromAssessmentRevision": "644ae8330c9e013caac9eafd16caea9b35fade8f",
+      "fromRegistryRevision": "d4df1c3bcdf1c0f1cbdfce7450b0f196be73e277",
+      "fromRegistrySha256": "BBF8B0FFA5771D0588114F54C3EBE0C92C0D8CF9F7036048BA66B44D8B206EF3",
+      "semantics": "fromAssessmentRevision identifies the prior assessment record; fromRegistryRevision pins the registry content from which the 179 unchanged item records were carried forward.",
       "itemCount": 179,
       "unchanged": true
     },
