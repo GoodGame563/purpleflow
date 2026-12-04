@@ -11,14 +11,16 @@ import type {
   BackgroundSchedule,
   ParticipationStore,
 } from '../model/background.js';
+import type { SitePageWriter } from '../model/sites.js';
 import { assertStoredParticipationBlocker, createParticipationStore } from './participation.js';
 import { createBackgroundBindings } from './bindings.js';
 import { createBackgroundPages } from './pages.js';
 import { dueSlot } from './schedule.js';
 import { validatePage } from './import.js';
+import { ensureJobQueueSchema, migrateJobQueueSchema5 } from '../sites/queue.js';
 
 const MINUTE = 60_000;
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 6;
 
 function safeInteger(value: number, label: string): void {
   if (!Number.isSafeInteger(value)) throw new RangeError(`${label} must be a safe integer`);
@@ -75,7 +77,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
   private readonly currentGeneration: string;
   readonly participation: ParticipationStore;
   readonly bindings: BackgroundBindings;
-  readonly pages: BackgroundPages;
+  readonly pages: BackgroundPages & SitePageWriter;
   private closed = false;
 
   constructor(
@@ -106,11 +108,13 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         currentVersion !== 1 &&
         currentVersion !== 2 &&
         currentVersion !== 3 &&
+        currentVersion !== 4 &&
+        currentVersion !== 5 &&
         currentVersion !== SCHEMA_VERSION
       ) {
         throw new Error(`Unsupported background journal schema ${currentVersion}`);
       }
-      if (currentVersion === 3 || currentVersion === SCHEMA_VERSION) {
+      if (currentVersion === 3 || currentVersion === 4 || currentVersion === 5 || currentVersion === SCHEMA_VERSION) {
         const recoveryRows = this.db
           .prepare("SELECT blocker_json FROM participation_requests WHERE state IN ('applying','uncertain')")
           .all() as { blocker_json: unknown }[];
@@ -120,6 +124,35 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       backgroundTransactionOpen = true;
       if (
         currentVersion === SCHEMA_VERSION &&
+        [
+          'schedule_snapshots',
+          'claim_bindings',
+          'claim_import_passes',
+          'graph_page_receipts',
+          'job_rules',
+          'job_manual',
+          'job_decisions',
+          'job_current_decisions',
+          'job_event_heads',
+          'job_passes',
+          'job_batch_receipts',
+          'job_rule_heads',
+          'job_event_admissions',
+          'job_stream_coverage',
+        ].some((table) => !this.hasTable(table))
+      ) {
+        throw new Error('Schema 6 background job queue tables are incomplete; explicit repair is required');
+      }
+      if (
+        currentVersion === 5 &&
+        ['job_rules', 'job_manual', 'job_decisions', 'job_current_decisions', 'job_event_heads', 'job_passes', 'job_batch_receipts'].some(
+          (table) => !this.hasTable(table),
+        )
+      ) {
+        throw new Error('Schema 5 background job queue tables are incomplete; explicit repair is required');
+      }
+      if (
+        currentVersion === 4 &&
         ['schedule_snapshots', 'claim_bindings', 'claim_import_passes', 'graph_page_receipts'].some((table) => !this.hasTable(table))
       ) {
         throw new Error('Schema 4 background import tables are incomplete; explicit repair is required');
@@ -234,6 +267,8 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         );
         PRAGMA user_version=${SCHEMA_VERSION};
       `);
+      ensureJobQueueSchema(this.db);
+      if (currentVersion === 5) migrateJobQueueSchema5(this.db);
       if (currentVersion === 1) {
         const columns = this.db.prepare('PRAGMA table_info(import_passes)').all() as { name: string }[];
         if (!columns.some((column) => column.name === 'owner_run_id')) {
@@ -244,6 +279,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         }
       }
       this.assertGraphImportBindings();
+      this.assertJobQueueBindings();
       this.assertUniqueIndex('one_graph_execution_per_import_pass', ['pass_id']);
       this.assertUniqueIndex('one_stream_per_graph_execution', ['run_id', 'execution_id']);
       this.db.exec('COMMIT');
@@ -274,7 +310,9 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         validateStream: this.validateStream.bind(this),
         requireCurrentClaim: this.requireBoundCurrentClaim.bind(this),
         beginImport: (claim, stream) => this.beginImportInTransaction(claim, stream),
-        page: (claim, stream, passId, previous, page) => this.pageInTransaction(claim, stream, passId, previous, page),
+        beginJobImport: (claim, stream, binding) => this.beginJobImportInTransaction(claim, stream, binding),
+        page: (claim, stream, passId, previous, page, jobBinding) =>
+          this.pageInTransaction(claim, stream, passId, previous, page, jobBinding),
       });
     } catch (error) {
       const cleanupErrors: unknown[] = [];
@@ -513,6 +551,207 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     }
   }
 
+  private assertJobQueueBindings(): void {
+    const violations = [
+      ...this.db.prepare("PRAGMA foreign_key_check('job_passes')").all(),
+      ...this.db.prepare("PRAGMA foreign_key_check('job_batch_receipts')").all(),
+      ...this.db.prepare("PRAGMA foreign_key_check('job_event_heads')").all(),
+      ...this.db.prepare("PRAGMA foreign_key_check('job_event_admissions')").all(),
+      ...this.db.prepare("PRAGMA foreign_key_check('job_rule_heads')").all(),
+      ...this.db.prepare("PRAGMA foreign_key_check('job_stream_coverage')").all(),
+    ];
+    if (violations.length) throw new Error('Stored job queue has broken background bindings');
+    const passes = this.db
+      .prepare(
+        `SELECT j.run_id,j.execution_id,j.stage_id,j.stream,j.pass_id,j.project,j.scope_json,j.rule_version,j.rules_json,j.generation,
+      c.generation AS bound_generation,c.pass_id AS bound_pass_id,i.owner_run_id,i.owner_generation,s.project AS snapshot_project,s.digest AS snapshot_digest,b.snapshot_digest AS bound_snapshot_digest,s.workflow_json
+      FROM job_passes j LEFT JOIN claim_import_passes c ON c.run_id=j.run_id AND c.execution_id=j.execution_id AND c.stream=j.stream
+      LEFT JOIN import_passes i ON i.stream=j.stream AND i.pass_id=j.pass_id
+      LEFT JOIN claim_bindings b ON b.run_id=j.run_id
+      LEFT JOIN schedule_snapshots s ON s.schedule_id=b.schedule_id AND s.revision=b.revision
+      ORDER BY j.run_id,j.execution_id`,
+      )
+      .all() as {
+      run_id: string;
+      execution_id: string;
+      stage_id: string | null;
+      stream: string;
+      pass_id: string;
+      project: string;
+      scope_json: string;
+      rule_version: string;
+      rules_json: string;
+      generation: string;
+      bound_generation: string | null;
+      bound_pass_id: string | null;
+      owner_run_id: string | null;
+      owner_generation: string | null;
+      snapshot_project: string | null;
+      snapshot_digest: string | null;
+      bound_snapshot_digest: string | null;
+      workflow_json: string | null;
+    }[];
+    for (const row of passes) {
+      let scope: unknown;
+      let rules: unknown;
+      let workflow: {
+        stages?: { id?: string; pageImport?: { version?: number; sourceId?: string; accountId?: string; streamId?: string } }[];
+      };
+      try {
+        scope = JSON.parse(row.scope_json);
+        rules = JSON.parse(row.rules_json);
+        workflow = JSON.parse(row.workflow_json ?? '') as typeof workflow;
+      } catch {
+        throw new Error('Stored job pass context is corrupt');
+      }
+      const value = scope as { sourceId?: unknown; accountId?: unknown; streamId?: unknown } | null;
+      const stages = workflow && typeof workflow === 'object' ? workflow.stages : undefined;
+      const scopeMatches = Boolean(
+        value &&
+        Object.keys(value).sort().join(',') === 'accountId,sourceId,streamId' &&
+        typeof value.sourceId === 'string' &&
+        value.sourceId &&
+        typeof value.accountId === 'string' &&
+        value.accountId &&
+        typeof value.streamId === 'string' &&
+        value.streamId &&
+        canonicalJson([row.project, value.sourceId, value.accountId, value.streamId]) === row.stream,
+      );
+      const registered =
+        Array.isArray(stages) &&
+        stages.some(
+          (stage) =>
+            stage.id === row.stage_id &&
+            stage.pageImport?.version === 1 &&
+            stage.pageImport.sourceId === value?.sourceId &&
+            stage.pageImport.accountId === value?.accountId &&
+            stage.pageImport.streamId === value?.streamId,
+        );
+      if (
+        !row.run_id ||
+        !row.execution_id ||
+        !row.pass_id ||
+        !row.stage_id ||
+        row.pass_id !== row.bound_pass_id ||
+        !row.rule_version ||
+        row.project !== row.snapshot_project ||
+        row.snapshot_digest !== row.bound_snapshot_digest ||
+        !scopeMatches ||
+        !registered ||
+        !Array.isArray(rules) ||
+        row.bound_generation !== row.generation ||
+        row.owner_run_id !== row.run_id ||
+        row.owner_generation !== row.generation
+      ) {
+        throw new Error('Stored job pass does not match its registered project, scope, or generation');
+      }
+      this.validateStream(row.stream);
+    }
+    const receipts = this.db
+      .prepare(
+        `SELECT j.stream,j.pass_id AS job_pass,r.pass_id,r.page_no,r.batch_digest,r.coverage,r.next_cursor,r.manual_digest,
+      g.stream AS graph_stream,g.pass_id AS graph_pass,g.page_no AS graph_page,g.next_cursor AS graph_cursor,g.done
+      FROM job_batch_receipts r LEFT JOIN job_passes j ON j.run_id=r.run_id AND j.execution_id=r.execution_id
+      LEFT JOIN graph_page_receipts g ON g.run_id=r.run_id AND g.execution_id=r.execution_id AND g.page_no=r.page_no
+      ORDER BY r.run_id,r.execution_id,r.page_no`,
+      )
+      .all() as {
+      stream: string | null;
+      job_pass: string | null;
+      pass_id: string;
+      page_no: number;
+      batch_digest: string;
+      coverage: string;
+      next_cursor: string | null;
+      manual_digest: string | null;
+      graph_stream: string | null;
+      graph_pass: string | null;
+      graph_page: number | null;
+      graph_cursor: string | null;
+      done: number | null;
+    }[];
+    for (const row of receipts) {
+      if (
+        row.stream === null ||
+        row.job_pass !== row.pass_id ||
+        row.graph_stream !== row.stream ||
+        row.graph_pass !== row.pass_id ||
+        row.graph_page !== row.page_no ||
+        row.graph_cursor !== row.next_cursor ||
+        row.done !== Number(row.next_cursor === null) ||
+        !/^[a-f0-9]{64}$/u.test(row.batch_digest) ||
+        !row.manual_digest ||
+        !/^[a-f0-9]{64}$/u.test(row.manual_digest) ||
+        !['partial', 'complete'].includes(row.coverage)
+      ) {
+        throw new Error('Stored job receipt does not match its graph page receipt');
+      }
+    }
+
+    const admissions = this.db
+      .prepare(
+        `SELECT a.project,a.stream,a.record_id,a.version,a.run_id,a.execution_id,a.page_no,
+          j.project AS job_project,j.stream AS job_stream,r.pass_id AS receipt_pass,g.stream AS graph_stream,g.pass_id AS graph_pass
+         FROM job_event_admissions a LEFT JOIN job_passes j ON j.run_id=a.run_id AND j.execution_id=a.execution_id
+         LEFT JOIN job_batch_receipts r ON r.run_id=a.run_id AND r.execution_id=a.execution_id AND r.page_no=a.page_no
+         LEFT JOIN graph_page_receipts g ON g.run_id=a.run_id AND g.execution_id=a.execution_id AND g.page_no=a.page_no
+         ORDER BY a.project,a.stream,a.record_id,a.version,a.run_id,a.execution_id,a.page_no`,
+      )
+      .all() as {
+      project: string;
+      stream: string;
+      record_id: string;
+      version: string;
+      job_project: string | null;
+      job_stream: string | null;
+      receipt_pass: string | null;
+      graph_stream: string | null;
+      graph_pass: string | null;
+    }[];
+    for (const row of admissions) {
+      if (
+        !row.project ||
+        row.job_project !== row.project ||
+        row.job_stream !== row.stream ||
+        !row.receipt_pass ||
+        row.graph_stream !== row.stream ||
+        row.graph_pass !== row.receipt_pass
+      ) {
+        throw new Error('Stored job event admission is not bound to its page receipt');
+      }
+      this.validateStream(row.stream);
+      const streamParts = JSON.parse(row.stream) as unknown[];
+      if (streamParts[0] !== row.project) throw new Error('Stored job event admission project does not match its stream');
+    }
+    const orphanHeads = this.db
+      .prepare(
+        `SELECT h.stream,h.record_id,h.version FROM job_event_heads h LEFT JOIN job_event_admissions a
+         ON a.stream=h.stream AND a.record_id=h.record_id AND a.version=h.version
+         WHERE a.stream IS NULL LIMIT 1`,
+      )
+      .get();
+    if (orphanHeads) throw new Error('Stored job event head has no positive receipt admission');
+    const orphanRules = this.db
+      .prepare(
+        'SELECT h.project,h.version FROM job_rule_heads h LEFT JOIN job_rules r ON r.project=h.project AND r.version=h.version WHERE r.version IS NULL LIMIT 1',
+      )
+      .get();
+    const missingRuleHead = this.db
+      .prepare('SELECT project FROM job_rules GROUP BY project EXCEPT SELECT project FROM job_rule_heads LIMIT 1')
+      .get();
+    if (orphanRules || missingRuleHead) throw new Error('Stored current job rules have no immutable definition or explicit selection');
+    const badCoverage = this.db
+      .prepare(
+        `SELECT c.stream FROM job_stream_coverage c LEFT JOIN job_batch_receipts r
+         ON r.run_id=c.run_id AND r.execution_id=c.execution_id AND r.page_no=c.page_no
+         LEFT JOIN job_passes j ON j.run_id=c.run_id AND j.execution_id=c.execution_id
+         WHERE c.confirmation<>'unknown' OR c.confirmed_cursor IS NOT NULL OR r.run_id IS NULL OR j.stream<>c.stream OR
+           r.coverage<>c.reported_coverage OR c.pass_terminated<>CASE WHEN r.next_cursor IS NULL THEN 1 ELSE 0 END LIMIT 1`,
+      )
+      .get();
+    if (badCoverage) throw new Error('Stored job coverage is not bound to an unconfirmed batch receipt');
+  }
+
   private insertScheduleRow(schedule: BackgroundSchedule): void {
     this.db
       .prepare(
@@ -685,6 +924,9 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
 
   private beginImportInTransaction(claim: BackgroundClaim, stream: string): { passId: string; cursor: string | null } {
     this.requireCurrentClaim(claim);
+    if (this.db.prepare('SELECT 1 FROM job_passes WHERE stream=? LIMIT 1').get(stream)) {
+      throw new Error('Job-bound stream cannot be opened through the generic import path');
+    }
     this.db.prepare('INSERT OR IGNORE INTO streams(stream,cursor,done,generation) VALUES(?,NULL,0,?)').run(stream, this.currentGeneration);
     const cursor = (this.db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string | null }).cursor;
     const active = this.db
@@ -715,14 +957,75 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     return { passId, cursor };
   }
 
+  private beginJobImportInTransaction(
+    claim: BackgroundClaim,
+    stream: string,
+    binding: { runId: string; executionId: string; stageId: string },
+  ): { passId: string; cursor: string | null } {
+    this.requireCurrentClaim(claim);
+    if (binding.runId !== claim.runId) throw new Error('Job import execution is not bound to this claim');
+    const active = this.db
+      .prepare(
+        `SELECT p.pass_id,p.done FROM current_imports c JOIN import_passes p ON p.stream=c.stream AND p.pass_id=c.pass_id
+         WHERE c.stream=?`,
+      )
+      .get(stream) as { pass_id: string; done: number } | undefined;
+    if (active && active.done === 0 && !this.db.prepare('SELECT 1 FROM job_passes WHERE pass_id=?').get(active.pass_id)) {
+      throw new Error('A generic import pass cannot be rebound as a job pass');
+    }
+    const cursor =
+      (this.db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string | null } | undefined)?.cursor ?? null;
+    if (active && active.done === 0) return { passId: active.pass_id, cursor };
+    const passId = randomUUID();
+    this.db.prepare('INSERT OR IGNORE INTO streams(stream,cursor,done,generation) VALUES(?,NULL,0,?)').run(stream, this.currentGeneration);
+    this.db
+      .prepare('INSERT INTO import_passes(stream,pass_id,done,owner_run_id,owner_generation) VALUES(?,?,0,?,?)')
+      .run(stream, passId, claim.runId, claim.generation);
+    this.db
+      .prepare('INSERT INTO current_imports(stream,pass_id) VALUES(?,?) ON CONFLICT(stream) DO UPDATE SET pass_id=excluded.pass_id')
+      .run(stream, passId);
+    this.db.prepare('INSERT INTO cursor_history(stream,pass_id,cursor_key) VALUES(?,?,?)').run(stream, passId, this.cursorKey(cursor));
+    this.db.prepare('UPDATE streams SET done=0,generation=? WHERE stream=?').run(this.currentGeneration, stream);
+    return { passId, cursor };
+  }
+
   page(claim: BackgroundClaim, stream: string, passId: string, previous: string | null, page: BackgroundPage): number {
     this.validateStream(stream);
     validatePage(page);
     return this.transaction(() => this.pageInTransaction(claim, stream, passId, previous, page));
   }
 
-  private pageInTransaction(claim: BackgroundClaim, stream: string, passId: string, previous: string | null, page: BackgroundPage): number {
+  private pageInTransaction(
+    claim: BackgroundClaim,
+    stream: string,
+    passId: string,
+    previous: string | null,
+    page: BackgroundPage,
+    jobBinding?: { runId: string; executionId: string; stageId: string },
+  ): number {
     this.requireCurrentClaim(claim);
+    const exactJobPass = this.db
+      .prepare('SELECT run_id,execution_id,stage_id,stream,pass_id,generation FROM job_passes WHERE pass_id=?')
+      .get(passId) as
+      { run_id: string; execution_id: string; stage_id: string | null; stream: string; pass_id: string; generation: string } | undefined;
+    const reservedStream = this.db.prepare('SELECT 1 FROM job_passes WHERE stream=? LIMIT 1').get(stream);
+    if (exactJobPass || reservedStream) {
+      if (
+        !jobBinding ||
+        !exactJobPass ||
+        jobBinding.runId !== claim.runId ||
+        exactJobPass.run_id !== jobBinding.runId ||
+        exactJobPass.execution_id !== jobBinding.executionId ||
+        exactJobPass.stage_id !== jobBinding.stageId ||
+        exactJobPass.stream !== stream ||
+        exactJobPass.pass_id !== passId ||
+        exactJobPass.generation !== claim.generation
+      ) {
+        throw new Error('Job-bound import requires its domain transaction participant');
+      }
+    } else if (jobBinding) {
+      throw new Error('Job transaction participant has no durable job pass binding');
+    }
     const pass = this.db
       .prepare('SELECT done,owner_run_id,owner_generation FROM import_passes WHERE stream=? AND pass_id=?')
       .get(stream, passId) as { done: number; owner_run_id: string | null; owner_generation: string | null } | undefined;

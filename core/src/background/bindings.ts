@@ -356,7 +356,8 @@ export function createBackgroundBindings(
         const snapshotRow = db
           .prepare('SELECT project,request,workflow_json,base_sha,digest FROM schedule_snapshots WHERE schedule_id=? AND revision=?')
           .get(row.binding_schedule_id, row.binding_revision) as SnapshotRow | undefined;
-        if (readSnapshot(snapshotRow).digest !== row.snapshot_digest) throw new Error('Bound snapshot changed before adoption');
+        const verifiedSnapshot = readSnapshot(snapshotRow);
+        if (verifiedSnapshot.digest !== row.snapshot_digest) throw new Error('Bound snapshot changed before adoption');
         const unlinked = db
           .prepare(
             `SELECT count(*) AS count FROM import_passes p
@@ -369,6 +370,102 @@ export function createBackgroundBindings(
           )
           .get(expected.runId, expected.generation, expected.runId) as { count: number };
         if (unlinked.count !== 0) throw new Error('Active import passes are not bound to the reviewed claim');
+
+        const activePasses = db
+          .prepare(
+            `SELECT p.stream,p.pass_id,p.owner_run_id,p.owner_generation,p.done,
+                    c.run_id AS binding_run_id,c.execution_id,c.stream AS binding_stream,c.pass_id AS binding_pass_id,
+                    c.generation AS binding_generation,
+                    j.run_id AS job_run_id,j.execution_id AS job_execution_id,j.stage_id,j.stream AS job_stream,
+                    j.pass_id AS job_pass_id,j.project,j.scope_json,j.generation AS job_generation
+             FROM import_passes p JOIN current_imports current ON current.stream=p.stream AND current.pass_id=p.pass_id
+             LEFT JOIN claim_import_passes c ON c.run_id=? AND c.stream=p.stream AND c.pass_id=p.pass_id
+             LEFT JOIN job_passes j ON j.run_id=c.run_id AND j.execution_id=c.execution_id
+             WHERE p.owner_run_id=? AND p.owner_generation=? AND p.done=0
+             ORDER BY p.stream,p.pass_id`,
+          )
+          .all(expected.runId, expected.runId, expected.generation) as {
+          stream: string;
+          pass_id: string;
+          owner_run_id: string;
+          owner_generation: string;
+          done: number;
+          binding_run_id: string | null;
+          execution_id: string | null;
+          binding_stream: string | null;
+          binding_pass_id: string | null;
+          binding_generation: string | null;
+          job_run_id: string | null;
+          job_execution_id: string | null;
+          stage_id: string | null;
+          job_stream: string | null;
+          job_pass_id: string | null;
+          project: string | null;
+          scope_json: string | null;
+          job_generation: string | null;
+        }[];
+        const jobParticipants: { runId: string; executionId: string; stream: string; passId: string }[] = [];
+        for (const active of activePasses) {
+          if (
+            active.done !== 0 ||
+            active.owner_run_id !== expected.runId ||
+            active.owner_generation !== expected.generation ||
+            active.binding_run_id !== expected.runId ||
+            active.binding_stream !== active.stream ||
+            active.binding_pass_id !== active.pass_id ||
+            active.binding_generation !== expected.generation ||
+            typeof active.execution_id !== 'string'
+          ) {
+            throw new Error('Active import pass binding changed before adoption');
+          }
+          if (active.job_run_id === null) continue;
+
+          let scope: { sourceId?: unknown; accountId?: unknown; streamId?: unknown };
+          try {
+            scope = JSON.parse(active.scope_json ?? '') as typeof scope;
+          } catch {
+            throw new Error('Active job pass scope is corrupt before adoption');
+          }
+          const scopeMatches =
+            Boolean(scope && typeof scope === 'object' && !Array.isArray(scope)) &&
+            Object.keys(scope).sort().join(',') === 'accountId,sourceId,streamId' &&
+            typeof scope.sourceId === 'string' &&
+            scope.sourceId.length > 0 &&
+            typeof scope.accountId === 'string' &&
+            scope.accountId.length > 0 &&
+            typeof scope.streamId === 'string' &&
+            scope.streamId.length > 0 &&
+            canonicalJson(scope) === active.scope_json;
+          const stages = verifiedSnapshot.workflow.stages as {
+            id?: string;
+            pageImport?: { version?: number; sourceId?: string; accountId?: string; streamId?: string };
+          }[];
+          const stage = stages.find((candidate) => candidate.id === active.stage_id);
+          const pageImport = stage?.pageImport;
+          if (
+            active.job_run_id !== expected.runId ||
+            active.job_execution_id !== active.execution_id ||
+            active.job_stream !== active.stream ||
+            active.job_pass_id !== active.pass_id ||
+            active.project !== verifiedSnapshot.project ||
+            active.job_generation !== expected.generation ||
+            !scopeMatches ||
+            !pageImport ||
+            pageImport.version !== 1 ||
+            scope.sourceId !== pageImport.sourceId ||
+            scope.accountId !== pageImport.accountId ||
+            scope.streamId !== pageImport.streamId ||
+            JSON.stringify([active.project, scope.sourceId, scope.accountId, scope.streamId]) !== active.stream
+          ) {
+            throw new Error('Active job pass does not match its immutable scope and snapshot before adoption');
+          }
+          jobParticipants.push({
+            runId: active.job_run_id,
+            executionId: active.job_execution_id,
+            stream: active.job_stream,
+            passId: active.job_pass_id,
+          });
+        }
         db.prepare('UPDATE claims SET generation=? WHERE run_id=? AND generation=? AND outcome IS NULL').run(
           currentGeneration,
           expected.runId,
@@ -392,6 +489,40 @@ export function createBackgroundBindings(
            (SELECT p.stream FROM import_passes p JOIN current_imports c ON c.stream=p.stream AND c.pass_id=p.pass_id
             WHERE p.owner_run_id=? AND p.owner_generation=? AND p.done=0)`,
         ).run(currentGeneration, expected.runId, currentGeneration);
+
+        const adoptJobPass = db.prepare(
+          `UPDATE job_passes SET generation=? WHERE run_id=? AND execution_id=? AND stream=? AND pass_id=? AND generation=?`,
+        );
+        const verifyAdoptedJobPass = db.prepare(
+          `SELECT count(*) AS count FROM job_passes j
+           JOIN claim_import_passes c ON c.run_id=j.run_id AND c.execution_id=j.execution_id AND c.stream=j.stream AND c.pass_id=j.pass_id
+           JOIN import_passes p ON p.stream=j.stream AND p.pass_id=j.pass_id
+           JOIN current_imports current ON current.stream=p.stream AND current.pass_id=p.pass_id
+           WHERE j.run_id=? AND j.execution_id=? AND j.stream=? AND j.pass_id=? AND j.generation=?
+             AND c.generation=? AND p.owner_run_id=? AND p.owner_generation=? AND p.done=0`,
+        );
+        for (const participant of jobParticipants) {
+          const changed = adoptJobPass.run(
+            currentGeneration,
+            participant.runId,
+            participant.executionId,
+            participant.stream,
+            participant.passId,
+            expected.generation,
+          );
+          if (Number(changed.changes) !== 1) throw new Error('Active job pass changed during reviewed adoption');
+          const verified = verifyAdoptedJobPass.get(
+            participant.runId,
+            participant.executionId,
+            participant.stream,
+            participant.passId,
+            currentGeneration,
+            currentGeneration,
+            expected.runId,
+            currentGeneration,
+          ) as { count: number };
+          if (Number(verified.count) !== 1) throw new Error('Adopted job pass binding failed verification');
+        }
         return { ...expected, generation: currentGeneration };
       });
     },
