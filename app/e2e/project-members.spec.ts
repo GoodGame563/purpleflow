@@ -2061,12 +2061,30 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await picker.dispatchEvent('keydown', { key: 'Escape' });
       await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true })));
       await expect(picker).toHaveValue('read');
-      // A trailing native change from that consumed cancel cannot resurrect write.
+      // Blur can precede one trailing native change from that consumed cancel.
+      await picker.dispatchEvent('focusout', { bubbles: true });
       await picker.evaluate((el: HTMLSelectElement) => {
         el.value = 'write';
         el.dispatchEvent(new Event('change', { bubbles: true }));
       });
       await expect(picker).toHaveValue('read');
+      // The tail guard is consumed once; a fresh accessibility/selectOption change is valid.
+      await picker.selectOption('none');
+      await expect(picker).toHaveValue('none');
+
+      // A fresh focus also ends an unconsumed cancel tail before a new action.
+      await picker.selectOption('read');
+      await picker.dispatchEvent('pointerdown', { button: 0 });
+      await picker.evaluate((el: HTMLSelectElement) => {
+        el.value = 'write';
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true })));
+      await expect(picker).toHaveValue('read');
+      await picker.dispatchEvent('focusout', { bubbles: true });
+      await picker.dispatchEvent('focusin', { bubbles: true });
+      await picker.selectOption('none');
+      await expect(picker).toHaveValue('none');
       expect(fs.readFileSync(persistedPath, 'utf8')).toBe(persistedBeforePicker);
 
       // Native Enter and pointer-option confirmation both close with button -1.

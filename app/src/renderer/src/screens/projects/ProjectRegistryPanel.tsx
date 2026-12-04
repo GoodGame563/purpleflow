@@ -108,12 +108,18 @@ function PermissionSelect({
         if (event.nativeEvent.button === -1 && interaction.current && owns(interaction.current)) invalidate();
       }}
       onBlur={finish}
+      onFocus={() => {
+        // Refocusing starts a fresh accessibility/native selection action.
+        cancelled.current = null;
+      }}
       onChange={(event) => {
         if (!alive.current || latest.current.disabled || event.currentTarget !== element.current || !event.currentTarget.isConnected)
           return;
         const cancelledSession = cancelled.current;
-        if (cancelledSession && owns(cancelledSession)) latest.current.onLevel(cancelledSession.opening);
-        else latest.current.onLevel(event.currentTarget.value as ProjectAccessLevel);
+        if (cancelledSession && owns(cancelledSession)) {
+          cancelled.current = null;
+          latest.current.onLevel(cancelledSession.opening);
+        } else latest.current.onLevel(event.currentTarget.value as ProjectAccessLevel);
       }}
     >
       {LEVELS.map((level) => (
