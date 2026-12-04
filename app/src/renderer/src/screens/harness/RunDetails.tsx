@@ -118,6 +118,7 @@ export function RunDetails({
   stop?: () => void;
   submit: (stageId: string, evidence: HarnessEvidence) => Promise<void>;
 }) {
+  const ordinaryRun = isOrdinaryRun(run);
   const quarantineRows = run.quarantineReason
     ? run.attempts.flatMap((attempt) =>
         attempt.stages.map((result) => ({
@@ -140,7 +141,9 @@ export function RunDetails({
         {run.quarantineReason ? (
           <span className="harness-status is-quarantined">Карантин</span>
         ) : (
-          <span className={`harness-status is-${run.status}`}>{STATUS[run.status]}</span>
+          <span className={`harness-status is-${run.status}`}>
+            {ordinaryRun && run.status === 'passed' ? 'Исполнение завершено' : STATUS[run.status]}
+          </span>
         )}
       </div>
       <p className="harness-request">{run.request}</p>
@@ -275,7 +278,9 @@ export function RunDetails({
                         {stage?.kind === 'program' ? 'Программа' : stage?.kind === 'agent' ? 'Codex CLI' : 'Внешний отчёт'}
                       </span>
                     </div>
-                    <span className={`harness-status is-${result.status}`}>{STATUS[result.status]}</span>
+                    <span className={`harness-status is-${result.status}`}>
+                      {ordinaryRun && stage?.kind === 'agent' && result.status === 'passed' ? 'Ответ получен' : STATUS[result.status]}
+                    </span>
                   </div>
                   {stage?.kind === 'program' && (
                     <div className="harness-command">
@@ -357,12 +362,15 @@ export function RunDetails({
                           ? 'координатор после изменений агента'
                           : result.agentExecution.commitActor === 'agent'
                             ? 'агент'
-                            : 'без изменений'}
+                            : ordinaryRun
+                              ? 'Изменений в рабочей копии нет'
+                              : 'без изменений'}
                       </div>
                       <div>
                         Токены: вход {result.agentExecution.usage.input} · выход {result.agentExecution.usage.output}
                       </div>
                       <div className="mono harness-wrap">Сессия Codex: {result.agentExecution.sessionId}</div>
+                      {ordinaryRun && <div>Проверка результата выполняется отдельно</div>}
                       <div>Строгая граница чтения не подтверждена · V2</div>
                     </div>
                   )}
