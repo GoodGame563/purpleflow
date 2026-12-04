@@ -20,6 +20,36 @@ function snapshot(id: string, status: HarnessRun['status'] = 'passed', updatedAt
   } as unknown as HarnessRun;
 }
 
+test('ordinary retry remains admitted after cycle six while unchanged graph policy keeps its bound', () => {
+  const operations = new HarnessOperations('project-cap');
+  operations.selectRun('run-cap');
+  const run = snapshot('run-cap', 'blocked');
+  run.projectPath = 'project-cap';
+  run.cycle = 6;
+  run.workflow = {
+    version: 1,
+    name: 'Ordinary',
+    stages: [
+      {
+        id: 'executor',
+        title: 'Executor',
+        role: 'executor',
+        kind: 'agent',
+        adapter: 'codex',
+        timeoutMs: 1000,
+        isolation: 'read-only',
+        profile: { model: 'legacy', effort: 'legacy', instructions: '', skills: [], tools: [] },
+        runtime: { kind: 'purpleflow', model: 'gpt-6.1-sol', effort: 'high', instructions: '', access: 'builtin-workspace-write' },
+      },
+    ],
+  };
+  operations.mergeSnapshot(run, operations.issueRequest('get', run.id));
+  assert.equal(operations.canRetrySelectedRun(), true);
+  const graph = { ...run, workflow: { version: 2 as const, name: 'Held graph', stages: [], edges: [] }, updatedAt: time(2) };
+  operations.mergeSnapshot(graph, operations.issueRequest('get', graph.id));
+  assert.equal(operations.canRetrySelectedRun(), false);
+});
+
 test('new workflow remains startable, while selecting or reselecting a cached row revokes admission synchronously', () => {
   const operations = new HarnessOperations('project-a');
   assert.equal(operations.canStart(), true);

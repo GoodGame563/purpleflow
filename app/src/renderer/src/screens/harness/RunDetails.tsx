@@ -5,6 +5,7 @@ import { Button, Field, TextArea } from '../../components/ui';
 import { cleanErr } from '../../lib/api';
 import { duration } from '../../lib/format';
 import { parseEvidence, ROLE_OPTIONS } from './draft';
+import { isOrdinaryRun } from './operations';
 
 export const STATUS: Record<HarnessRun['status'] | HarnessStageResult['status'], string> = {
   pending: 'В очереди',
@@ -132,7 +133,8 @@ export function RunDetails({
         <div>
           <h2>{run.workflow.name}</h2>
           <span className="harness-meta mono">
-            {run.id} · цикл {run.cycle}/6
+            {run.id} · цикл {run.cycle}
+            {isOrdinaryRun(run) ? '' : '/6'}
           </span>
         </div>
         {run.quarantineReason ? (
@@ -202,14 +204,14 @@ export function RunDetails({
           <div className="harness-retry">
             <Button
               icon={<RotateCcw size={15} />}
-              disabled={!selectionReady || run.cycle >= 6 || Boolean(run.quarantineReason)}
+              disabled={!selectionReady || (!isOrdinaryRun(run) && run.cycle >= 6) || Boolean(run.quarantineReason)}
               busy={busy}
               onClick={retry}
             >
               Новый цикл
             </Button>
             <span className="harness-meta">
-              {run.cycle >= 6
+              {!isOrdinaryRun(run) && run.cycle >= 6
                 ? 'Достигнут предел шести циклов. Нужен разбор результатов'
                 : 'Повторит исходный снимок сценария с причинами предыдущего отказа'}
             </span>

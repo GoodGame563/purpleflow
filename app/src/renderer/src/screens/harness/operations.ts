@@ -1,5 +1,11 @@
 import type { HarnessEvidence, HarnessRun } from '@purpleflow/core';
 
+export const isOrdinaryRun = (run: HarnessRun): boolean =>
+  run.workflow.version === 1 &&
+  run.workflow.stages.length === 1 &&
+  run.workflow.stages[0].kind === 'agent' &&
+  run.workflow.stages[0].runtime?.kind === 'purpleflow';
+
 export interface HarnessOperation {
   readonly project: string;
   readonly runId: string;
@@ -154,7 +160,7 @@ export class HarnessOperations {
     return Boolean(
       run &&
       (run.status === 'failed' || run.status === 'blocked' || (run.status === 'interrupted' && run.workflow.version !== 2)) &&
-      run.cycle < 6,
+      (isOrdinaryRun(run) || run.cycle < 6),
     );
   }
 

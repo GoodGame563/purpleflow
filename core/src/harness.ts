@@ -147,6 +147,15 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
   return workflow;
 }
 
+function isOrdinaryWorkflow(workflow: HarnessWorkflow): boolean {
+  return (
+    workflow.version === 1 &&
+    workflow.stages.length === 1 &&
+    workflow.stages[0].kind === 'agent' &&
+    workflow.stages[0].runtime?.kind === 'purpleflow'
+  );
+}
+
 export function defaultHarnessWorkflow(): HarnessWorkflow {
   const titles: Record<HarnessRole, string> = {
     planner: 'Планирование',
@@ -574,9 +583,10 @@ export class HarnessService {
     const file = this.file(id);
     if (!fs.existsSync(file)) return null;
     const run = JSON.parse(fs.readFileSync(file, 'utf8')) as HarnessRun;
-    if (run.id !== id || !Array.isArray(run.attempts) || !Number.isSafeInteger(run.cycle) || run.cycle < 1 || run.cycle > 6)
+    if (run.id !== id || !Array.isArray(run.attempts) || !Number.isSafeInteger(run.cycle) || run.cycle < 1)
       throw new Error('Invalid persisted Harness run');
     validateHarnessWorkflow(run.workflow);
+    if (run.cycle > 6 && !isOrdinaryWorkflow(run.workflow)) throw new Error('Invalid persisted Harness run');
     if (run.workflow.version === 2 && run.storageFault !== undefined) text(run.storageFault, 'graph storage fault', 2000);
     if (
       run.workflow.version === 2 &&
@@ -2405,7 +2415,9 @@ export class HarnessService {
       if (run.joint?.phase === 'issued' || (run.joint && run.status === 'interrupted'))
         throw new Error('Unknown joint program outcome; no replay');
       if (!['failed', 'blocked', 'interrupted'].includes(run.status)) throw new Error('Only failed, blocked or interrupted runs can retry');
-      if (run.cycle >= 6) throw new Error('Six cycles exhausted; user decision required');
+      const ordinary = !run.joint && isOrdinaryWorkflow(run.workflow);
+      if (!ordinary && run.cycle >= 6) throw new Error('Six cycles exhausted; user decision required');
+      if (!Number.isSafeInteger(run.cycle + 1)) throw new Error('Cycle identity exceeds safe integer range');
       this.checkProgramTrust(run.projectPath, run.workflow);
       const rev = await this.revision(run.projectPath);
       if (!rev.clean) throw new Error('Project must have a clean committed revision before retry');
@@ -2416,8 +2428,6 @@ export class HarnessService {
       delete run.candidateSha;
       run.attempts.push(this.attempt(run.workflow, run.cycle));
       if (run.joint) run.joint = { phase: 'preparing', cycle: run.cycle, checkExecutionId: randomUUID() };
-      const ordinary =
-        !run.joint && run.workflow.stages.length === 1 && run.workflow.stages[0].kind === 'agent' && run.workflow.stages[0].runtime;
       if (ordinary) {
         run.status = 'running';
         run.ownerPid = process.pid;
@@ -2426,13 +2436,7 @@ export class HarnessService {
       if (ordinary) return run;
       return this.drive(run);
     });
-    if (
-      !renewed.joint &&
-      renewed.status === 'running' &&
-      renewed.workflow.stages.length === 1 &&
-      renewed.workflow.stages[0].kind === 'agent' &&
-      renewed.workflow.stages[0].runtime
-    ) {
+    if (!renewed.joint && renewed.status === 'running' && isOrdinaryWorkflow(renewed.workflow)) {
       this.launch(renewed);
       return structuredClone(renewed);
     }

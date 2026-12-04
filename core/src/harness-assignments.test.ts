@@ -370,6 +370,46 @@ test(
     assert.equal(retriedStopped.attempts[1].stages[0].agentExecution, undefined);
     assert.equal(retriedStopped.attempts[1].stages[0].unknown, true);
     assert.notEqual(retriedStopped.attempts[1].stages[0].executionId, stoppedRow.executionId);
+    // Seed explicitly nonexecuted history so the cap regression needs only two synthetic runner calls.
+    const history = structuredClone(retriedStopped);
+    for (let cycle = 3; cycle <= 6; cycle++)
+      history.attempts.push({
+        cycle,
+        stages: [
+          {
+            stageId: stage.id,
+            status: 'blocked',
+            unknown: true,
+            executionId: `synthetic-nonexecuted-history-${cycle}`,
+            message: 'SYNTHETIC historical row, no model dispatched',
+            tools: [],
+            artifacts: [],
+          },
+        ],
+      });
+    history.cycle = 6;
+    history.status = 'blocked';
+    fs.writeFileSync(path.join(f.data, 'harness', 'runs', `${history.id}.json`), JSON.stringify(history));
+    const historyPrefix = structuredClone(history.attempts);
+    const historyCalls = calls;
+    outcome = 'callbackError';
+    const cycleIds: string[] = [];
+    for (const cycle of [7, 8]) {
+      const reopened = new HarnessService(f.data, f.env, f.reopen(), backend());
+      const scheduled = await reopened.retry(history.id);
+      assert.equal(scheduled.status, 'running');
+      const settled = await terminal({ getHarnessRun: (id) => reopened.get(id) }, history.id);
+      assert.equal(settled.cycle, cycle);
+      assert.equal(settled.status, 'blocked');
+      assert.deepEqual(settled.attempts.slice(0, 6), historyPrefix);
+      cycleIds.push(settled.attempts.at(-1)!.stages[0].executionId!);
+      const fresh = await new HarnessService(f.data, f.env, f.reopen(), backend()).get(history.id);
+      assert.equal(fresh?.cycle, cycle);
+      assert.equal(fresh?.attempts.length, cycle);
+    }
+    assert.equal(new Set(cycleIds).size, 2);
+    assert.ok(cycleIds.every((id) => !historyPrefix.some((attempt) => attempt.stages.some((row) => row.executionId === id))));
+    assert.equal(calls, historyCalls + 2, 'reopen neither replays old executions nor dispatches seven models');
     const realClean = f.git.cleanWorktree.bind(f.git);
     const realCommit = f.git.commitAll.bind(f.git);
     let coordinatorCalls = 0;
