@@ -114,6 +114,9 @@ export class Orchestrator implements CoreApi {
   getHarnessRun(id: string) {
     return this.harness.get(id);
   }
+  stopHarnessRun(id: string) {
+    return this.harness.stop(id);
+  }
   recordHarnessEvidence(id: string, stageId: string, evidence: HarnessEvidence) {
     return this.harness.evidence(id, stageId, evidence);
   }

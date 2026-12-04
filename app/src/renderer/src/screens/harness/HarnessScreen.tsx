@@ -814,6 +814,14 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                     busy={busy}
                     selectionReady={selectionConfirmed}
                     submit={submit}
+                    stop={() =>
+                      void action(async (operation) => {
+                        if (!operations.current.isCurrent(operation, true)) throw new Error('Выбор прогона изменился');
+                        const requestToken = operations.current.issueRequest('action', operation.runId);
+                        const next = await bridge.core.stopHarnessRun(operation.runId);
+                        acceptRun(next, operation, requestToken, false, true);
+                      })
+                    }
                     retry={() =>
                       void action(async (operation) => {
                         if (!operations.current.isCurrent(operation, true) || !operations.current.canRetrySelectedRun(operation.runId)) {

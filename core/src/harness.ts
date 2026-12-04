@@ -214,6 +214,7 @@ function alive(pid: number): boolean {
 export class HarnessService {
   private readonly dir: string;
   private readonly active = new Map<string, Promise<void>>();
+  private readonly stopRequests = new Set<string>();
   private readonly graphQueue = new Map<string, Promise<void>>();
   private readonly graphFaults = new Map<string, string>();
   private readonly graphSettlements = new Map<string, Map<string, GraphSettlement>>();
@@ -1069,6 +1070,34 @@ export class HarnessService {
       .finally(() => this.active.delete(run.id));
     this.active.set(run.id, task);
     return structuredClone(run);
+  }
+
+  async stop(id: string): Promise<HarnessRun> {
+    const snapshot = this.load(id);
+    if (!snapshot) throw new Error('Harness run not found');
+    if (snapshot.workflow.version !== 1 || !snapshot.workflow.stages.some((s) => s.kind === 'agent' && s.runtime))
+      throw new Error('Stop is available for ordinary Codex runs');
+    if (snapshot.status !== 'running') return (await this.get(id))!;
+    this.stopRequests.add(id);
+    await this.codex?.stop(id);
+    await killGroup(`harness-${id}`);
+    await this.active.get(id);
+    return this.locked(id, async () => {
+      const run = this.load(id)!;
+      if (run.status === 'passed') return run;
+      run.status = 'interrupted';
+      run.stop = 'interrupted';
+      delete run.ownerPid;
+      for (const row of this.stages(run)) {
+        if (row.launchState === 'issued' && !row.agentExecution) {
+          row.status = 'blocked';
+          row.unknown = true;
+          row.message ??= 'Остановка запрошена; результат не подтверждён. Изменения могут остаться в выданной рабочей копии.';
+        } else if (row.status === 'pending') row.status = 'skipped';
+      }
+      this.save(run);
+      return run;
+    });
   }
 
   /** Settled internal API for deterministic callers; desktop uses begin. */
@@ -2089,6 +2118,12 @@ export class HarnessService {
     run.status = 'running';
     run.ownerPid = process.pid;
     for (let index = 0; index < run.workflow.stages.length; index++) {
+      if (this.stopRequests.has(run.id)) {
+        run.status = 'interrupted';
+        delete run.ownerPid;
+        this.save(run);
+        return run;
+      }
       const stage = run.workflow.stages[index];
       const result = this.stages(run)[index];
       if (result.status === 'passed') continue;
@@ -2129,6 +2164,7 @@ export class HarnessService {
             }
             const leases = await this.assignments.allocate(target, result.assignment);
             if (stage.runtime && this.codex) {
+              if (this.stopRequests.has(run.id)) throw new Error('Остановка запрошена до запуска Codex');
               result.status = 'running';
               result.events = [];
               result.launchState = 'issued';
@@ -2362,6 +2398,8 @@ export class HarnessService {
       if (!rev.clean) throw new Error('Project must have a clean committed revision before retry');
       run.cycle++;
       run.baseSha = rev.sha;
+      this.stopRequests.delete(id);
+      delete run.stop;
       delete run.candidateSha;
       run.attempts.push(this.attempt(run.workflow, run.cycle));
       if (run.joint) run.joint = { phase: 'preparing', cycle: run.cycle, checkExecutionId: randomUUID() };

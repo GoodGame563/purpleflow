@@ -71,7 +71,7 @@ export function StageEditor({
             value={stage.runtime ? 'purpleflow' : 'strict'}
             options={[
               { value: 'strict', label: 'Строгий профиль · без подтверждённого адаптера недоступен' },
-              { value: 'purpleflow', label: 'Штатный Codex PurpleFlow · встроенные инструменты' },
+              { value: 'purpleflow', label: 'Штатный Codex PurpleFlow · только исполнитель', disabled: stage.role !== 'executor' },
             ]}
             onChange={(mode) =>
               update({
@@ -117,6 +117,11 @@ export function StageEditor({
         </>
       ) : stage.kind === 'agent' && stage.runtime ? (
         <>
+          {stage.role !== 'executor' && (
+            <p className="harness-error">
+              Штатный Codex доступен только для роли «Исполнитель». Выберите эту роль или верните строгий профиль.
+            </p>
+          )}
           <div className="harness-fields">
             <Field label="Модель штатного Codex">
               <Input value={stage.runtime.model} onChange={(e) => update({ runtime: { ...stage.runtime!, model: e.target.value } })} />

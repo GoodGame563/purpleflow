@@ -283,13 +283,14 @@ test(
     const stoppingService = new HarnessService(f.data, f.env, f.reopen(), stoppingBackend);
     const stopping = await stoppingService.begin(f.two, 'Synthetic stop before coordinator commit', config);
     await entered;
-    const stopped = stoppingBackend.stop(stopping.id);
+    const stopped = stoppingService.stop(stopping.id);
     releaseRunner();
     await stopped;
     const stoppedRun = await terminal({ getHarnessRun: (id) => stoppingService.get(id) }, stopping.id);
-    assert.equal(stoppedRun.status, 'blocked');
+    assert.equal(stoppedRun.status, 'interrupted');
     const stoppedRow = stoppedRun.attempts[0].stages[0];
     assert.equal(stoppedRow.agentExecution, undefined);
+    assert.equal(stoppedRow.unknown, true);
     const stoppedIssue = JSON.parse(
       fs.readFileSync(path.join(f.data, 'harness', 'executions', `${stoppedRow.executionId}.issued.json`), 'utf8'),
     );

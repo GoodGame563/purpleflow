@@ -79,6 +79,7 @@ export interface CoreApi {
   ): Promise<HarnessRun>;
   listHarnessRuns(projectPath: string, options?: { scope: 'project-members' }): Promise<HarnessRun[]>;
   getHarnessRun(id: string): Promise<HarnessRun | null>;
+  stopHarnessRun(id: string): Promise<HarnessRun>;
   recordHarnessEvidence(id: string, stageId: string, evidence: HarnessEvidence): Promise<HarnessRun>;
   retryHarnessRun(id: string): Promise<HarnessRun>;
   dispatch(cmd: CoreCommand): Promise<{ runId: string }>;

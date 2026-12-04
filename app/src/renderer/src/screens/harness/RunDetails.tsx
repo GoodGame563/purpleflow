@@ -107,12 +107,14 @@ export function RunDetails({
   busy,
   selectionReady,
   retry,
+  stop,
   submit,
 }: {
   run: HarnessRun;
   busy: boolean;
   selectionReady: boolean;
   retry: () => void;
+  stop?: () => void;
   submit: (stageId: string, evidence: HarnessEvidence) => Promise<void>;
 }) {
   const quarantineRows = run.quarantineReason
@@ -186,6 +188,14 @@ export function RunDetails({
           </details>
         </aside>
       )}
+      {run.status === 'running' &&
+        run.workflow.version === 1 &&
+        run.workflow.stages.some((s) => s.kind === 'agent' && s.runtime) &&
+        stop && (
+          <Button busy={busy} disabled={!selectionReady || Boolean(run.quarantineReason)} onClick={stop}>
+            Остановить штатный Codex
+          </Button>
+        )}
       {['failed', 'blocked', 'interrupted'].includes(run.status) &&
         !(run.status === 'interrupted' && run.workflow.version === 2) &&
         !(run.joint && (run.joint.phase === 'issued' || run.status === 'interrupted')) && (

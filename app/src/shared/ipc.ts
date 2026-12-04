@@ -195,6 +195,7 @@ export const CORE_METHODS: Record<CoreMethod, true> = {
   startHarnessRun: true,
   listHarnessRuns: true,
   getHarnessRun: true,
+  stopHarnessRun: true,
   recordHarnessEvidence: true,
   retryHarnessRun: true,
   dispatch: true,
