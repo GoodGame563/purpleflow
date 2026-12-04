@@ -72,6 +72,24 @@ const UI16_STAGES = [
   ['auditor', 'Аудит'],
 ] as const;
 let ui16GateSequence = 0;
+const PERMISSION_LABEL: Record<UI16Level, string> = { none: 'Нет доступа', read: 'Чтение', write: 'Запись' };
+async function permissionList(control: Locator): Promise<Locator> {
+  await expect(control).toHaveAttribute('aria-expanded', 'true');
+  const id = await control.getAttribute('aria-controls');
+  expect(id).toBeTruthy();
+  const list = control.page().locator(`[role="listbox"][id=${JSON.stringify(id)}]`);
+  await expect(list).toHaveAttribute('aria-label', (await control.getAttribute('aria-label'))!);
+  await expect(list).toBeVisible();
+  return list;
+}
+async function choosePermission(control: Locator, level: UI16Level): Promise<void> {
+  await expect(control).toHaveAttribute('aria-expanded', 'false');
+  await control.click();
+  const list = await permissionList(control);
+  await list.getByRole('option', { name: PERMISSION_LABEL[level], exact: true }).click();
+  await expect(control).toHaveText(PERMISSION_LABEL[level]);
+  await expect(control).toHaveAttribute('aria-expanded', 'false');
+}
 
 async function ui16Bound<T>(work: () => Promise<T>, timeout: number, phase: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -172,7 +190,9 @@ async function ui16CreateFixture(): Promise<UI16Fixture> {
     },
     async select(project: UI16ProjectRef, executor: UI16Level = 'none') {
       await f.selectOnly(project);
-      await expect(registry.getByRole('combobox', { name: `Исполнитель, ${project.root}`, exact: true })).toHaveValue(executor);
+      await expect(registry.getByRole('combobox', { name: `Исполнитель, ${project.root}`, exact: true })).toHaveText(
+        PERMISSION_LABEL[executor],
+      );
     },
     async cleanup(primaryError?: unknown) {
       if (closed) return;
@@ -226,7 +246,7 @@ async function ui16CreateFixture(): Promise<UI16Fixture> {
     f.b = ui16ProjectRef(projects, path.join(box.root, 'ui16-project-b'));
     await expect(registry.getByLabel('Зарегистрированный проект')).toHaveValue(f.b.id);
     await expect(registry.locator('.project-registry-member code[title]')).toHaveAttribute('title', f.b.root);
-    await expect(registry.getByRole('combobox', { name: `Исполнитель, ${f.b.root}`, exact: true })).toHaveValue('none');
+    await expect(registry.getByRole('combobox', { name: `Исполнитель, ${f.b.root}`, exact: true })).toHaveText(PERMISSION_LABEL['none']);
     return f;
   } catch (error) {
     await f.cleanup(error);
@@ -413,19 +433,25 @@ async function ui16Snapshot(f: UI16Fixture): Promise<UI16Snapshot> {
   return f.l.page.evaluate(() => {
     const root = document.querySelector('.project-registry');
     if (!root) throw new Error('Project registry is not mounted');
-    const rights = [...root.querySelectorAll('.project-access-table .project-access-row:not(.is-head) [role="cell"] select[aria-label]')]
+    const rights = [
+      ...root.querySelectorAll('.project-access-table .project-access-row:not(.is-head) [role="cell"] button[role="combobox"][aria-label]'),
+    ]
       .map((node) => {
-        const select = node as HTMLSelectElement;
-        return { label: select.getAttribute('aria-label') ?? '', value: select.value as UI16Level, disabled: select.disabled };
+        const control = node as HTMLButtonElement;
+        const levels: Record<string, UI16Level> = { 'Нет доступа': 'none', Чтение: 'read', Запись: 'write' };
+        const value = levels[control.textContent?.trim() ?? ''];
+        if (!value) throw new Error('Unknown visible permission level');
+        return { label: control.getAttribute('aria-label') ?? '', value, disabled: control.disabled };
       })
       .sort((a, b) => a.label.localeCompare(b.label));
     const nameInput = root.querySelector('input[placeholder="Имя папки"]') as HTMLInputElement | null;
     const accessScroll = root.querySelector('.project-access-scroll');
-    const fields = [...root.querySelectorAll('input, select')].map((node) => {
-      const field = node as HTMLInputElement | HTMLSelectElement;
+    const fields = [...root.querySelectorAll('input, select, button[role="combobox"]')].map((node) => {
+      const field = node as HTMLInputElement | HTMLSelectElement | HTMLButtonElement;
+      const levels: Record<string, string> = { 'Нет доступа': 'none', Чтение: 'read', Запись: 'write' };
       return {
         label: field.getAttribute('aria-label') ?? field.getAttribute('placeholder') ?? field.parentElement?.textContent?.trim() ?? '',
-        value: field.value,
+        value: field instanceof HTMLButtonElement ? levels[field.textContent?.trim() ?? ''] : field.value,
         disabled: field.disabled,
       };
     });
@@ -531,7 +557,7 @@ async function ui16SaveAndAssert(
 }
 
 async function ui16SetRight(f: UI16Fixture, root: string, stage: string, level: UI16Level): Promise<void> {
-  await f.registry.getByRole('combobox', { name: `${stage}, ${root}`, exact: true }).selectOption(level);
+  await choosePermission(f.registry.getByRole('combobox', { name: `${stage}, ${root}`, exact: true }), level);
 }
 
 async function ui16SeedPrimaryCase(f: UI16Fixture): Promise<void> {
@@ -587,7 +613,7 @@ test('UI16 getProjectAccess ABA keeps the newer A draft and saves it with the or
     await ui16SetRight(f, f.b.root, 'Исполнитель', 'write');
     await f.registry.getByPlaceholder('Имя папки').fill('B draft');
     await f.select(f.a);
-    await expect(f.registry.getByRole('combobox', { name: `Исполнитель, ${f.a.root}`, exact: true })).toHaveValue('none');
+    await expect(f.registry.getByRole('combobox', { name: `Исполнитель, ${f.a.root}`, exact: true })).toHaveText(PERMISSION_LABEL['none']);
     await ui16SetRight(f, f.a.root, 'Исполнитель', 'write');
     await f.registry.getByPlaceholder('Имя папки').fill('A newer draft');
     await ui16ObserveHeldSuccessor(gate);
@@ -856,7 +882,9 @@ for (const origin of ['create', 'attach'] as const) {
       await expect(f.l.page.getByRole('tab', { name: /Обзор/ })).toBeVisible();
       const freshRegistry = f.l.page.locator('.project-registry');
       await freshRegistry.getByLabel('Зарегистрированный проект').selectOption(f.b.id);
-      await expect(freshRegistry.getByRole('combobox', { name: `Исполнитель, ${f.b.root}`, exact: true })).toHaveValue('none');
+      await expect(freshRegistry.getByRole('combobox', { name: `Исполнитель, ${f.b.root}`, exact: true })).toHaveText(
+        PERMISSION_LABEL['none'],
+      );
       await ui16SetRight(f, f.b.root, 'Исполнитель', 'write');
       await freshRegistry.getByPlaceholder('Имя папки').fill('new mount draft');
       const beforeDelivery = await ui16Snapshot(f);
@@ -1207,7 +1235,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await expect.soft(registry.getByRole('button', { name: 'Сохранить права' })).toHaveCount(0);
       await raceSelector.selectOption(pair.b.projectId);
       const executor = registry.getByRole('combobox', { name: `Исполнитель, ${child}`, exact: true });
-      await expect(executor).toHaveValue('write');
+      await expect(executor).toHaveText(PERMISSION_LABEL['write']);
       // Change A while its first response is held, then return to A for a newer
       // request. The old A reply must not replace this distinct same-owner draft.
       const aRoot = pair.aRoot;
@@ -1221,9 +1249,9 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       );
       await raceSelector.selectOption(pair.a.projectId);
       const planner = registry.getByRole('combobox', { name: `Подготовка, ${aRoot}`, exact: true });
-      await expect(planner).toHaveValue('read');
+      await expect(planner).toHaveText(PERMISSION_LABEL['read']);
       await raceSelector.selectOption(pair.b.projectId);
-      await expect(executor).toHaveValue('write');
+      await expect(executor).toHaveText(PERMISSION_LABEL['write']);
       await l.app.evaluate(() => (globalThis as any).__projectRace.release());
       await expect.poll(() => l.app.evaluate(() => (globalThis as any).__projectRace.gate.finished)).toBe(true);
       await page.evaluate(async () => {
@@ -1231,12 +1259,14 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
         await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
       });
       const liveSnapshot = await page.evaluate((root) => {
-        const executor = [...document.querySelectorAll('select[aria-label^="Исполнитель,"]')].find(
+        const executor = [...document.querySelectorAll('button[role="combobox"][aria-label^="Исполнитель,"]')].find(
           (select) => select.getAttribute('aria-label') === `Исполнитель, ${root}`,
-        ) as HTMLSelectElement | undefined;
+        ) as HTMLButtonElement | undefined;
         return {
           selected: (document.querySelector('.project-registry-select select') as HTMLSelectElement).value,
-          executor: executor?.value,
+          executor: ({ 'Нет доступа': 'none', Чтение: 'read', Запись: 'write' } as Record<string, string>)[
+            executor?.textContent?.trim() ?? ''
+          ],
           saveAvailable: [...document.querySelectorAll('button')].some(
             (button) => button.textContent?.includes('Сохранить права') && !(button as HTMLButtonElement).disabled,
           ),
@@ -1361,7 +1391,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await registry.getByRole('button', { name: 'Создать', exact: true }).click();
       await expect.poll(gateIsHeld).toBe(true);
       await raceSelector.selectOption(pair.b.projectId);
-      await bExecutor.selectOption('none');
+      await choosePermission(bExecutor, 'none');
       await nameInput.fill('next-child-draft');
       await releaseGate();
       await expect.poll(() => l.app.evaluate(() => (globalThis as any).__projectRace.gate.finished)).toBe(true);
@@ -1371,7 +1401,11 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       });
       const afterCreate = await page.evaluate(() => ({
         selected: (document.querySelector('.project-registry-select select') as HTMLSelectElement).value,
-        executor: (document.querySelector('select[aria-label^="Исполнитель,"]') as HTMLSelectElement | null)?.value,
+        executor: ({ 'Нет доступа': 'none', Чтение: 'read', Запись: 'write' } as Record<string, string>)[
+          (
+            document.querySelector('button[role="combobox"][aria-label^="Исполнитель,"]') as HTMLButtonElement | null
+          )?.textContent?.trim() ?? ''
+        ],
         name: (document.querySelector('input[placeholder="Имя папки"]') as HTMLInputElement | null)?.value,
         disabled: [...document.querySelectorAll('button')].find((button) => button.textContent?.includes('Сохранить права'))?.disabled,
       }));
@@ -1496,7 +1530,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     // path must not dispatch changeMembers for the formerly selected project.
     await raceSelector.selectOption(pair.a.projectId);
     const plannerA = registry.getByRole('combobox', { name: `Подготовка, ${pair.aRoot}`, exact: true });
-    await expect(plannerA).toHaveValue('read');
+    await expect(plannerA).toHaveText(PERMISSION_LABEL['read']);
     await armIpcGate('changeMembers', pair.a.projectId);
     await l.app.evaluate(({ dialog }, root) => {
       const original = dialog.showOpenDialog;
@@ -1524,11 +1558,11 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await expect.poll(() => l.app.evaluate(() => (globalThis as any).__projectPicker.open)).toBe(true);
       await raceSelector.selectOption(pair.b.projectId);
       const checksB = registry.getByRole('combobox', { name: `Проверки, ${child}`, exact: true });
-      await expect(bExecutor).toHaveValue('write');
-      await checksB.selectOption('read');
+      await expect(bExecutor).toHaveText(PERMISSION_LABEL['write']);
+      await choosePermission(checksB, 'read');
       await l.app.evaluate(() => (globalThis as any).__projectPicker.release());
       await expect.poll(() => l.app.evaluate(() => (globalThis as any).__projectRace.gate.calls)).toBe(0);
-      await expect(checksB).toHaveValue('read');
+      await expect(checksB).toHaveText(PERMISSION_LABEL['read']);
       expect(
         await page.evaluate(
           async (id) => (await (window as any).purpleflow.core.listProjectMembers()).find((p: any) => p.projectId === id).members.length,
@@ -1543,7 +1577,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     // The real add mutation reaches A's service/disk before its reply is held.
     // B remains editable after switching, and A's late completion cannot publish.
     await raceSelector.selectOption(pair.a.projectId);
-    await expect(plannerA).toHaveValue('read');
+    await expect(plannerA).toHaveText(PERMISSION_LABEL['read']);
     await armIpcGate('changeMembers', pair.a.projectId);
     await l.app.evaluate(({ dialog }, root) => {
       dialog.showOpenDialog = (async () => ({ canceled: false, filePaths: [root] })) as typeof dialog.showOpenDialog;
@@ -1558,7 +1592,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       expect(persistedMembers).toBe(2);
       await raceSelector.selectOption(pair.b.projectId);
       const checksB = registry.getByRole('combobox', { name: `Проверки, ${child}`, exact: true });
-      await checksB.selectOption('read');
+      await choosePermission(checksB, 'read');
       const bBeforeSave = await page.evaluate(async (id) => (window as any).purpleflow.core.getProjectAccess(id), pair.b.projectId);
       await armSecondaryGate('saveProjectAccess', pair.b.projectId);
       try {
@@ -1581,7 +1615,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
         expect((args?.[3] as any)?.checks?.[pair.repoId]).toBe('read');
         await releaseSecondary();
         await expect(registry).toContainText('Права этапов сохранены');
-        await expect(checksB).toHaveValue('read');
+        await expect(checksB).toHaveText(PERMISSION_LABEL['read']);
         await expect(registry.getByRole('alert')).toHaveCount(0);
         await expect(registry.getByRole('status').filter({ hasText: 'Участник добавлен' })).toHaveCount(0);
       } finally {
@@ -1594,7 +1628,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     // Remove A's late operation through A→B→A. The new A generation has a
     // different draft which must survive the old mutation reply as well.
     await raceSelector.selectOption(pair.a.projectId);
-    await expect(plannerA).toHaveValue('read');
+    await expect(plannerA).toHaveText(PERMISSION_LABEL['read']);
     await armIpcGate('changeMembers', pair.a.projectId);
     try {
       await registry.getByRole('button', { name: `Удалить участника ${raceRepo}` }).click();
@@ -1607,15 +1641,17 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       expect(persistedMembers).toBe(1);
       await raceSelector.selectOption(pair.b.projectId);
       await raceSelector.selectOption(pair.a.projectId);
-      await expect(plannerA).toHaveValue('read');
-      await plannerA.selectOption('write');
+      await expect(plannerA).toHaveText(PERMISSION_LABEL['read']);
+      await choosePermission(plannerA, 'write');
       await releaseGate();
-      await expect(plannerA).toHaveValue('write');
+      await expect(plannerA).toHaveText(PERMISSION_LABEL['write']);
       await expect(registry.getByRole('alert')).toHaveCount(0);
       await expect(registry.getByRole('status').filter({ hasText: 'Состав проекта обновлён' })).toHaveCount(0);
       const aAfterOldReply = await page.evaluate(() => ({
         selected: (document.querySelector('.project-registry-select select') as HTMLSelectElement).value,
-        planner: (document.querySelector('select[aria-label^="Подготовка,"]') as HTMLSelectElement).value,
+        planner: ({ 'Нет доступа': 'none', Чтение: 'read', Запись: 'write' } as Record<string, string>)[
+          (document.querySelector('button[role="combobox"][aria-label^="Подготовка,"]') as HTMLButtonElement).textContent?.trim() ?? ''
+        ],
       }));
       expect(aAfterOldReply).toEqual({ selected: pair.a.projectId, planner: 'write' });
     } finally {
@@ -1626,8 +1662,8 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     // B loads the persisted snapshot; a newer unsaved edit survives the old reply.
     await raceSelector.selectOption(pair.b.projectId);
     const checksB = registry.getByRole('combobox', { name: `Проверки, ${child}`, exact: true });
-    await expect(checksB).toHaveValue('read');
-    await checksB.selectOption('write');
+    await expect(checksB).toHaveText(PERMISSION_LABEL['read']);
+    await choosePermission(checksB, 'write');
     await armIpcGate('saveProjectAccess', pair.b.projectId);
     try {
       await registry.getByRole('button', { name: 'Сохранить права' }).click();
@@ -1635,18 +1671,18 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await expect(checksB).toBeDisabled();
       await expect(registry.getByRole('button', { name: 'Сохранить права' })).toBeDisabled();
       await raceSelector.selectOption(pair.a.projectId);
-      await expect(plannerA).toHaveValue('read');
+      await expect(plannerA).toHaveText(PERMISSION_LABEL['read']);
       await raceSelector.selectOption(pair.b.projectId);
-      await expect(checksB).toHaveValue('write');
-      await checksB.selectOption('read');
+      await expect(checksB).toHaveText(PERMISSION_LABEL['write']);
+      await choosePermission(checksB, 'read');
       await releaseGate();
-      await expect(checksB).toHaveValue('read');
+      await expect(checksB).toHaveText(PERMISSION_LABEL['read']);
       await expect(registry.getByRole('alert')).toHaveCount(0);
       const persistedB = JSON.parse(fs.readFileSync(path.join(box.profile, 'data', 'project-members.json'), 'utf8')).projects.find(
         (p: any) => p.projectId === pair.b.projectId,
       );
       expect(persistedB.access.checks?.[pair.repoId]).toBe('write');
-      await checksB.selectOption('write');
+      await choosePermission(checksB, 'write');
       await registry.getByRole('button', { name: 'Сохранить права' }).click();
       await expect(registry).toContainText('Права этапов сохранены');
     } finally {
@@ -1660,13 +1696,13 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await registry.getByRole('button', { name: 'Сохранить права' }).click();
       await expect.poll(gateIsHeld).toBe(true);
       await raceSelector.selectOption(pair.a.projectId);
-      await expect(plannerA).toHaveValue('read');
+      await expect(plannerA).toHaveText(PERMISSION_LABEL['read']);
       await raceSelector.selectOption(pair.b.projectId);
       const checksB = registry.getByRole('combobox', { name: `Проверки, ${child}`, exact: true });
-      await expect(checksB).toHaveValue('write');
-      await checksB.selectOption('read');
+      await expect(checksB).toHaveText(PERMISSION_LABEL['write']);
+      await choosePermission(checksB, 'read');
       await releaseGate(true);
-      await expect(checksB).toHaveValue('read');
+      await expect(checksB).toHaveText(PERMISSION_LABEL['read']);
       await expect(registry.getByRole('alert')).toHaveCount(0);
       await expect(registry.getByRole('status').filter({ hasText: 'Права этапов сохранены' })).toHaveCount(0);
       const savedBeforeRejection = JSON.parse(
@@ -1681,12 +1717,12 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     // does not also claim success. Restore B's intended persisted value after.
     await raceSelector.selectOption(pair.b.projectId);
     const checksBeforeListError = registry.getByRole('combobox', { name: `Проверки, ${child}`, exact: true });
-    await expect(checksBeforeListError).toHaveValue('read');
+    await expect(checksBeforeListError).toHaveText(PERMISSION_LABEL['read']);
     await page.evaluate(async () => {
       await (window as any).purpleflow.core.listProjectMembers();
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
     });
-    await checksBeforeListError.selectOption('write');
+    await choosePermission(checksBeforeListError, 'write');
     await armIpcGate('listProjectMembers', '');
     try {
       await registry.getByRole('button', { name: 'Сохранить права' }).click();
@@ -1701,7 +1737,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     } finally {
       await restoreGate();
     }
-    await checksBeforeListError.selectOption('write');
+    await choosePermission(checksBeforeListError, 'write');
     await registry.getByRole('button', { name: 'Сохранить права' }).click();
     await expect(registry).toContainText('Права этапов сохранены');
 
@@ -1712,10 +1748,10 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await raceSelector.selectOption(pair.a.projectId);
       await expect.poll(gateIsHeld).toBe(true);
       await raceSelector.selectOption(pair.b.projectId);
-      await expect(bExecutor).toHaveValue('write');
+      await expect(bExecutor).toHaveText(PERMISSION_LABEL['write']);
       await releaseGate(true);
       await expect(registry.getByRole('alert')).toHaveCount(0);
-      await expect(bExecutor).toHaveValue('write');
+      await expect(bExecutor).toHaveText(PERMISSION_LABEL['write']);
     } finally {
       await restoreGate();
     }
@@ -1727,10 +1763,10 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await raceSelector.selectOption(pair.a.projectId);
       await expect.poll(gateIsHeld).toBe(true);
       await raceSelector.selectOption(pair.b.projectId);
-      await expect(bExecutor).toHaveValue('write');
+      await expect(bExecutor).toHaveText(PERMISSION_LABEL['write']);
       await releaseGate(true);
       await expect(registry.getByRole('alert')).toHaveCount(0);
-      await expect(bExecutor).toHaveValue('write');
+      await expect(bExecutor).toHaveText(PERMISSION_LABEL['write']);
     } finally {
       await restoreGate();
     }
@@ -1750,7 +1786,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await expect(page.getByRole('tab', { name: /Обзор/ })).toBeVisible();
       const reopened = page.locator('.project-registry');
       await reopened.getByLabel('Зарегистрированный проект').selectOption(pair.b.projectId);
-      await expect(reopened.getByRole('combobox', { name: `Проверки, ${child}`, exact: true })).toHaveValue('write');
+      await expect(reopened.getByRole('combobox', { name: `Проверки, ${child}`, exact: true })).toHaveText(PERMISSION_LABEL['write']);
       await expect(reopened.getByRole('alert')).toHaveCount(0);
     } finally {
       await restoreGate();
@@ -1777,7 +1813,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await expect(registry.getByRole('columnheader', { name: root })).toHaveAttribute('title', root);
       await expect(registry.locator('.project-registry-member code').filter({ hasText: root })).toHaveAttribute('title', root);
     }
-    const controls = registry.locator('.project-access-row:not(.is-head) select');
+    const controls = registry.locator('.project-access-row:not(.is-head) button[role="combobox"]');
     await expect(controls).toHaveCount(18);
     const stages = ['Подготовка', 'Исполнитель', 'Проверки', 'Ревью', 'Визуальная приёмка', 'Аудит'];
     for (const stage of stages) {
@@ -1889,7 +1925,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
             const y = (rect.top + rect.bottom) / 2;
             return {
               visible: rect.left >= portRect.left + port.clientLeft && rect.right <= portRect.left + port.clientLeft + port.clientWidth,
-              hit: [rect.left + 1, (rect.left + rect.right) / 2, rect.right - 1].every((x) => document.elementFromPoint(x, y) === el),
+              hit: [rect.left + 1, (rect.left + rect.right) / 2, rect.right - 1].every((x) => el.contains(document.elementFromPoint(x, y))),
             };
           }, end);
           expect(access.visible && access.hit, JSON.stringify({ stage, root, end, access })).toBe(true);
@@ -1938,48 +1974,42 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     try {
       for (const theme of ['graphite', 'black']) {
         await page.evaluate((id) => (document.documentElement.dataset.theme = id), theme);
-        const nativeFieldStyles = await controls.first().evaluate((el) => {
-          const style = getComputedStyle(el);
-          const option = el.querySelector('option')!;
-          const optionStyle = getComputedStyle(option);
-          const alpha = (color: string) => {
-            const parts = color.match(/[\d.]+/g) ?? [];
-            return parts.length === 4 ? Number(parts[3]) : 1;
-          };
-          const dropdown = document.createElement('button');
-          dropdown.className = 'dd';
-          dropdown.style.position = 'fixed';
-          dropdown.style.visibility = 'hidden';
-          el.parentElement?.append(dropdown);
-          const dropdownStyle = getComputedStyle(dropdown);
-          const result = {
-            appearance: style.appearance,
-            colorScheme: style.colorScheme,
-            height: el.getBoundingClientRect().height,
-            background: style.backgroundColor,
-            borderRadius: style.borderRadius,
-            color: style.color,
-            dropdownBackground: dropdownStyle.backgroundColor,
-            dropdownBorderRadius: dropdownStyle.borderRadius,
-            dropdownColor: dropdownStyle.color,
-            backgroundImage: style.backgroundImage,
-            optionBackground: optionStyle.backgroundColor,
-            optionBackgroundAlpha: alpha(optionStyle.backgroundColor),
-            optionColor: optionStyle.color,
-          };
-          dropdown.remove();
-          return result;
-        });
-        expect(nativeFieldStyles.appearance).toBe('none');
-        expect(nativeFieldStyles.colorScheme).toBe('dark');
-        expect(nativeFieldStyles.height).toBeGreaterThanOrEqual(32);
-        expect(nativeFieldStyles.background).toBe(nativeFieldStyles.dropdownBackground);
-        expect(nativeFieldStyles.borderRadius).toBe(nativeFieldStyles.dropdownBorderRadius);
-        expect(nativeFieldStyles.color).toBe(nativeFieldStyles.dropdownColor);
-        expect(nativeFieldStyles.backgroundImage).toContain('data:image/svg+xml');
-        expect(nativeFieldStyles.optionBackgroundAlpha).toBe(1);
-        expect(nativeFieldStyles.optionBackground).not.toBe('rgba(0, 0, 0, 0)');
-        expect(nativeFieldStyles.optionColor).not.toBe('rgba(0, 0, 0, 0)');
+        for (const control of [controls.first(), controls.last()]) {
+          await control.scrollIntoViewIfNeeded();
+          await control.click();
+          const popup = await permissionList(control);
+          await expect(popup).toHaveCSS('opacity', '1');
+          await expect(popup.getByRole('option')).toHaveText(['Нет доступа', 'Чтение', 'Запись']);
+          const geometry = await popup.evaluate((el) => {
+            const port = el.closest<HTMLElement>('.project-access-scroll')!;
+            const r = el.getBoundingClientRect(),
+              p = port.getBoundingClientRect();
+            const style = getComputedStyle(el);
+            return {
+              left: r.left,
+              right: r.right,
+              top: r.top,
+              bottom: r.bottom,
+              portLeft: p.left,
+              portRight: p.right,
+              portTop: p.top,
+              portBottom: p.bottom,
+              background: style.backgroundColor,
+              color: style.color,
+              height: r.height,
+            };
+          });
+          expect(geometry.left).toBeGreaterThanOrEqual(geometry.portLeft);
+          expect(geometry.right).toBeLessThanOrEqual(geometry.portRight);
+          expect(geometry.top).toBeGreaterThanOrEqual(geometry.portTop);
+          expect(geometry.bottom).toBeLessThanOrEqual(geometry.portBottom);
+          expect(geometry.height).toBeGreaterThanOrEqual(96);
+          expect(geometry.background).not.toBe('rgba(0, 0, 0, 0)');
+          expect(geometry.color).not.toBe('rgba(0, 0, 0, 0)');
+          await control.press('Escape');
+          await expect(control).toHaveAttribute('aria-expanded', 'false');
+          await expect(control).toBeFocused();
+        }
       }
     } finally {
       await page.evaluate((id) => {
@@ -2032,144 +2062,103 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
         const key = `${stage}, ${root}`;
         const value = permissionValues[(stageIndex + repoIndex) % permissionValues.length];
         expectedPermissions[key] = value;
-        await registry.getByRole('combobox', { name: key, exact: true }).selectOption(value);
+        await choosePermission(registry.getByRole('combobox', { name: key, exact: true }), value);
       }
     }
 
-    if (process.platform === 'win32') {
-      const picker = registry.getByRole('combobox', { name: `${stages[0]}, ${secondRepo}`, exact: true });
-      const persistedPath = path.join(box.profile, 'data', 'project-members.json');
-      const persistedBeforePicker = fs.readFileSync(persistedPath, 'utf8');
-      await l.app.evaluate(({ BrowserWindow }) => {
-        const window = BrowserWindow.getAllWindows()[0];
-        window.show();
-        window.focus();
-      });
-      const pickerOpen = () => picker.evaluate((el) => el.matches(':open'));
-
-      // Deterministic handler contract, complementary to Terra's actual OS input.
-      // A native closing keyup can be observed outside React's delegated root.
-      // These untrusted events do not establish native popup acceptance.
-      await picker.selectOption('read');
-      await picker.dispatchEvent('pointerdown', { button: 0 });
-      await picker.evaluate((el: HTMLSelectElement) => {
-        el.value = 'write';
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      });
-      await expect(picker).toHaveValue('write');
-      // Closing keydown must not erase the opening draft before the cancel keyup.
-      await picker.dispatchEvent('keydown', { key: 'Escape' });
-      await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true })));
-      await expect(picker).toHaveValue('read');
-      // Blur can precede one trailing native change from that consumed cancel.
-      await picker.dispatchEvent('focusout', { bubbles: true });
-      await picker.evaluate((el: HTMLSelectElement) => {
-        el.value = 'write';
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      });
-      await expect(picker).toHaveValue('read');
-      // The tail guard is consumed once; a fresh accessibility/selectOption change is valid.
-      await picker.selectOption('none');
-      await expect(picker).toHaveValue('none');
-
-      // A fresh focus also ends an unconsumed cancel tail before a new action.
-      await picker.selectOption('read');
-      await picker.dispatchEvent('pointerdown', { button: 0 });
-      await picker.evaluate((el: HTMLSelectElement) => {
-        el.value = 'write';
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      });
-      await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true })));
-      await expect(picker).toHaveValue('read');
-      await picker.dispatchEvent('focusout', { bubbles: true });
-      await picker.dispatchEvent('focusin', { bubbles: true });
-      await picker.selectOption('none');
-      await expect(picker).toHaveValue('none');
-      expect(fs.readFileSync(persistedPath, 'utf8')).toBe(persistedBeforePicker);
-
-      // No tail need arrive: a distinct same-focus change is a fresh edit immediately.
-      await picker.selectOption('read');
-      await picker.dispatchEvent('pointerdown', { button: 0 });
-      await picker.evaluate((el: HTMLSelectElement) => {
-        el.value = 'write';
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      });
-      await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true })));
-      await expect(picker).toHaveValue('read');
-      await picker.selectOption('none');
-      await expect(picker).toHaveValue('none');
-
-      // Native Enter and pointer-option confirmation both close with button -1.
-      await picker.dispatchEvent('pointerdown', { button: 0 });
-      await picker.evaluate((el: HTMLSelectElement) => {
-        el.value = 'write';
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        // Chromium's MouseEvent constructor clamps -1 to 0; pin the actual
-        // native closing payload measured by the OS trace, without replacing React handlers.
-        const confirm = new MouseEvent('click', { bubbles: true });
-        Object.defineProperty(confirm, 'button', { value: -1 });
-        if (confirm.button !== -1) throw new Error('Native closing click discriminator was not represented');
-        el.dispatchEvent(confirm);
-      });
-      await expect(picker).toHaveValue('write');
-      await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true })));
-      await expect(picker).toHaveValue('write');
-
-      // Closed keyboard navigation is a commit, and a later closed Escape must not
-      // roll it back using a stale opening snapshot.
-      await picker.selectOption('none');
+    const picker = registry.getByRole('combobox', { name: `${stages[0]}, ${secondRepo}`, exact: true });
+    const neighbor = registry.getByRole('combobox', { name: `${stages[0]}, ${child}`, exact: true });
+    const neighborText = await neighbor.textContent();
+    await registry.getByRole('button', { name: 'Сохранить права' }).click();
+    await expect(registry).toContainText('Права этапов сохранены');
+    const persistedPath = path.join(box.profile, 'data', 'project-members.json');
+    const persistedBeforePicker = fs.readFileSync(persistedPath, 'utf8');
+    await choosePermission(picker, 'read');
+    const activeOption = async (popup: Locator) => {
+      const id = await picker.getAttribute('aria-activedescendant');
+      expect(id).toBeTruthy();
+      const option = popup.locator(`[role="option"][id=${JSON.stringify(id)}]`);
+      await expect(option).toHaveCount(1);
+      return option;
+    };
+    for (const opener of ['pointer', ' ', 'Enter', 'Alt+ArrowDown', 'F4']) {
       await picker.focus();
-      await page.keyboard.press('ArrowDown');
-      await expect(picker).toHaveValue('read');
-      await page.keyboard.press('Escape');
-      await expect(picker).toHaveValue('read');
-
-      // A real pointer-opened native picker must keep its own opening value too.
-      await picker.click();
-      await expect.poll(pickerOpen).toBe(true);
-      await page.keyboard.press('ArrowDown');
-      await page.keyboard.press('Escape');
-      await expect.poll(pickerOpen).toBe(false);
-      await expect(picker).toHaveValue('read');
+      if (opener === 'pointer') await picker.click();
+      else await picker.press(opener);
+      const popup = await permissionList(picker);
+      await expect(await activeOption(popup)).toHaveText('Чтение');
+      await picker.press('ArrowDown');
+      await expect(await activeOption(popup)).toHaveText('Запись');
+      await expect(popup.getByRole('option', { name: 'Чтение', exact: true })).toHaveAttribute('aria-selected', 'true');
+      await expect(await activeOption(popup)).toHaveAttribute('aria-selected', 'false');
+      await expect(await activeOption(popup)).toHaveClass(/is-active/);
+      await expect(await activeOption(popup)).not.toHaveClass(/is-on/);
+      await expect(popup.getByRole('option', { name: 'Чтение', exact: true })).toHaveClass(/is-on/);
+      await expect(picker).toHaveText('Чтение');
       await expect(picker).toBeFocused();
-
-      // Enter commits write. A subsequent closed Escape is unrelated and must not
-      // restore the value captured by the prior opening gesture.
-      await page.keyboard.press('Alt+ArrowDown');
-      await expect.poll(pickerOpen).toBe(true);
-      await page.keyboard.press('ArrowDown');
-      await page.keyboard.press('Enter');
-      await expect.poll(pickerOpen).toBe(false);
-      await expect(picker).toHaveValue('write');
-      await page.keyboard.press('Escape');
-      await expect(picker).toHaveValue('write');
-
-      // Moving up inside an open picker and cancelling a write start restores write.
-      await page.keyboard.press('Alt+ArrowDown');
-      await expect.poll(pickerOpen).toBe(true);
-      await page.keyboard.press('ArrowUp');
-      await page.keyboard.press('Escape');
-      await expect.poll(pickerOpen).toBe(false);
-      await expect(picker).toHaveValue('write');
-
-      // Start the primary regression from none, then commit read before cancelling
-      // an attempted write. This returns the draft to its fixture value.
-      await picker.selectOption('none');
-      await page.keyboard.press('Alt+ArrowDown');
-      await expect.poll(pickerOpen).toBe(true);
-      await page.keyboard.press('ArrowDown');
-      await page.keyboard.press('Enter');
-      await expect.poll(pickerOpen).toBe(false);
-      await expect(picker).toHaveValue('read');
-      await page.keyboard.press('Alt+ArrowDown');
-      await expect.poll(pickerOpen).toBe(true);
-      await page.keyboard.press('ArrowDown');
-      await page.keyboard.press('Escape');
-      await expect.poll(pickerOpen).toBe(false);
+      await picker.press('Escape');
+      await expect(picker).toHaveAttribute('aria-expanded', 'false');
+      await expect(picker).not.toHaveAttribute('aria-controls');
+      await expect(picker).not.toHaveAttribute('aria-activedescendant');
+      await expect(popup).toHaveCount(0);
+      await expect(picker).toHaveText('Чтение');
+      await expect(picker).toBeFocused();
+      await nameInput.click();
+      await expect(picker).toHaveText('Чтение');
+      await expect(neighbor).toHaveText(neighborText!);
       expect(fs.readFileSync(persistedPath, 'utf8')).toBe(persistedBeforePicker);
-      await expect(picker).toHaveValue('read');
-      await expect(picker).toBeFocused();
     }
+    await picker.click();
+    let popup = await permissionList(picker);
+    await picker.press('Home');
+    await picker.press('ArrowUp');
+    await expect(await activeOption(popup)).toHaveText('Нет доступа');
+    await picker.press('End');
+    await picker.press('ArrowDown');
+    await expect(await activeOption(popup)).toHaveText('Запись');
+    await picker.press('Enter');
+    await expect(picker).toHaveText('Запись');
+    await expect(picker).toBeFocused();
+    await picker.press('Escape');
+    await expect(picker).toHaveText('Запись');
+    // An unsaved opening draft is unchanged by cancel.
+    await picker.click();
+    popup = await permissionList(picker);
+    await picker.press('ArrowUp');
+    await picker.press('Escape');
+    await expect(picker).toHaveText('Запись');
+    await choosePermission(picker, 'read');
+    // Dismissals never confirm highlighted options or steal natural focus.
+    for (const key of ['Tab', 'Shift+Tab']) {
+      await picker.click();
+      await picker.press('ArrowDown');
+      await picker.press(key);
+      await expect(picker).toHaveAttribute('aria-expanded', 'false');
+      await expect(picker).toHaveText('Чтение');
+      await expect(picker).not.toBeFocused();
+      await expect(
+        key === 'Tab' ? registry.getByRole('combobox', { name: `${stages[0]}, ${thirdRepo}`, exact: true }) : neighbor,
+      ).toBeFocused();
+    }
+    await picker.click();
+    await picker.press('ArrowDown');
+    await nameInput.click();
+    await expect(nameInput).toBeFocused();
+    await expect(picker).toHaveText('Чтение');
+    await picker.click();
+    await picker.click();
+    await expect(picker).toHaveAttribute('aria-expanded', 'false');
+    await expect(picker).toHaveText('Чтение');
+    // Closed arrows commit one bounded step; closed Escape is unrelated.
+    await picker.focus();
+    await picker.press('ArrowUp');
+    await expect(picker).toHaveText('Нет доступа');
+    await picker.press('ArrowUp');
+    await expect(picker).toHaveText('Нет доступа');
+    await picker.press('ArrowDown');
+    await picker.press('Escape');
+    await expect(picker).toHaveText('Чтение');
+    expect(fs.readFileSync(persistedPath, 'utf8')).toBe(persistedBeforePicker);
 
     await registry.getByRole('button', { name: 'Сохранить права' }).click();
     await expect(registry).toContainText('Права этапов сохранены');
@@ -2198,7 +2187,7 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
     await projectSelector.selectOption(currentProjectId);
     await expect(registry.locator('.project-registry-member')).toHaveCount(3);
     for (const [key, value] of Object.entries(expectedPermissions))
-      await expect(registry.getByRole('combobox', { name: key, exact: true })).toHaveValue(value);
+      await expect(registry.getByRole('combobox', { name: key, exact: true })).toHaveText(PERMISSION_LABEL[value]);
 
     await registry.getByRole('button', { name: `Удалить участника ${thirdRepo}` }).click();
     await expect(registry).toContainText('Состав проекта обновлён');
@@ -2377,7 +2366,7 @@ test('a late successful attach cannot take ownership from a newer project', asyn
       await expect.poll(gateHeld).toBe(true);
       await selector.selectOption(b.projectId);
       const bExecutor = registry.getByRole('combobox', { name: `Исполнитель, ${bRoot}`, exact: true });
-      await bExecutor.selectOption('write');
+      await choosePermission(bExecutor, 'write');
       await releaseGate();
       await expect.poll(() => l.app.evaluate(() => (globalThis as any).__attachRace.gate.finished)).toBe(true);
       await page.evaluate(async () => {
@@ -2386,7 +2375,11 @@ test('a late successful attach cannot take ownership from a newer project', asyn
       });
       const snapshot = await page.evaluate(() => ({
         selected: (document.querySelector('.project-registry-select select') as HTMLSelectElement).value,
-        executor: (document.querySelector('select[aria-label^="Исполнитель,"]') as HTMLSelectElement | null)?.value,
+        executor: ({ 'Нет доступа': 'none', Чтение: 'read', Запись: 'write' } as Record<string, string>)[
+          (
+            document.querySelector('button[role="combobox"][aria-label^="Исполнитель,"]') as HTMLButtonElement | null
+          )?.textContent?.trim() ?? ''
+        ],
       }));
       expect(snapshot).toEqual({ selected: b.projectId, executor: 'write' });
       const persisted = JSON.parse(fs.readFileSync(path.join(box.profile, 'data', 'project-members.json'), 'utf8')) as any;

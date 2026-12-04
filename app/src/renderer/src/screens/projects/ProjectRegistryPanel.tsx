@@ -1,5 +1,8 @@
 import type { ProjectAccess, ProjectMembers, ProjectAccessLevel } from '@purpleflow/core';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useId, useLayoutEffect, type KeyboardEvent } from 'react';
+import { createPortal } from 'react-dom';
+import { Check, ChevronDown } from 'lucide-react';
+import { usePopover, useOutside } from '../../components/Dropdown';
 import { Button } from '../../components/ui';
 import { bridge, cleanErr } from '../../lib/api';
 
@@ -25,117 +28,155 @@ function PermissionSelect({
   onLevel: (level: ProjectAccessLevel) => void;
   disabled: boolean;
 }) {
-  type Interaction = { opening: ProjectAccessLevel; preview: ProjectAccessLevel; label: string; element: HTMLSelectElement };
-  const element = useRef<HTMLSelectElement | null>(null);
-  const interaction = useRef<Interaction | null>(null);
-  const cancelled = useRef<Interaction | null>(null);
-  const detach = useRef<(() => void) | null>(null);
+  type Session = { label: string; trigger: HTMLButtonElement };
+  const trigger = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
   const alive = useRef(false);
-  const latest = useRef({ label, value, onLevel, disabled });
-  latest.current = { label, value, onLevel, disabled };
-  const finish = useCallback(() => {
-    detach.current?.();
-    detach.current = null;
-    interaction.current = null;
+  const current = useRef<Session | null>(null);
+  const [session, setSession] = useState<Session | null>(null);
+  const [active, setActive] = useState(0);
+  const latest = useRef({ label, value, disabled, onLevel });
+  latest.current = { label, value, disabled, onLevel };
+  const handledKey = useRef<string | null>(null);
+  const id = `permission-${useId()}`;
+  const close = useCallback(() => {
+    current.current = null;
+    setSession(null);
   }, []);
-  const invalidate = useCallback(() => {
-    finish();
-    cancelled.current = null;
-  }, [finish]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
-      invalidate();
+      current.current = null;
     };
-  }, [invalidate]);
-  useEffect(() => invalidate, [label, disabled, invalidate]);
-
-  const owns = (session: Interaction) =>
+  }, []);
+  useLayoutEffect(() => close(), [label, disabled, close]);
+  const open = session !== null && session.label === label && !disabled;
+  const pop = usePopover(open, trigger, 150, 160);
+  useOutside(open, [trigger, list], close);
+  const owns = (owner: Session) =>
     alive.current &&
+    current.current === owner &&
+    owner.label === latest.current.label &&
     !latest.current.disabled &&
-    session.label === latest.current.label &&
-    session.element === element.current &&
-    session.element.isConnected;
-  const begin = (target: HTMLSelectElement) => {
-    if (!alive.current || disabled || target !== element.current) return;
-    if (interaction.current && owns(interaction.current)) return;
-    invalidate();
-    const session: Interaction = { opening: value, preview: value, label, element: target };
-    interaction.current = session;
-    const cancel = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || interaction.current !== session) return;
-      const eventTarget = event.target as HTMLSelectElement | null;
-      if (eventTarget?.tagName === 'SELECT' && eventTarget !== target) {
-        invalidate();
-        return;
-      }
-      if (!owns(session)) {
-        invalidate();
-        return;
-      }
-      finish();
-      // A late native change belongs to this cancelled gesture, not a new edit.
-      cancelled.current = session;
-      latest.current.onLevel(session.opening);
-    };
-    // Native popup keyup need not bubble through React's delegated root.
-    // This listener exists only for this select's active gesture and consumes no command.
-    window.addEventListener('keyup', cancel, { capture: true, passive: true });
-    detach.current = () => window.removeEventListener('keyup', cancel, true);
+    owner.trigger === trigger.current &&
+    owner.trigger.isConnected;
+  const show = () => {
+    if (!alive.current || latest.current.disabled || label !== latest.current.label || !trigger.current) return;
+    // Give the unchanged scroll-container popover room at first/last rows too.
+    trigger.current.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    const next = { label, trigger: trigger.current };
+    current.current = next;
+    setActive(LEVELS.indexOf(latest.current.value));
+    setSession(next);
   };
+  const confirm = (owner: Session, level: ProjectAccessLevel) => {
+    if (!owns(owner)) return;
+    close();
+    owner.trigger.focus({ preventScroll: true });
+    if (level !== latest.current.value) latest.current.onLevel(level);
+  };
+  const onKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (!alive.current || latest.current.disabled || label !== latest.current.label || event.currentTarget !== trigger.current) return;
+    // Leave modified application/system commands (notably Alt+F4) untouched.
+    if (event.ctrlKey || event.metaKey || (event.altKey && event.key !== 'ArrowDown') || (event.shiftKey && event.key !== 'Tab')) return;
+    if (!open) {
+      if ((event.altKey && event.key === 'ArrowDown') || ['Enter', ' ', 'F4'].includes(event.key)) {
+        event.preventDefault();
+        handledKey.current = event.key;
+        show();
+      } else if (!event.altKey && ['ArrowDown', 'ArrowUp'].includes(event.key)) {
+        event.preventDefault();
+        const index = LEVELS.indexOf(latest.current.value);
+        const next = LEVELS[Math.max(0, Math.min(LEVELS.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)))];
+        if (next !== latest.current.value) latest.current.onLevel(next);
+      }
+      return;
+    }
+    if (!session || !owns(session)) return;
+    if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      event.preventDefault();
+      setActive((index) =>
+        event.key === 'Home'
+          ? 0
+          : event.key === 'End'
+            ? LEVELS.length - 1
+            : Math.max(0, Math.min(LEVELS.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1))),
+      );
+    } else if (event.key === 'Enter') {
+      event.preventDefault();
+      handledKey.current = event.key;
+      confirm(session, LEVELS[active]);
+    } else if (event.key === ' ') {
+      event.preventDefault();
+      handledKey.current = event.key;
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      close();
+      trigger.current?.focus({ preventScroll: true });
+    } else if (event.key === 'Tab') close();
+  };
+  const visible = open && pop.container !== null;
   return (
-    <select
-      ref={element}
-      aria-label={label}
-      value={value}
-      disabled={disabled}
-      onPointerDown={(event) => {
-        if (event.button === 0) begin(event.currentTarget);
-      }}
-      onKeyDown={(event) => {
-        const opens =
-          (event.altKey && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) ||
-          event.key === 'F4' ||
-          event.key === ' ' ||
-          event.key === 'Enter';
-        if (opens) begin(event.currentTarget);
-        else if (!interaction.current && event.key !== 'Escape') cancelled.current = null;
-      }}
-      onClick={(event) => {
-        // Windows native Enter and option clicks deliver this closing click;
-        // the opening pointer click has button 0 and must retain the snapshot.
-        if (event.nativeEvent.button === -1 && interaction.current && owns(interaction.current)) invalidate();
-      }}
-      onBlur={finish}
-      onFocus={() => {
-        // Refocusing starts a fresh accessibility/native selection action.
-        cancelled.current = null;
-      }}
-      onChange={(event) => {
-        if (!alive.current || latest.current.disabled || event.currentTarget !== element.current || !event.currentTarget.isConnected)
-          return;
-        const next = event.currentTarget.value as ProjectAccessLevel;
-        const cancelledSession = cancelled.current;
-        cancelled.current = null;
-        if (cancelledSession && owns(cancelledSession)) {
-          if (next === cancelledSession.opening) return;
-          if (next === cancelledSession.preview) {
-            latest.current.onLevel(cancelledSession.opening);
-            return;
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        role="combobox"
+        className={`dd project-permission ${open ? 'is-open' : ''}`}
+        aria-label={label}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-controls={visible ? id : undefined}
+        aria-activedescendant={visible ? `${id}-${active}` : undefined}
+        disabled={disabled}
+        onClick={() => (open ? close() : show())}
+        onKeyDown={onKey}
+        onKeyUp={(event) => {
+          if (handledKey.current === event.key) {
+            if (!event.ctrlKey && !event.metaKey && (!event.altKey || event.key === 'ArrowDown')) event.preventDefault();
+            handledKey.current = null;
           }
-        }
-        const active = interaction.current;
-        if (active && owns(active)) active.preview = next;
-        latest.current.onLevel(next);
-      }}
-    >
-      {LEVELS.map((level) => (
-        <option key={level} value={level}>
-          {LEVEL_LABEL[level]}
-        </option>
-      ))}
-    </select>
+        }}
+        onBlur={(event) => {
+          handledKey.current = null;
+          if (!list.current?.contains(event.relatedTarget as Node | null)) close();
+        }}
+      >
+        <span className="dd-value">{LEVEL_LABEL[value]}</span>
+        <ChevronDown size={14} className="dd-chev" />
+      </button>
+      {visible &&
+        pop.container &&
+        createPortal(
+          <div ref={list} id={id} role="listbox" aria-label={label} className="dd-pop project-permission-pop" style={pop.style}>
+            {LEVELS.map((level, index) => (
+              <button
+                key={level}
+                id={`${id}-${index}`}
+                type="button"
+                role="option"
+                tabIndex={-1}
+                aria-selected={level === value}
+                className={`dd-opt ${index === active ? 'is-active' : ''} ${level === value ? 'is-on' : ''}`}
+                onMouseEnter={() => {
+                  if (session && owns(session)) setActive(index);
+                }}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  if (session) confirm(session, level);
+                }}
+              >
+                <span className="dd-opt-text">
+                  <span className="dd-opt-label">{LEVEL_LABEL[level]}</span>
+                </span>
+                {level === value && <Check size={14} className="dd-opt-check" />}
+              </button>
+            ))}
+          </div>,
+          pop.container,
+        )}
+    </>
   );
 }
 

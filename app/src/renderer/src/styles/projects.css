@@ -409,14 +409,12 @@
 }
 .project-registry-actions input,
 .project-registry-actions select,
-.project-registry-select select,
-.project-access-row select {
+.project-registry-select select {
   max-width: 100%;
   min-width: 0;
 }
 .project-registry-actions select,
-.project-registry-select select,
-.project-access-row select {
+.project-registry-select select {
   min-height: 32px;
   appearance: none;
   -webkit-appearance: none;
@@ -431,8 +429,7 @@
   font: inherit;
 }
 .project-registry-actions select:focus-visible,
-.project-registry-select select:focus-visible,
-.project-access-row select:focus-visible {
+.project-registry-select select:focus-visible {
   outline: 2px solid var(--accent-hi);
   outline-offset: 1px;
 }
@@ -512,16 +509,18 @@
 .project-access-row > [role='cell'] {
   min-width: 0;
 }
-.project-access-row select:focus-visible {
+.project-permission {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 32px;
+}
+.project-permission.dd:focus-visible {
   outline: 2px solid var(--accent-hi);
   outline-offset: 1px;
 }
-.project-access-row select {
-  color-scheme: dark;
-}
-.project-access-row select option {
-  background-color: var(--pop-bg);
-  color: var(--text-1);
+.project-permission-pop .dd-opt {
+  min-height: 32px;
 }
 .overview-card h3,
 .overview-runs h3,
