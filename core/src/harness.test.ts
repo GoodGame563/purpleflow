@@ -1525,6 +1525,120 @@ test('Harness blocks unsupported isolation and codex strict capabilities without
   assert.match(blocked.attempts[0].stages[0].message!, /не подтверждает/);
 });
 
+test('B1 persists execution ID then scope before allocation and keeps the workflow stage ID', async (t) => {
+  const { project, data, git } = fixture(t);
+  const profileStage = defaultHarnessWorkflow().stages[0];
+  assert.equal(profileStage.kind, 'external');
+  if (profileStage.kind !== 'external') throw new Error('Expected external profile');
+  const workflow: HarnessWorkflow = {
+    version: 1,
+    name: 'B1',
+    stages: [
+      {
+        id: 'custom-work',
+        title: 'Work',
+        role: 'executor',
+        kind: 'agent',
+        adapter: 'codex',
+        isolation: 'project-only',
+        timeoutMs: 1000,
+        profile: profileStage.profile,
+      },
+    ],
+  };
+  const scope = {
+    projectId: 'trusted-project',
+    memberVersion: 1,
+    accessVersion: 1,
+    pins: { one: git('rev-parse', 'HEAD') },
+    grants: { one: 'write' as const },
+  };
+  const calls: string[] = [];
+  const service = new HarnessService(data, process.env, {
+    async capture(target) {
+      calls.push('capture');
+      const saved = JSON.parse(fs.readFileSync(path.join(data, 'harness/runs', `${target.runId}.json`), 'utf8')) as HarnessRun;
+      assert.equal(saved.attempts[0].stages[0].executionId, target.executionId);
+      assert.equal(saved.attempts[0].stages[0].assignment, undefined);
+      return scope;
+    },
+    async allocate(target, authority) {
+      calls.push('allocate');
+      const saved = JSON.parse(fs.readFileSync(path.join(data, 'harness/runs', `${target.runId}.json`), 'utf8')) as HarnessRun;
+      assert.deepEqual(saved.attempts[0].stages[0].assignment, authority);
+      assert.equal(saved.attempts[0].stages[0].executionId, target.executionId);
+      return [];
+    },
+  });
+  const run = await service.start(project, 'Persist before issuing', workflow);
+  assert.deepEqual(calls, ['capture', 'allocate']);
+  assert.equal(run.status, 'blocked');
+  const result = run.attempts[0].stages[0];
+  assert.equal(result.stageId, 'custom-work');
+  assert.equal(result.launchState, undefined);
+  assert.equal(result.ownerPid, undefined);
+  assert.match(result.message!, /изолированный исполнитель Codex недоступен/);
+  assert.deepEqual(await new HarnessService(data).get(run.id), run);
+});
+
+test('B1 scope persistence failure prevents bind and old agent runs without assignment remain readable', async (t) => {
+  const { project, data, git } = fixture(t);
+  const external = defaultHarnessWorkflow().stages[0];
+  if (external.kind !== 'external') throw new Error('Expected external profile');
+  const workflow: HarnessWorkflow = {
+    version: 1,
+    name: 'B1 closed',
+    stages: [
+      {
+        id: 'custom-work',
+        title: 'Work',
+        role: 'executor',
+        kind: 'agent',
+        adapter: 'codex',
+        isolation: 'project-only',
+        timeoutMs: 1000,
+        profile: external.profile,
+      },
+    ],
+  };
+  let allocations = 0;
+  let blockedFile = '';
+  let original = '';
+  const service = new HarnessService(data, process.env, {
+    async capture(target) {
+      blockedFile = path.join(data, 'harness/runs', `${target.runId}.json`);
+      original = fs.readFileSync(blockedFile, 'utf8');
+      fs.unlinkSync(blockedFile);
+      fs.mkdirSync(blockedFile);
+      return {
+        projectId: 'trusted-project',
+        memberVersion: 1,
+        accessVersion: 1,
+        pins: { one: git('rev-parse', 'HEAD') },
+        grants: { one: 'write' },
+      };
+    },
+    async allocate() {
+      allocations++;
+      return [];
+    },
+  });
+  try {
+    await assert.rejects(service.start(project, 'Storage must precede allocation', workflow));
+    assert.equal(allocations, 0);
+  } finally {
+    if (blockedFile) {
+      fs.rmdirSync(blockedFile);
+      fs.writeFileSync(blockedFile, original);
+    }
+  }
+  const legacy = await new HarnessService(data).start(project, 'Legacy closed refusal', workflow);
+  assert.equal(legacy.status, 'blocked');
+  assert.equal(legacy.attempts[0].stages[0].assignment, undefined);
+  assert.equal(legacy.attempts[0].stages[0].executionId, undefined);
+  assert.deepEqual(await new HarnessService(data).get(legacy.id), legacy);
+});
+
 test('Harness six-stage flow binds current SHA, requested profiles and independent actors', async (t) => {
   const { service, project, git } = fixture(t);
   const workflow = defaultHarnessWorkflow();

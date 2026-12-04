@@ -12,6 +12,7 @@ import { ProjectMembersService } from './services/project-members.js';
 import { SnapshotsService } from './services/snapshots.js';
 import { Kernel } from './kernel.js';
 import { HarnessService, validateHarnessWorkflow } from './harness.js';
+import { harnessAssignments } from './services/harness-assignments.js';
 import { compileGraph } from './harness-graph.js';
 import type { HarnessEvidence, HarnessWorkflow } from './model/harness.js';
 import type { CoreOptions, Listener } from './runtime.js';
@@ -77,7 +78,15 @@ export class Orchestrator implements CoreApi {
     const k = new Kernel(opts);
     k.engine = { drive: (run) => engine.drive(k, run), halt: (id) => engine.halt(k, id) };
     this.kernel = k;
-    this.harness = new HarnessService(opts.dataDir, k.opts.env);
+    this.harness = new HarnessService(
+      opts.dataDir,
+      k.opts.env,
+      harnessAssignments({
+        members: () => this.projectMembersService(),
+        snapshots: () => this.snapshotsService(),
+        git: () => new Git(k.opts.getSettings().toolPaths.git || which('git', k.opts.env) || 'git', k.opts.env),
+      }),
+    );
   }
 
   getHarnessWorkflow(projectPath: string) {

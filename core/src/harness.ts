@@ -16,6 +16,7 @@ import type {
   HarnessWorkflow,
 } from './model/harness.js';
 import { compileGraph, frontier, returnPath } from './harness-graph.js';
+import type { HarnessAssignments } from './services/harness-assignments.js';
 
 const roles: HarnessRole[] = ['planner', 'executor', 'checks', 'reviewer', 'visual', 'auditor'];
 const now = () => new Date().toISOString();
@@ -206,6 +207,7 @@ export class HarnessService {
   constructor(
     dataDir: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
+    private readonly assignments?: HarnessAssignments,
   ) {
     this.dir = path.join(dataDir, 'harness', 'runs');
     fs.mkdirSync(this.dir, { recursive: true });
@@ -1557,6 +1559,23 @@ export class HarnessService {
         return run;
       }
       if (stage.kind === 'agent') {
+        if (stage.role === 'executor' && stage.adapter === 'codex' && this.assignments) {
+          result.executionId ??= randomUUID();
+          this.save(run);
+          const target = { projectPath: run.projectPath, runId: run.id, executionId: result.executionId, isolation: stage.isolation };
+          try {
+            if (!result.assignment) {
+              result.assignment = await this.assignments.capture(target);
+              this.save(run);
+            }
+            await this.assignments.allocate(target, result.assignment);
+          } catch (error) {
+            this.fail(run, result, `Назначение рабочей копии не выполнено: ${(error as Error).message}`);
+            return run;
+          }
+          this.fail(run, result, 'Рабочая копия назначена; изолированный исполнитель Codex недоступен');
+          return run;
+        }
         this.fail(
           run,
           result,

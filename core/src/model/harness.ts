@@ -1,3 +1,5 @@
+import type { Grants, Pins } from './snapshot.js';
+
 export type HarnessRole = 'planner' | 'executor' | 'checks' | 'reviewer' | 'visual' | 'auditor';
 
 export interface HarnessProfile {
@@ -56,6 +58,14 @@ export interface HarnessStageResult {
   status: 'pending' | 'running' | 'waiting' | 'passed' | 'failed' | 'blocked' | 'skipped';
   executionId?: string;
   ownerPid?: number;
+  /** Persisted coordinator authority, never a worker input or a launch receipt. */
+  assignment?: {
+    projectId: string;
+    memberVersion: number;
+    accessVersion: number;
+    pins: Pins;
+    grants: Grants;
+  };
   launchState?: 'reserved' | 'issued';
   returned?: boolean;
   unknown?: boolean;
