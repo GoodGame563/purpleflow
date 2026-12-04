@@ -2104,7 +2104,12 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       await picker.evaluate((el: HTMLSelectElement) => {
         el.value = 'write';
         el.dispatchEvent(new Event('change', { bubbles: true }));
-        el.dispatchEvent(new MouseEvent('click', { button: -1, bubbles: true }));
+        // Chromium's MouseEvent constructor clamps -1 to 0; pin the actual
+        // native closing payload measured by the OS trace, without replacing React handlers.
+        const confirm = new MouseEvent('click', { bubbles: true });
+        Object.defineProperty(confirm, 'button', { value: -1 });
+        if (confirm.button !== -1) throw new Error('Native closing click discriminator was not represented');
+        el.dispatchEvent(confirm);
       });
       await expect(picker).toHaveValue('write');
       await page.evaluate(() => window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true })));
