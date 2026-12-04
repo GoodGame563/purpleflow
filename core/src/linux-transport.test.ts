@@ -378,7 +378,8 @@ test('stop is shared, sends one frame, closes control, and awaits verified recei
   await child.close();
   await first;
   await result;
-  assert.equal(f.transport.stop(s.runId), first);
+  await f.transport.stop(s.runId);
+  assert.equal(child.controls().filter((v) => v.kind === 'stop').length, 1);
 });
 
 test('bounded stop cannot claim Linux proof by killing its wrapper', async (t) => {
@@ -850,4 +851,88 @@ test('wire file identities require full regular st_mode rather than permission b
   run.child.frame(terminal(s));
   await run.child.close();
   await run.result;
+});
+
+test('many completed run IDs keep awaited stop compatibility without retaining a live session', async () => {
+  const f = fixture();
+  for (let index = 0; index < 12; index++) {
+    const s = spec();
+    s.runId = `finished-${index}`;
+    s.executionId = `execution-${index}`;
+    const { result, child } = await admitted(f, s);
+    child.frame(terminal(s));
+    await child.close();
+    await result;
+    await f.transport.stop(s.runId);
+    await f.transport.stop(s.runId);
+    assert.deepEqual(
+      child.controls().map((frame) => frame.kind),
+      ['start', 'admit'],
+    );
+  }
+  await f.transport.stop('unknown-run');
+  const again = spec();
+  again.runId = 'finished-0';
+  again.nonce = 'fresh';
+  again.attemptId = 'fresh-attempt';
+  const { result, child } = await admitted(f, again);
+  const stopped = f.transport.stop(again.runId);
+  assert.equal(f.transport.stop(again.runId), stopped);
+  child.frame(sign({ ...terminal(again), reason: 'stop', candidateBundle: null }));
+  await child.close();
+  await stopped;
+  await result;
+});
+
+test('late callbacks and wrapper events from a forgotten session cannot affect a new session with the same ID', async () => {
+  for (const disposition of ['resolve', 'reject'] as const) {
+    const f = fixture();
+    const old = spec();
+    let release!: () => void;
+    let refuse!: () => void;
+    const original = f.transport.execute(
+      old,
+      () => {},
+      () =>
+        new Promise<void>((resolve, reject) => {
+          release = resolve;
+          refuse = () => reject(new Error('late admission refusal'));
+        }),
+    );
+    const oldChild = f.children[0];
+    oldChild.frame(started(old));
+    await turn();
+    const oldStop = f.transport.stop(old.runId);
+    oldChild.frame(sign({ ...terminal(old), reason: 'stop', candidateBundle: null }));
+    await oldChild.close();
+    await oldStop;
+    await original;
+    const current = spec();
+    current.nonce = 'new-session';
+    current.executionId = 'new-execution';
+    current.attemptId = 'new-attempt';
+    const { result, child } = await admitted(f, current);
+    if (disposition === 'resolve') release();
+    else refuse();
+    oldChild.emit('close', 0, null);
+    oldChild.emit('error', new Error('late old wrapper event'));
+    await turn();
+    assert.equal(
+      oldChild.controls().some((frame) => frame.kind === 'admit'),
+      false,
+    );
+    assert.deepEqual(
+      child.controls().map((frame) => frame.kind),
+      ['start', 'admit'],
+    );
+    const currentStop = f.transport.stop(current.runId);
+    assert.equal(f.transport.stop(current.runId), currentStop);
+    assert.deepEqual(child.controls().at(-1), { protocol: 1, kind: 'stop', executionId: current.executionId, nonce: current.nonce });
+    child.frame(sign({ ...terminal(current), reason: 'stop', candidateBundle: null }));
+    await child.close();
+    await currentStop;
+    await result;
+    await oldStop;
+    await f.transport.stop(current.runId);
+  }
 });

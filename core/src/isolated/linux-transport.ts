@@ -309,7 +309,7 @@ type TransportOptions = {
   spawn?: typeof spawnProcess;
   graceMs?: number;
 };
-type Run = { stop: () => Promise<void>; active: boolean };
+type Run = { stop: () => Promise<void> };
 
 export function createLinuxTransport(opts: TransportOptions): {
   execute(
@@ -344,7 +344,7 @@ export function createLinuxTransport(opts: TransportOptions): {
         // Capture the exact request before spawn; callers cannot mutate the live binding later.
         spec = JSON.parse(JSON.stringify(rawSpec)) as LinuxStartSpec;
         if (Buffer.byteLength(JSON.stringify(spec)) > LIMIT) throw new Error('LIMIT');
-        if (runs.get(spec.runId)?.active) throw new Error('RUN_ACTIVE');
+        if (runs.has(spec.runId)) throw new Error('RUN_ACTIVE');
       } catch (error) {
         return Promise.reject(
           new LinuxTransportError(error instanceof Error ? error.message : 'SPEC', {
@@ -409,11 +409,11 @@ export function createLinuxTransport(opts: TransportOptions): {
       const settle = () => {
         if (settled) return;
         settled = true;
-        // Ambiguous Linux ownership quarantines this run ID; an ordinary retry cannot reuse it.
-        runs.get(spec.runId)!.active = !teardownVerified();
+        // Release only this verified session; ambiguous ownership stays quarantined.
+        if (teardownVerified() && runs.get(spec.runId) === run) runs.delete(spec.runId);
         clearTimeout(timer);
         clearTimeout(grace);
-        // Keep the settled run's stop promise idempotent until a new execution reuses the run ID.
+        // Callers already holding this session's stop promise can still await it after removal.
         if (firstError) rejectResult(new LinuxTransportError(firstError, facts()));
         else if (receipt) resolveResult(receipt);
         else rejectResult(new LinuxTransportError('UNVERIFIED', facts()));
@@ -467,7 +467,8 @@ export function createLinuxTransport(opts: TransportOptions): {
         }
         return stopPromise;
       };
-      runs.set(spec.runId, { stop, active: true });
+      const run: Run = { stop };
+      runs.set(spec.runId, run);
       const receive = (line: Buffer) => {
         if (++frames > MAX_FRAMES || line.length > LIMIT) throw new Error('LIMIT');
         let decoded: string;
