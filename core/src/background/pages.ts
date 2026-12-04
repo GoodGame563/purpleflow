@@ -716,6 +716,20 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
             if (priorValue.kind !== item.kind) throw new Error('Job item kind changed for an existing stream identity');
           }
         }
+        if (binding.pass_done === 0) {
+          const rules = db
+            .prepare('SELECT rules_json FROM job_rules WHERE project=? AND version=?')
+            .get(binding.project, binding.rule_version) as { rules_json: string } | undefined;
+          if (rules && rules.rules_json !== binding.rules_json) throw new Error('Active job rules are inconsistent');
+          // Integrity is checked once for both active routes. An older exact
+          // retry still compares its original receipt cursor, not today's head.
+          assertJobCheckpointLineage(db, claim, executionId, binding.stage_id, binding.stream, {
+            projectId: binding.project,
+            scope: JSON.parse(binding.scope_json),
+            ruleVersion: binding.rule_version,
+            rules: JSON.parse(binding.rules_json),
+          });
+        }
         const existing = db
           .prepare(
             'SELECT pass_id,batch_digest,coverage,next_cursor,manual_digest FROM job_batch_receipts WHERE run_id=? AND execution_id=? AND page_no=?',

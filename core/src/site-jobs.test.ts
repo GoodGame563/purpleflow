@@ -1818,3 +1818,122 @@ for (const populatedSuccessor of [false, true]) {
     assert.equal(again.pages.readJobQueue(projectId).cards[0]?.status, 'reviewed');
   });
 }
+
+test('healthy active open, cached older replay and fresh page execute one shared lineage walk before effects', () => {
+  const seeded = seedHistoricalJobPrefix(false);
+  const journal = reopen(seeded.journal);
+  const claim = journal.bindings.adoptAfterReview(seeded.claim);
+  const db = dbOf(journal);
+  const traces: { label: string; statements: { sql: string; method: string; parameters: unknown[] }[] }[] = [];
+  const sample = <T>(label: string, operation: () => T, readOnly: boolean): T => {
+    const statements: { sql: string; method: string; parameters: unknown[] }[] = [];
+    const prepare = db.prepare;
+    const exec = db.exec;
+    db.prepare = (sql: string) => {
+      const statement = prepare.call(db, sql);
+      return new Proxy(statement, {
+        get(target, key) {
+          const value = Reflect.get(target, key);
+          if (typeof value !== 'function') return value;
+          return (...parameters: unknown[]) => {
+            statements.push({ sql, method: String(key), parameters });
+            return Reflect.apply(value, target, parameters);
+          };
+        },
+      });
+    };
+    db.exec = (sql: string) => {
+      statements.push({ sql, method: 'exec', parameters: [] });
+      return exec.call(db, sql);
+    };
+    let result: T;
+    try {
+      result = operation();
+    } finally {
+      db.prepare = prepare;
+      db.exec = exec;
+    }
+    traces.push({ label, statements });
+    const walk = statements.flatMap((entry, index) =>
+      /FROM import_passes p LEFT JOIN claim_import_passes/.test(entry.sql) && /LEFT JOIN job_passes/.test(entry.sql) ? [index] : [],
+    );
+    assert.equal(walk.length, 1, 'one executed positive pass-binding lineage walk per route');
+    const paired = statements.flatMap((entry, index) =>
+      /FROM graph_page_receipts g LEFT JOIN job_batch_receipts/.test(entry.sql) ? [{ entry, index }] : [],
+    );
+    for (const execution of ['prefix-p', 'prefix-a', 'prefix-b']) {
+      assert.ok(
+        paired.some(({ entry }) => entry.method === 'all' && entry.parameters[0] === claim.runId && entry.parameters[1] === execution),
+        `paired receipts actually read for ${execution}`,
+      );
+    }
+    const begin = statements.findIndex(({ sql }) => /^BEGIN IMMEDIATE/.test(sql));
+    const commit = statements.findIndex(({ sql }) => /^COMMIT/.test(sql));
+    assert.ok(begin >= 0 && begin < walk[0]! && commit > paired.at(-1)!.index, 'lineage executes within the real transaction');
+    const firstMutation = statements.findIndex(({ sql }) => /^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b/i.test(sql));
+    if (readOnly) assert.equal(firstMutation, -1, 'cached/open route performs no data mutation');
+    else assert.ok(firstMutation > paired.at(-1)!.index, 'full lineage precedes the first page effect');
+    return result;
+  };
+  const opened = sample(
+    'open adopted current B without receipts',
+    () => journal.pages.openJobPass(claim, 'import', 'prefix-b', pass(rulesV2, 'rules-2')),
+    true,
+  );
+  assert.equal(opened.cursor, 'prefix-c1');
+  const b1: Batch = { stream, seq: 0, next: 'route-b1', items: [message('route-message')], coverage: 'partial' };
+  const first = sample('fresh B1', () => journal.pages.commitJobPage(claim, 'prefix-b', 1, opened.passId, opened.cursor, b1), false);
+  const b2: Batch = { stream, seq: 1, next: 'route-b2', items: [vacancy('route-vacancy')], coverage: 'partial' };
+  sample('fresh B2', () => journal.pages.commitJobPage(claim, 'prefix-b', 2, opened.passId, 'route-b1', b2), false);
+  const beforeRetry = captureJobPersistence(journal);
+  const replay = sample(
+    'exact older B1 after B2',
+    () => journal.pages.commitJobPage(claim, 'prefix-b', 1, opened.passId, 'prefix-c1', b1),
+    true,
+  );
+  assert.deepEqual({ ...replay, state: 'stored' }, first);
+  assert.deepEqual(captureJobPersistence(journal), beforeRetry);
+  const denied = [
+    () =>
+      journal.pages.commitJobPage(claim, 'prefix-b', 3, opened.passId, 'route-b1', {
+        stream,
+        seq: 2,
+        next: 'wrong',
+        items: [],
+        coverage: 'partial',
+      }),
+    () => journal.pages.commitJobPage(claim, 'prefix-b', 1, opened.passId, 'prefix-c1', { ...b1, items: [message('changed')] }),
+    () =>
+      journal.pages.commitJobPage(claim, 'prefix-b', 1, opened.passId, 'prefix-c1', b1, [
+        {
+          seq: 1,
+          event: { scope: { projectId, ...scope }, id: 'route-message' },
+          version: 'r1',
+          action: 'unlink',
+          reason: 'Different retry intent',
+        },
+      ]),
+    () => journal.pages.commitJobPage(seeded.claim, 'prefix-b', 1, opened.passId, 'prefix-c1', b1),
+  ];
+  for (const attempt of denied) {
+    assert.throws(attempt);
+    assert.deepEqual(captureJobPersistence(journal), beforeRetry);
+  }
+  const counts = () => ({
+    records: db.prepare('SELECT count(*) n FROM records').get()?.n,
+    admissions: db.prepare('SELECT count(*) n FROM job_event_admissions').get()?.n,
+    graph: db.prepare('SELECT count(*) n FROM graph_page_receipts').get()?.n,
+    jobs: db.prepare('SELECT count(*) n FROM job_batch_receipts').get()?.n,
+  });
+  const beforeB3 = counts();
+  const b3: Batch = { stream, seq: 2, next: 'route-b3', items: [vacancy('third-route-vacancy')], coverage: 'partial' };
+  sample('fresh B3 from genuine B2 head', () => journal.pages.commitJobPage(claim, 'prefix-b', 3, opened.passId, 'route-b2', b3), false);
+  const afterB3 = counts();
+  for (const key of ['records', 'admissions', 'graph', 'jobs'] as const) assert.equal(Number(afterB3[key]), Number(beforeB3[key]) + 1);
+  assert.equal(db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor, 'route-b3');
+  const beforeAgain = captureJobPersistence(journal);
+  sample('exact B3 retry', () => journal.pages.commitJobPage(claim, 'prefix-b', 3, opened.passId, 'route-b2', b3), true);
+  assert.deepEqual(captureJobPersistence(journal), beforeAgain);
+  if (process.env.HARNESS_SITE_EVIDENCE_DIR)
+    fs.writeFileSync(path.join(process.env.HARNESS_SITE_EVIDENCE_DIR, 'healthy-active-routes.sql.json'), JSON.stringify(traces, null, 2));
+});
