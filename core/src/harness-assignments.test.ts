@@ -237,6 +237,22 @@ test(
       instructions: 'Fixture',
       access: 'builtin-workspace-write',
     };
+    const mixed = structuredClone(config);
+    mixed.stages.push({
+      id: 'check-original',
+      title: 'Cannot check original source',
+      role: 'checks',
+      kind: 'program',
+      command: 'node',
+      args: [],
+      timeoutMs: 1000,
+      isolation: 'trusted-host',
+    });
+    await assert.rejects(
+      new HarnessService(f.data, f.env, f.reopen(), backend()).begin(f.two, 'Unsupported mixed preset', mixed),
+      /одноэтапный/,
+    );
+    assert.equal(calls, 0, 'mixed preflight never dispatches an executor or downstream program');
     const service = new HarnessService(f.data, f.env, f.reopen(), backend());
     const started = await service.begin(f.two, 'Synthetic ordinary runner task', config);
     const run = await terminal({ getHarnessRun: (id) => service.get(id) }, started.id);
@@ -247,6 +263,9 @@ test(
     if (record?.backend !== 'purpleflow-codex-v1') throw new Error('Missing ordinary receipt');
     assert.equal(record.primaryRepoId, f.project.members[1].repoId);
     assert.equal(record.commitActor, 'coordinator');
+    assert.equal(row.sha, record.oid);
+    assert.equal(run.candidateSha, record.oid);
+    assert.notEqual(record.oid, row.assignment!.pins[record.primaryRepoId]);
     assert.equal(record.readBoundary, 'unconfirmed');
     assert.equal(await backend().verifyCompletion(run.id, row.executionId!, record, run.cycle), true);
     assert.equal(await backend().verifyCompletion(run.id, row.executionId!, { ...record, sessionId: 'forged' }, run.cycle), false);
@@ -296,6 +315,19 @@ test(
     );
     assert.equal(await f.git.head(stoppedIssue.leases[0].path), stoppedIssue.leases[0].base);
     assert.equal(fs.existsSync(path.join(f.data, 'harness', 'executions', `${stoppedRow.executionId}.completed.json`)), false);
+    const beforeRevoked = calls;
+    k.tools = async () => {
+      const acl = f.members.getProjectAccess(f.project.projectId);
+      await f.members.saveProjectAccess(f.project.projectId, f.project.version, acl.accessVersion, { executor: {} });
+      return { codex: invocation, git: 'git', claude: '', opencode: '', agy: '', openspec: '' };
+    };
+    const revoked = await new HarnessService(f.data, f.env, f.reopen(), backend()).start(f.two, 'Revoke inside tool discovery', config);
+    assert.equal(revoked.status, 'blocked');
+    assert.equal(calls, beforeRevoked, 'ACL revocation during discovery prevents dispatch');
+    assert.equal(
+      fs.existsSync(path.join(f.data, 'harness', 'executions', `${revoked.attempts[0].stages[0].executionId}.issued.json`)),
+      false,
+    );
   },
 );
 

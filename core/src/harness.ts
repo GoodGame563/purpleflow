@@ -118,6 +118,8 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
     } else throw new Error('Invalid stage kind');
   }
   const workflow = structuredClone(value) as unknown as HarnessWorkflow;
+  if (workflow.stages.some((stage) => stage.kind === 'agent' && stage.runtime) && workflow.stages.length !== 1)
+    throw new Error('Штатный Codex V1 требует отдельный одноэтапный сценарий исполнителя. Совместные проверки запускаются отдельно.');
   if (workflow.version === 2) {
     for (const stage of workflow.stages) {
       if (stage.role !== 'checks' || (stage.kind !== 'external' && !(stage.kind === 'program' && stage.isolation === 'trusted-host')))
@@ -2187,6 +2189,10 @@ export class HarnessService {
               if (!(await this.codex.verifyCompletion(run.id, result.executionId, record, run.cycle)))
                 throw new Error('Штатный результат Codex не подтверждён');
               result.agentExecution = record;
+              if (record.backend === 'purpleflow-codex-v1') {
+                result.sha = record.oid;
+                run.candidateSha = record.oid;
+              }
               result.status = 'passed';
               result.finishedAt = now();
               result.exitCode = record.exitCode;

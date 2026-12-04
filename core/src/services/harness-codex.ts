@@ -38,6 +38,7 @@ export type PurpleFlowAgentExecutionRecord = Readonly<{
   exitCode: 0;
   finishedAt: string;
   oid: string;
+  leasePath: string;
   branch: string | null;
   commitActor: 'agent' | 'coordinator' | 'unchanged';
   readBoundary: 'unconfirmed';

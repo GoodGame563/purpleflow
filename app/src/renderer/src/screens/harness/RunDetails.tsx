@@ -316,7 +316,8 @@ export function RunDetails({
                       <div>
                         <dt>Профиль</dt>
                         <dd className="mono">
-                          {stage.profile.model} · {stage.profile.effort}
+                          {stage.kind === 'agent' && stage.runtime ? stage.runtime.model : stage.profile.model} ·{' '}
+                          {stage.kind === 'agent' && stage.runtime ? stage.runtime.effort : stage.profile.effort}
                         </dd>
                       </div>
                     )}
@@ -342,6 +343,27 @@ export function RunDetails({
                     </div>
                   )}
                   {result.sha && <div className="harness-meta mono harness-wrap">SHA: {result.sha}</div>}
+                  {result.agentExecution?.backend === 'purpleflow-codex-v1' && (
+                    <div className="harness-note">
+                      <div className="mono harness-wrap">Рабочая копия: {result.agentExecution.leasePath}</div>
+                      <div className="mono harness-wrap">
+                        Ветка: {result.agentExecution.branch ?? 'detached'} · OID: {result.agentExecution.oid}
+                      </div>
+                      <div>
+                        Коммит:{' '}
+                        {result.agentExecution.commitActor === 'coordinator'
+                          ? 'координатор после изменений агента'
+                          : result.agentExecution.commitActor === 'agent'
+                            ? 'агент'
+                            : 'без изменений'}
+                      </div>
+                      <div>
+                        Токены: вход {result.agentExecution.usage.input} · выход {result.agentExecution.usage.output}
+                      </div>
+                      <div className="mono harness-wrap">Сессия Codex: {result.agentExecution.sessionId}</div>
+                      <div>Строгая граница чтения не подтверждена · V2</div>
+                    </div>
+                  )}
                   <div className="harness-meta harness-wrap">
                     Инструменты: {result.tools.length ? result.tools.join(', ') : 'нет зарегистрированных событий'}
                   </div>

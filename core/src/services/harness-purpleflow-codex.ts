@@ -60,39 +60,67 @@ export function harnessPurpleFlowCodex(
     const git = services.git();
     if (!(await git.cleanWorktree(lease.path)) || (await git.head(lease.path)) !== lease.base)
       throw new Error('Lease is not a clean initial base');
+    const leaseIdentity = fs.statSync(lease.path, { bigint: true });
     const tools = await k.tools(['codex']);
     const invocationFileSha256 = createHash('sha256').update(fs.readFileSync(tools.codex)).digest('hex');
     const leaseDigest = digest({ scope: input.scope, leases });
     const binding = { runId: input.runId, executionId: input.executionId, cycle: input.cycle, primaryRepoId, leaseDigest };
-    if (ctl.cancelled) throw new Error('Execution stopped before dispatch');
-    // Exclusive durable issue: a restart may inspect it, but can never replay this execution ID.
-    exclusive(file(input.executionId, 'issued'), { ...binding, scope: input.scope, leases });
     let terminal: CodexTerminalObservation | undefined;
     let sessionId = '';
     const settings = k.opts.getSettings();
-    const result = await k.codex({
-      bin: tools.codex,
-      cwd: lease.path,
-      env: k.opts.env,
-      prompt: `${input.request}\n\nРаботайте в выданной рабочей копии. Измените файлы задачи; не меняйте другие проекты или пользовательскую ветку.`,
-      systemPrompt: runtime.instructions,
-      model: runtime.model,
-      effort: runtime.effort,
-      sandbox: runtime.access === 'builtin-workspace-write' ? 'workspace-write' : 'read-only',
-      userConfig: false,
-      timeoutMs: input.stage.timeoutMs,
-      idleTimeoutMs: Math.max(1, settings.agentTimeoutMin) * 60000,
-      group: `harness-${input.runId}`,
-      proxy: settings.proxy?.baseUrl || settings.proxy?.codexBaseUrl ? settings.proxy : undefined,
-      onOutput: (text) => input.onEvent({ at: new Date().toISOString(), stream: 'stdout', text: text.slice(0, 10000) }),
-      onSession: (id) => {
-        sessionId = id;
-      },
-      onStep: (step) => input.onEvent({ at: new Date().toISOString(), stream: 'stdout', text: JSON.stringify(step).slice(0, 10000) }),
-      onTerminal: (o) => {
-        terminal = o;
-      },
+    const launched = await members.withProjectAuthority(input.scope.projectId, async ({ project, accessVersion, stages }) => {
+      const selected = project.members.find((m) => m.repoId === primaryRepoId);
+      if (
+        project.version !== input.scope.memberVersion ||
+        accessVersion !== input.scope.accessVersion ||
+        !selected ||
+        !stages.executor?.[primaryRepoId] ||
+        (input.scope.grants[primaryRepoId] === 'write' && stages.executor[primaryRepoId] !== 'write')
+      )
+        throw new Error('Assignment revoked before dispatch');
+      members.verifyMember(selected);
+      const currentIdentity = fs.statSync(lease.path, { bigint: true });
+      if (
+        !samePath(fs.realpathSync.native(input.projectPath), selected.root) ||
+        !samePath(fs.realpathSync.native(lease.path), lease.path) ||
+        leaseIdentity.dev !== currentIdentity.dev ||
+        leaseIdentity.ino !== currentIdentity.ino ||
+        !samePath(await git.commonDir(lease.path), selected.commonDir) ||
+        (await git.currentBranch(lease.path)) !== lease.branch ||
+        (await git.head(lease.path)) !== lease.base ||
+        !(await git.cleanWorktree(lease.path))
+      )
+        throw new Error('Lease identity changed before dispatch');
+      if (ctl.cancelled) throw new Error('Execution stopped before dispatch');
+      // Exclusive issue and initiation occur under authority; the running promise is awaited outside it.
+      exclusive(file(input.executionId, 'issued'), { ...binding, scope: input.scope, leases });
+      return {
+        promise: k.codex({
+          bin: tools.codex,
+          cwd: lease.path,
+          env: k.opts.env,
+          prompt: `${input.request}\n\nРаботайте в выданной рабочей копии. Измените файлы задачи; не меняйте другие проекты или пользовательскую ветку.`,
+          systemPrompt: runtime.instructions,
+          model: runtime.model,
+          effort: runtime.effort,
+          sandbox: runtime.access === 'builtin-workspace-write' ? 'workspace-write' : 'read-only',
+          userConfig: false,
+          timeoutMs: input.stage.timeoutMs,
+          idleTimeoutMs: Math.max(1, settings.agentTimeoutMin) * 60000,
+          group: `harness-${input.runId}`,
+          proxy: settings.proxy?.baseUrl || settings.proxy?.codexBaseUrl ? settings.proxy : undefined,
+          onOutput: (text) => input.onEvent({ at: new Date().toISOString(), stream: 'stdout', text: text.slice(0, 10000) }),
+          onSession: (id) => {
+            sessionId = id;
+          },
+          onStep: (step) => input.onEvent({ at: new Date().toISOString(), stream: 'stdout', text: JSON.stringify(step).slice(0, 10000) }),
+          onTerminal: (o) => {
+            terminal = o;
+          },
+        }),
+      };
     });
+    const result = await launched.promise;
     if (
       ctl.cancelled ||
       !result.ok ||
@@ -122,8 +150,11 @@ export function harnessPurpleFlowCodex(
       )
         throw new Error('Assignment revoked before completion');
       members.verifyMember(selected);
+      const currentIdentity = fs.statSync(lease.path, { bigint: true });
       if (
         !samePath(fs.realpathSync.native(lease.path), lease.path) ||
+        leaseIdentity.dev !== currentIdentity.dev ||
+        leaseIdentity.ino !== currentIdentity.ino ||
         !samePath(await git.commonDir(lease.path), selected.commonDir) ||
         (await git.currentBranch(lease.path)) !== lease.branch ||
         !(await git.isAncestor(lease.path, lease.base, await git.head(lease.path)))
@@ -152,6 +183,7 @@ export function harnessPurpleFlowCodex(
       exitCode: 0,
       finishedAt: new Date().toISOString(),
       oid,
+      leasePath: lease.path,
       branch: lease.branch,
       commitActor,
       readBoundary: 'unconfirmed',
