@@ -9,6 +9,9 @@ import type {
   WirePage,
 } from '../model/background.js';
 import { canonicalStreamKey } from './import.js';
+import type { JobPass, JobReceipt, SitePageWriter } from '../model/sites.js';
+import { latestQueueRules, persistQueue, projectStoredQueue, readProjectEvents } from '../sites/queue.js';
+import { projectJobQueue } from '../jobs/matching.js';
 
 export const MAX_WIRE_PAGE_BYTES = 1024 * 1024;
 export const MAX_WIRE_CURSOR_BYTES = 16 * 1024;
@@ -157,7 +160,7 @@ function receipt(row: ReceiptRow, executionId: string, passId: string, pageNo: n
 }
 
 /** Durable page data receipts. They do not prove that the local command stopped. */
-export function createBackgroundPages(db: DatabaseSync, transaction: Transaction, hooks: PageHooks): BackgroundPages {
+export function createBackgroundPages(db: DatabaseSync, transaction: Transaction, hooks: PageHooks): BackgroundPages & SitePageWriter {
   return {
     openPass(claim, executionId, stream) {
       if (typeof executionId !== 'string' || !executionId || executionId.length > 512) invalid('Invalid page execution ID');
@@ -220,6 +223,324 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       });
     },
 
+    openJobPass(claim, executionId, job: JobPass) {
+      if (typeof executionId !== 'string' || !executionId || executionId.length > 512) invalid('Invalid page execution ID');
+      if (
+        !job ||
+        typeof job.projectId !== 'string' ||
+        !job.projectId ||
+        typeof job.ruleVersion !== 'string' ||
+        !job.ruleVersion ||
+        !Array.isArray(job.rules) ||
+        !job.scope
+      )
+        invalid('Invalid job pass context');
+      const stream = canonicalStreamKey(job.projectId, job.scope.sourceId, job.scope.accountId, job.scope.streamId);
+      hooks.validateStream(stream);
+      return transaction(() => {
+        hooks.requireCurrentClaim(claim);
+        const registered = db
+          .prepare(
+            `SELECT s.project,s.workflow_json FROM claims c JOIN claim_bindings b ON b.run_id=c.run_id
+          JOIN schedule_snapshots s ON s.schedule_id=b.schedule_id AND s.revision=b.revision
+          WHERE c.run_id=? AND c.schedule_id=? AND c.revision=? AND c.generation=?`,
+          )
+          .get(claim.runId, claim.scheduleId, claim.revision, claim.generation) as { project: string; workflow_json: string } | undefined;
+        if (!registered || registered.project !== job.projectId)
+          throw new Error('Job project is not the registered project for this claim');
+        const workflow = JSON.parse(registered.workflow_json) as {
+          stages?: { pageImport?: { version: number; sourceId: string; accountId: string; streamId: string } }[];
+        };
+        if (
+          !Array.isArray(workflow.stages) ||
+          !workflow.stages.some(
+            (stage) =>
+              stage.pageImport?.version === 1 &&
+              stage.pageImport.sourceId === job.scope.sourceId &&
+              stage.pageImport.accountId === job.scope.accountId &&
+              stage.pageImport.streamId === job.scope.streamId,
+          )
+        ) {
+          throw new Error('Job source, account, and stream are not registered in the bound graph');
+        }
+        const rulesJson = canonicalJson(job.rules);
+        projectJobQueue({ projectId: job.projectId, events: [], ruleVersion: job.ruleVersion, rules: job.rules, manual: [] });
+        const existing = db
+          .prepare('SELECT stream,pass_id,scope_json,rule_version,rules_json,generation FROM job_passes WHERE run_id=? AND execution_id=?')
+          .get(claim.runId, executionId) as
+          { stream: string; pass_id: string; scope_json: string; rule_version: string; rules_json: string; generation: string } | undefined;
+        if (existing) {
+          if (
+            existing.stream !== stream ||
+            existing.scope_json !== canonicalJson(job.scope) ||
+            existing.rule_version !== job.ruleVersion ||
+            existing.rules_json !== rulesJson ||
+            existing.generation !== claim.generation
+          )
+            throw new Error('Job pass binding changed');
+          const checkpoint = db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string | null } | undefined;
+          return { passId: existing.pass_id, cursor: checkpoint?.cursor ?? null };
+        }
+        if (db.prepare('SELECT 1 FROM claim_import_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
+          throw new Error('Execution is already bound to a generic import pass');
+        const checkpoint = hooks.beginImport(claim, stream);
+        const owner = db.prepare('SELECT 1 FROM claim_import_passes WHERE pass_id=?').get(checkpoint.passId);
+        if (owner) throw new Error('Import pass is already bound to an execution');
+        db.prepare('INSERT INTO claim_import_passes(run_id,execution_id,stream,pass_id,generation) VALUES(?,?,?,?,?)').run(
+          claim.runId,
+          executionId,
+          stream,
+          checkpoint.passId,
+          claim.generation,
+        );
+        db.prepare(
+          'INSERT INTO job_passes(run_id,execution_id,stream,pass_id,project,scope_json,rule_version,rules_json,generation) VALUES(?,?,?,?,?,?,?,?,?)',
+        ).run(
+          claim.runId,
+          executionId,
+          stream,
+          checkpoint.passId,
+          job.projectId,
+          canonicalJson(job.scope),
+          job.ruleVersion,
+          rulesJson,
+          claim.generation,
+        );
+        return checkpoint;
+      });
+    },
+
+    commitJobPage(claim, executionId, pageNo, passId, previous, batch, manual = []) {
+      if (typeof executionId !== 'string' || !executionId || executionId.length > 512 || typeof passId !== 'string' || !passId)
+        invalid('Invalid job page binding');
+      if (!Number.isSafeInteger(pageNo) || pageNo < 1 || !batch || batch.seq !== pageNo - 1)
+        invalid('Batch sequence must match its page number');
+      if (previous !== null && (typeof previous !== 'string' || Buffer.byteLength(previous, 'utf8') > MAX_WIRE_CURSOR_BYTES))
+        invalid('Invalid previous page cursor');
+      if (!batch || Object.getPrototypeOf(batch) !== Object.prototype) invalid('Invalid job batch');
+      exactKeys(batch, ['stream', 'seq', 'next', 'items', 'coverage'], 'Job batch');
+      if (
+        typeof batch.stream !== 'string' ||
+        !batch.stream ||
+        !Number.isSafeInteger(batch.seq) ||
+        batch.seq < 0 ||
+        !Array.isArray(batch.items) ||
+        !['partial', 'complete'].includes(batch.coverage) ||
+        (batch.next !== null && typeof batch.next !== 'string')
+      )
+        invalid('Invalid job batch');
+      if (batch.next !== null && (!batch.next.length || Buffer.byteLength(batch.next, 'utf8') > MAX_WIRE_CURSOR_BYTES))
+        invalid('Invalid next job cursor');
+      const itemKeys = new Set<string>();
+      const itemIds = new Set<string>();
+      const scopeItems = batch.items.map((item) => {
+        if (!item || Object.getPrototypeOf(item) !== Object.prototype) invalid('Invalid job item');
+        exactKeys(item, ['kind', 'id', 'revision', 'fields'], 'Job item');
+        if (
+          !item ||
+          !['vacancy', 'application', 'recruiter-message', 'mail'].includes(item.kind) ||
+          typeof item.id !== 'string' ||
+          !item.id ||
+          item.id.length > 512 ||
+          typeof item.revision !== 'string' ||
+          !item.revision ||
+          item.revision.length > 512 ||
+          !item.fields ||
+          typeof item.fields !== 'object' ||
+          Array.isArray(item.fields) ||
+          Object.getPrototypeOf(item.fields) !== Object.prototype
+        )
+          invalid('Invalid job item');
+        const itemKey = `${item.id.length}:${item.id}${item.revision}`;
+        if (itemKeys.has(itemKey)) invalid('Duplicate job item identity and revision');
+        if (itemIds.has(item.id)) invalid('A job batch may contain only one revision of an item ID');
+        itemKeys.add(itemKey);
+        itemIds.add(item.id);
+        assertJsonValue(item.fields, new Set());
+        return {
+          id: item.id,
+          version: item.revision,
+          value: { ...item.fields, kind: item.kind, confirmed: item.fields.confirmed ?? [], candidates: item.fields.candidates ?? [] },
+        };
+      });
+      const wire: WirePage = { records: scopeItems, nextCursor: batch.next, done: batch.next === null };
+      if (Buffer.byteLength(canonicalJson(batch), 'utf8') > MAX_WIRE_PAGE_BYTES)
+        throw new BackgroundPageError('PAGE_RESPONSE_TOO_LARGE', 'Job batch exceeds the supported size');
+      const digest = createHash('sha256').update(canonicalJson(batch)).digest('hex');
+      const wireDigest = digestWirePage(wire);
+      return transaction(() => {
+        hooks.requireCurrentClaim(claim);
+        const binding = db
+          .prepare(
+            `SELECT p.stream,p.pass_id,p.project,p.scope_json,p.rule_version,p.rules_json,p.generation,c.generation AS claim_generation
+          FROM job_passes p JOIN claim_import_passes c ON c.run_id=p.run_id AND c.execution_id=p.execution_id AND c.stream=p.stream AND c.pass_id=p.pass_id
+          WHERE p.run_id=? AND p.execution_id=?`,
+          )
+          .get(claim.runId, executionId) as
+          | {
+              stream: string;
+              pass_id: string;
+              project: string;
+              scope_json: string;
+              rule_version: string;
+              rules_json: string;
+              generation: string;
+              claim_generation: string;
+            }
+          | undefined;
+        if (
+          !binding ||
+          binding.pass_id !== passId ||
+          binding.generation !== claim.generation ||
+          binding.claim_generation !== claim.generation
+        )
+          throw new Error('Job pass is not owned by this current claim');
+        const [projectId, sourceId, accountId, streamId] = JSON.parse(binding.stream) as string[];
+        if (
+          projectId !== binding.project ||
+          batch.stream !== binding.stream ||
+          canonicalStreamKey(projectId!, sourceId!, accountId!, streamId!) !== batch.stream
+        )
+          throw new Error('Job batch is bound to another project or stream');
+        for (const item of batch.items) {
+          const current = db
+            .prepare(
+              `SELECT r.value_json FROM job_event_heads h JOIN records r ON r.stream=h.stream AND r.record_id=h.record_id AND r.version=h.version WHERE h.stream=? AND h.record_id=?`,
+            )
+            .get(binding.stream, item.id) as { value_json: string } | undefined;
+          if (current) {
+            const priorValue = JSON.parse(current.value_json) as { kind?: unknown };
+            if (priorValue.kind !== item.kind) throw new Error('Job item kind changed for an existing stream identity');
+          }
+        }
+        const existing = db
+          .prepare(
+            'SELECT pass_id,batch_digest,coverage,next_cursor FROM job_batch_receipts WHERE run_id=? AND execution_id=? AND page_no=?',
+          )
+          .get(claim.runId, executionId, pageNo) as
+          { pass_id: string; batch_digest: string; coverage: string; next_cursor: string | null } | undefined;
+        const graphReceipt = db
+          .prepare(
+            'SELECT stream,pass_id,previous_cursor,next_cursor,receipt_digest,done,record_count,inserted_count FROM graph_page_receipts WHERE run_id=? AND execution_id=? AND page_no=?',
+          )
+          .get(claim.runId, executionId, pageNo) as ReceiptRow | undefined;
+        if (existing || graphReceipt) {
+          if (
+            !existing ||
+            !graphReceipt ||
+            existing.pass_id !== passId ||
+            existing.batch_digest !== digest ||
+            existing.coverage !== batch.coverage ||
+            existing.next_cursor !== batch.next ||
+            graphReceipt.pass_id !== passId ||
+            graphReceipt.stream !== binding.stream ||
+            graphReceipt.previous_cursor !== previous ||
+            graphReceipt.receipt_digest !== wireDigest
+          )
+            throw new Error('Job batch replay conflicts with its durable receipt');
+          return {
+            state: 'replay',
+            executionId,
+            passId,
+            pageNo,
+            receiptDigest: existing.batch_digest,
+            coverage: batch.coverage,
+            cursor: batch.next,
+          } satisfies JobReceipt;
+        }
+        const prior = db
+          .prepare('SELECT next_cursor,done FROM graph_page_receipts WHERE run_id=? AND execution_id=? AND page_no=?')
+          .get(claim.runId, executionId, pageNo - 1) as { next_cursor: string | null; done: number } | undefined;
+        if ((pageNo === 1 && prior) || (pageNo > 1 && (!prior || prior.done || prior.next_cursor !== previous)))
+          throw new Error('Job page number and cursor do not follow the durable checkpoint');
+        if (
+          db
+            .prepare('SELECT 1 FROM graph_page_receipts WHERE run_id=? AND execution_id=? AND page_no>? LIMIT 1')
+            .get(claim.runId, executionId, pageNo)
+        )
+          throw new Error('Cannot insert a job page before a later receipt');
+        const insertedCount =
+          batch.next === null
+            ? hooks.page(claim, binding.stream, passId, previous, { records: wire.records, nextCursor: null, done: true })
+            : hooks.page(claim, binding.stream, passId, previous, wire);
+        for (const item of batch.items)
+          db.prepare(
+            `INSERT INTO job_event_heads(stream,record_id,version) VALUES(?,?,?)
+          ON CONFLICT(stream,record_id) DO UPDATE SET version=excluded.version`,
+          ).run(binding.stream, item.id, item.revision);
+        const receiptRow: ReceiptRow = {
+          stream: binding.stream,
+          pass_id: passId,
+          previous_cursor: previous,
+          next_cursor: batch.next,
+          receipt_digest: digestWirePage(wire),
+          done: Number(wire.done),
+          record_count: wire.records.length,
+          inserted_count: insertedCount,
+        };
+        db.prepare(
+          `INSERT INTO graph_page_receipts(run_id,execution_id,page_no,stream,pass_id,previous_cursor,next_cursor,receipt_digest,done,record_count,inserted_count) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+        ).run(
+          claim.runId,
+          executionId,
+          pageNo,
+          binding.stream,
+          passId,
+          previous,
+          batch.next,
+          receiptRow.receipt_digest,
+          Number(wire.done),
+          wire.records.length,
+          insertedCount,
+        );
+        db.prepare(
+          'INSERT INTO job_batch_receipts(run_id,execution_id,page_no,pass_id,batch_digest,coverage,next_cursor) VALUES(?,?,?,?,?,?,?)',
+        ).run(claim.runId, executionId, pageNo, passId, digest, batch.coverage, batch.next);
+        const events = readProjectEvents(db, binding.project);
+        persistQueue(db, {
+          projectId: binding.project,
+          events: [...events],
+          ruleVersion: binding.rule_version,
+          rules: JSON.parse(binding.rules_json),
+          manual,
+        });
+        return {
+          state: 'stored',
+          executionId,
+          passId,
+          pageNo,
+          receiptDigest: digest,
+          coverage: batch.coverage,
+          cursor: batch.next,
+        } satisfies JobReceipt;
+      });
+    },
+
+    readJobQueue(projectId) {
+      if (typeof projectId !== 'string' || !projectId) throw new TypeError('Project ID is required');
+      return transaction(() => {
+        if (!db.prepare('SELECT 1 FROM schedule_snapshots WHERE project=? LIMIT 1').get(projectId))
+          throw new Error('Queue project is not registered');
+        return projectStoredQueue(db, projectId);
+      });
+    },
+
+    applyJobManual(projectId, commands) {
+      if (typeof projectId !== 'string' || !projectId || !Array.isArray(commands)) throw new TypeError('Manual queue context is invalid');
+      return transaction(() => {
+        if (!db.prepare('SELECT 1 FROM schedule_snapshots WHERE project=? LIMIT 1').get(projectId))
+          throw new Error('Queue project is not registered');
+        const current = latestQueueRules(db, projectId);
+        return persistQueue(db, {
+          projectId,
+          events: readProjectEvents(db, projectId),
+          ruleVersion: current.version,
+          rules: current.rules,
+          manual: commands,
+        });
+      });
+    },
+
     commitPage(claim, executionId, pageNo, stream, passId, previous, wire) {
       if (typeof executionId !== 'string' || !executionId || executionId.length > 512) invalid('Invalid page execution ID');
       if (typeof passId !== 'string' || !passId || passId.length > 512) invalid('Invalid import pass ID');
@@ -232,6 +553,9 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       const digest = digestWirePage(wire);
       return transaction(() => {
         hooks.requireCurrentClaim(claim);
+        if (db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId)) {
+          throw new Error('Job-bound pass requires the atomic job page writer');
+        }
         const owner = db
           .prepare(
             `SELECT generation FROM claim_import_passes
