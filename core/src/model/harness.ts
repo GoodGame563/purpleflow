@@ -90,3 +90,19 @@ export interface HarnessRun {
   baseSha?: string;
   ownerPid?: number;
 }
+
+/** Content-addressed authority captured for one isolated stage (P4). */
+export type IsolatedRef = Readonly<{ id: string; digest: string }>;
+export type IsolatedPolicy = Readonly<{
+  version: 1;
+  executionId: string;
+  epoch: string;
+  model: string;
+  effort: string;
+  access: 'read-only' | 'project-only';
+  roots: readonly Readonly<{ repoId: string; sha: string; access: 'read-only' | 'project-only' }>[];
+  skills: readonly IsolatedRef[];
+  tools: readonly IsolatedRef[];
+  memory: readonly (IsolatedRef & Readonly<{ sourceId: string; grantId: string }>)[];
+  instructions: readonly (IsolatedRef & Readonly<{ level: 'stage' | 'project' | 'global' }>)[];
+}>;
