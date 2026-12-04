@@ -31,56 +31,32 @@
           {
             "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\projects.json",
             "sha256": "23e248a2201384a8167b6472e7e4b49a2b3f5be222b277cf9639a034c3371c6e",
-            "groups": [
-              "ACCEPT-01",
-              "ACCEPT-07",
-              "ACCEPT-08"
-            ]
+            "groups": ["ACCEPT-01", "ACCEPT-07", "ACCEPT-08"]
           },
           {
             "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\background.json",
             "sha256": "d96ea297ad02ba8940cffb7ecdd280816f24a67b3ca60ab8f5895955de3971f2",
-            "groups": [
-              "ACCEPT-02",
-              "ACCEPT-11",
-              "ACCEPT-16"
-            ]
+            "groups": ["ACCEPT-02", "ACCEPT-11", "ACCEPT-16"]
           },
           {
             "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\profiles.json",
             "sha256": "0766a84adfcd7e6576b38cea073c11880eaa7e884a4c712beda1e93608115d85",
-            "groups": [
-              "ACCEPT-03",
-              "ACCEPT-04",
-              "ACCEPT-12"
-            ]
+            "groups": ["ACCEPT-03", "ACCEPT-04", "ACCEPT-12"]
           },
           {
             "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\adapters.json",
             "sha256": "96a0c834b813da47f6d36ff368ccac334f7071c358ab816e1708a60e7556b034",
-            "groups": [
-              "ACCEPT-05",
-              "ACCEPT-06",
-              "ACCEPT-17"
-            ]
+            "groups": ["ACCEPT-05", "ACCEPT-06", "ACCEPT-17"]
           },
           {
             "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\jobs-invest.json",
             "sha256": "b125bf5b82d346ac2f09f18a709459f883e987d48a684b7bc7c19d5c05015550",
-            "groups": [
-              "ACCEPT-09",
-              "ACCEPT-10",
-              "ACCEPT-18"
-            ]
+            "groups": ["ACCEPT-09", "ACCEPT-10", "ACCEPT-18"]
           },
           {
             "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\memory-delivery.json",
             "sha256": "10e340e33e16b5c15bb13eee5d0a1011fddbcab1e895bf7b2afe4ca28b2a59e5",
-            "groups": [
-              "ACCEPT-13",
-              "ACCEPT-14",
-              "ACCEPT-15"
-            ]
+            "groups": ["ACCEPT-13", "ACCEPT-14", "ACCEPT-15"]
           }
         ],
         "overrides": [
@@ -149,9 +125,7 @@
         "codeRevision": "960e21107f8c852e6839c7a198ff09049769c4cf",
         "processPolicyRevision": "12ff1e534f3e8dbbb83881f6ae8263d8f0748eaf",
         "scope": "incremental",
-        "updatedItems": [
-          "ACCEPT-01.01"
-        ],
+        "updatedItems": ["ACCEPT-01.01"],
         "carriedForward": {
           "fromAssessmentRevision": "649a1cd129b24aa7ce7e697e6bf23072b23cef62",
           "itemCount": 179,
@@ -175,17 +149,13 @@
             "role": "independent-product-review",
             "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\review-accept-01-01-c4.md",
             "sha256": "EBED6E15743E0C147D7D1ABDDE78FB3EA3791B14683A2DA6E0DE0AC4B76E9579",
-            "groups": [
-              "ACCEPT-01.01"
-            ]
+            "groups": ["ACCEPT-01.01"]
           },
           {
             "role": "independent-product-audit",
             "path": "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-01-c4-independent-product-audit.md",
             "sha256": "D5AE86A7AE7E01D4376CDC44B866A64646DBA51F72D0239D083042FEEAC5AD02",
-            "groups": [
-              "ACCEPT-01.01"
-            ]
+            "groups": ["ACCEPT-01.01"]
           }
         ]
       }
@@ -198,9 +168,7 @@
     "processPolicyRevision": "12ff1e534f3e8dbbb83881f6ae8263d8f0748eaf",
     "scope": "incremental",
     "statusReconciliation": "Canonical ACCEPT-01.05 was in_progress at the baseline; the focused report showed in_review. This update changes only ACCEPT-01.05 to accepted.",
-    "updatedItems": [
-      "ACCEPT-01.05"
-    ],
+    "updatedItems": ["ACCEPT-01.05"],
     "carriedForward": {
       "fromAssessmentRevision": "644ae8330c9e013caac9eafd16caea9b35fade8f",
       "fromRegistryRevision": "d4df1c3bcdf1c0f1cbdfce7450b0f196be73e277",
@@ -231,17 +199,13 @@
         "role": "independent-product-review",
         "path": "C:\\Users\\radio\\.codex\\evidence\\p1-product-astra-612efc8\\report.txt",
         "sha256": "1B72B113407386694E8D64B3175CC9E1FB9EA3B6CDAF2DAE705E6AD47E739491",
-        "groups": [
-          "ACCEPT-01.05"
-        ]
+        "groups": ["ACCEPT-01.05"]
       },
       {
         "role": "independent-product-audit",
         "path": "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-05-product-final-astra-612efc8\\report.txt",
         "sha256": "BC6C80D7B8DA798A69112E7929017ED2DB67FC496C484CFFFE3557A5C02EE64F",
-        "groups": [
-          "ACCEPT-01.05"
-        ]
+        "groups": ["ACCEPT-01.05"]
       }
     ]
   },
@@ -273,31 +237,27 @@
               "relationToAssessment": "Git diff до ревизии сверки пуст для project-members.ts, snapshots.ts и их сервисных тестов.",
               "partial": true
             },
-        {
-          "revision": "4c6038660f0f51543c91570d61c065a50fa8e094",
-          "tree": "5e1634a9d1f37a994fbd8861fa1e7e9bb2a51e10",
-          "scope": "ACCEPT-01.01 only: GUI creation of one simple child project on C4; not parent ACCEPT-01 or common-delivery acceptance.",
-          "result": "PASS for ACCEPT-01.01. generation-2.json binds eight artifact hashes to the GUI fixture. GUI created terra-simple-01. Its own Git repository has parentless initial HEAD 68422b9e46f33b76ec29e3d785b45fabdaae4ff8; exactly .gitignore and .harness/project.json are tracked, config is version 1/code, and .env plus .env.production are ignored. Harness Visual Fixture <visual@example.test> was used only through fixture-scoped GIT_CONFIG_GLOBAL after an actual missing-author refusal; no OS identity substitution.",
-          "checks": [
-            "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\generation-2.json",
-            "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\root-fixture-git-identity.json",
-            "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\terra\\simple-proof.cjs",
-            "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\terra\\simple-created.png",
-            "C:\\Users\\radio\\.codex\\lrt-p1-visual-4c5dba7b\\pf-visual-YFD12B\\terra-simple-01\\.gitignore",
-            "C:\\Users\\radio\\.codex\\lrt-p1-visual-4c5dba7b\\pf-visual-YFD12B\\terra-simple-01\\.harness\\project.json"
-          ],
-          "review": [
-            "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\review-accept-01-01-c4.md"
-          ],
-          "audit": [
-            "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-01-c4-independent-product-audit.md"
-          ],
-          "visual": [
-            "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\terra\\simple-created.png"
-          ],
-          "relationToAssessment": "Incremental item-only update: append separate C4 GUI/disk evidence to retained 90a7 evidence; deliveryRevision remains 960e21107f8c852e6839c7a198ff09049769c4cf. C4 common assembly and parent ACCEPT-01 remain unaccepted.",
-          "partial": false
-        }
+            {
+              "revision": "4c6038660f0f51543c91570d61c065a50fa8e094",
+              "tree": "5e1634a9d1f37a994fbd8861fa1e7e9bb2a51e10",
+              "scope": "ACCEPT-01.01 only: GUI creation of one simple child project on C4; not parent ACCEPT-01 or common-delivery acceptance.",
+              "result": "PASS for ACCEPT-01.01. generation-2.json binds eight artifact hashes to the GUI fixture. GUI created terra-simple-01. Its own Git repository has parentless initial HEAD 68422b9e46f33b76ec29e3d785b45fabdaae4ff8; exactly .gitignore and .harness/project.json are tracked, config is version 1/code, and .env plus .env.production are ignored. Harness Visual Fixture <visual@example.test> was used only through fixture-scoped GIT_CONFIG_GLOBAL after an actual missing-author refusal; no OS identity substitution.",
+              "checks": [
+                "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\generation-2.json",
+                "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\root-fixture-git-identity.json",
+                "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\terra\\simple-proof.cjs",
+                "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\terra\\simple-created.png",
+                "C:\\Users\\radio\\.codex\\lrt-p1-visual-4c5dba7b\\pf-visual-YFD12B\\terra-simple-01\\.gitignore",
+                "C:\\Users\\radio\\.codex\\lrt-p1-visual-4c5dba7b\\pf-visual-YFD12B\\terra-simple-01\\.harness\\project.json"
+              ],
+              "review": ["C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\review-accept-01-01-c4.md"],
+              "audit": ["C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-01-c4-independent-product-audit.md"],
+              "visual": [
+                "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\terra\\simple-created.png"
+              ],
+              "relationToAssessment": "Incremental item-only update: append separate C4 GUI/disk evidence to retained 90a7 evidence; deliveryRevision remains 960e21107f8c852e6839c7a198ff09049769c4cf. C4 common assembly and parent ACCEPT-01 remain unaccepted.",
+              "partial": false
+            }
           ],
           "blocker": null,
           "assessmentNote": "ACCEPT-01.01 принята только на C4 по отдельным GUI и дисковым свидетельствам; родитель ACCEPT-01 и остальные подпункты не продвинуты."
@@ -388,12 +348,8 @@
                 "C:\\Users\\radio\\.codex\\tmp\\p1-independent-astra-20261203T154533867Z-33708\\retry\\services.log",
                 "C:\\Users\\radio\\.codex\\tmp\\p1-common-root-check\\check-2026-12-03T153958177Z-c43c9e8a527e\\summary.json"
               ],
-              "review": [
-                "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\p1-common-c90a7-sol.md"
-              ],
-              "audit": [
-                "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\p1-common-c90a7-final-astra.md"
-              ],
+              "review": ["C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\p1-common-c90a7-sol.md"],
+              "audit": ["C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\p1-common-c90a7-final-astra.md"],
               "visual": [],
               "relationToAssessment": "Git diff до ревизии сверки пуст для project-members.ts, snapshots.ts и их сервисных тестов.",
               "partial": true
@@ -419,12 +375,8 @@
                 "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\targeted3-visible-20261204T195023Z\\receipt.json",
                 "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\registry20-visible-final-20261204T195147Z\\receipt.json"
               ],
-              "review": [
-                "C:\\Users\\radio\\.codex\\evidence\\p1-product-astra-612efc8\\report.txt"
-              ],
-              "audit": [
-                "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-05-product-final-astra-612efc8\\report.txt"
-              ],
+              "review": ["C:\\Users\\radio\\.codex\\evidence\\p1-product-astra-612efc8\\report.txt"],
+              "audit": ["C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-05-product-final-astra-612efc8\\report.txt"],
               "visual": [
                 "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\terra-owned-2026-12-04T19-13-44-448Z\\terra-visual-report.md",
                 "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\terra-owned-2026-12-04T19-13-44-448Z\\cancel.jpg",
