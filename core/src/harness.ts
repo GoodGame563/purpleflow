@@ -133,6 +133,7 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
     throw new Error('Multiple agent/external executors are unsupported in one cycle; retry starts a fresh candidate');
   let executor: HarnessProfile | undefined;
   for (const stage of workflow.stages) {
+    if (stage.kind === 'agent' && stage.runtime) continue;
     if (stage.kind === 'program' || !['executor', 'reviewer'].includes(stage.role)) continue;
     if (strength(stage.profile) < 0) throw new Error('Executor/reviewer must use a known stronger model pair and supported effort');
     if (stage.role === 'executor') executor = stage.profile;

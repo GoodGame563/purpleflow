@@ -10,7 +10,7 @@ import { Git } from './git.js';
 import { Kernel } from './kernel.js';
 import { emptyUsage } from './agents/common.js';
 import { harnessPurpleFlowCodex } from './services/harness-purpleflow-codex.js';
-import { HarnessService, defaultHarnessWorkflow } from './harness.js';
+import { HarnessService, defaultHarnessWorkflow, validateHarnessWorkflow } from './harness.js';
 import type { HarnessRun, HarnessWorkflow } from './model/harness.js';
 import { Orchestrator } from './orchestrator.js';
 import { harnessAssignments, type AssignmentTarget } from './services/harness-assignments.js';
@@ -90,6 +90,25 @@ async function terminal(core: { getHarnessRun(id: string): Promise<HarnessRun | 
     await delay(20);
   }
 }
+
+test('PurpleFlow validator preserves inactive unknown strict profile but never weakens strict without runtime', () => {
+  const config = workflow();
+  const stage = config.stages[0];
+  if (stage.kind !== 'agent') throw new Error('Expected agent');
+  stage.profile.model = 'unranked-legacy-model';
+  stage.profile.effort = 'unranked-legacy-effort';
+  assert.throws(() => validateHarnessWorkflow(config), /stronger model/);
+  stage.runtime = {
+    kind: 'purpleflow',
+    model: 'gpt-6.1-sol',
+    effort: 'high',
+    instructions: 'Active native settings',
+    access: 'builtin-workspace-write',
+  };
+  assert.deepEqual(validateHarnessWorkflow(config), config);
+  delete stage.runtime;
+  assert.throws(() => validateHarnessWorkflow(config), /stronger model/);
+});
 
 test('B1 public begin binds executor ACL with both member pins and one real lease, then blocks without a runner', async (t) => {
   const f = await fixture(t);
