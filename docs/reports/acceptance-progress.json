@@ -6,17 +6,161 @@
   "breakdown": "../specs/acceptance-breakdown.md",
   "statusMeaning": "Evidence reconciled on 2026-12-04. accepted is scoped acceptance backed by named revisions and independent evidence, not completion of the parent or live integration. Unverified means insufficient matched evidence. Counts measure acceptance coverage, not time or cost.",
   "workflowOverride": "Owner instruction 2026-12-04: no fixed development-cycle cap; continue to readiness and revise the plan when progress stalls. Existing access controls and finite user-workflow graph checks remain.",
+  "assessmentHistory": [
+    {
+      "baselineCommit": "644ae8330c9e013caac9eafd16caea9b35fade8f",
+      "path": "docs/reports/acceptance-progress.json",
+      "sha256": "BE1213F859B4C3475FF7B77111A72551FDC43080A48BED9C472325AC61B552DE",
+      "previousLastAssessment": {
+        "assessedAt": "2026-12-04T11:27:14.154247+00:00",
+        "assessedRevision": "649a1cd129b24aa7ce7e697e6bf23072b23cef62",
+        "codeRevision": "960e21107f8c852e6839c7a198ff09049769c4cf",
+        "processPolicyRevision": "12ff1e534f3e8dbbb83881f6ae8263d8f0748eaf",
+        "counts": {
+          "unverified": 8,
+          "planned": 39,
+          "in_progress": 93,
+          "in_review": 2,
+          "accepted": 34,
+          "blocked": 4
+        },
+        "acceptedParents": 0,
+        "parentCount": 18,
+        "itemCount": 180,
+        "assessors": [
+          {
+            "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\projects.json",
+            "sha256": "23e248a2201384a8167b6472e7e4b49a2b3f5be222b277cf9639a034c3371c6e",
+            "groups": [
+              "ACCEPT-01",
+              "ACCEPT-07",
+              "ACCEPT-08"
+            ]
+          },
+          {
+            "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\background.json",
+            "sha256": "d96ea297ad02ba8940cffb7ecdd280816f24a67b3ca60ab8f5895955de3971f2",
+            "groups": [
+              "ACCEPT-02",
+              "ACCEPT-11",
+              "ACCEPT-16"
+            ]
+          },
+          {
+            "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\profiles.json",
+            "sha256": "0766a84adfcd7e6576b38cea073c11880eaa7e884a4c712beda1e93608115d85",
+            "groups": [
+              "ACCEPT-03",
+              "ACCEPT-04",
+              "ACCEPT-12"
+            ]
+          },
+          {
+            "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\adapters.json",
+            "sha256": "96a0c834b813da47f6d36ff368ccac334f7071c358ab816e1708a60e7556b034",
+            "groups": [
+              "ACCEPT-05",
+              "ACCEPT-06",
+              "ACCEPT-17"
+            ]
+          },
+          {
+            "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\jobs-invest.json",
+            "sha256": "b125bf5b82d346ac2f09f18a709459f883e987d48a684b7bc7c19d5c05015550",
+            "groups": [
+              "ACCEPT-09",
+              "ACCEPT-10",
+              "ACCEPT-18"
+            ]
+          },
+          {
+            "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\memory-delivery.json",
+            "sha256": "10e340e33e16b5c15bb13eee5d0a1011fddbcab1e895bf7b2afe4ca28b2a59e5",
+            "groups": [
+              "ACCEPT-13",
+              "ACCEPT-14",
+              "ACCEPT-15"
+            ]
+          }
+        ],
+        "overrides": [
+          {
+            "id": "ACCEPT-15.04",
+            "from": "blocked",
+            "to": "in_progress",
+            "reason": "Internal implementation dependency, not an external access/decision block."
+          },
+          {
+            "id": "ACCEPT-15.09",
+            "from": "blocked",
+            "to": "in_progress",
+            "reason": "Internal implementation dependency, not an external access/decision block."
+          }
+        ],
+        "scopeCorrections": [
+          {
+            "id": "ACCEPT-05.02",
+            "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
+          },
+          {
+            "id": "ACCEPT-07.06",
+            "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
+          },
+          {
+            "id": "ACCEPT-12.06",
+            "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
+          },
+          {
+            "id": "ACCEPT-12.07",
+            "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
+          },
+          {
+            "id": "ACCEPT-12.08",
+            "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
+          },
+          {
+            "id": "ACCEPT-15.03",
+            "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
+          },
+          {
+            "id": "ACCEPT-17.02",
+            "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
+          },
+          {
+            "id": "ACCEPT-17.09",
+            "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
+          }
+        ],
+        "nearestEndToEndOutcome": "Создание проекта и подключение двух независимых репозиториев через GUI с сохранением их историй и визуальной приёмкой Terra.",
+        "referenceCorrections": {
+          "items": "ACCEPT-13.01–13.10",
+          "reason": "Replaced directory links in partial evidence with exact stock check/build summaries."
+        }
+      }
+    }
+  ],
   "lastAssessment": {
-    "assessedAt": "2026-12-04T11:27:14.154247+00:00",
-    "assessedRevision": "649a1cd129b24aa7ce7e697e6bf23072b23cef62",
+    "assessedAt": "2026-12-04T17:35:21+00:00",
+    "assessedRevision": "644ae8330c9e013caac9eafd16caea9b35fade8f",
     "codeRevision": "960e21107f8c852e6839c7a198ff09049769c4cf",
     "processPolicyRevision": "12ff1e534f3e8dbbb83881f6ae8263d8f0748eaf",
+    "scope": "incremental",
+    "updatedItems": [
+      "ACCEPT-01.01"
+    ],
+    "carriedForward": {
+      "fromAssessmentRevision": "649a1cd129b24aa7ce7e697e6bf23072b23cef62",
+      "itemCount": 179,
+      "unchanged": true
+    },
+    "candidateRevision": "4c6038660f0f51543c91570d61c065a50fa8e094",
+    "candidateTree": "5e1634a9d1f37a994fbd8861fa1e7e9bb2a51e10",
     "counts": {
       "unverified": 8,
       "planned": 39,
-      "in_progress": 93,
+      "in_progress": 92,
       "in_review": 2,
-      "accepted": 34,
+      "accepted": 35,
       "blocked": 4
     },
     "acceptedParents": 0,
@@ -24,89 +168,22 @@
     "itemCount": 180,
     "assessors": [
       {
-        "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\projects.json",
-        "sha256": "23e248a2201384a8167b6472e7e4b49a2b3f5be222b277cf9639a034c3371c6e",
-        "groups": ["ACCEPT-01", "ACCEPT-07", "ACCEPT-08"]
+        "role": "independent-product-review",
+        "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\review-accept-01-01-c4.md",
+        "sha256": "EBED6E15743E0C147D7D1ABDDE78FB3EA3791B14683A2DA6E0DE0AC4B76E9579",
+        "groups": [
+          "ACCEPT-01.01"
+        ]
       },
       {
-        "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\background.json",
-        "sha256": "d96ea297ad02ba8940cffb7ecdd280816f24a67b3ca60ab8f5895955de3971f2",
-        "groups": ["ACCEPT-02", "ACCEPT-11", "ACCEPT-16"]
-      },
-      {
-        "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\profiles.json",
-        "sha256": "0766a84adfcd7e6576b38cea073c11880eaa7e884a4c712beda1e93608115d85",
-        "groups": ["ACCEPT-03", "ACCEPT-04", "ACCEPT-12"]
-      },
-      {
-        "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\adapters.json",
-        "sha256": "96a0c834b813da47f6d36ff368ccac334f7071c358ab816e1708a60e7556b034",
-        "groups": ["ACCEPT-05", "ACCEPT-06", "ACCEPT-17"]
-      },
-      {
-        "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\jobs-invest.json",
-        "sha256": "b125bf5b82d346ac2f09f18a709459f883e987d48a684b7bc7c19d5c05015550",
-        "groups": ["ACCEPT-09", "ACCEPT-10", "ACCEPT-18"]
-      },
-      {
-        "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\memory-delivery.json",
-        "sha256": "10e340e33e16b5c15bb13eee5d0a1011fddbcab1e895bf7b2afe4ca28b2a59e5",
-        "groups": ["ACCEPT-13", "ACCEPT-14", "ACCEPT-15"]
+        "role": "independent-product-audit",
+        "path": "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-01-c4-independent-product-audit.md",
+        "sha256": "D5AE86A7AE7E01D4376CDC44B866A64646DBA51F72D0239D083042FEEAC5AD02",
+        "groups": [
+          "ACCEPT-01.01"
+        ]
       }
-    ],
-    "overrides": [
-      {
-        "id": "ACCEPT-15.04",
-        "from": "blocked",
-        "to": "in_progress",
-        "reason": "Internal implementation dependency, not an external access/decision block."
-      },
-      {
-        "id": "ACCEPT-15.09",
-        "from": "blocked",
-        "to": "in_progress",
-        "reason": "Internal implementation dependency, not an external access/decision block."
-      }
-    ],
-    "scopeCorrections": [
-      {
-        "id": "ACCEPT-05.02",
-        "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
-      },
-      {
-        "id": "ACCEPT-07.06",
-        "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
-      },
-      {
-        "id": "ACCEPT-12.06",
-        "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
-      },
-      {
-        "id": "ACCEPT-12.07",
-        "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
-      },
-      {
-        "id": "ACCEPT-12.08",
-        "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
-      },
-      {
-        "id": "ACCEPT-15.03",
-        "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
-      },
-      {
-        "id": "ACCEPT-17.02",
-        "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
-      },
-      {
-        "id": "ACCEPT-17.09",
-        "reason": "Aligned the breakdown with existing specification and accepted decisions; stable ID retained."
-      }
-    ],
-    "nearestEndToEndOutcome": "Создание проекта и подключение двух независимых репозиториев через GUI с сохранением их историй и визуальной приёмкой Terra.",
-    "referenceCorrections": {
-      "items": "ACCEPT-13.01–13.10",
-      "reason": "Replaced directory links in partial evidence with exact stock check/build summaries."
-    }
+    ]
   },
   "allowedItemStatuses": ["unverified", "planned", "in_progress", "in_review", "accepted", "blocked"],
   "criteria": [
@@ -120,7 +197,7 @@
           "id": "ACCEPT-01.01",
           "requirement": "Через GUI создан простой проект в отдельной дочерней папке.",
           "expectedEvidence": "Действия в GUI и фактический путь созданного проекта.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "90a7d07632ba90e2e00dacb02e42321dcf59a38d",
@@ -135,10 +212,35 @@
               "visual": [],
               "relationToAssessment": "Git diff до ревизии сверки пуст для project-members.ts, snapshots.ts и их сервисных тестов.",
               "partial": true
-            }
+            },
+        {
+          "revision": "4c6038660f0f51543c91570d61c065a50fa8e094",
+          "tree": "5e1634a9d1f37a994fbd8861fa1e7e9bb2a51e10",
+          "scope": "ACCEPT-01.01 only: GUI creation of one simple child project on C4; not parent ACCEPT-01 or common-delivery acceptance.",
+          "result": "PASS for ACCEPT-01.01. generation-2.json binds eight artifact hashes to the GUI fixture. GUI created terra-simple-01. Its own Git repository has parentless initial HEAD 68422b9e46f33b76ec29e3d785b45fabdaae4ff8; exactly .gitignore and .harness/project.json are tracked, config is version 1/code, and .env plus .env.production are ignored. Harness Visual Fixture <visual@example.test> was used only through fixture-scoped GIT_CONFIG_GLOBAL after an actual missing-author refusal; no OS identity substitution.",
+          "checks": [
+            "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\generation-2.json",
+            "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\root-fixture-git-identity.json",
+            "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\terra\\simple-proof.cjs",
+            "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\terra\\simple-created.png",
+            "C:\\Users\\radio\\.codex\\lrt-p1-visual-4c5dba7b\\pf-visual-YFD12B\\terra-simple-01\\.gitignore",
+            "C:\\Users\\radio\\.codex\\lrt-p1-visual-4c5dba7b\\pf-visual-YFD12B\\terra-simple-01\\.harness\\project.json"
+          ],
+          "review": [
+            "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\review-accept-01-01-c4.md"
+          ],
+          "audit": [
+            "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-01-c4-independent-product-audit.md"
+          ],
+          "visual": [
+            "C:\\Users\\radio\\.codex\\harness-full-delivery\\runs\\p1-common-4c60386\\visual-4c5dba7b\\terra\\simple-created.png"
+          ],
+          "relationToAssessment": "Incremental item-only update: append separate C4 GUI/disk evidence to retained 90a7 evidence; deliveryRevision remains 960e21107f8c852e6839c7a198ff09049769c4cf. C4 common assembly and parent ACCEPT-01 remain unaccepted.",
+          "partial": false
+        }
           ],
           "blocker": null,
-          "assessmentNote": "Сервис создаёт проект. Приёмка команды из GUI и проверка Terra остаются открытыми."
+          "assessmentNote": "ACCEPT-01.01 принята только на C4 по отдельным GUI и дисковым свидетельствам; родитель ACCEPT-01 и остальные подпункты не продвинуты."
         },
         {
           "id": "ACCEPT-01.02",
