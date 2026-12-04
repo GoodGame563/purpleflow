@@ -133,6 +133,24 @@ test('B1 public begin binds executor ACL with both member pins and one real leas
   assert.deepEqual(await core.getHarnessRun(run.id), run);
 });
 
+test('B1 reopened allocation refuses broad, wrong-member and write-in-read-only saved scopes before binding', async (t) => {
+  const f = await fixture(t);
+  const scope = await f.reopen().capture(f.target);
+  const [one, two] = f.project.members;
+  for (const grants of [{ [one.repoId]: 'write', [two.repoId]: 'write' }, { [two.repoId]: 'write' }] as const) {
+    const saved = path.join(f.root, 'legacy-assignment.json');
+    fs.writeFileSync(saved, JSON.stringify({ ...scope, grants }));
+    const reopened = JSON.parse(fs.readFileSync(saved, 'utf8'));
+    await assert.rejects(f.reopen().allocate(f.target, reopened), /выбранным участником/);
+    assert.equal(fs.existsSync(path.join(f.data, 'project-leases.json')), false);
+  }
+  await assert.rejects(f.reopen().allocate({ ...f.target, isolation: 'read-only' }, scope), /read-only/);
+  assert.equal(fs.existsSync(path.join(f.data, 'project-leases.json')), false);
+  const leases = await f.reopen().allocate(f.target, scope);
+  assert.equal(leases.length, 1);
+  assert.equal(leases[0].repoId, one.repoId);
+});
+
 test('B1 read-only capture downgrades write and reopened allocation keeps the saved base after source HEAD advances', async (t) => {
   const f = await fixture(t);
   const target = { ...f.target, isolation: 'read-only' as const };
@@ -324,7 +342,7 @@ test('B1 SHA normal begin matches the physical selected member rather than membe
 
 // SYNTHETIC producer provenance only: no CLI/native issuer is exercised here.
 // The snapshots and trusted Node program below are real; actual B2 pair acceptance is separate.
-async function jointFixture(t: TestContext) {
+async function jointFixture(t: TestContext, sameMember = false) {
   const f = await fixture(t);
   const ids = f.project.members.map((member) => member.repoId);
   const access = f.members.getProjectAccess(f.project.projectId);
@@ -337,10 +355,11 @@ async function jointFixture(t: TestContext) {
   for (let index = 0; index < 2; index++) {
     const runId = `synthetic-producer-${index}`,
       executionId = `synthetic-agent-${index}`;
-    const target = { ...f.target, projectPath: index ? f.two : f.one, expectedStageSha: originals[index], runId, executionId };
+    const memberIndex = sameMember ? 0 : index;
+    const target = { ...f.target, projectPath: memberIndex ? f.two : f.one, expectedStageSha: originals[memberIndex], runId, executionId };
     const scope = await f.reopen().capture(target);
     const leases = await f.reopen().allocate(target, scope);
-    const lease = leases.find((item) => item.repoId === ids[index])!;
+    const lease = leases.find((item) => item.repoId === ids[memberIndex])!;
     fs.writeFileSync(path.join(lease.path, 'README.md'), `candidate ${index}\n`);
     f.g(lease.path, 'add', '.');
     f.g(lease.path, 'commit', '-q', '-m', 'synthetic agent candidate');
@@ -360,7 +379,7 @@ async function jointFixture(t: TestContext) {
     };
     const run: HarnessRun = {
       id: runId,
-      projectPath: index ? f.two : f.one,
+      projectPath: memberIndex ? f.two : f.one,
       request: 'SYNTHETIC producer receipt fixture',
       workflow: workflow(),
       cycle: 1,
@@ -555,7 +574,7 @@ test('D joint selection and provenance fail closed: empty, duplicate, blocked B1
 });
 
 test('D joint rejects overlapping changed repositories despite two valid WRITE grants', async (t) => {
-  const f = await jointFixture(t);
+  const f = await jointFixture(t, true);
   const file = path.join(f.data, 'harness', 'runs', `${f.selection.producers[1].runId}.json`);
   const producer = JSON.parse(fs.readFileSync(file, 'utf8')) as HarnessRun;
   const leases = await f.reopen().allocate({ ...f.target, ...f.selection.producers[1] }, producer.attempts[0].stages[0].assignment!);

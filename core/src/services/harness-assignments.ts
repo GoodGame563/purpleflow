@@ -246,6 +246,18 @@ export function harnessAssignments(services: {
       });
     },
     async allocate(target, scope) {
+      const members = services.members();
+      await members.withProjectAuthority(scope.projectId, ({ project }) => {
+        const root = physicalRoot(target.projectPath);
+        const selected = project.members.filter((member) => samePath(member.root, root));
+        if (selected.length !== 1) throw new Error('Выбранный физический участник неоднозначен');
+        members.verifyMember(selected[0]);
+        const grants = Object.keys(scope.grants);
+        if (grants.length !== 1 || grants[0] !== selected[0].repoId)
+          throw new Error('Сохранённые права не ограничены выбранным участником');
+        if (target.isolation === 'read-only' && scope.grants[grants[0]] !== 'read')
+          throw new Error('Сохранённые права несовместимы с read-only');
+      });
       // capture has released registry authority; bind/allocate revalidate it themselves.
       const snapshots = services.snapshots();
       await snapshots.bind({ ...scope, runId: target.runId, executionId: target.executionId, stageId: 'executor' });
