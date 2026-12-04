@@ -1058,6 +1058,11 @@ export class HarnessService {
     const run = await this.prepare(projectPath, request, workflow, selection);
     if (run.workflow.version === 2) return this.graphStep(run.id, async () => {}, run);
     this.save(run);
+    this.launch(run);
+    return structuredClone(run);
+  }
+
+  private launch(run: HarnessRun): void {
     const task = this.locked(run.id, () => this.drive(run))
       .then(
         () => {},
@@ -1070,9 +1075,10 @@ export class HarnessService {
           }
         },
       )
-      .finally(() => this.active.delete(run.id));
+      .finally(() => {
+        if (this.active.get(run.id) === task) this.active.delete(run.id);
+      });
     this.active.set(run.id, task);
-    return structuredClone(run);
   }
 
   async stop(id: string): Promise<HarnessRun> {
@@ -2392,7 +2398,7 @@ export class HarnessService {
         run.attempts.push(this.attempt(run.workflow, run.cycle));
       });
     }
-    return this.locked(id, async () => {
+    const renewed = await this.locked(id, async () => {
       const run = this.load(id);
       if (!run) throw new Error('Harness run not found');
       await this.inspect(run);
@@ -2410,8 +2416,26 @@ export class HarnessService {
       delete run.candidateSha;
       run.attempts.push(this.attempt(run.workflow, run.cycle));
       if (run.joint) run.joint = { phase: 'preparing', cycle: run.cycle, checkExecutionId: randomUUID() };
+      const ordinary =
+        !run.joint && run.workflow.stages.length === 1 && run.workflow.stages[0].kind === 'agent' && run.workflow.stages[0].runtime;
+      if (ordinary) {
+        run.status = 'running';
+        run.ownerPid = process.pid;
+      }
       this.save(run);
+      if (ordinary) return run;
       return this.drive(run);
     });
+    if (
+      !renewed.joint &&
+      renewed.status === 'running' &&
+      renewed.workflow.stages.length === 1 &&
+      renewed.workflow.stages[0].kind === 'agent' &&
+      renewed.workflow.stages[0].runtime
+    ) {
+      this.launch(renewed);
+      return structuredClone(renewed);
+    }
+    return renewed;
   }
 }

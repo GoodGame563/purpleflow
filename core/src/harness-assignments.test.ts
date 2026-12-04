@@ -190,7 +190,16 @@ test(
     const invocation = path.join(f.root, 'SYNTHETIC-codex-invocation.cmd');
     fs.writeFileSync(invocation, 'SYNTHETIC fixture only; never executed');
     let calls = 0;
-    let outcome: 'success' | 'turnFailed' | 'callbackError' | 'missingTerminal' | 'held' | 'stopAtCommitCheck' = 'success';
+    let outcome: 'success' | 'turnFailed' | 'callbackError' | 'missingTerminal' | 'held' | 'retryHeld' | 'stopAtCommitCheck' = 'success';
+    let releaseRetry = () => {};
+    let enterRetry = () => {};
+    const retryEntered = new Promise<void>((resolve) => {
+      enterRetry = resolve;
+    });
+    const retryReleased = new Promise<void>((resolve) => {
+      releaseRetry = resolve;
+    });
+    t.after(() => releaseRetry());
     let holdCommitCheck = false;
     let enterCommitCheck = () => {};
     let releaseCommitCheck = () => {};
@@ -229,6 +238,10 @@ test(
           if (outcome === 'held') {
             runnerEntered();
             await held;
+          }
+          if (outcome === 'retryHeld') {
+            enterRetry();
+            await retryReleased;
           }
           o.onSession?.('synthetic-native-session');
           if (outcome !== 'missingTerminal')
@@ -345,6 +358,18 @@ test(
     );
     assert.equal(await f.git.head(stoppedIssue.leases[0].path), stoppedIssue.leases[0].base);
     assert.equal(fs.existsSync(path.join(f.data, 'harness', 'executions', `${stoppedRow.executionId}.completed.json`)), false);
+    outcome = 'retryHeld';
+    const retried = await stoppingService.retry(stopping.id);
+    assert.equal(retried.status, 'running', 'ordinary retry returns while its runner remains held, releasing GUI action busy');
+    assert.equal(retried.cycle, 2);
+    await retryEntered;
+    const retryStop = stoppingService.stop(stopping.id);
+    releaseRetry();
+    const retriedStopped = await retryStop;
+    assert.equal(retriedStopped.status, 'interrupted');
+    assert.equal(retriedStopped.attempts[1].stages[0].agentExecution, undefined);
+    assert.equal(retriedStopped.attempts[1].stages[0].unknown, true);
+    assert.notEqual(retriedStopped.attempts[1].stages[0].executionId, stoppedRow.executionId);
     const realClean = f.git.cleanWorktree.bind(f.git);
     const realCommit = f.git.commitAll.bind(f.git);
     let coordinatorCalls = 0;
