@@ -46,9 +46,10 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
         !row.unknown &&
         row.assignment &&
         row.executionId &&
-        record?.backend === 'core-issued-codex-v1' &&
+        record &&
         record.exitCode === 0 &&
-        record.stop === 'verified' &&
+        ((record.backend === 'core-issued-codex-v1' && record.stop === 'verified') ||
+          (record.backend === 'purpleflow-codex-v1' && row.producerEligible === true)) &&
         record.runId === item.id &&
         record.executionId === row.executionId &&
         record.cycle === item.cycle

@@ -11,6 +11,15 @@ export interface HarnessProfile {
   tools: string[];
 }
 
+/** Explicit ordinary runtime; the strict profile remains a separate, inactive contract. */
+export interface HarnessPurpleFlowRuntime {
+  kind: 'purpleflow';
+  model: string;
+  effort: string;
+  instructions: string;
+  access: 'builtin-workspace-write' | 'builtin-read-only';
+}
+
 export type HarnessStage = { id: string; title: string; role: HarnessRole; timeoutMs: number } & (
   | {
       kind: 'program';
@@ -19,7 +28,13 @@ export type HarnessStage = { id: string; title: string; role: HarnessRole; timeo
       isolation: 'trusted-host' | 'project-only';
       pageImport?: PageImport;
     }
-  | { kind: 'agent'; adapter: 'codex'; profile: HarnessProfile; isolation: 'read-only' | 'project-only' }
+  | {
+      kind: 'agent';
+      adapter: 'codex';
+      profile: HarnessProfile;
+      isolation: 'read-only' | 'project-only';
+      runtime?: HarnessPurpleFlowRuntime;
+    }
   | { kind: 'external'; profile: HarnessProfile }
 );
 
@@ -61,6 +76,8 @@ export interface HarnessStageResult {
   executionId?: string;
   ownerPid?: number;
   agentExecution?: AgentExecutionRecord;
+  /** Read response only: recalculated by Core; never authority for joint admission. */
+  producerEligible?: boolean;
   jointCheck?: HarnessJointReceipt;
   /** Persisted coordinator authority, never a worker input or a launch receipt. */
   assignment?: {

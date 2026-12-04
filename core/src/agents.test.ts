@@ -666,6 +666,20 @@ test('runCodex: terminal observation distinguishes turn failure from ordinary ch
     assert.ok(Date.parse(observed.finishedAt) >= Date.parse(observed.startedAt));
     assert.ok(observed.durationMs >= 0);
   }
+  fs.writeFileSync(
+    script,
+    `process.stdin.resume();process.stdin.on('end',()=>{console.log(JSON.stringify({type:'turn.completed'}));process.stdout.write(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'final pending response'}}));});`,
+  );
+  const flushed: Parameters<NonNullable<CodexOptions['onTerminal']>>[0][] = [];
+  const opts = codexOpts(bin, dir, { onTerminal: (o) => flushed.push(o) }).opts;
+  opts.onOutput = (text) => {
+    if (text.includes('final pending response')) throw new Error('synthetic final output callback failure');
+  };
+  await runCodex(opts);
+  assert.equal(flushed.length, 1);
+  assert.equal(flushed[0].code, 0);
+  assert.equal(flushed[0].turnCompleted, true);
+  assert.equal(flushed[0].callbackError, true);
 });
 
 test('runCodex: события потока — ответ, токены, шаги, ID сессии; системный промпт впереди', unix, async (t) => {

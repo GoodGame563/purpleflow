@@ -61,6 +61,31 @@ test('workflow editing round trip preserves exact arguments, instructions, profi
   assert.deepEqual(buildWorkflow(workflowDraft(workflow)), workflow);
 });
 
+test('ordinary Codex runtime round trip keeps its explicit settings separate from unchanged strict empty permissions', () => {
+  const native: HarnessWorkflow = structuredClone(workflow);
+  const stage = native.stages[2];
+  if (stage.kind !== 'agent') throw new Error('Expected agent fixture');
+  stage.role = 'executor';
+  stage.runtime = {
+    kind: 'purpleflow',
+    model: 'gpt-6.1-sol',
+    effort: 'high',
+    instructions: 'Native instructions',
+    access: 'builtin-workspace-write',
+  };
+  const draft = workflowDraft(native);
+  assert.deepEqual(buildWorkflow(draft), native);
+  assert.deepEqual(stage.profile.skills, []);
+  assert.deepEqual(stage.profile.tools, []);
+  draft.stages[2].runtime = undefined;
+  const strict = buildWorkflow(draft).stages[2];
+  assert.equal(strict.kind, 'agent');
+  if (strict.kind !== 'agent') throw new Error('Expected strict agent');
+  assert.equal(strict.runtime, undefined);
+  assert.deepEqual(strict.profile, stage.profile);
+  assert.equal(strict.isolation, 'read-only');
+});
+
 test('an edgeless graph stays parallel on reopen and edge rows edit one shared list', () => {
   const stages = ['a', 'b'].map((id) => ({
     id,

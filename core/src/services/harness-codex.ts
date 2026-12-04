@@ -1,9 +1,11 @@
 import type { HarnessStage, HarnessStageResult } from '../model/harness.js';
 import type { SnapshotLease } from '../model/snapshot.js';
 import type { AssignmentScope } from './harness-assignments.js';
+import type { CodexTerminalObservation } from '../agents/codex.js';
+import type { TokenUsage } from '../model/run.js';
 
 /** Coordinator receipt. A DTO is never sufficient without verifyCompletion. */
-export type AgentExecutionRecord = Readonly<{
+export type IsolatedAgentExecutionRecord = Readonly<{
   backend: 'core-issued-codex-v1';
   runId: string;
   executionId: string;
@@ -20,10 +22,33 @@ export type AgentExecutionRecord = Readonly<{
   finishedAt: string;
 }>;
 
+export type PurpleFlowAgentExecutionRecord = Readonly<{
+  backend: 'purpleflow-codex-v1';
+  runId: string;
+  executionId: string;
+  cycle: number;
+  primaryRepoId: string;
+  leaseDigest: string;
+  /** Hash of the invocation file (possibly a cmd shim), not an asserted native executable. */
+  invocationFileSha256: string;
+  sessionId: string;
+  response: string;
+  usage: TokenUsage;
+  terminal: CodexTerminalObservation;
+  exitCode: 0;
+  finishedAt: string;
+  oid: string;
+  branch: string | null;
+  commitActor: 'agent' | 'coordinator' | 'unchanged';
+  readBoundary: 'unconfirmed';
+}>;
+export type AgentExecutionRecord = IsolatedAgentExecutionRecord | PurpleFlowAgentExecutionRecord;
+
 export type HarnessCodexInput = Readonly<{
   runId: string;
   executionId: string;
   cycle: number;
+  projectPath: string;
   stage: Extract<HarnessStage, { kind: 'agent' }>;
   request: string;
   scope: AssignmentScope;

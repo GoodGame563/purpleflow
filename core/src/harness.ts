@@ -102,6 +102,19 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
       profile(s.profile);
       if (s.kind === 'agent' && (s.adapter !== 'codex' || !['read-only', 'project-only'].includes(String(s.isolation))))
         throw new Error('Invalid agent adapter or isolation');
+      if (Object.hasOwn(s, 'runtime')) {
+        if (s.kind !== 'agent' || s.role !== 'executor' || value.version !== 1)
+          throw new Error('Ordinary runtime requires a linear executor');
+        object(s.runtime);
+        const runtime = s.runtime;
+        if (Object.keys(runtime).sort().join(',') !== 'access,effort,instructions,kind,model' || runtime.kind !== 'purpleflow')
+          throw new Error('Invalid ordinary runtime');
+        text(runtime.model, 'runtime model', 200);
+        text(runtime.effort, 'runtime effort', 50);
+        if (typeof runtime.instructions !== 'string' || runtime.instructions.length > 100000)
+          throw new Error('Invalid runtime instructions');
+        if (!['builtin-workspace-write', 'builtin-read-only'].includes(String(runtime.access))) throw new Error('Invalid builtin access');
+      }
     } else throw new Error('Invalid stage kind');
   }
   const workflow = structuredClone(value) as unknown as HarnessWorkflow;
@@ -958,7 +971,20 @@ export class HarnessService {
     for (const file of fs.readdirSync(this.dir).filter((f) => f.endsWith('.json'))) {
       if (!includes(this.load(file.slice(0, -5))?.projectPath)) continue;
       const run = await this.get(file.slice(0, -5));
-      if (run && includes(run.projectPath)) runs.push(run);
+      if (run && includes(run.projectPath)) {
+        for (const row of run.attempts.at(-1)?.stages ?? []) {
+          delete row.producerEligible;
+          if (
+            row.agentExecution?.backend === 'purpleflow-codex-v1' &&
+            row.status === 'passed' &&
+            !row.unknown &&
+            !run.quarantineReason &&
+            this.codex
+          )
+            row.producerEligible = await this.codex.verifyCompletion(run.id, row.executionId!, row.agentExecution, run.cycle);
+        }
+        runs.push(run);
+      }
     }
     return runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
@@ -1799,12 +1825,12 @@ export class HarnessService {
         row.unknown ||
         !row.assignment ||
         !completion ||
-        completion.backend !== 'core-issued-codex-v1' ||
+        !['core-issued-codex-v1', 'purpleflow-codex-v1'].includes(completion.backend) ||
         completion.runId !== producer.id ||
         completion.executionId !== ref.executionId ||
         completion.cycle !== producer.cycle ||
         completion.exitCode !== 0 ||
-        completion.stop !== 'verified' ||
+        (completion.backend === 'core-issued-codex-v1' && completion.stop !== 'verified') ||
         !(await this.codex.verifyCompletion(producer.id, ref.executionId, completion, producer.cycle))
       )
         throw new Error('Producer lacks a verified successful active agent execution');
@@ -2089,7 +2115,11 @@ export class HarnessService {
             projectPath: run.projectPath,
             runId: run.id,
             executionId: result.executionId,
-            isolation: stage.isolation,
+            isolation: stage.runtime
+              ? stage.runtime.access === 'builtin-read-only'
+                ? ('read-only' as const)
+                : ('project-only' as const)
+              : stage.isolation,
             expectedStageSha: result.sha,
           };
           try {
@@ -2097,9 +2127,50 @@ export class HarnessService {
               result.assignment = await this.assignments.capture(target);
               this.save(run);
             }
-            await this.assignments.allocate(target, result.assignment);
+            const leases = await this.assignments.allocate(target, result.assignment);
+            if (stage.runtime && this.codex) {
+              result.status = 'running';
+              result.events = [];
+              result.launchState = 'issued';
+              this.save(run);
+              const record = await this.codex.execute({
+                runId: run.id,
+                executionId: result.executionId,
+                cycle: run.cycle,
+                projectPath: run.projectPath,
+                stage,
+                request: run.request,
+                scope: result.assignment,
+                leases,
+                onEvent: (event) => {
+                  result.events!.push(event);
+                  if (result.events!.length > 500) result.events!.shift();
+                  this.save(run);
+                },
+              });
+              if (!(await this.codex.verifyCompletion(run.id, result.executionId, record, run.cycle)))
+                throw new Error('Штатный результат Codex не подтверждён');
+              result.agentExecution = record;
+              result.status = 'passed';
+              result.finishedAt = now();
+              result.exitCode = record.exitCode;
+              if (record.backend === 'purpleflow-codex-v1') result.stdout = record.response;
+              result.message =
+                record.backend === 'purpleflow-codex-v1'
+                  ? `Штатный Codex PurpleFlow; ${record.branch ?? 'detached'} · ${record.oid}; коммит: ${record.commitActor}; чтение вне проекта не ограничено подтверждённой политикой.`
+                  : 'Verified Codex completion';
+              this.save(run);
+              continue;
+            }
           } catch (error) {
-            this.fail(run, result, `Назначение рабочей копии не выполнено: ${(error as Error).message}`);
+            if (stage.runtime && result.launchState === 'issued') {
+              result.unknown = true;
+              this.fail(
+                run,
+                result,
+                `Штатное исполнение Codex не подтверждено; изменения сохранены в его рабочей копии: ${(error as Error).message}`,
+              );
+            } else this.fail(run, result, `Назначение рабочей копии не выполнено: ${(error as Error).message}`);
             return run;
           }
           this.fail(run, result, 'Рабочая копия назначена; изолированный исполнитель Codex недоступен');

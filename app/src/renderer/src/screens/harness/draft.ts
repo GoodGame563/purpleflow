@@ -24,6 +24,7 @@ export interface StageDraft {
   instructions: string;
   skills: string;
   tools: string;
+  runtime?: Extract<HarnessStage, { kind: 'agent' }>['runtime'];
 }
 export interface WorkflowDraft {
   name: string;
@@ -47,6 +48,7 @@ export function stageDraft(stage: HarnessStage): StageDraft {
     instructions: stage.kind === 'program' ? '' : stage.profile.instructions,
     skills: stage.kind === 'program' ? '' : stage.profile.skills.join('\n'),
     tools: stage.kind === 'program' ? '' : stage.profile.tools.join('\n'),
+    ...(stage.kind === 'agent' && stage.runtime ? { runtime: { ...stage.runtime } } : {}),
   };
 }
 
@@ -109,7 +111,14 @@ export function buildWorkflow(draft: WorkflowDraft): HarnessWorkflow {
     };
     return stage.kind === 'external'
       ? { ...base, kind: 'external', profile }
-      : { ...base, kind: 'agent', adapter: 'codex', profile, isolation: stage.isolation === 'read-only' ? 'read-only' : 'project-only' };
+      : {
+          ...base,
+          kind: 'agent',
+          adapter: 'codex',
+          profile,
+          isolation: stage.isolation === 'read-only' ? 'read-only' : 'project-only',
+          ...(stage.runtime ? { runtime: { ...stage.runtime } } : {}),
+        };
   });
   return draft.edges === undefined
     ? { version: 1, name: draft.name.trim(), stages }

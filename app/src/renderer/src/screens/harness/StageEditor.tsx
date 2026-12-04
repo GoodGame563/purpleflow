@@ -64,6 +64,32 @@ export function StageEditor({
           <Input inputMode="decimal" value={stage.seconds} onChange={(e) => update({ seconds: e.target.value })} />
         </Field>
       </div>
+      {stage.kind === 'agent' && !graph && (
+        <Field label="Режим Codex">
+          <Select
+            ariaLabel="Режим Codex"
+            value={stage.runtime ? 'purpleflow' : 'strict'}
+            options={[
+              { value: 'strict', label: 'Строгий профиль · без подтверждённого адаптера недоступен' },
+              { value: 'purpleflow', label: 'Штатный Codex PurpleFlow · встроенные инструменты' },
+            ]}
+            onChange={(mode) =>
+              update({
+                runtime:
+                  mode === 'purpleflow'
+                    ? {
+                        kind: 'purpleflow',
+                        model: stage.model,
+                        effort: stage.effort,
+                        instructions: stage.instructions,
+                        access: 'builtin-workspace-write',
+                      }
+                    : undefined,
+              })
+            }
+          />
+        </Field>
+      )}
       {stage.kind === 'program' ? (
         <>
           <Field label="Исполняемый файл" hint="Запускается напрямую, без оболочки. Рабочая папка — выбранный проект">
@@ -87,6 +113,42 @@ export function StageEditor({
             {stage.isolation === 'trusted-host'
               ? 'Команда получит права вашей локальной учётной записи, включая доступ вне проекта. Выбирайте этот режим только для доверенной команды.'
               : 'Рабочая папка сама по себе не ограничивает доступ. Без подтверждённой изоляции ОС ядро заблокирует этот режим до запуска.'}
+          </p>
+        </>
+      ) : stage.kind === 'agent' && stage.runtime ? (
+        <>
+          <div className="harness-fields">
+            <Field label="Модель штатного Codex">
+              <Input value={stage.runtime.model} onChange={(e) => update({ runtime: { ...stage.runtime!, model: e.target.value } })} />
+            </Field>
+            <Field label="Reasoning / effort">
+              <Input value={stage.runtime.effort} onChange={(e) => update({ runtime: { ...stage.runtime!, effort: e.target.value } })} />
+            </Field>
+            <Field label="Встроенный доступ">
+              <Select
+                ariaLabel="Встроенный доступ Codex"
+                value={stage.runtime.access}
+                options={[
+                  { value: 'builtin-workspace-write', label: 'Запись в выданную рабочую копию' },
+                  { value: 'builtin-read-only', label: 'Встроенное только чтение · не строгая изоляция' },
+                ]}
+                onChange={(access) => update({ runtime: { ...stage.runtime!, access } })}
+              />
+            </Field>
+          </div>
+          <Field label="Инструкции штатного Codex">
+            <TextArea
+              rows={7}
+              value={stage.runtime.instructions}
+              onChange={(e) => update({ runtime: { ...stage.runtime!, instructions: e.target.value } })}
+            />
+          </Field>
+          <p className="harness-note">
+            Используется установленный Codex и его встроенные инструменты с авторизацией PurpleFlow. Пользовательский config, MCP и
+            дополнительные навыки ядро не передаёт; доступны штатные возможности CLI. Строгий профиль skills/tools хранится отдельно и в
+            этом режиме не применяется. Чтение вне проекта не ограничено подтверждённой политикой; строгая изоляция чтения запланирована для
+            V2. В режиме записи CLI также получает встроенный сетевой доступ. Если агент не создал коммит, его создаёт координатор с явной
+            отметкой.
           </p>
         </>
       ) : (

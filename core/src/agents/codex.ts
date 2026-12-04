@@ -45,6 +45,9 @@ export interface CodexTerminalObservation {
   killed: boolean;
   timedOut: boolean;
   spawnError?: string;
+  callbackError?: boolean;
+  encodingError?: boolean;
+  limitExceeded?: 'stdin' | 'stdout' | 'stderr';
   turnCompleted: boolean;
   turnFailed: boolean;
 }
@@ -304,6 +307,9 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
     killed: r.killed,
     timedOut: r.timedOut,
     ...(r.spawnError ? { spawnError: r.spawnError } : {}),
+    ...(r.callbackError ? { callbackError: true } : {}),
+    ...(r.encodingError ? { encodingError: true } : {}),
+    ...(r.limitExceeded ? { limitExceeded: r.limitExceeded } : {}),
     turnCompleted,
     turnFailed,
   });

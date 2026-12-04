@@ -13,6 +13,7 @@ import { SnapshotsService } from './services/snapshots.js';
 import { Kernel } from './kernel.js';
 import { HarnessService, validateHarnessWorkflow } from './harness.js';
 import { harnessAssignments } from './services/harness-assignments.js';
+import { harnessPurpleFlowCodex } from './services/harness-purpleflow-codex.js';
 import { compileGraph } from './harness-graph.js';
 import type { HarnessEvidence, HarnessProducerSelection, HarnessWorkflow } from './model/harness.js';
 import type { CoreOptions, Listener } from './runtime.js';
@@ -82,6 +83,11 @@ export class Orchestrator implements CoreApi {
       opts.dataDir,
       k.opts.env,
       harnessAssignments({
+        members: () => this.projectMembersService(),
+        snapshots: () => this.snapshotsService(),
+        git: () => new Git(k.opts.getSettings().toolPaths.git || which('git', k.opts.env) || 'git', k.opts.env),
+      }),
+      harnessPurpleFlowCodex(k, {
         members: () => this.projectMembersService(),
         snapshots: () => this.snapshotsService(),
         git: () => new Git(k.opts.getSettings().toolPaths.git || which('git', k.opts.env) || 'git', k.opts.env),

@@ -7,6 +7,9 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { HarnessCodex, AgentExecutionRecord } from './services/harness-codex.js';
 import { Git } from './git.js';
+import { Kernel } from './kernel.js';
+import { emptyUsage } from './agents/common.js';
+import { harnessPurpleFlowCodex } from './services/harness-purpleflow-codex.js';
 import { HarnessService, defaultHarnessWorkflow } from './harness.js';
 import type { HarnessRun, HarnessWorkflow } from './model/harness.js';
 import { Orchestrator } from './orchestrator.js';
@@ -155,6 +158,145 @@ test('B1 reopened allocation refuses broad, wrong-member and write-in-read-only 
   assert.equal(leases.length, 1);
   assert.equal(leases[0].repoId, one.repoId);
 });
+
+test(
+  'PurpleFlow public begin uses selected member two, saves coordinator commit and verifies after restart without runner replay',
+  { timeout: 60000 },
+  async (t) => {
+    const f = await fixture(t);
+    const access = f.members.getProjectAccess(f.project.projectId);
+    await f.members.saveProjectAccess(f.project.projectId, f.project.version, access.accessVersion, {
+      executor: Object.fromEntries(f.project.members.map((m) => [m.repoId, 'write' as const])),
+    });
+    const invocation = path.join(f.root, 'SYNTHETIC-codex-invocation.cmd');
+    fs.writeFileSync(invocation, 'SYNTHETIC fixture only; never executed');
+    let calls = 0;
+    let outcome: 'success' | 'turnFailed' | 'callbackError' | 'missingTerminal' | 'held' = 'success';
+    let releaseRunner = () => {};
+    let runnerEntered = () => {};
+    const held = new Promise<void>((resolve) => {
+      releaseRunner = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      runnerEntered = resolve;
+    });
+    t.after(() => releaseRunner());
+    const k = new Kernel({
+      dataDir: f.data,
+      env: f.env,
+      promptsDir: path.resolve('core/prompts'),
+      getSettings: () => ({ toolPaths: { git: 'git' }, agentTimeoutMin: 1 }) as CoreSettings,
+      runners: {
+        codex: async (o) => {
+          calls++;
+          assert.equal(o.userConfig, false);
+          assert.equal(o.sandbox, 'workspace-write');
+          assert.equal(o.addDirs, undefined);
+          assert.equal(o.mcp, undefined);
+          assert.notEqual(o.cwd, f.one);
+          assert.notEqual(o.cwd, f.two);
+          fs.writeFileSync(path.join(o.cwd, 'agent-change.txt'), 'SYNTHETIC runner wrote selected lease\n');
+          if (outcome === 'held') {
+            runnerEntered();
+            await held;
+          }
+          o.onSession?.('synthetic-native-session');
+          if (outcome !== 'missingTerminal')
+            o.onTerminal?.({
+              startedAt: new Date().toISOString(),
+              finishedAt: new Date().toISOString(),
+              durationMs: 1,
+              code: 0,
+              signal: null,
+              killed: false,
+              timedOut: false,
+              turnCompleted: true,
+              turnFailed: outcome === 'turnFailed',
+              ...(outcome === 'callbackError' ? { callbackError: true } : {}),
+            });
+          return { ok: true, text: 'SYNTHETIC real file change', usage: emptyUsage() };
+        },
+      },
+    });
+    // Explicit test-only trusted tool discovery: no installed CLI is executed in this fixture.
+    k.tools = async () => ({ codex: invocation, git: 'git', claude: '', opencode: '', agy: '', openspec: '' });
+    const backend = () =>
+      harnessPurpleFlowCodex(k, {
+        members: () => f.members,
+        snapshots: () => new SnapshotsService(f.data, f.git, f.members),
+        git: () => f.git,
+      });
+    const config = workflow();
+    const stage = config.stages[0];
+    assert.equal(stage.kind, 'agent');
+    if (stage.kind !== 'agent') throw new Error('Expected agent');
+    stage.runtime = {
+      kind: 'purpleflow',
+      model: 'gpt-6.1-sol',
+      effort: 'high',
+      instructions: 'Fixture',
+      access: 'builtin-workspace-write',
+    };
+    const service = new HarnessService(f.data, f.env, f.reopen(), backend());
+    const started = await service.begin(f.two, 'Synthetic ordinary runner task', config);
+    const run = await terminal({ getHarnessRun: (id) => service.get(id) }, started.id);
+    assert.equal(run.status, 'passed');
+    const row = run.attempts[0].stages[0];
+    const record = row.agentExecution;
+    assert.equal(record?.backend, 'purpleflow-codex-v1');
+    if (record?.backend !== 'purpleflow-codex-v1') throw new Error('Missing ordinary receipt');
+    assert.equal(record.primaryRepoId, f.project.members[1].repoId);
+    assert.equal(record.commitActor, 'coordinator');
+    assert.equal(record.readBoundary, 'unconfirmed');
+    assert.equal(await backend().verifyCompletion(run.id, row.executionId!, record, run.cycle), true);
+    assert.equal(await backend().verifyCompletion(run.id, row.executionId!, { ...record, sessionId: 'forged' }, run.cycle), false);
+    assert.equal(calls, 1);
+    assert.equal(f.g(f.one, 'rev-parse', 'HEAD'), f.target.expectedStageSha);
+    assert.equal(fs.existsSync(path.join(f.two, 'agent-change.txt')), false);
+    const listed = await new HarnessService(f.data, f.env, f.reopen(), backend()).list(f.two);
+    assert.equal(listed[0].attempts[0].stages[0].producerEligible, true);
+    for (const negative of ['turnFailed', 'callbackError', 'missingTerminal'] as const) {
+      outcome = negative;
+      const failed = await new HarnessService(f.data, f.env, f.reopen(), backend()).start(f.two, `Synthetic ${negative}`, config);
+      assert.equal(failed.status, 'blocked');
+      const rejected = failed.attempts[0].stages[0];
+      assert.equal(rejected.agentExecution, undefined);
+      assert.equal(fs.existsSync(path.join(f.data, 'harness', 'executions', `${rejected.executionId}.completed.json`)), false);
+      assert.ok(fs.existsSync(path.join(f.data, 'harness', 'executions', `${rejected.executionId}.issued.json`)));
+      const leases = JSON.parse(
+        fs.readFileSync(path.join(f.data, 'harness', 'executions', `${rejected.executionId}.issued.json`), 'utf8'),
+      ).leases;
+      assert.equal(fs.readFileSync(path.join(leases[0].path, 'agent-change.txt'), 'utf8'), 'SYNTHETIC runner wrote selected lease\n');
+      assert.equal(await f.git.head(leases[0].path), leases[0].base, 'failure does not commit or erase interrupted edits');
+      assert.equal(
+        await backend().verifyCompletion(
+          failed.id,
+          rejected.executionId!,
+          { ...record, runId: failed.id, executionId: rejected.executionId! },
+          1,
+        ),
+        false,
+      );
+    }
+    outcome = 'held';
+    const stoppingBackend = backend();
+    const stoppingService = new HarnessService(f.data, f.env, f.reopen(), stoppingBackend);
+    const stopping = await stoppingService.begin(f.two, 'Synthetic stop before coordinator commit', config);
+    await entered;
+    const stopped = stoppingBackend.stop(stopping.id);
+    releaseRunner();
+    await stopped;
+    const stoppedRun = await terminal({ getHarnessRun: (id) => stoppingService.get(id) }, stopping.id);
+    assert.equal(stoppedRun.status, 'blocked');
+    const stoppedRow = stoppedRun.attempts[0].stages[0];
+    assert.equal(stoppedRow.agentExecution, undefined);
+    const stoppedIssue = JSON.parse(
+      fs.readFileSync(path.join(f.data, 'harness', 'executions', `${stoppedRow.executionId}.issued.json`), 'utf8'),
+    );
+    assert.equal(await f.git.head(stoppedIssue.leases[0].path), stoppedIssue.leases[0].base);
+    assert.equal(fs.existsSync(path.join(f.data, 'harness', 'executions', `${stoppedRow.executionId}.completed.json`)), false);
+  },
+);
 
 test('B1 read-only capture downgrades write and reopened allocation keeps the saved base after source HEAD advances', async (t) => {
   const f = await fixture(t);
@@ -634,8 +776,11 @@ test('D joint second producer iteration changes only second OID; old report is r
   fs.writeFileSync(path.join(lease.path, 'second-iteration.txt'), 'new independent second candidate');
   f.g(lease.path, 'add', '.');
   f.g(lease.path, 'commit', '-q', '-m', 'synthetic second iteration');
+  const previousRecord = producer.attempts[0].stages[0].agentExecution!;
+  assert.equal(previousRecord.backend, 'core-issued-codex-v1');
+  if (previousRecord.backend !== 'core-issued-codex-v1') throw new Error('Expected synthetic isolated receipt');
   const record: AgentExecutionRecord = {
-    ...producer.attempts[0].stages[0].agentExecution!,
+    ...previousRecord,
     executionId,
     attemptId: executionId,
     cycle: 2,
