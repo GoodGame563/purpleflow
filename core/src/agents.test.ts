@@ -117,6 +117,15 @@ test('codexArgs: новый запуск и продолжение; промпт
   assert.ok(!resumed.includes('sandbox_workspace_write.network_access=true'));
 });
 
+test('codexArgs: explicit userConfig false ignores user config without a proxy, fresh and resume', () => {
+  for (const resumeThread of [undefined, 'thread']) {
+    const base = { cwd: '/w', sandbox: 'read-only' as const, resumeThread };
+    assert.equal(codexArgs({ ...base, userConfig: false }, { lastFile: '/l' }).filter((a) => a === '--ignore-user-config').length, 1);
+    assert.ok(!codexArgs({ ...base, userConfig: true }, { lastFile: '/l' }).includes('--ignore-user-config'));
+    assert.ok(!codexArgs(base, { lastFile: '/l' }).includes('--ignore-user-config'));
+  }
+});
+
 test('effort: claude --effort, codex model_reasoning_effort; без уровня флага нет', () => {
   const c = claudeArgs({ model: 'opus', effort: 'xhigh' });
   assert.equal(c[c.indexOf('--effort') + 1], 'xhigh');
@@ -621,6 +630,43 @@ const codexOpts = (bin: string, dir: string, p: Partial<CodexOptions> = {}) => {
   const o: CodexOptions = { ...opts, sandbox: 'read-only', ...p };
   return { opts: o, steps };
 };
+
+test('runCodex: terminal observation distinguishes turn failure from ordinary chat text success', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-codex-terminal-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = path.join(dir, 'fixture.cjs');
+  const bin = path.join(dir, process.platform === 'win32' ? 'fixture.cmd' : 'fixture');
+  fs.writeFileSync(
+    bin,
+    process.platform === 'win32'
+      ? `@echo off\r\n"${process.execPath}" "${script}"\r\n`
+      : `#!/bin/sh\nexec '${process.execPath}' '${script}'\n`,
+    { mode: 0o700 },
+  );
+  for (const failed of [false, true]) {
+    fs.writeFileSync(
+      script,
+      `process.stdin.resume();process.stdin.on('end',()=>{for(const e of ${JSON.stringify([
+        { type: 'thread.started', thread_id: 'synthetic-terminal-session' },
+        { type: 'item.completed', item: { type: 'agent_message', text: 'synthetic response' } },
+        failed ? { type: 'turn.failed', error: { message: 'synthetic failure' } } : { type: 'turn.completed' },
+      ])})console.log(JSON.stringify(e));});`,
+    );
+    const observations: Parameters<NonNullable<CodexOptions['onTerminal']>>[0][] = [];
+    const result = await runCodex(codexOpts(bin, dir, { onTerminal: (o) => observations.push(o) }).opts);
+    assert.equal(result.ok, true, 'ordinary chat behavior remains unchanged even with failed turn and text');
+    assert.equal(observations.length, 1);
+    const observed = observations[0];
+    assert.equal(observed.code, 0);
+    assert.equal(observed.signal, null);
+    assert.equal(observed.turnCompleted, !failed);
+    assert.equal(observed.turnFailed, failed);
+    assert.equal(observed.killed, false);
+    assert.equal(observed.timedOut, false);
+    assert.ok(Date.parse(observed.finishedAt) >= Date.parse(observed.startedAt));
+    assert.ok(observed.durationMs >= 0);
+  }
+});
 
 test('runCodex: события потока — ответ, токены, шаги, ID сессии; системный промпт впереди', unix, async (t) => {
   const cli = fakeCli(t, [

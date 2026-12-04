@@ -32,6 +32,21 @@ export interface CodexOptions extends AgentRunOptions {
   resumeThread?: string;
   /** MCP-инструменты, которые можно вызывать без подтверждения (codex exec отказывает в остальных без readOnlyHint). */
   mcpApprove?: McpTool[];
+  /** Observation of the ordinary runner, not proof that descendants have stopped. */
+  onTerminal?: (observation: CodexTerminalObservation) => void;
+}
+
+export interface CodexTerminalObservation {
+  startedAt: string;
+  finishedAt: string;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  durationMs: number;
+  killed: boolean;
+  timedOut: boolean;
+  spawnError?: string;
+  turnCompleted: boolean;
+  turnFailed: boolean;
 }
 
 const KEY_ENV = 'PURPLEFLOW_OPENAI_API_KEY';
@@ -59,9 +74,10 @@ export function codexArgs(
   const args = o.resumeThread
     ? ['exec', 'resume', '--json', '--skip-git-repo-check', '-c', `sandbox_mode="${o.sandbox}"`]
     : ['exec', '--json', ...(o.persist ? [] : ['--ephemeral']), '--skip-git-repo-check', '--color', 'never', '-C', o.cwd, '-s', o.sandbox];
+  if (o.userConfig === false) args.push('--ignore-user-config');
   if (o.proxy?.baseUrl || o.proxy?.codexBaseUrl) {
     // С настройками пользователя его config.toml (MCP и прочее) остаётся, провайдер переопределяется поверх через -c.
-    if (!o.userConfig) args.push('--ignore-user-config');
+    if (o.userConfig === undefined) args.push('--ignore-user-config');
     args.push(
       '-c',
       'model_provider=purpleflow',
@@ -194,6 +210,9 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
   const errors: string[] = [];
   const out = (s: string) => o.onOutput(crlf(s));
   const prompt = o.systemPrompt ? `${o.systemPrompt}\n\n---\n\n${o.prompt}` : o.prompt;
+  const startedAt = new Date().toISOString();
+  let turnCompleted = false;
+  let turnFailed = false;
 
   const r = await run(o.bin, codexArgs(o, { schemaFile, lastFile }), {
     cwd: o.cwd,
@@ -245,6 +264,7 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
           break;
         }
         case 'turn.completed': {
+          turnCompleted = true;
           const u = (ev.usage ?? {}) as Record<string, number>;
           usage = addUsage(usage, {
             input: u.input_tokens ?? 0,
@@ -255,6 +275,7 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
           break;
         }
         case 'turn.failed':
+          turnFailed = true;
           errors.push(String((ev.error as { message?: string } | undefined)?.message ?? 'turn.failed'));
           break;
         case 'error':
@@ -274,6 +295,18 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
     /* остаётся lastMessage */
   }
   fs.rmSync(tmp, { recursive: true, force: true });
+  o.onTerminal?.({
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    code: r.code,
+    signal: r.signal,
+    durationMs: r.durationMs,
+    killed: r.killed,
+    timedOut: r.timedOut,
+    ...(r.spawnError ? { spawnError: r.spawnError } : {}),
+    turnCompleted,
+    turnFailed,
+  });
 
   if (r.killed) return { ok: false, text, usage, stopped: true, error: 'Остановлено' };
   if (r.timedOut)
