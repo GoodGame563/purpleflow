@@ -11,6 +11,7 @@ import { useSkills } from '../../components/SkillList';
 import { McpPanel } from '../../components/McpManager';
 import { SkillGroups, SkillSearchDialog } from '../../components/SkillManager';
 import { bridge, cleanErr } from '../../lib/api';
+import { ProjectRegistryPanel } from './ProjectRegistryPanel';
 
 export function Overview({ p, onTab, onReload }: { p: LoadedProject; onTab: (t: ProjectTab) => void; onReload: () => void }) {
   const { go } = useStore();
@@ -142,6 +143,8 @@ export function Overview({ p, onTab, onReload }: { p: LoadedProject; onTab: (t: 
           </button>
         </section>
       </div>
+
+      <ProjectRegistryPanel repo={repo} />
 
       <SkillsPanel repo={repo} />
 
