@@ -1,142 +1,77 @@
-<div align="center">
+# Personal Harness
 
-<img src="app/build/icon.png" width="96" height="96" alt="PurpleFlow logo">
+A local desktop application for managing AI agents, scripts and personal automations. One interface for **software development, job search and investments**, built on PurpleFlow.
 
-# PurpleFlow
+> This README describes the personal Harness version. `main` still contains the original codebase; the first version is on `codex/harness-development`, with further integration on `codex/harness-delivery-recovery`. The launch commands below select the personal version branch.
 
-**Mission control for your AI coding agents**
+Harness divides a task into stages, assigns executors, runs checks and records results. Programs handle routine work through CLI, API or MCP connections. Models handle analysis, planning and code generation where needed.
 
-A free desktop app that walks Claude Code and Codex through fixed stages: one agent writes code from a plan you approved, another reviews it, tests and a browser check the result — and you accept what's finished.
+## Available foundation
 
-[![CI](https://github.com/PurpleSchool/purpleflow/actions/workflows/ci.yml/badge.svg)](https://github.com/PurpleSchool/purpleflow/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/PurpleSchool/purpleflow?include_prereleases&color=7c5cff)](https://github.com/PurpleSchool/purpleflow/releases/latest)
-[![License: MIT](https://img.shields.io/badge/license-MIT-7c5cff)](LICENSE)
-![Status: beta](https://img.shields.io/badge/status-beta-e0a458)
-![macOS · Linux · Windows](https://img.shields.io/badge/macOS_·_Linux_·_Windows_(experimental)-3b3d45)
+- **Code projects:** desktop views for Git repositories, branches, changes and history, with existing GitHub and GitLab integrations.
+- **Configurable stages:** executor, model, reasoning level, instructions, skills and tools in the Scenarios screen. Program stages run commands without calling a model.
+- **Development workflow:** planning, implementation, automated checks, review, visual acceptance and audit. External agents submit reports tied to an author and a specific code revision.
+- **Observability:** saved runs, attempts, stage timing, check results and artifacts.
 
-[**Download**](https://github.com/PurpleSchool/purpleflow/releases/latest) · [Getting started](#getting-started) · [Architecture](ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Русский](README.md)
+## Target capabilities
 
-<img src="docs/screenshots/run-timeline.png" alt="Run screen: task stages on a timeline" width="900">
+The full product is under development. The following capabilities belong to the agreed scope. A tested library does not mean its complete GUI workflow is ready.
 
-</div>
+| Area                 | Target behavior                                                                                                                                                                                                     |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Software development | Separate Git project directories, agent branches/worktrees, push, PR/MR, CI and merge with configurable permissions. GitHub Actions is the first CI integration.                                                    |
+| Workflow editor      | A visual graph with parallel stages, conditional transitions and bounded rework loops. Models, instruction documents, skills and tools are selected per stage.                                                      |
+| Agent memory         | New chats see only their own memory. Other sources require explicit access; another chat's memory is read within granted permissions. A curator model selected in the GUI approves shared lessons.                  |
+| Website automation   | Provide a URL and task in the GUI, generate a verifiable adapter and reuse it as a program. Login or CAPTCHA steps hand control to the user before resuming.                                                        |
+| Job search           | hh.ru first: vacancies, recruiter messages, action queues, applications and correspondence within granted permissions. Scripts handle recurring collection.                                                         |
+| Email                | Connect a personal mailbox, import messages, apply classification rules and combine them with recruiter messages in one queue.                                                                                      |
+| Investments          | T-Invest through MCP, operation history, positions, fees and portfolio performance with traceable inputs. Order placement and cancellation use separate permissions and account, instrument and amount constraints. |
+| Background execution | Schedules, continued work after closing the window, recovery after Windows login, incremental catch-up and requests for user participation.                                                                         |
+| Access control       | Separate permissions for files, memory, tools and external actions. Agreed action categories offer Forbidden, Ask or Automatic modes in the GUI.                                                                    |
 
-> The interface, prompts and code comments are in Russian. Issues and pull requests in English are welcome.
+See the [delivery journal](https://github.com/GoodGame563/purpleflow/blob/codex/harness-development/docs/reports/full-delivery-progress.md) for implementation and acceptance status. The [first release](https://github.com/GoodGame563/purpleflow/blob/codex/harness-development/docs/specs/first-release.md) defines the initial working scope; the [product specification](https://github.com/GoodGame563/purpleflow/blob/codex/harness-development/docs/specs/harness-v1.md) and [decisions](https://github.com/GoodGame563/purpleflow/blob/codex/harness-development/docs/specs/decisions.md) define the broader target.
 
-## Why
+## Project development
 
-An agent in a terminal plans on its own, writes on its own and decides on its own that everything works. PurpleFlow separates those roles: **whoever writes the code doesn't accept it**. It has no agent of its own — each stage runs the [Claude Code](https://docs.anthropic.com/en/docs/claude-code) or [Codex](https://github.com/openai/codex) CLI you already have.
+The project follows Spec Driven Development: requirements, scoped plans, implementation, checks, independent review, audit and integration. Each code-writing agent uses a separate branch/worktree. Terra 6.1 handles visual acceptance.
 
-| | Agent in a terminal | PurpleFlow |
-| --- | --- | --- |
-| Models | One for everything | Planner, executor and reviewer, each with its own model |
-| Tests and linter | When the agent feels like it | Required; red tests go back to the executor |
-| Review | None | A different model checks the diff against the plan |
-| Browser check | None | A separate agent looks at the running app |
-| Your part | Reread the whole diff | Approve the plan, accept the result |
+Current assignments: Sol 6.1 for primary implementation, Luna 6 for small tasks with an agreed contract, and Astra 6.2 for preparation, review and a separate independent audit. Models in user workflows are configured separately. Rework loops have explicit limits; extra cycles require the owner's approval.
 
-## How a task runs
+## Run from source
 
-```mermaid
-flowchart LR
-  A[Clarify] --> B[Plan] --> C{{Approve}} --> D[Implement] --> E[Checks] --> F[Review] --> G{{Accept}} --> H[Commit and PR]
-  E -- red tests --> D
-  F -- findings --> D
-  G -- comments --> D
+Requires Git, **Node.js 22.18+** and npm. Install and authenticate a supported agent CLI (`codex`, `claude`, `opencode` or `agy`) separately for agent tasks. Program stages do not require agent authentication. Windows is the current validation environment; WSL2 and containers are allowed, with individual isolation modes subject to acceptance.
+
+```sh
+git clone --branch codex/harness-development https://github.com/GoodGame563/purpleflow.git
+cd purpleflow
+npm ci
+npm run build
+cd app
+npx electron .
 ```
 
-<table>
-  <tr>
-    <td width="50%"><img src="docs/screenshots/gate1-plan.png" alt="Plan approval"></td>
-    <td width="50%"><img src="docs/screenshots/gate2-accept.png" alt="Acceptance: diff and decision"></td>
-  </tr>
-  <tr>
-    <td><b>Plan approval.</b> See what the agent will do before the first line of code.</td>
-    <td><b>Acceptance.</b> The diff, reviewer findings and your line comments, then merge or open a PR.</td>
-  </tr>
-</table>
+New components are integrated on `codex/harness-delivery-recovery`; consult the delivery journal for its current status. The command above checks out the first-version branch.
 
-## Features
+Run these commands from the repository root:
 
-- **Modes:** quick fix, bug (a failing test reproduces the bug first), task, large task (design plus phased implementation), refactoring (checks must be green before and after).
-- **Roles:** for planner, executor and reviewer you choose `claude` or `codex` and a model. By default the reviewer is a different model from the executor.
-- **Gates:** you approve the plan, answer clarifying questions, and accept the result in a Monaco diff with line comments. From acceptance you can request a quick fix.
-- **Checks:** lint and tests run against the run's worktree. They are compared with the base commit, so pre-existing failures are not blamed on the task. Flaky tests are detected and retried.
-- **Visual check:** the app from the run's branch starts on a free port. The agent drives a browser and takes screenshots for acceptance.
-- **Project knowledge:** a project profile and lessons from past runs are added to every agent's prompt.
-- **Run manager and on-the-fly control:** add a note for the executor, pause, restart implementation or go back to the plan.
-- **Parallel runs:** a queue with a configurable limit.
-- **PRs on GitHub** via `gh`, with CI status and a follow-up round on review comments.
-- **Chat:** talk to an agent outside the pipeline and turn the conversation into a task.
+| Command            | Purpose                                         |
+| ------------------ | ----------------------------------------------- |
+| `npm run dev`      | Develop with application window updates.        |
+| `npm run check`    | Type checks, lint, formatting checks and tests. |
+| `npm run build`    | Build the core, application and installer.      |
+| `npm run test:e2e` | Run Electron end-to-end tests.                  |
 
-## Getting started
+## Data and connections
 
-**New to the terminal?** Download the installer: it sets up PurpleFlow, Node.js, Git and the agents, and connects Claude Code, Codex and your editors to PurpleSchool models with a few toggles.
+Settings and history are stored locally in Electron's `userData` directory. `PURPLEFLOW_USER_DATA` selects a separate profile path. This prefix and internal npm package names remain for data compatibility.
 
-| macOS | Windows | Linux |
-| --- | --- | --- |
-| [PurpleFlow-Installer.dmg](https://github.com/PurpleSchool/purpleflow/releases/latest/download/PurpleFlow-Installer.dmg) | [x64](https://github.com/PurpleSchool/purpleflow/releases/latest/download/PurpleFlow-Installer-x64.exe) · [ARM](https://github.com/PurpleSchool/purpleflow/releases/latest/download/PurpleFlow-Installer-arm64.exe) | [deb (Ubuntu, Debian)](https://github.com/PurpleSchool/purpleflow/releases/latest/download/PurpleFlow-Installer-amd64.deb) · [rpm (Fedora, RHEL)](https://github.com/PurpleSchool/purpleflow/releases/latest/download/PurpleFlow-Installer-x86_64.rpm) · [AppImage](https://github.com/PurpleSchool/purpleflow/releases/latest/download/PurpleFlow-Installer-x86_64.AppImage) |
+Agent connections use the user's CLI authentication or an explicitly configured compatible API. Keep keys and passwords out of Git. Connecting a service and authorizing actions that change its state are separate settings.
 
-Or step by step:
+## Documentation and license
 
-You need Node.js ≥ 22.18, git, and the agents:
+- [Guide](docs/guide.md) and [architecture](ARCHITECTURE.md).
+- [Specification](https://github.com/GoodGame563/purpleflow/blob/codex/harness-development/docs/specs/harness-v1.md), [decisions](https://github.com/GoodGame563/purpleflow/blob/codex/harness-development/docs/specs/decisions.md) and [delivery slices](https://github.com/GoodGame563/purpleflow/blob/codex/harness-development/docs/specs/delivery-slices.md).
+- [Development process](https://github.com/GoodGame563/purpleflow/blob/codex/harness-development/docs/specs/development-process.md) and [delivery journal](https://github.com/GoodGame563/purpleflow/blob/codex/harness-development/docs/reports/full-delivery-progress.md).
+- [Русский](README.md).
 
-```bash
-npm i -g @anthropic-ai/claude-code @openai/codex @fission-ai/openspec
-```
-
-```bash
-npm install
-```
-
-```bash
-npm run dev
-```
-
-On first launch the app finds `git`, `claude`, `codex` and `openspec` in your login shell's PATH. You can also point to each tool manually.
-
-The optional PurpleSchool account provides an AI proxy for `claude` and `codex`. Without an account, the agents run on your own subscriptions. To remove the account entirely (sign-in screen, Account and Usage tabs, default proxy URLs), run or build with `PURPLEFLOW_ACCOUNT=off`. Everything provider-specific lives in `app/src/main/provider.ts`.
-
-**Updates and releases.** The app checks GitHub releases on launch and every 6 hours and offers to update; downloading and restarting happen on a button press. To release, run `npm run release -- 0.2.0` from `main`: the tag makes CI build all platforms into a draft release, and users get the update once you publish the draft. This needs a public repository and, for macOS, Developer ID signing secrets (see the Russian README): an unsigned macOS app can't update itself and shows a manual download link instead.
-
-## Building
-
-```bash
-npm run dist:mac -w @purpleflow/app
-```
-
-`dist:win` and `dist:linux` work the same way. The output goes to `app/release/`. Signing and notarization settings are described in the Russian README, in the «Сборка» section.
-
-## Development
-
-```bash
-npm run check
-```
-
-This runs typecheck, ESLint, Prettier and tests, the same as CI. The pipeline tests drive a whole run on a temporary git repository with real git and openspec and fake agents. They need neither `claude` nor `codex` and finish in seconds.
-
-Window end-to-end tests and the real-CLI check run separately:
-
-```bash
-npm run test:e2e                      # real window and git, fake claude; spends no tokens
-npm run check:agents -w core          # claude and codex versions, gh output format
-npm run check:agents -w core -- --live  # also a short request to the agents; spends tokens
-```
-
-A sample project to try a run on:
-
-```bash
-npm run make-sample -- ~/purpleflow-sample
-```
-
-## Repository layout
-
-```
-core/       orchestrator core, plain TypeScript, no Electron
-  src/      kernel → stages/ + services/ → engine → orchestrator (see ARCHITECTURE.md)
-  prompts/  stage prompts and the reviewer's JSON schema
-app/        Electron + electron-vite + React; the core runs in a utilityProcess
-installer/  one-screen installer: PurpleFlow, Node.js, Git, agents and PurpleSchool connections
-examples/   sample projects for trying runs end to end
-```
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the process model, the core's layers and the IPC contract. The architecture doc is in Russian; the diagrams and file names should be easy to follow.
+A personal project at [GoodGame563/purpleflow](https://github.com/GoodGame563/purpleflow), based on PurpleFlow. MIT licensing and copyright attribution are preserved in [LICENSE](LICENSE) and [NOTICE](https://github.com/GoodGame563/purpleflow/blob/codex/harness-development/NOTICE).
