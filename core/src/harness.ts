@@ -783,7 +783,10 @@ export class HarnessService {
       const interrupted = result ?? this.stages(run).find((s) => s.status === 'pending');
       if (interrupted) {
         interrupted.status = 'blocked';
-        interrupted.message = 'Interrupted execution or transition; result unknown. No automatic replay.';
+        if (run.joint) {
+          interrupted.unknown = true;
+          interrupted.message ??= 'Interrupted execution or transition; result unknown. No automatic replay.';
+        } else interrupted.message = 'Interrupted execution or transition; result unknown. No automatic replay.';
         interrupted.finishedAt = now();
       }
       run.status = 'interrupted';
@@ -939,13 +942,23 @@ export class HarnessService {
     return this.locked(id, async () => this.inspect(this.load(id)!), run.workflow.version === 2);
   }
 
-  async list(projectPath: string): Promise<HarnessRun[]> {
+  async list(projectPath: string, options?: { scope: 'project-members' }): Promise<HarnessRun[]> {
     const project = await this.project(projectPath);
+    let roots: readonly string[] = [project];
+    if (options !== undefined) {
+      object(options);
+      if (Object.keys(options).join(',') !== 'scope' || options.scope !== 'project-members' || !this.assignments?.projectMemberRoots)
+        throw new Error('Invalid or unavailable Harness history scope');
+      roots = await this.assignments.projectMemberRoots(project);
+    }
+    const includes = (root: string | undefined) =>
+      typeof root === 'string' &&
+      roots.some((allowed) => (process.platform === 'win32' ? allowed.toLowerCase() === root.toLowerCase() : allowed === root));
     const runs: HarnessRun[] = [];
     for (const file of fs.readdirSync(this.dir).filter((f) => f.endsWith('.json'))) {
-      if (this.load(file.slice(0, -5))?.projectPath !== project) continue;
+      if (!includes(this.load(file.slice(0, -5))?.projectPath)) continue;
       const run = await this.get(file.slice(0, -5));
-      if (run?.projectPath === project) runs.push(run);
+      if (run && includes(run.projectPath)) runs.push(run);
     }
     return runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
@@ -1052,7 +1065,8 @@ export class HarnessService {
       return await this.advance(run);
     } catch (error) {
       const result = this.stages(run).find((s) => s.status !== 'passed') ?? this.stages(run).at(-1)!;
-      this.fail(run, result, `Harness execution error: ${(error as Error).message}`);
+      if (run.joint?.phase === 'issued') this.interruptJoint(run, result, (error as Error).message);
+      else this.fail(run, result, `Harness execution error: ${(error as Error).message}`);
       return run;
     }
   }
@@ -1063,6 +1077,7 @@ export class HarnessService {
     runId: string,
     emit: (event: NonNullable<HarnessStageResult['events']>[number]) => void,
     childEnv: NodeJS.ProcessEnv = this.env,
+    strictOutput = false,
   ): Promise<Awaited<ReturnType<typeof runProc>>> {
     let emitError: Error | undefined;
     const pending = { stdout: '', stderr: '' };
@@ -1097,6 +1112,7 @@ export class HarnessService {
     const output = await runProc(stage.command, stage.args, {
       cwd: projectPath,
       env: childEnv,
+      ...(strictOutput ? { maxBytes: 4 * 1024 * 1024 } : {}),
       timeoutMs: stage.timeoutMs,
       group: `harness-${runId}`,
       onStdout: (content) => chunk('stdout', content),
@@ -1593,12 +1609,18 @@ export class HarnessService {
   }
 
   private validateJoint(run: HarnessRun): void {
-    if (run.selection === undefined && run.joint === undefined) return;
+    const markers = ['selection', 'joint', 'jointCheck', 'checkExecutionId', 'sourcePins', 'primaryRepoId', 'producers'];
+    const marked = (value: unknown) => !!value && typeof value === 'object' && markers.some((key) => Object.hasOwn(value, key));
+    const nested = run.attempts.some(
+      (attempt) => marked(attempt) || attempt.stages.some((stage) => marked(stage) || marked(stage.evidence)),
+    );
+    if (!marked(run) && !nested) return;
     this.validateSelection(run.selection);
     const joint = run.joint;
     if (
       !joint ||
       joint.cycle !== run.cycle ||
+      typeof joint.checkExecutionId !== 'string' ||
       !idPattern.test(joint.checkExecutionId) ||
       run.workflow.version !== 1 ||
       run.workflow.stages.length !== 2 ||
@@ -1608,7 +1630,61 @@ export class HarnessService {
       run.workflow.stages[1].kind !== 'external'
     )
       throw new Error('Invalid persisted joint generation');
-    if (joint.phase === 'preparing') return;
+    for (const attempt of run.attempts) {
+      for (const row of attempt.stages) {
+        if (Object.hasOwn(row, 'jointCheck')) {
+          const receipt = row.jointCheck;
+          if (
+            !receipt ||
+            typeof receipt.checkExecutionId !== 'string' ||
+            !idPattern.test(receipt.checkExecutionId) ||
+            receipt.cycle !== attempt.cycle ||
+            receipt.exitCode !== 0 ||
+            !receipt.finishedAt ||
+            receipt.key !== pinKey(jointPins(receipt.pins)) ||
+            row.executionId !== receipt.checkExecutionId ||
+            row.status !== 'passed' ||
+            row.exitCode !== 0
+          )
+            throw new Error('Invalid persisted joint stage receipt');
+        }
+        if (row.evidence && Object.hasOwn(row.evidence, 'joint')) {
+          const evidence = row.evidence,
+            binding = evidence.joint,
+            receipt = attempt.stages[0]?.jointCheck;
+          if (
+            !binding ||
+            !receipt ||
+            binding.checkExecutionId !== receipt.checkExecutionId ||
+            evidence.cycle !== attempt.cycle ||
+            !sameJointPins(jointPins(binding.pins), receipt.pins) ||
+            (binding.key !== undefined && binding.key !== pinKey(jointPins(binding.pins)))
+          )
+            throw new Error('Invalid persisted joint evidence');
+        }
+      }
+    }
+    if (joint.phase === 'preparing') {
+      const rows = this.stages(run);
+      if (Object.keys(joint).sort().join(',') !== 'checkExecutionId,cycle,phase')
+        throw new Error('Preparing joint generation contains candidate or receipt fields');
+      if (
+        rows.some(
+          (row) =>
+            row.status === 'passed' ||
+            row.status === 'waiting' ||
+            row.status === 'running' ||
+            Object.hasOwn(row, 'jointCheck') ||
+            Object.hasOwn(row, 'evidence') ||
+            Object.hasOwn(row, 'executionId'),
+        ) ||
+        run.status === 'waiting' ||
+        run.status === 'passed' ||
+        run.candidateSha !== undefined
+      )
+        throw new Error('Preparing joint generation contains dispatched or terminal rows');
+      return;
+    }
     if (
       !['prepared', 'issued', 'passed'].includes(joint.phase) ||
       pinKey(jointPins(joint.pins)) !== joint.key ||
@@ -1633,6 +1709,16 @@ export class HarnessService {
     )
       throw new Error('Invalid joint producer generation');
     if (joint.phase === 'passed') {
+      const report = this.stages(run)[1];
+      if (
+        (run.status === 'waiting' && report.status !== 'waiting') ||
+        (run.status === 'passed' &&
+          (report.status !== 'passed' || report.evidence?.verdict !== 'pass' || !Object.hasOwn(report.evidence, 'joint'))) ||
+        (run.status === 'failed' &&
+          (report.status !== 'failed' || report.evidence?.verdict !== 'fail' || !Object.hasOwn(report.evidence, 'joint'))) ||
+        !['waiting', 'passed', 'failed'].includes(run.status)
+      )
+        throw new Error('Joint terminal state does not match report receipt');
       const receipt = joint.receipt,
         row = this.stages(run)[0];
       if (
@@ -1760,6 +1846,16 @@ export class HarnessService {
       throw new Error('Joint active generation changed during validation');
   }
 
+  private interruptJoint(run: HarnessRun, result: HarnessStageResult, message: string): void {
+    result.status = 'blocked';
+    result.unknown = true;
+    result.message ??= redactDiagnostics(message, this.env);
+    result.finishedAt ??= now();
+    run.status = 'interrupted';
+    delete run.ownerPid;
+    this.save(run);
+  }
+
   private async advanceJoint(run: HarnessRun): Promise<HarnessRun> {
     return this.withProducers(run, async () => {
       const [program, external] = run.workflow.stages;
@@ -1807,17 +1903,24 @@ export class HarnessService {
           if (check.events!.length > 500) check.events!.shift();
           this.save(run);
         };
-        const output = await this.executeProgram(program, primary.path, run.id, emit, {
-          ...this.env,
-          HARNESS_CHECK_MEMBERS: JSON.stringify({
-            version: 1,
-            executionId: candidate.checkExecutionId,
-            key: candidate.key,
-            members: [...leases]
-              .sort((a, b) => a.repoId.localeCompare(b.repoId))
-              .map((lease) => ({ repoId: lease.repoId, oid: candidate.pins[lease.repoId], path: lease.path })),
-          }),
-        });
+        const output = await this.executeProgram(
+          program,
+          primary.path,
+          run.id,
+          emit,
+          {
+            ...this.env,
+            HARNESS_CHECK_MEMBERS: JSON.stringify({
+              version: 1,
+              executionId: candidate.checkExecutionId,
+              key: candidate.key,
+              members: [...leases]
+                .sort((a, b) => a.repoId.localeCompare(b.repoId))
+                .map((lease) => ({ repoId: lease.repoId, oid: candidate.pins[lease.repoId], path: lease.path })),
+            }),
+          },
+          true,
+        );
         check.durationMs = output.durationMs;
         check.exitCode = output.code;
         check.stdout = output.stdout;
@@ -1841,7 +1944,21 @@ export class HarnessService {
             !output.callbackError
           )
             run.joint = { ...candidate, phase: 'prepared' };
-          this.fail(run, check, output.spawnError ?? 'Joint program did not succeed', 'failed');
+          const diagnostic =
+            output.spawnError ??
+            (output.limitExceeded
+              ? `Joint program ${output.limitExceeded} limit; result unknown`
+              : output.encodingError
+                ? 'Joint program output encoding failed; result unknown'
+                : output.callbackError
+                  ? 'Joint program output callback failed; result unknown'
+                  : output.timedOut
+                    ? 'Joint program timed out; result unknown'
+                    : output.killed
+                      ? 'Joint program stopped; result unknown'
+                      : `Joint program exited ${output.code}`);
+          if (run.joint?.phase === 'issued') this.interruptJoint(run, check, diagnostic);
+          else this.fail(run, check, diagnostic, 'failed');
           return run;
         }
         await this.checkJoint(run);

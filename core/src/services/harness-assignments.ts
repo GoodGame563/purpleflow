@@ -59,6 +59,7 @@ export function sameJointPins(a: Pins, b: Pins): boolean {
 
 /** Trusted core port; never accept authority or lease paths from IPC. */
 export interface HarnessAssignments {
+  projectMemberRoots?(projectPath: string): Promise<readonly string[]>;
   capture(target: AssignmentTarget): Promise<AssignmentScope>;
   allocate(target: AssignmentTarget, scope: AssignmentScope): Promise<readonly SnapshotLease[]>;
   resolveJoint?(input: JointResolveInput): Promise<HarnessJointCandidate>;
@@ -114,6 +115,23 @@ export function harnessAssignments(services: {
       return fn();
     });
   return {
+    async projectMemberRoots(projectPath) {
+      const root = physicalRoot(projectPath);
+      const projects = services
+        .members()
+        .listProjectMembers()
+        .filter((project) => project.members.some((member) => samePath(member.root, root)));
+      if (projects.length !== 1) throw new Error('Registered physical project is missing or ambiguous');
+      return services.members().withProjectAuthority(projects[0].projectId, ({ project }) => {
+        if (!project.members.some((member) => samePath(member.root, physicalRoot(projectPath))))
+          throw new Error('Physical project member changed');
+        for (const member of project.members) {
+          services.members().verifyMember(member);
+          uniqueProject(member.root, project.projectId);
+        }
+        return project.members.map((member) => member.root);
+      });
+    },
     async resolveJoint(input) {
       if (
         !input.producers.length ||

@@ -102,8 +102,8 @@ export class Orchestrator implements CoreApi {
   startHarnessRun(projectPath: string, request: string, workflow?: HarnessWorkflow, selection?: HarnessProducerSelection) {
     return this.harness.begin(projectPath, request, workflow, selection);
   }
-  listHarnessRuns(projectPath: string) {
-    return this.harness.list(projectPath);
+  listHarnessRuns(projectPath: string, options?: { scope: 'project-members' }) {
+    return this.harness.list(projectPath, options);
   }
   getHarnessRun(id: string) {
     return this.harness.get(id);

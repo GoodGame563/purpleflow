@@ -31,7 +31,9 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [runs, setRuns] = useState<HarnessRun[] | null>(null);
   const [producerIds, setProducerIds] = useState<string[]>([]);
   useEffect(() => setProducerIds([]), [project]);
-  const producerChoices = (runs ?? []).flatMap((item) => {
+  const [producerRuns, setProducerRuns] = useState<{ project: string; items: HarnessRun[] }>({ project: '', items: [] });
+  const [producerError, setProducerError] = useState('');
+  const producerChoices = (producerRuns.project === project ? producerRuns.items : []).flatMap((item) => {
     if (item.quarantineReason || item.selection) return [];
     const attempt = item.attempts.at(-1);
     if (attempt?.cycle !== item.cycle) return [];
@@ -119,6 +121,24 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       active = false;
     };
   }, [project, reload]);
+
+  useEffect(() => {
+    let active = true;
+    setProducerRuns({ project, items: [] });
+    setProducerError('');
+    if (project)
+      void bridge.core
+        .listHarnessRuns(project, { scope: 'project-members' })
+        .then((items) => {
+          if (active) setProducerRuns({ project, items });
+        })
+        .catch((error) => {
+          if (active) setProducerError(cleanErr(error));
+        });
+    return () => {
+      active = false;
+    };
+  }, [project, historyReload]);
 
   // History is refreshed after actions. Only the selected run is polled, without overlapping requests.
   useEffect(() => {
@@ -720,6 +740,11 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
               {historyLoading && (
                 <p className="harness-note" role="status">
                   Загрузка истории…
+                </p>
+              )}
+              {producerError && (
+                <p className="harness-error" role="alert">
+                  Производители проекта: {producerError}
                 </p>
               )}
               {producerChoices.length > 0 && (
