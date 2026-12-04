@@ -2109,7 +2109,16 @@ test('registry distinguishes create, attach and add-member; rights are explicit 
       expect(fs.readFileSync(persistedPath, 'utf8')).toBe(persistedBeforePicker);
       if (opener === 'pointer') {
         // Persist immediately after cancel/blur, before any other permission edit.
+        const cancelledProjectId = await registry.getByLabel('Зарегистрированный проект').inputValue();
+        const readCancelledProject = () => {
+          const disk = JSON.parse(fs.readFileSync(persistedPath, 'utf8')) as {
+            projects: { projectId: string; accessVersion: number }[];
+          };
+          return disk.projects.find((project) => project.projectId === cancelledProjectId)!;
+        };
+        const beforeCancelSaveVersion = readCancelledProject().accessVersion;
         await registry.getByRole('button', { name: 'Сохранить права' }).click();
+        await expect.poll(() => readCancelledProject().accessVersion).toBe(beforeCancelSaveVersion + 1);
         await expect(registry).toContainText('Права этапов сохранены');
         const disk = JSON.parse(fs.readFileSync(persistedPath, 'utf8')) as {
           projects: { members: { root: string; repoId: string }[]; access: Record<string, Record<string, string>> }[];
