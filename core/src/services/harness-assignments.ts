@@ -255,6 +255,11 @@ export function harnessAssignments(services: {
         const grants = Object.keys(scope.grants);
         if (grants.length !== 1 || grants[0] !== selected[0].repoId)
           throw new Error('Сохранённые права не ограничены выбранным участником');
+        if (
+          !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(target.expectedStageSha) ||
+          scope.pins[selected[0].repoId] !== target.expectedStageSha.toLowerCase()
+        )
+          throw new Error('Сохранённая ревизия выбранного участника не совпадает с этапом');
         if (target.isolation === 'read-only' && scope.grants[grants[0]] !== 'read')
           throw new Error('Сохранённые права несовместимы с read-only');
       });

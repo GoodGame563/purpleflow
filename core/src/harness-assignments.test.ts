@@ -146,6 +146,11 @@ test('B1 reopened allocation refuses broad, wrong-member and write-in-read-only 
   }
   await assert.rejects(f.reopen().allocate({ ...f.target, isolation: 'read-only' }, scope), /read-only/);
   assert.equal(fs.existsSync(path.join(f.data, 'project-leases.json')), false);
+  const saved = path.join(f.root, 'legacy-assignment.json');
+  fs.writeFileSync(saved, JSON.stringify({ ...scope, pins: { ...scope.pins, [one.repoId]: 'a'.repeat(40) } }));
+  await assert.rejects(f.reopen().allocate(f.target, JSON.parse(fs.readFileSync(saved, 'utf8'))), /ревизия/);
+  await assert.rejects(f.reopen().allocate({ ...f.target, expectedStageSha: 'short' }, scope), /ревизия/);
+  assert.equal(fs.existsSync(path.join(f.data, 'project-leases.json')), false);
   const leases = await f.reopen().allocate(f.target, scope);
   assert.equal(leases.length, 1);
   assert.equal(leases[0].repoId, one.repoId);
