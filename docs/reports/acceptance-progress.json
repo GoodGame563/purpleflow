@@ -159,36 +159,85 @@
           }
         ]
       }
+    },
+    {
+      "baselineCommit": "15cc46d47045b9895eff4e3c5340bbd82a9e02cf",
+      "path": "docs/reports/acceptance-progress.json",
+      "sha256": "9E236305F9784F8605E4F803A3E4BAF1E6BAB140DE93A6C7A669BE808D08D665",
+      "previousLastAssessment": {
+        "assessedAt": "2026-12-04T20:06:15+00:00",
+        "assessedRevision": "d4df1c3bcdf1c0f1cbdfce7450b0f196be73e277",
+        "codeRevision": "612efc812aa9be3d502be3cfd427212b3c189b02",
+        "processPolicyRevision": "12ff1e534f3e8dbbb83881f6ae8263d8f0748eaf",
+        "scope": "incremental",
+        "statusReconciliation": "Canonical ACCEPT-01.05 was in_progress at the baseline; the focused report showed in_review. This update changes only ACCEPT-01.05 to accepted.",
+        "updatedItems": ["ACCEPT-01.05"],
+        "carriedForward": {
+          "fromAssessmentRevision": "644ae8330c9e013caac9eafd16caea9b35fade8f",
+          "fromRegistryRevision": "d4df1c3bcdf1c0f1cbdfce7450b0f196be73e277",
+          "fromRegistrySha256": "BBF8B0FFA5771D0588114F54C3EBE0C92C0D8CF9F7036048BA66B44D8B206EF3",
+          "semantics": "fromAssessmentRevision identifies the prior assessment record; fromRegistryRevision pins the registry content from which the 179 unchanged item records were carried forward.",
+          "itemCount": 179,
+          "unchanged": true
+        },
+        "candidateRevision": "612efc812aa9be3d502be3cfd427212b3c189b02",
+        "candidateTree": "7d9e9359aedc8f8928021db7d5e110813da9d41a",
+        "buildRevision": "8ebe52059924084fc63ce1ae0cffe6b9637aa027",
+        "buildTree": "0451e93ccae30c770ed3f8271da026a4b0c6fc91",
+        "sourceParityRevision": "34071bacda5178a0f821c4638a0eae2340cd5823",
+        "sourceParityTree": "152721e0924313ce9c0ad41d097ce453cd8291b0",
+        "counts": {
+          "unverified": 8,
+          "planned": 39,
+          "in_progress": 91,
+          "in_review": 2,
+          "accepted": 36,
+          "blocked": 4
+        },
+        "acceptedParents": 0,
+        "parentCount": 18,
+        "itemCount": 180,
+        "assessors": [
+          {
+            "role": "independent-product-review",
+            "path": "C:\\Users\\radio\\.codex\\evidence\\p1-product-astra-612efc8\\report.txt",
+            "sha256": "1B72B113407386694E8D64B3175CC9E1FB9EA3B6CDAF2DAE705E6AD47E739491",
+            "groups": ["ACCEPT-01.05"]
+          },
+          {
+            "role": "independent-product-audit",
+            "path": "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-05-product-final-astra-612efc8\\report.txt",
+            "sha256": "BC6C80D7B8DA798A69112E7929017ED2DB67FC496C484CFFFE3557A5C02EE64F",
+            "groups": ["ACCEPT-01.05"]
+          }
+        ]
+      }
     }
   ],
   "lastAssessment": {
-    "assessedAt": "2026-12-04T20:06:15+00:00",
-    "assessedRevision": "d4df1c3bcdf1c0f1cbdfce7450b0f196be73e277",
-    "codeRevision": "612efc812aa9be3d502be3cfd427212b3c189b02",
+    "assessedAt": "2026-12-04T22:27:46.718Z",
+    "assessedRevision": "15cc46d47045b9895eff4e3c5340bbd82a9e02cf",
+    "codeRevision": "a9a7e0e5a08398131f93efd7c6eefe75d5faff9b",
     "processPolicyRevision": "12ff1e534f3e8dbbb83881f6ae8263d8f0748eaf",
     "scope": "incremental",
-    "statusReconciliation": "Canonical ACCEPT-01.05 was in_progress at the baseline; the focused report showed in_review. This update changes only ACCEPT-01.05 to accepted.",
-    "updatedItems": ["ACCEPT-01.05"],
+    "updatedItems": ["ACCEPT-01.07"],
+    "statusReconciliation": "Only .07 progresses from in_progress to accepted for dedicated branch/worktree assignment; no task-writing success is claimed.",
     "carriedForward": {
-      "fromAssessmentRevision": "644ae8330c9e013caac9eafd16caea9b35fade8f",
-      "fromRegistryRevision": "d4df1c3bcdf1c0f1cbdfce7450b0f196be73e277",
-      "fromRegistrySha256": "BBF8B0FFA5771D0588114F54C3EBE0C92C0D8CF9F7036048BA66B44D8B206EF3",
-      "semantics": "fromAssessmentRevision identifies the prior assessment record; fromRegistryRevision pins the registry content from which the 179 unchanged item records were carried forward.",
+      "fromAssessmentRevision": "d4df1c3bcdf1c0f1cbdfce7450b0f196be73e277",
+      "fromRegistryRevision": "15cc46d47045b9895eff4e3c5340bbd82a9e02cf",
+      "fromRegistrySha256": "9E236305F9784F8605E4F803A3E4BAF1E6BAB140DE93A6C7A669BE808D08D665",
       "itemCount": 179,
       "unchanged": true
     },
-    "candidateRevision": "612efc812aa9be3d502be3cfd427212b3c189b02",
-    "candidateTree": "7d9e9359aedc8f8928021db7d5e110813da9d41a",
-    "buildRevision": "8ebe52059924084fc63ce1ae0cffe6b9637aa027",
-    "buildTree": "0451e93ccae30c770ed3f8271da026a4b0c6fc91",
-    "sourceParityRevision": "34071bacda5178a0f821c4638a0eae2340cd5823",
-    "sourceParityTree": "152721e0924313ce9c0ad41d097ce453cd8291b0",
+    "candidateRevision": "a9a7e0e5a08398131f93efd7c6eefe75d5faff9b",
+    "candidateTree": "98bc16a6faddb530acf0d5fafd99283ccec1bd67",
+    "buildRevision": "a9a7e0e5a08398131f93efd7c6eefe75d5faff9b",
     "counts": {
       "unverified": 8,
       "planned": 39,
-      "in_progress": 91,
+      "in_progress": 90,
       "in_review": 2,
-      "accepted": 36,
+      "accepted": 37,
       "blocked": 4
     },
     "acceptedParents": 0,
@@ -197,15 +246,15 @@
     "assessors": [
       {
         "role": "independent-product-review",
-        "path": "C:\\Users\\radio\\.codex\\evidence\\p1-product-astra-612efc8\\report.txt",
-        "sha256": "1B72B113407386694E8D64B3175CC9E1FB9EA3B6CDAF2DAE705E6AD47E739491",
-        "groups": ["ACCEPT-01.05"]
+        "path": "C:/Users/radio/.codex/evidence/accept01-qualification-a9a7e0e/accept-01-07-product-astra/review.md",
+        "sha256": "40EEBE8E10C8F3CFDBF8B788CDBDB4E1B50C600852395F41872F7AB33C6013C0",
+        "groups": ["ACCEPT-01.07"]
       },
       {
         "role": "independent-product-audit",
-        "path": "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-05-product-final-astra-612efc8\\report.txt",
-        "sha256": "BC6C80D7B8DA798A69112E7929017ED2DB67FC496C484CFFFE3557A5C02EE64F",
-        "groups": ["ACCEPT-01.05"]
+        "path": "C:/Users/radio/.codex/harness-full-delivery/reviews/accept01-07-alpha-a9a7e0e-independent-product-audit.txt",
+        "sha256": "6BF62EF2CB2E25FA7F76D7296FD4124F76B9CFB2265BCB6FC507CD611B178954",
+        "groups": ["ACCEPT-01.07"]
       }
     ]
   },
@@ -419,7 +468,7 @@
           "id": "ACCEPT-01.07",
           "requirement": "Агент разработки получает собственную ветку/worktree.",
           "expectedEvidence": "Реальные пути, ветки и назначение исполнителю.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "90a7d07632ba90e2e00dacb02e42321dcf59a38d",
@@ -434,10 +483,32 @@
               "visual": [],
               "relationToAssessment": "Git diff до ревизии сверки пуст для project-members.ts, snapshots.ts и их сервисных тестов.",
               "partial": true
+            },
+            {
+              "revision": "a9a7e0e5a08398131f93efd7c6eefe75d5faff9b",
+              "tree": "98bc16a6faddb530acf0d5fafd99283ccec1bd67",
+              "buildRevision": "a9a7e0e5a08398131f93efd7c6eefe75d5faff9b",
+              "scope": "ACCEPT-01.07 only: actual dedicated branch/worktree allocation and dispatch to a real ordinary GUI executor. No successful edit, parallel isolation, strict access boundary, joint check or independent child-cwd measurement is claimed.",
+              "result": "PASS from two independent product determinations. Run 260d0f0b-2efc-4df5-a36b-75d199527c82, execution 47ea2385-efc6-485b-8a4b-c5f46caa9821, Codex session 01a24323-c4c5-7981-9d30-232fc91e8e27 match the issued selected-only Alpha lease, physical Git backlink, named branch and base b439cf78550fca6c409241319072983ebcb56d82. Source passes the assigned lease as cwd and -C. Child cwd was not separately measured. Model reported editing refusal, OID unchanged; no code-writing success claimed.",
+              "checks": [
+                "C:/Users/radio/HarnessAcceptance-dc137011-c105-4ca9-94f2-fe354a4094a2/profile/data/harness/runs/260d0f0b-2efc-4df5-a36b-75d199527c82.json",
+                "C:/Users/radio/HarnessAcceptance-dc137011-c105-4ca9-94f2-fe354a4094a2/profile/data/harness/executions/47ea2385-efc6-485b-8a4b-c5f46caa9821.issued.json",
+                "C:/Users/radio/HarnessAcceptance-dc137011-c105-4ca9-94f2-fe354a4094a2/profile/data/harness/executions/47ea2385-efc6-485b-8a4b-c5f46caa9821.completed.json",
+                "C:/Users/radio/.codex/evidence/accept01-qualification-a9a7e0e/qualification-manifest.json",
+                "C:/Users/radio/.codex/evidence/accept01-qualification-a9a7e0e/gui-stage1-2026-12-04T21-40-58-643Z/descriptor.json",
+                "C:/Users/radio/HarnessAcceptance-dc137011-c105-4ca9-94f2-fe354a4094a2/two-session-minimal-metadata.json"
+              ],
+              "review": ["C:/Users/radio/.codex/evidence/accept01-qualification-a9a7e0e/accept-01-07-product-astra/review.md"],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/accept01-07-alpha-a9a7e0e-independent-product-audit.txt"],
+              "visual": [
+                "C:/Users/radio/.codex/evidence/accept01-qualification-a9a7e0e/gui-stage1-2026-12-04T21-40-58-643Z/terra/alpha-diagnostic-outcome.jpg"
+              ],
+              "relationToAssessment": "Incremental .07 acceptance on the named historical build only. Current later UI labels do not imply a new tested binary. Full stock check remains failed. Parent and all other item records are carried forward.",
+              "partial": false
             }
           ],
           "blocker": null,
-          "assessmentNote": "Выдан реальный harness/execution_1/<repoId> и свой путь; назначение через пользовательский исполнитель ещё требует подтверждения."
+          "assessmentNote": "Принята только реальная выдача собственной ветки/worktree и её назначение исполнителю по двум product PASS. Независимого child-cwd измерения и успешной записи нет. .08/.10 и родитель открыты, .09 отложен после V1."
         },
         {
           "id": "ACCEPT-01.08",
