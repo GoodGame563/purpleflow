@@ -5,6 +5,7 @@ import { TextDecoder } from 'node:util';
 import path from 'node:path';
 import { parseUniqueJson } from '../adapters/manifest.js';
 
+/** mode is the full stat.st_mode, including S_IFREG; permission-only manifests must convert explicitly. */
 export type LinuxFileIdentity = { path: string; dev: number; ino: number; uid: number; mode: number; size: number; sha256: string };
 export type LinuxProcessIdentity = { pid: number; startTicks: string; pidNamespaceInode: string; namespacePid: number };
 export type LinuxStartSpec = {
@@ -61,7 +62,8 @@ export type LinuxTerminalReceipt = Binding &
     descendantsGone: boolean;
     reaped: boolean;
     streamsEOF: boolean;
-    view: { path: string; dev: number; ino: number; branch: string | null; base: string; oid: string; parent: string; tree: string };
+    /** Actual HEAD metadata, including a null parent for an unchanged initial commit. Import validates ancestry. */
+    view: { path: string; dev: number; ino: number; branch: string | null; base: string; oid: string; parent: string | null; tree: string };
     candidateBundle: { path: string; sha256: string } | null;
     network: 'shared-host-loopback-unqualified';
     finishedAt: string;
@@ -169,9 +171,8 @@ function terminalShape(spec: LinuxStartSpec, v: unknown): v is LinuxTerminalRece
     !integer(v.view.ino, 1) ||
     v.view.branch !== spec.transfer.branch ||
     v.view.base !== spec.transfer.expectedBase ||
-    v.view.parent !== spec.transfer.expectedBase ||
     !oid(v.view.base) ||
-    !oid(v.view.parent) ||
+    !(v.view.parent === null ? v.view.oid === v.view.base : oid(v.view.parent)) ||
     !oid(v.view.oid) ||
     !oid(v.view.tree)
   )
@@ -214,8 +215,13 @@ export function verifyLinuxReceipt(spec: LinuxStartSpec, receipt: LinuxTerminalR
 
 export type LinuxTransportFacts = {
   wrapperClosed: boolean;
+  stdoutEOF: boolean;
+  stderrEOF: boolean;
+  /** Linux proof plus observed stream EOF and a clean wrapper close; required for stop/reuse. */
+  teardownVerified: boolean;
   wrapperCode: number | null;
   wrapperSignal: NodeJS.Signals | null;
+  /** Linux receipt proof only; this does not assert transport teardown. */
   stop: 'verified' | 'unverified';
   receipt?: LinuxTerminalReceipt;
 };
@@ -343,6 +349,9 @@ export function createLinuxTransport(opts: TransportOptions): {
         return Promise.reject(
           new LinuxTransportError(error instanceof Error ? error.message : 'SPEC', {
             wrapperClosed: false,
+            stdoutEOF: false,
+            stderrEOF: false,
+            teardownVerified: false,
             wrapperCode: null,
             wrapperSignal: null,
             stop: 'unverified',
@@ -377,8 +386,21 @@ export function createLinuxTransport(opts: TransportOptions): {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let grace: ReturnType<typeof setTimeout> | undefined;
       const stderrDecoder = new TextDecoder('utf-8', { fatal: true });
+      const teardownVerified = (): boolean =>
+        Boolean(
+          receipt &&
+          verifyLinuxReceipt(spec, receipt) &&
+          closeSeen &&
+          wrapperCode === 0 &&
+          wrapperSignal === null &&
+          stdoutEOF &&
+          stderrEOF,
+        );
       const facts = (): LinuxTransportFacts => ({
         wrapperClosed: closeSeen,
+        stdoutEOF,
+        stderrEOF,
+        teardownVerified: teardownVerified(),
         wrapperCode,
         wrapperSignal,
         stop: receipt && verifyLinuxReceipt(spec, receipt) ? 'verified' : 'unverified',
@@ -388,7 +410,7 @@ export function createLinuxTransport(opts: TransportOptions): {
         if (settled) return;
         settled = true;
         // Ambiguous Linux ownership quarantines this run ID; an ordinary retry cannot reuse it.
-        runs.get(spec.runId)!.active = facts().stop !== 'verified';
+        runs.get(spec.runId)!.active = !teardownVerified();
         clearTimeout(timer);
         clearTimeout(grace);
         // Keep the settled run's stop promise idempotent until a new execution reuses the run ID.
@@ -438,7 +460,7 @@ export function createLinuxTransport(opts: TransportOptions): {
           stopPromise = result.then(
             () => {},
             (error: unknown) => {
-              if (!(error instanceof LinuxTransportError) || error.facts.stop !== 'verified') throw error;
+              if (!(error instanceof LinuxTransportError) || !error.facts.teardownVerified) throw error;
             },
           );
           void stopPromise.catch(() => {});
@@ -511,6 +533,8 @@ export function createLinuxTransport(opts: TransportOptions): {
             )
               throw new Error('TERMINAL');
             receipt = value;
+            // Cancellation may attest teardown before admission; it cannot attest executed output.
+            if (!admitted && (receipt.reason === 'completed' || receipt.candidateBundle !== null)) fail('NOT_ADMITTED');
             if (!verifyLinuxReceipt(spec, receipt)) fail('UNVERIFIED');
             // A terminal frame never substitutes for the wrapper's actual close event.
             break;

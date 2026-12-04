@@ -246,7 +246,7 @@ test('pure receipt verification survives a serialized restart and binds all proo
   assert.equal(verifyLinuxReceipt(s, { ...receipt, receiptDigest: 'f'.repeat(64) }), false);
   assert.equal(verifyLinuxReceipt(s, sign({ ...receipt, candidateBundle: { path: '/other.bundle', sha256: digest } })), false);
   assert.equal(verifyLinuxReceipt(s, sign({ ...receipt, view: { ...receipt.view, branch: 'other' } })), false);
-  assert.equal(verifyLinuxReceipt(s, sign({ ...receipt, view: { ...receipt.view, parent: 'd'.repeat(40) } })), false);
+  assert.equal(verifyLinuxReceipt(s, sign({ ...receipt, view: { ...receipt.view, parent: 'malformed' } })), false);
   assert.equal(verifyLinuxReceipt(s, sign({ ...receipt, extra: true })), false);
 });
 
@@ -447,7 +447,7 @@ test('stop while admission is pending prevents a late callback from sending admi
     child.controls().map((v) => v.kind),
     ['start', 'stop'],
   );
-  child.frame(sign({ ...terminal(s), reason: 'stop' }));
+  child.frame(sign({ ...terminal(s), reason: 'stop', candidateBundle: null }));
   await child.close();
   await stopped;
   await result;
@@ -650,4 +650,204 @@ test('a rejected complete line cannot hide a valid teardown frame coalesced in t
   child.stdout.write(`${JSON.stringify({ ...envelope(s), kind: 'unknown' })}\n${JSON.stringify(terminal(s))}\n`);
   await child.close();
   await rejected(result, 'KIND', 'verified');
+});
+
+test('regression: stop during pending admission cannot publish completed or candidate output', async () => {
+  for (const reason of ['completed', 'stop'] as const) {
+    const f = fixture();
+    const s = spec();
+    let release!: () => void;
+    const result = f.transport.execute(
+      s,
+      () => {},
+      () =>
+        new Promise<void>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const child = f.children[0];
+    child.frame(started(s));
+    await turn();
+    const stopped = f.transport.stop(s.runId);
+    child.frame(sign({ ...terminal(s), reason }));
+    await child.close();
+    await rejected(result, 'NOT_ADMITTED', 'verified');
+    await stopped;
+    release();
+    await turn();
+    assert.equal(
+      child.controls().some((frame) => frame.kind === 'admit'),
+      false,
+    );
+  }
+});
+
+test('regression: a Linux receipt without actual wrapper close and both stream EOF cannot finish stop or release run ID', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture(10);
+  const { result, child, s } = await admitted(f);
+  const stopped = f.transport.stop(s.runId);
+  child.frame(sign({ ...terminal(s), reason: 'stop', candidateBundle: null }));
+  t.mock.timers.tick(10);
+  await rejected(result, 'UNVERIFIED', 'verified');
+  await assert.rejects(
+    stopped,
+    (error: unknown) =>
+      error instanceof LinuxTransportError &&
+      error.facts.stop === 'verified' &&
+      !error.facts.wrapperClosed &&
+      !error.facts.teardownVerified &&
+      !error.facts.stdoutEOF &&
+      !error.facts.stderrEOF,
+  );
+  assert.equal(child.kills, 1);
+  await rejected(
+    f.transport.execute(
+      s,
+      () => {},
+      () => {},
+    ),
+    'RUN_ACTIVE',
+  );
+  assert.equal(f.children.length, 1);
+});
+
+test('regression: unchanged and root Git metadata remain honest in verified teardown', async () => {
+  for (const parent of ['d'.repeat(40), null]) {
+    const f = fixture();
+    const s = spec();
+    s.transfer.access = 'read';
+    const { result, child } = await admitted(f, s);
+    const original = terminal(s);
+    const r = sign({
+      ...original,
+      reason: 'stop' as const,
+      candidateBundle: null,
+      view: { ...original.view, oid: s.transfer.expectedBase, parent },
+    });
+    child.frame(r);
+    await child.close();
+    assert.deepEqual(await result, r);
+    assert.equal(verifyLinuxReceipt(s, r), true);
+  }
+});
+
+test('regression: each missing stream or wrapper terminal observation keeps teardown uncertain', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const mode of ['both-eof-no-close', 'close-stdout-only', 'close-stderr-only', 'close-without-eof', 'nonzero-wrapper'] as const) {
+    const f = fixture(10);
+    const { result, child, s } = await admitted(f);
+    const stopped = f.transport.stop(s.runId);
+    child.frame(sign({ ...terminal(s), reason: 'stop', candidateBundle: null }));
+    if (mode === 'both-eof-no-close' || mode === 'close-stdout-only') child.stdout.end();
+    if (mode === 'both-eof-no-close' || mode === 'close-stderr-only') child.stderr.end();
+    await turn();
+    if (mode === 'nonzero-wrapper') await child.close(7);
+    else if (mode === 'both-eof-no-close') t.mock.timers.tick(10);
+    else child.emit('close', 0, null);
+    await assert.rejects(
+      result,
+      (error: unknown) => error instanceof LinuxTransportError && error.facts.stop === 'verified' && !error.facts.teardownVerified,
+    );
+    await assert.rejects(stopped, (error: unknown) => error instanceof LinuxTransportError && !error.facts.teardownVerified);
+    await rejected(
+      f.transport.execute(
+        s,
+        () => {},
+        () => {},
+      ),
+      'RUN_ACTIVE',
+    );
+  }
+});
+
+test('completed without admission is rejected even when it carries no candidate', async () => {
+  const f = fixture();
+  const s = spec();
+  const result = f.transport.execute(
+    s,
+    () => {},
+    () => new Promise<void>(() => {}),
+  );
+  const child = f.children[0];
+  child.frame(started(s));
+  await turn();
+  const stopped = f.transport.stop(s.runId);
+  child.frame(sign({ ...terminal(s), candidateBundle: null }));
+  await child.close();
+  await rejected(result, 'NOT_ADMITTED', 'verified');
+  await stopped;
+  assert.equal(
+    child.controls().some((frame) => frame.kind === 'admit'),
+    false,
+  );
+});
+
+test('admitted changed commit uses a full parent OID while unchanged root may have no parent', () => {
+  const s = spec();
+  const r = terminal(s);
+  assert.equal(verifyLinuxReceipt(s, r), true);
+  for (const parent of [null, '', 'abc', 'z'.repeat(40), 12, ['a'.repeat(40)]]) {
+    const changed = sign({ ...r, view: { ...r.view, parent } }) as unknown as LinuxTerminalReceipt;
+    assert.equal(verifyLinuxReceipt(s, changed), false, JSON.stringify(parent));
+  }
+  const unchanged = sign({ ...r, candidateBundle: null, view: { ...r.view, oid: s.transfer.expectedBase, parent: null } });
+  assert.equal(verifyLinuxReceipt(s, unchanged), true);
+});
+
+test('full observed teardown is distinct from a failed stage and permits a fresh attempt', async () => {
+  const f = fixture();
+  const s = spec();
+  const result = f.transport.execute(
+    s,
+    () => {},
+    () => {
+      throw new Error('admission refused');
+    },
+  );
+  const child = f.children[0];
+  child.frame(started(s));
+  await turn();
+  const stopped = f.transport.stop(s.runId);
+  child.frame(sign({ ...terminal(s), reason: 'stop', candidateBundle: null }));
+  await child.close();
+  await assert.rejects(
+    result,
+    (error: unknown) =>
+      error instanceof LinuxTransportError &&
+      error.code === 'ADMISSION' &&
+      error.facts.stop === 'verified' &&
+      error.facts.teardownVerified &&
+      error.facts.wrapperClosed &&
+      error.facts.stdoutEOF &&
+      error.facts.stderrEOF,
+  );
+  await stopped;
+  const next = spec();
+  next.nonce = 'fresh-attempt';
+  next.attemptId = 'attempt-2';
+  const again = await admitted(f, next);
+  again.child.frame(terminal(next));
+  await again.child.close();
+  await again.result;
+});
+
+test('wire file identities require full regular st_mode rather than permission bits alone', async () => {
+  const f = fixture();
+  const s = spec();
+  s.runtime.codex.mode = 0o500;
+  await rejected(
+    f.transport.execute(
+      s,
+      () => {},
+      () => {},
+    ),
+    'SPEC',
+  );
+  assert.equal(f.children.length, 0);
+  s.runtime.codex.mode = 0o100500;
+  const run = await admitted(f, s);
+  run.child.frame(terminal(s));
+  await run.child.close();
+  await run.result;
 });
