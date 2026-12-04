@@ -270,7 +270,9 @@ if (/QA-инженер в конвейере PurpleFlow/.test(sys)) {
   );
 }
 
-if (/планировщик/.test(sys)) {
+const plannerInStdin =
+  prompt.startsWith('Ты — планировщик в конвейере PurpleFlow.') && /^Подготовь изменение OpenSpec для задачи ниже\.$/m.test(prompt);
+if (/планировщик/.test(sys) || plannerInStdin) {
   const id = prompt.match(/используй ровно его\): `([^`]+)`/)?.[1];
   const dir = path.join('openspec', 'changes', id);
   if (/slugify/.test(prompt)) {
