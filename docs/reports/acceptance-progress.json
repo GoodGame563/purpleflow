@@ -137,30 +137,87 @@
           "reason": "Replaced directory links in partial evidence with exact stock check/build summaries."
         }
       }
+    },
+{
+      "baselineCommit": "d4df1c3bcdf1c0f1cbdfce7450b0f196be73e277",
+      "path": "docs/reports/acceptance-progress.json",
+      "sha256": "BBF8B0FFA5771D0588114F54C3EBE0C92C0D8CF9F7036048BA66B44D8B206EF3",
+      "note": "At this baseline, the canonical ACCEPT-01.05 item status was in_progress while the focused report showed in_review; only this item is reconciled to accepted in the incremental update.",
+      "previousLastAssessment": {
+        "assessedAt": "2026-12-04T17:35:21+00:00",
+        "assessedRevision": "644ae8330c9e013caac9eafd16caea9b35fade8f",
+        "codeRevision": "960e21107f8c852e6839c7a198ff09049769c4cf",
+        "processPolicyRevision": "12ff1e534f3e8dbbb83881f6ae8263d8f0748eaf",
+        "scope": "incremental",
+        "updatedItems": [
+          "ACCEPT-01.01"
+        ],
+        "carriedForward": {
+          "fromAssessmentRevision": "649a1cd129b24aa7ce7e697e6bf23072b23cef62",
+          "itemCount": 179,
+          "unchanged": true
+        },
+        "candidateRevision": "4c6038660f0f51543c91570d61c065a50fa8e094",
+        "candidateTree": "5e1634a9d1f37a994fbd8861fa1e7e9bb2a51e10",
+        "counts": {
+          "unverified": 8,
+          "planned": 39,
+          "in_progress": 92,
+          "in_review": 2,
+          "accepted": 35,
+          "blocked": 4
+        },
+        "acceptedParents": 0,
+        "parentCount": 18,
+        "itemCount": 180,
+        "assessors": [
+          {
+            "role": "independent-product-review",
+            "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\review-accept-01-01-c4.md",
+            "sha256": "EBED6E15743E0C147D7D1ABDDE78FB3EA3791B14683A2DA6E0DE0AC4B76E9579",
+            "groups": [
+              "ACCEPT-01.01"
+            ]
+          },
+          {
+            "role": "independent-product-audit",
+            "path": "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-01-c4-independent-product-audit.md",
+            "sha256": "D5AE86A7AE7E01D4376CDC44B866A64646DBA51F72D0239D083042FEEAC5AD02",
+            "groups": [
+              "ACCEPT-01.01"
+            ]
+          }
+        ]
+      }
     }
   ],
   "lastAssessment": {
-    "assessedAt": "2026-12-04T17:35:21+00:00",
-    "assessedRevision": "644ae8330c9e013caac9eafd16caea9b35fade8f",
-    "codeRevision": "960e21107f8c852e6839c7a198ff09049769c4cf",
+    "assessedAt": "2026-12-04T20:06:15+00:00",
+    "assessedRevision": "d4df1c3bcdf1c0f1cbdfce7450b0f196be73e277",
+    "codeRevision": "612efc812aa9be3d502be3cfd427212b3c189b02",
     "processPolicyRevision": "12ff1e534f3e8dbbb83881f6ae8263d8f0748eaf",
     "scope": "incremental",
+    "statusReconciliation": "Canonical ACCEPT-01.05 was in_progress at the baseline; the focused report showed in_review. This update changes only ACCEPT-01.05 to accepted.",
     "updatedItems": [
-      "ACCEPT-01.01"
+      "ACCEPT-01.05"
     ],
     "carriedForward": {
-      "fromAssessmentRevision": "649a1cd129b24aa7ce7e697e6bf23072b23cef62",
+      "fromAssessmentRevision": "644ae8330c9e013caac9eafd16caea9b35fade8f",
       "itemCount": 179,
       "unchanged": true
     },
-    "candidateRevision": "4c6038660f0f51543c91570d61c065a50fa8e094",
-    "candidateTree": "5e1634a9d1f37a994fbd8861fa1e7e9bb2a51e10",
+    "candidateRevision": "612efc812aa9be3d502be3cfd427212b3c189b02",
+    "candidateTree": "7d9e9359aedc8f8928021db7d5e110813da9d41a",
+    "buildRevision": "8ebe52059924084fc63ce1ae0cffe6b9637aa027",
+    "buildTree": "0451e93ccae30c770ed3f8271da026a4b0c6fc91",
+    "sourceParityRevision": "34071bacda5178a0f821c4638a0eae2340cd5823",
+    "sourceParityTree": "152721e0924313ce9c0ad41d097ce453cd8291b0",
     "counts": {
       "unverified": 8,
       "planned": 39,
-      "in_progress": 92,
+      "in_progress": 91,
       "in_review": 2,
-      "accepted": 35,
+      "accepted": 36,
       "blocked": 4
     },
     "acceptedParents": 0,
@@ -169,18 +226,18 @@
     "assessors": [
       {
         "role": "independent-product-review",
-        "path": "C:\\Users\\radio\\.codex\\evidence\\acceptance-assessment-20261204\\review-accept-01-01-c4.md",
-        "sha256": "EBED6E15743E0C147D7D1ABDDE78FB3EA3791B14683A2DA6E0DE0AC4B76E9579",
+        "path": "C:\\Users\\radio\\.codex\\evidence\\p1-product-astra-612efc8\\report.txt",
+        "sha256": "1B72B113407386694E8D64B3175CC9E1FB9EA3B6CDAF2DAE705E6AD47E739491",
         "groups": [
-          "ACCEPT-01.01"
+          "ACCEPT-01.05"
         ]
       },
       {
         "role": "independent-product-audit",
-        "path": "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-01-c4-independent-product-audit.md",
-        "sha256": "D5AE86A7AE7E01D4376CDC44B866A64646DBA51F72D0239D083042FEEAC5AD02",
+        "path": "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-05-product-final-astra-612efc8\\report.txt",
+        "sha256": "BC6C80D7B8DA798A69112E7929017ED2DB67FC496C484CFFFE3557A5C02EE64F",
         "groups": [
-          "ACCEPT-01.01"
+          "ACCEPT-01.05"
         ]
       }
     ]
@@ -318,7 +375,7 @@
           "id": "ACCEPT-01.05",
           "requirement": "В составной проект явно подключены два независимых репозитория.",
           "expectedEvidence": "Сохранённая конфигурация участников и действия в GUI.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "90a7d07632ba90e2e00dacb02e42321dcf59a38d",
@@ -328,15 +385,56 @@
                 "C:\\Users\\radio\\.codex\\tmp\\p1-independent-astra-20261203T154533867Z-33708\\retry\\services.log",
                 "C:\\Users\\radio\\.codex\\tmp\\p1-common-root-check\\check-2026-12-03T153958177Z-c43c9e8a527e\\summary.json"
               ],
-              "review": ["C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\p1-common-c90a7-sol.md"],
-              "audit": ["C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\p1-common-c90a7-final-astra.md"],
+              "review": [
+                "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\p1-common-c90a7-sol.md"
+              ],
+              "audit": [
+                "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\p1-common-c90a7-final-astra.md"
+              ],
               "visual": [],
               "relationToAssessment": "Git diff до ревизии сверки пуст для project-members.ts, snapshots.ts и их сервисных тестов.",
               "partial": true
+            },
+            {
+              "revision": "612efc812aa9be3d502be3cfd427212b3c189b02",
+              "tree": "7d9e9359aedc8f8928021db7d5e110813da9d41a",
+              "buildRevision": "8ebe52059924084fc63ce1ae0cffe6b9637aa027",
+              "buildTree": "0451e93ccae30c770ed3f8271da026a4b0c6fc91",
+              "sourceParityRevision": "34071bacda5178a0f821c4638a0eae2340cd5823",
+              "sourceParityTree": "152721e0924313ce9c0ad41d097ce453cd8291b0",
+              "evidenceManifestSha256": "27D29DD4375C45B27FC8081AE3C761EEA0C85A057FB1D1049204D5540F308EF2",
+              "buildReceiptSha256": "00e7c5ff59da423d44ec12aad9635637d0d9e84b952130ec9b55a2623934ceaf",
+              "buildArtifactsManifestSha256": "b012f50e20e5d44c70f69542897862588f117084cc3420866aef143771f63c47",
+              "scope": "ACCEPT-01.05 only: explicitly connect two independent repositories to a composite project, persist membership and verify the GUI workflow. Does not accept parent ACCEPT-01 or claim the transferred tree was the tested binary.",
+              "result": "PASS / accepted for ACCEPT-01.05 only. Independent product review and product audit both PASS. Exact test source 612efc812aa9be3d502be3cfd427212b3c189b02 (tree 7d9e9359aedc8f8928021db7d5e110813da9d41a); actual production build source 8ebe52059924084fc63ce1ae0cffe6b9637aa027 (tree 0451e93ccae30c770ed3f8271da026a4b0c6fc91). The build manifest rechecked 1,038 physical artifacts. Final registry suite passed 20/20 with no skips, retries or flaky cases; Terra operated the actual managed GUI and verified cancel/save/remount plus disk state. UI transfer 34071 is source parity only; no binary rerun on that integrated tree is claimed.",
+              "checks": [
+                "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\product-gates-612\\evidence-manifest.json",
+                "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\stock-build-20261204T185446Z\\receipt.json",
+                "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\stock-build-20261204T185446Z\\artifacts.json",
+                "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\normal1-visible-navfixed-20261204T193306Z\\receipt.json",
+                "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\historical4-visible-20261204T193354Z\\receipt.json",
+                "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\targeted3-visible-20261204T195023Z\\receipt.json",
+                "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\registry20-visible-final-20261204T195147Z\\receipt.json"
+              ],
+              "review": [
+                "C:\\Users\\radio\\.codex\\evidence\\p1-product-astra-612efc8\\report.txt"
+              ],
+              "audit": [
+                "C:\\Users\\radio\\.codex\\harness-full-delivery\\reviews\\accept-01-05-product-final-astra-612efc8\\report.txt"
+              ],
+              "visual": [
+                "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\terra-owned-2026-12-04T19-13-44-448Z\\terra-visual-report.md",
+                "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\terra-owned-2026-12-04T19-13-44-448Z\\cancel.jpg",
+                "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\terra-owned-2026-12-04T19-13-44-448Z\\reopen-none.jpg",
+                "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\terra-owned-2026-12-04T19-13-44-448Z\\root-after-cancel-save-disk.json",
+                "C:\\Users\\radio\\.codex\\evidence\\p1-native-escape-sol-20261204\\managed\\terra-owned-2026-12-04T19-13-44-448Z\\root-after-confirm-save-disk.json"
+              ],
+              "relationToAssessment": "Incremental ACCEPT-01.05 acceptance only. Exact test source/build and evidence are recorded above. The separate 34071 UI transfer is source parity only, not a tested binary. ACCEPT-01 parent, jointEvidence and deliveryRevision remain unchanged.",
+              "partial": false
             }
           ],
           "blocker": null,
-          "assessmentNote": "Добавление второго участника через сервис прошло. Сквозная приёмка GUI открыта."
+          "assessmentNote": "ACCEPT-01.05 принято по двум независимым финальным product PASS и Terra GUI/disk evidence на точных source/build ревизиях. Перенос 34071 подтверждён только source parity; родитель ACCEPT-01 не принят."
         },
         {
           "id": "ACCEPT-01.06",
