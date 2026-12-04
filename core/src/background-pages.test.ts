@@ -346,7 +346,7 @@ test('a different stream may be the first scope, but the same execution cannot s
   assert.equal(value.pages.commitPage(claim, 'execution-a', 1, streamB, passB.passId, null, pageB).done, false);
 });
 
-test('a schema 3 profile migrates to schema 5 and adds both graph binding uniqueness indexes', () => {
+test('a schema 3 profile migrates to schema 6 and adds both graph binding uniqueness indexes', () => {
   const value = journal();
   const schedule: BackgroundSchedule = {
     id: 'schema-three',
@@ -376,7 +376,7 @@ test('a schema 3 profile migrates to schema 5 and adds both graph binding unique
   const migrated = new SqliteBackgroundJournal(dir);
   journals.push(migrated);
   const db = (migrated as unknown as { db: DatabaseSync }).db;
-  assert.equal(Number(db.prepare('PRAGMA user_version').get()?.user_version), 5);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get()?.user_version), 6);
   const indexes = db.prepare("PRAGMA index_list('claim_import_passes')").all() as { name: string; unique: number }[];
   assert.ok(indexes.some((index) => index.name === 'one_graph_execution_per_import_pass' && index.unique === 1));
   assert.ok(indexes.some((index) => index.name === 'one_stream_per_graph_execution' && index.unique === 1));
@@ -410,7 +410,7 @@ test('a valid old schema 4 page binding survives index installation and reopen u
   const reopened = new SqliteBackgroundJournal(dir);
   journals.push(reopened);
   const db = (reopened as unknown as { db: DatabaseSync }).db;
-  assert.equal(Number(db.prepare('PRAGMA user_version').get()?.user_version), 5);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get()?.user_version), 6);
   assert.deepEqual(db.prepare('SELECT * FROM claim_import_passes').get(), savedBinding);
   assert.deepEqual(db.prepare('SELECT * FROM graph_page_receipts ORDER BY page_no').all(), savedReceipts);
   assert.deepEqual(db.prepare('SELECT done FROM import_passes WHERE stream=? AND pass_id=?').get(stream, pass.passId), savedPass);
@@ -663,7 +663,7 @@ test('startup rejects corrupt open or completed adoption history without modifyi
   }
 });
 
-test('opening a schema 5 duplicate execution binding fails closed without changing bytes or generation', () => {
+test('opening a schema 6 duplicate execution binding fails closed without changing bytes or generation', () => {
   const { journal: value, claim } = claimedJournal();
   const streamA = JSON.stringify(['C:/synthetic/project', 'source', 'account', 'duplicate-a']);
   const streamB = JSON.stringify(['C:/synthetic/project', 'source', 'account', 'duplicate-b']);
@@ -685,7 +685,7 @@ test('opening a schema 5 duplicate execution binding fails closed without changi
   assert.deepEqual(fs.readFileSync(file), bytesBefore, 'failed unique-index migration preserves the full database file');
   const verify = new DatabaseSync(file);
   try {
-    assert.equal(Number(verify.prepare('PRAGMA user_version').get()?.user_version), 5);
+    assert.equal(Number(verify.prepare('PRAGMA user_version').get()?.user_version), 6);
     assert.equal((verify.prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string }).value, generationBefore);
     assert.deepEqual(verify.prepare('SELECT stream,cursor,generation FROM streams ORDER BY stream').all(), cursorsBefore);
     assert.equal(Number(verify.prepare('SELECT COUNT(*) AS count FROM claim_import_passes').get()?.count), 2);
@@ -694,7 +694,7 @@ test('opening a schema 5 duplicate execution binding fails closed without changi
   }
 });
 
-test('opening a schema 5 corrupt pass reference fails closed without rewriting the profile', () => {
+test('opening a schema 6 corrupt pass reference fails closed without rewriting the profile', () => {
   const { journal: value, claim } = claimedJournal();
   const stream = JSON.stringify(['C:/synthetic/project', 'source', 'account', 'broken-reference']);
   value.pages.openPass(claim, 'execution-corrupt', stream);
@@ -716,7 +716,7 @@ test('opening a schema 5 corrupt pass reference fails closed without rewriting t
   assert.deepEqual(fs.readFileSync(file), bytesBefore);
   const verify = new DatabaseSync(file);
   try {
-    assert.equal(Number(verify.prepare('PRAGMA user_version').get()?.user_version), 5);
+    assert.equal(Number(verify.prepare('PRAGMA user_version').get()?.user_version), 6);
     assert.equal((verify.prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string }).value, generationBefore);
     assert.equal((verify.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string | null }).cursor, null);
   } finally {
@@ -773,7 +773,7 @@ test('an incompatible pre-existing schema 4 execution index is rejected without 
   assert.deepEqual(fs.readFileSync(file), bytesBefore);
   const verify = new DatabaseSync(file);
   try {
-    assert.equal(Number(verify.prepare('PRAGMA user_version').get()?.user_version), 5);
+    assert.equal(Number(verify.prepare('PRAGMA user_version').get()?.user_version), 6);
     assert.equal((verify.prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string }).value, generationBefore);
     assert.deepEqual(
       (verify.prepare("PRAGMA index_info('one_stream_per_graph_execution')").all() as { name: string }[]).map((row) => row.name),
@@ -784,7 +784,7 @@ test('an incompatible pre-existing schema 4 execution index is rejected without 
   }
 });
 
-test('a schema 5 profile missing an A/B journal table is rejected without recreating it or advancing generation', () => {
+test('a schema 6 profile missing an A/B journal table is rejected without recreating it or advancing generation', () => {
   const { journal: value, claim } = claimedJournal();
   const stream = JSON.stringify(['C:/synthetic/project', 'source', 'account', 'missing-schema-table']);
   value.pages.openPass(claim, 'execution-missing-table', stream);
@@ -801,11 +801,11 @@ test('a schema 5 profile missing an A/B journal table is rejected without recrea
   }
   const bytesBefore = fs.readFileSync(file);
 
-  assert.throws(() => new SqliteBackgroundJournal(dir), /schema 5 background job queue tables are incomplete/i);
+  assert.throws(() => new SqliteBackgroundJournal(dir), /schema 6 background job queue tables are incomplete/i);
   assert.deepEqual(fs.readFileSync(file), bytesBefore);
   const verify = new DatabaseSync(file);
   try {
-    assert.equal(Number(verify.prepare('PRAGMA user_version').get()?.user_version), 5);
+    assert.equal(Number(verify.prepare('PRAGMA user_version').get()?.user_version), 6);
     assert.equal((verify.prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string }).value, generationBefore);
     assert.equal(
       Number(verify.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name='graph_page_receipts'").get()?.count),

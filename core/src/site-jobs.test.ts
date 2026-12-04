@@ -4,8 +4,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, test } from 'node:test';
+import { gunzipSync } from 'node:zlib';
 import { SqliteBackgroundJournal } from './background/store.js';
 import { canonicalStreamKey } from './background/import.js';
 import type { Batch, JobPass, SiteManual, SiteScope } from './model/sites.js';
@@ -58,7 +60,7 @@ function snapshot(project = projectId, pageScopes: SiteScope[] = [scope]): Backg
       version: 2,
       name: 'Synthetic job import',
       stages: pageScopes.map((pageScope, index) => ({
-        id: `import-${index}`,
+        id: index === 0 ? 'import' : `import-${index}`,
         title: 'Import',
         role: 'executor',
         kind: 'program',
@@ -106,19 +108,211 @@ function reopen(journal: SqliteBackgroundJournal): SqliteBackgroundJournal {
   return value;
 }
 
+function saveChildEvidence(
+  name: string,
+  child: { pid: number | undefined; started: string; ended: string; code: number | null; signal: NodeJS.Signals | null; args: string[] },
+  stdout: Buffer,
+  stderr: Buffer,
+): void {
+  const root = process.env.HARNESS_SITE_EVIDENCE_DIR;
+  if (!root) return;
+  const outPath = path.join(root, `${name}.stdout`);
+  const errPath = path.join(root, `${name}.stderr`);
+  fs.writeFileSync(outPath, stdout);
+  fs.writeFileSync(errPath, stderr);
+  const metadata = [
+    `pid=${child.pid ?? 'unknown'}`,
+    `utc_started=${child.started}`,
+    `utc_ended=${child.ended}`,
+    `exe=${process.execPath}`,
+    `cwd=${process.cwd()}`,
+    `argv=${JSON.stringify(child.args)}`,
+    `exit=${child.code ?? 'null'}`,
+    `signal=${child.signal ?? 'none'}`,
+    `stdout_bytes=${stdout.byteLength}`,
+    `stdout_sha256=${createHash('sha256').update(stdout).digest('hex')}`,
+    `stderr_bytes=${stderr.byteLength}`,
+    `stderr_sha256=${createHash('sha256').update(stderr).digest('hex')}`,
+  ];
+  fs.writeFileSync(path.join(root, `${name}.metadata`), `${metadata.join('\n')}\n`, 'utf8');
+}
+
+function makeSqliteImage(sourcePath: string, imagePath: string, name: string): void {
+  const source = `import {DatabaseSync} from 'node:sqlite'; const db=new DatabaseSync(${JSON.stringify(sourcePath)}); db.exec("VACUUM INTO '"+${JSON.stringify(imagePath)}.replaceAll("'","''")+"'"); db.close();`;
+  const args = ['--input-type=module', '-e', source];
+  const started = new Date().toISOString();
+  const child = spawnSync(process.execPath, args, { cwd: process.cwd(), encoding: 'utf8', timeout: 30_000 });
+  saveChildEvidence(
+    name,
+    {
+      pid: child.pid,
+      started,
+      ended: new Date().toISOString(),
+      code: child.status,
+      signal: child.signal,
+      args,
+    },
+    Buffer.from(child.stdout ?? ''),
+    Buffer.from(child.stderr ?? ''),
+  );
+  assert.equal(child.status, 0, child.stderr);
+}
+
 afterEach(() => {
   for (const journal of journals.splice(0)) journal.close();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('SOL negative: low-level journal.page must reject a job-bound pass', () => {
+  const { journal, claim } = fixture();
+  const opened = journal.pages.openJobPass(claim, 'import', 'review-bypass', pass());
+  const before = {
+    records: dbOf(journal).prepare('SELECT count(*) AS n FROM records').get()?.n,
+    graph: dbOf(journal).prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n,
+    batches: dbOf(journal).prepare('SELECT count(*) AS n FROM job_batch_receipts').get()?.n,
+    decisions: dbOf(journal).prepare('SELECT count(*) AS n FROM job_decisions').get()?.n,
+    heads: dbOf(journal).prepare('SELECT count(*) AS n FROM job_event_heads').get()?.n,
+    cursor: dbOf(journal).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor,
+  };
+  assert.throws(
+    () =>
+      journal.page(claim, stream, opened.passId, null, {
+        records: [{ id: 'bypass-vac', version: 'r1', value: { kind: 'vacancy', title: 'Injected' } }],
+        nextCursor: 'bypassed',
+        done: false,
+      }),
+    /job|domain/i,
+  );
+  assert.throws(
+    () => journal.pages.commitPage(claim, 'review-bypass', 1, stream, opened.passId, null, { records: [], nextCursor: 'x', done: false }),
+    /Job-bound pass/i,
+  );
+  assert.throws(() => journal.pages.openPass(claim, 'review-bypass', stream), /Job-bound pass/i);
+  assert.throws(() => journal.beginImport(claim, stream), /Job-bound stream/i);
+  assert.deepEqual(
+    {
+      records: dbOf(journal).prepare('SELECT count(*) AS n FROM records').get()?.n,
+      graph: dbOf(journal).prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n,
+      batches: dbOf(journal).prepare('SELECT count(*) AS n FROM job_batch_receipts').get()?.n,
+      decisions: dbOf(journal).prepare('SELECT count(*) AS n FROM job_decisions').get()?.n,
+      heads: dbOf(journal).prepare('SELECT count(*) AS n FROM job_event_heads').get()?.n,
+      cursor: dbOf(journal).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor,
+    },
+    before,
+  );
+});
+
+test('a generic import pass on a registered source cannot be rebound as a job pass', () => {
+  const { journal, claim } = fixture();
+  const generic = journal.pages.openPass(claim, 'generic-before-job', stream);
+  journal.pages.commitPage(claim, 'generic-before-job', 1, stream, generic.passId, null, {
+    records: [
+      {
+        id: 'generic-vacancy',
+        version: 'r1',
+        value: { kind: 'vacancy', title: 'Unadmitted synthetic event', confirmed: [], candidates: [] },
+      },
+    ],
+    nextCursor: 'generic-cursor',
+    done: false,
+  });
+  const before = {
+    records: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM records').get()?.n),
+    receipts: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n),
+    jobs: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM job_passes').get()?.n),
+    cursor: (dbOf(journal).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string }).cursor,
+  };
+  assert.throws(() => journal.pages.openJobPass(claim, 'import', 'attempt-conversion', pass()), /generic import pass cannot be rebound/i);
+  assert.deepEqual(
+    {
+      records: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM records').get()?.n),
+      receipts: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n),
+      jobs: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM job_passes').get()?.n),
+      cursor: (dbOf(journal).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string }).cursor,
+    },
+    before,
+  );
+  assert.equal(journal.pages.readJobQueue(projectId).cards.length, 0);
+});
+
+test('SOL negative: generic records must not appear in the admitted job queue', () => {
+  const { journal, claim } = fixture();
+  const generic = canonicalStreamKey(projectId, 'unregistered', 'arbitrary-account', 'arbitrary-stream');
+  const opened = journal.pages.openPass(claim, 'generic-event', generic);
+  journal.pages.commitPage(claim, 'generic-event', 1, generic, opened.passId, null, {
+    records: [{ id: 'injected', version: 'r1', value: { kind: 'vacancy', title: 'Generic injection' } }],
+    nextCursor: 'generic-cursor',
+    done: false,
+  });
+  assert.equal(journal.pages.readJobQueue(projectId).cards.length, 0);
+});
+
+test('SOL negative: revisiting immutable rule version must update the current rule projection', () => {
+  const { journal, claim } = fixture();
+  for (const [executionId, rules, ruleVersion] of [
+    ['rules-one', rulesV1, 'rules-1'],
+    ['rules-two', rulesV2, 'rules-2'],
+    ['rules-one-again', rulesV1, 'rules-1'],
+  ] as const) {
+    const opened = journal.pages.openJobPass(claim, 'import', executionId, pass(rules, ruleVersion));
+    journal.pages.commitJobPage(claim, executionId, 1, opened.passId, null, {
+      stream,
+      seq: 0,
+      next: null,
+      items: executionId === 'rules-one' ? [vacancy()] : [],
+      coverage: 'partial',
+    });
+  }
+  assert.equal(journal.pages.readJobQueue(projectId).cards[0]?.status, 'new');
+  const selection = dbOf(journal).prepare('SELECT version FROM job_rule_heads WHERE project=?').get(projectId) as { version: string };
+  assert.equal(selection.version, 'rules-1');
+  const history = dbOf(journal).prepare('SELECT version FROM job_rules WHERE project=? ORDER BY version').all(projectId) as {
+    version: string;
+  }[];
+  assert.deepEqual(
+    history.map((row) => row.version),
+    ['rules-1', 'rules-2'],
+  );
+  assert.throws(
+    () => journal.pages.openJobPass(claim, 'import', 'rules-version-conflict', pass(rulesV2, 'rules-1')),
+    /Rule version is immutable/i,
+  );
+  assert.equal(
+    (dbOf(journal).prepare('SELECT version FROM job_rule_heads WHERE project=?').get(projectId) as { version: string }).version,
+    'rules-1',
+  );
+  const v2 = journal.pages.openJobPass(claim, 'import', 'rules-two', pass(rulesV2, 'rules-2'));
+  assert.equal(
+    journal.pages.commitJobPage(claim, 'rules-two', 1, v2.passId, null, {
+      stream,
+      seq: 0,
+      next: null,
+      items: [],
+      coverage: 'partial',
+    }).state,
+    'replay',
+  );
+  assert.equal(journal.pages.readJobQueue(projectId).cards[0]?.status, 'new', 'replay of old V2 receipt cannot move the current pointer');
+});
+
 test('job batches, checkpoint, receipt, rule history, and queue projection commit and replay together', () => {
   const { journal, claim } = fixture();
   const pages = journal.pages;
-  const opened = pages.openJobPass(claim, 'execution-a', pass());
+  const opened = pages.openJobPass(claim, 'import', 'execution-a', pass());
   const batch: Batch = { stream, seq: 0, next: 'cursor-1', items: [vacancy()], coverage: 'partial' };
   const stored = pages.commitJobPage(claim, 'execution-a', 1, opened.passId, null, batch);
   assert.equal(stored.state, 'stored');
   assert.equal(pages.commitJobPage(claim, 'execution-a', 1, opened.passId, null, batch).state, 'replay');
+  assert.throws(
+    () =>
+      pages.commitJobPage(claim, 'execution-a', 1, opened.passId, null, {
+        ...batch,
+        items: [vacancy('vac-1', 'r1'), message('msg-1', 'r1')].map((item) =>
+          item.kind === 'vacancy' ? { ...item, fields: { title: 'Changed replay payload' } } : item,
+        ),
+      }),
+    /replay conflicts/i,
+  );
   assert.throws(
     () => pages.commitJobPage(claim, 'execution-a', 1, opened.passId, null, { ...batch, next: 'cursor-other' }),
     /replay conflicts/,
@@ -129,6 +323,17 @@ test('job batches, checkpoint, receipt, rule history, and queue projection commi
   );
   assert.throws(
     () =>
+      pages.commitJobPage(claim, 'execution-a', 3, opened.passId, 'cursor-1', {
+        stream,
+        seq: 2,
+        next: 'skipped-cursor',
+        items: [],
+        coverage: 'partial',
+      }),
+    /do not follow/i,
+  );
+  assert.throws(
+    () =>
       pages.commitPage(claim, 'execution-a', 1, stream, opened.passId, null, { records: [], nextCursor: 'generic-cursor', done: false }),
     /Job-bound pass/,
   );
@@ -136,6 +341,13 @@ test('job batches, checkpoint, receipt, rule history, and queue projection commi
   assert.equal(Number(dbOf(journal).prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n), 1);
   assert.equal(Number(dbOf(journal).prepare('SELECT count(*) AS n FROM job_decisions').get()?.n), 1);
   assert.equal(pages.readJobQueue(projectId).cards[0]?.title, 'Synthetic engineer');
+  assert.deepEqual(pages.readJobCoverage(projectId, scope), {
+    stream,
+    reportedCoverage: 'partial',
+    passTerminated: false,
+    confirmedCursor: null,
+    confirmation: 'unknown',
+  });
 
   assert.throws(
     () =>
@@ -160,6 +372,14 @@ test('job batches, checkpoint, receipt, rule history, and queue projection commi
   const terminal = pages.commitJobPage(claim, 'execution-a', 2, opened.passId, 'cursor-1', second, [manualUnlink]);
   assert.equal(terminal.state, 'stored');
   assert.equal(terminal.cursor, null);
+  assert.equal(terminal.passTerminated, true);
+  assert.equal(terminal.confirmedFullSync, 'unknown');
+  assert.equal(pages.commitJobPage(claim, 'execution-a', 2, opened.passId, 'cursor-1', second, [manualUnlink]).state, 'replay');
+  assert.throws(
+    () =>
+      pages.commitJobPage(claim, 'execution-a', 2, opened.passId, 'cursor-1', second, [{ ...manualUnlink, reason: 'Changed on replay' }]),
+    /replay conflicts/,
+  );
   assert.equal(
     (dbOf(journal).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string }).cursor,
     'cursor-1',
@@ -171,6 +391,13 @@ test('job batches, checkpoint, receipt, rule history, and queue projection commi
     'transport pass termination remains separate',
   );
   assert.equal(pages.readJobQueue(projectId).cards[0]?.messages.length, 0);
+  assert.deepEqual(pages.readJobCoverage(projectId, scope), {
+    stream,
+    reportedCoverage: 'partial',
+    passTerminated: true,
+    confirmedCursor: null,
+    confirmation: 'unknown',
+  });
 
   const manualRelink: SiteManual = {
     ...manualUnlink,
@@ -183,30 +410,43 @@ test('job batches, checkpoint, receipt, rule history, and queue projection commi
   assert.equal(pages.readJobQueue(projectId).cards[0]?.messages.length, 1);
   assert.equal(Number(dbOf(journal).prepare('SELECT count(*) AS n FROM job_manual').get()?.n), 2);
 
-  const nextPass = pages.openJobPass(claim, 'execution-b', pass(rulesV2, 'rules-2'));
+  const nextPass = pages.openJobPass(claim, 'import', 'execution-b', pass(rulesV2, 'rules-2'));
   assert.equal(nextPass.cursor, 'cursor-1');
   pages.commitJobPage(claim, 'execution-b', 1, nextPass.passId, 'cursor-1', { stream, seq: 0, next: null, items: [], coverage: 'partial' });
   assert.equal(pages.readJobQueue(projectId).cards[0]?.status, 'reviewed');
   assert.equal(Number(dbOf(journal).prepare('SELECT count(DISTINCT rule_version) AS n FROM job_decisions').get()?.n), 2);
   assert.ok(Number(dbOf(journal).prepare('SELECT count(*) AS n FROM job_current_decisions').get()?.n) >= 2);
+  const currentDecisionRows = dbOf(journal)
+    .prepare('SELECT event_key,version FROM job_current_decisions WHERE project=?')
+    .all(projectId) as { event_key: string; version: string }[];
+  const currentVacancy = currentDecisionRows.find((row) => (JSON.parse(row.event_key) as string[])[3] === 'vac-1');
+  assert.equal(currentVacancy?.version, 'r2', 'old revisions remain in history but not in current decisions');
+
+  const replayOldV1 = pages.commitJobPage(claim, 'execution-a', 1, opened.passId, null, batch);
+  assert.equal(replayOldV1.state, 'replay');
+  assert.equal(
+    (dbOf(journal).prepare('SELECT version FROM job_rule_heads WHERE project=?').get(projectId) as { version: string }).version,
+    'rules-2',
+  );
 
   const reopened = reopen(journal);
   assert.equal(reopened.pages.readJobQueue(projectId).cards[0]?.status, 'reviewed');
   assert.equal((dbOf(reopened).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string }).cursor, 'cursor-1');
-  assert.throws(() => reopened.pages.openJobPass(claim, 'stale-after-restore', pass()), /stale|generation/i);
+  assert.throws(() => reopened.pages.openJobPass(claim, 'import', 'stale-after-restore', pass()), /stale|generation/i);
 });
 
 test('registered project and source account stream bindings fence imports and queue reads', () => {
   const otherAccount: SiteScope = { ...scope, accountId: 'second-account' };
-  const { journal, claim } = fixture(projectId, [scope, otherAccount]);
+  const otherStream: SiteScope = { ...scope, streamId: 'jobs-second' };
+  const { journal, claim } = fixture(projectId, [scope, otherAccount, otherStream]);
   const wrongProject = { ...pass(), projectId: 'C:/synthetic/other-project' };
-  assert.throws(() => journal.pages.openJobPass(claim, 'wrong-project', wrongProject), /registered project/);
+  assert.throws(() => journal.pages.openJobPass(claim, 'import', 'wrong-project', wrongProject), /registered project/);
   assert.throws(
-    () => journal.pages.openJobPass(claim, 'wrong-account', { ...pass(), scope: { ...scope, accountId: 'other-account' } }),
+    () => journal.pages.openJobPass(claim, 'import', 'wrong-account', { ...pass(), scope: { ...scope, accountId: 'other-account' } }),
     /not registered/,
   );
   assert.throws(() => journal.pages.readJobQueue('C:/synthetic/other-project'), /not registered/);
-  const opened = journal.pages.openJobPass(claim, 'execution-bound', pass());
+  const opened = journal.pages.openJobPass(claim, 'import', 'execution-bound', pass());
   assert.throws(
     () =>
       journal.pages.commitJobPage(claim, 'execution-bound', 1, opened.passId, null, {
@@ -226,7 +466,7 @@ test('registered project and source account stream bindings fence imports and qu
     coverage: 'partial',
   });
   const secondStream = canonicalStreamKey(projectId, otherAccount.sourceId, otherAccount.accountId, otherAccount.streamId);
-  const secondPass = journal.pages.openJobPass(claim, 'second-account-run', pass(rulesV1, 'rules-1', otherAccount));
+  const secondPass = journal.pages.openJobPass(claim, 'import-1', 'second-account-run', pass(rulesV1, 'rules-1', otherAccount));
   journal.pages.commitJobPage(claim, 'second-account-run', 1, secondPass.passId, null, {
     stream: secondStream,
     seq: 0,
@@ -234,23 +474,344 @@ test('registered project and source account stream bindings fence imports and qu
     items: [vacancy()],
     coverage: 'partial',
   });
-  assert.equal(journal.pages.readJobQueue(projectId).cards.length, 2, 'same record IDs remain distinct across account streams');
+  const thirdPass = journal.pages.openJobPass(claim, 'import-2', 'second-stream-run', pass(rulesV1, 'rules-1', otherStream));
+  journal.pages.commitJobPage(claim, 'second-stream-run', 1, thirdPass.passId, null, {
+    stream: canonicalStreamKey(projectId, scope.sourceId, scope.accountId, otherStream.streamId),
+    seq: 0,
+    next: null,
+    items: [vacancy()],
+    coverage: 'partial',
+  });
+  assert.equal(journal.pages.readJobQueue(projectId).cards.length, 3, 'same record IDs remain distinct across accounts and streams');
+});
+
+test('persisted queue refreshes an older recruiter thread and keeps ambiguous application manual history', () => {
+  const { journal, claim } = fixture();
+  const pages = journal.pages;
+  const opened = pages.openJobPass(claim, 'import', 'thread-refresh', pass());
+  const target = (id: string) => ({ scope: { projectId, ...scope }, id });
+  const oldMessage = {
+    ...message('thread-1', 'r1'),
+    fields: {
+      direction: 'incoming',
+      updatedAt: '2026-12-01T10:00:00.000Z',
+      confirmed: [{ target: target('vac-1'), kind: 'source-reference', evidenceId: 'thread-proof' }],
+      candidates: [],
+    },
+  };
+  const first: Batch = { stream, seq: 0, next: 'cursor-1', items: [vacancy('vac-1'), vacancy('vac-2'), oldMessage], coverage: 'partial' };
+  pages.commitJobPage(claim, 'thread-refresh', 1, opened.passId, null, first);
+  assert.equal(
+    pages.readJobQueue(projectId).cards.find((card) => card.target.id === 'vac-1')?.messages[0]?.updatedAt,
+    '2026-12-01T10:00:00.000Z',
+  );
+
+  const updatedMessage = {
+    ...message('thread-1', 'r2'),
+    fields: {
+      direction: 'incoming',
+      updatedAt: '2026-12-03T10:00:00.000Z',
+      confirmed: [{ target: target('vac-1'), kind: 'source-reference', evidenceId: 'thread-proof' }],
+      candidates: [],
+    },
+  };
+  const ambiguous = {
+    kind: 'application',
+    id: 'application-1',
+    revision: 'r1',
+    fields: {
+      confirmed: [
+        { target: target('vac-1'), kind: 'source-reference', evidenceId: 'application-proof-1' },
+        { target: target('vac-2'), kind: 'source-reference', evidenceId: 'application-proof-2' },
+      ],
+      candidates: [],
+    },
+  };
+  const second: Batch = { stream, seq: 1, next: null, items: [updatedMessage, ambiguous], coverage: 'partial' };
+  pages.commitJobPage(claim, 'thread-refresh', 2, opened.passId, 'cursor-1', second);
+
+  const refreshed = pages.readJobQueue(projectId);
+  const card = refreshed.cards.find((entry) => entry.target.id === 'vac-1')!;
+  assert.equal(card.messages[0]?.version, 'r2');
+  assert.equal(card.messages[0]?.updatedAt, '2026-12-03T10:00:00.000Z');
+  const ambiguity = refreshed.decisions.find((entry) => entry.event.record.id === 'application-1')!;
+  assert.equal(ambiguity.linkReason, 'ambiguous');
+  assert.equal(ambiguity.linkedTo, null);
+  assert.deepEqual(
+    ambiguity.candidates.map((proof) => proof.target.id),
+    ['vac-1', 'vac-2'],
+  );
+
+  const event = { scope: { projectId, ...scope }, id: 'application-1' };
+  pages.applyJobManual(projectId, [
+    { seq: 1, event, version: 'r1', reason: 'Owner resolved the two source links', action: 'link', target: target('vac-2') },
+  ]);
+  const linked = pages.readJobQueue(projectId).decisions.find((entry) => entry.event.record.id === 'application-1')!;
+  assert.equal(linked.linkReason, 'manual');
+  assert.equal(linked.linkedTo?.id, 'vac-2');
+  pages.applyJobManual(projectId, [{ seq: 2, event, version: 'r1', reason: 'Owner removed the manual link', action: 'unlink' }]);
+  const unlinked = pages.readJobQueue(projectId).decisions.find((entry) => entry.event.record.id === 'application-1')!;
+  assert.equal(unlinked.linkReason, 'manual-unlink');
+  assert.equal(unlinked.linkedTo, null);
+  assert.equal(Number(dbOf(journal).prepare('SELECT count(*) AS n FROM job_manual WHERE project=?').get(projectId)?.n), 2);
+});
+
+test('generic records stay outside positive job membership through refresh, manual change, and restart', () => {
+  const { journal, claim } = fixture();
+  const unregistered = canonicalStreamKey(projectId, 'unregistered-source', 'other-account', 'other-stream');
+  const generic = journal.pages.openPass(claim, 'generic-job-shaped-record', unregistered);
+  journal.pages.commitPage(claim, 'generic-job-shaped-record', 1, unregistered, generic.passId, null, {
+    records: [{ id: 'generic-vacancy', version: 'v1', value: { kind: 'vacancy', title: 'Never admitted' } }],
+    nextCursor: 'generic-cursor',
+    done: false,
+  });
+  journal.pages.commitPage(claim, 'generic-job-shaped-record', 2, unregistered, generic.passId, 'generic-cursor', {
+    records: [],
+    nextCursor: null,
+    done: true,
+  });
+  assert.equal(journal.pages.readJobQueue(projectId).cards.length, 0);
+
+  const registeredGeneric = journal.pages.openPass(claim, 'generic-reserved-stream', stream);
+  assert.throws(() => journal.pages.openJobPass(claim, 'import', 'generic-reserved-stream', pass()), /generic import pass/i);
+  assert.throws(
+    () => journal.pages.openJobPass(claim, 'import', 'job-cannot-adopt-generic', pass()),
+    /generic import pass cannot be rebound/i,
+  );
+  journal.pages.commitPage(claim, 'generic-reserved-stream', 1, stream, registeredGeneric.passId, null, {
+    records: [{ id: 'generic-vacancy', version: 'v1', value: { kind: 'vacancy', title: 'Registered but not admitted' } }],
+    nextCursor: 'generic-registered-cursor',
+    done: false,
+  });
+  journal.pages.commitPage(claim, 'generic-reserved-stream', 2, stream, registeredGeneric.passId, 'generic-registered-cursor', {
+    records: [],
+    nextCursor: null,
+    done: true,
+  });
+  assert.equal(journal.pages.readJobQueue(projectId).cards.length, 0);
+
+  const opened = journal.pages.openJobPass(claim, 'import', 'positive-job-run', pass());
+  const admitted: Batch = { stream, seq: 0, next: 'job-cursor', items: [vacancy()], coverage: 'complete' };
+  assert.equal(opened.cursor, 'generic-registered-cursor');
+  const result = journal.pages.commitJobPage(claim, 'positive-job-run', 1, opened.passId, opened.cursor, admitted);
+  assert.equal(result.coverage, 'complete', 'producer declaration remains visible');
+  assert.equal(result.passTerminated, false, 'a reported complete page does not end a paginated pass');
+  assert.equal(result.confirmedFullSync, 'unknown', 'no independent full-sync proof exists');
+  assert.deepEqual(journal.pages.readJobCoverage(projectId, scope), {
+    stream,
+    reportedCoverage: 'complete',
+    passTerminated: false,
+    confirmedCursor: null,
+    confirmation: 'unknown',
+  });
+  assert.equal(journal.pages.readJobQueue(projectId).cards.length, 1);
+
+  const protectedFacts = {
+    eventHeads: dbOf(journal).prepare('SELECT stream,record_id,version FROM job_event_heads ORDER BY stream,record_id').all(),
+    rules: dbOf(journal).prepare('SELECT project,version,rules_json FROM job_rules ORDER BY project,version').all(),
+    ruleHeads: dbOf(journal).prepare('SELECT project,version FROM job_rule_heads ORDER BY project').all(),
+    decisions: dbOf(journal)
+      .prepare(
+        'SELECT project,event_key,version,rule_version,projection_digest,decision_json FROM job_decisions ORDER BY project,event_key,version,rule_version,projection_digest',
+      )
+      .all(),
+    graphReceipts: dbOf(journal).prepare('SELECT count(*) AS n FROM graph_page_receipts').get(),
+    jobReceipts: dbOf(journal).prepare('SELECT count(*) AS n FROM job_batch_receipts').get(),
+  };
+  assert.throws(() => journal.pages.openPass(claim, 'generic-after-job', stream), /Job-bound stream/i);
+  assert.throws(
+    () =>
+      journal.page(claim, stream, opened.passId, 'job-cursor', {
+        records: [{ id: 'vac-1', version: 'r2', value: { kind: 'vacancy', title: 'Generic shadow', confirmed: [], candidates: [] } }],
+        nextCursor: 'generic-shadow-cursor',
+        done: false,
+      }),
+    /job|domain/i,
+  );
+  assert.throws(
+    () =>
+      journal.page(claim, stream, opened.passId, 'job-cursor', {
+        records: [
+          { id: 'vac-1', version: 'r1', value: { kind: 'vacancy', title: 'Conflicting generic bytes', confirmed: [], candidates: [] } },
+        ],
+        nextCursor: 'generic-conflict-cursor',
+        done: false,
+      }),
+    /job|domain/i,
+  );
+  assert.deepEqual(
+    {
+      eventHeads: dbOf(journal).prepare('SELECT stream,record_id,version FROM job_event_heads ORDER BY stream,record_id').all(),
+      rules: dbOf(journal).prepare('SELECT project,version,rules_json FROM job_rules ORDER BY project,version').all(),
+      ruleHeads: dbOf(journal).prepare('SELECT project,version FROM job_rule_heads ORDER BY project').all(),
+      decisions: dbOf(journal)
+        .prepare(
+          'SELECT project,event_key,version,rule_version,projection_digest,decision_json FROM job_decisions ORDER BY project,event_key,version,rule_version,projection_digest',
+        )
+        .all(),
+      graphReceipts: dbOf(journal).prepare('SELECT count(*) AS n FROM graph_page_receipts').get(),
+      jobReceipts: dbOf(journal).prepare('SELECT count(*) AS n FROM job_batch_receipts').get(),
+    },
+    protectedFacts,
+  );
+
+  const conflict = { ...vacancy(), fields: { title: 'Changed bytes', company: 'Example Co' } };
+  assert.throws(
+    () =>
+      journal.pages.commitJobPage(claim, 'positive-job-run', 2, opened.passId, 'job-cursor', {
+        stream,
+        seq: 1,
+        next: 'next-cursor',
+        items: [conflict],
+        coverage: 'partial',
+      }),
+    /conflicting value/i,
+  );
+  assert.throws(() => journal.beginImport(claim, stream), /Job-bound stream/i);
+  assert.equal(Number(dbOf(journal).prepare('SELECT count(*) AS n FROM records WHERE stream=?').get(stream)?.n), 2);
+  assert.equal(
+    Number(
+      dbOf(journal)
+        .prepare('SELECT count(*) AS n FROM graph_page_receipts WHERE run_id=? AND execution_id=?')
+        .get(claim.runId, 'positive-job-run')?.n,
+    ),
+    1,
+  );
+  assert.equal(
+    Number(dbOf(journal).prepare('SELECT count(*) AS n FROM job_event_admissions WHERE record_id=?').get('generic-vacancy')?.n),
+    0,
+  );
+  assert.equal(journal.pages.readJobQueue(projectId).cards[0]?.title, 'Synthetic engineer');
+
+  const manualUnlink: SiteManual = {
+    seq: 1,
+    event: { scope: { projectId, ...scope }, id: 'vac-1' },
+    version: 'r1',
+    reason: 'Synthetic manual review',
+    action: 'unlink',
+  };
+  journal.pages.applyJobManual(projectId, [manualUnlink]);
+  assert.equal(journal.pages.readJobQueue(projectId).cards.length, 1);
+  const reopened = reopen(journal);
+  assert.equal(reopened.pages.readJobQueue(projectId).cards.length, 1);
+  assert.equal(reopened.pages.readJobQueue(projectId).cards[0]?.title, 'Synthetic engineer');
+});
+
+test('job stage, execution, project, account, and stream remain distinct', () => {
+  const { journal, claim } = fixture(projectId, [scope, scope]);
+  const opened = journal.pages.openJobPass(claim, 'import', 'one-execution', pass());
+  assert.throws(() => journal.pages.openJobPass(claim, 'import-1', 'one-execution', pass()), /binding changed/i);
+  assert.throws(
+    () =>
+      journal.pages.commitJobPage(claim, 'another-execution', 1, opened.passId, null, {
+        stream,
+        seq: 0,
+        next: null,
+        items: [vacancy()],
+        coverage: 'partial',
+      }),
+    /not owned/i,
+  );
+  assert.equal(Number(dbOf(journal).prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n), 0);
+});
+
+test('two projects in one journal keep rule pointers and manual history isolated', () => {
+  const { journal, claim } = fixture();
+  const projectB = 'C:/synthetic/project-b';
+  const scheduleB: BackgroundSchedule = {
+    id: 'site-jobs-schedule-b',
+    revision: 1,
+    enabled: true,
+    firstDue: 60_000,
+    periodMs: 60_000,
+    timeZone: 'UTC',
+  };
+  journal.bindings.bind(scheduleB, null, snapshot(projectB));
+  const claimB = journal.bindings.claimCurrent(scheduleB.id, 1, 660_001, 'manual');
+  assert.ok(claimB);
+  const openedA = journal.pages.openJobPass(claim, 'import', 'project-a-run', pass());
+  const openedB = journal.pages.openJobPass(claimB, 'import', 'project-b-run', { ...pass(), projectId: projectB });
+  const streamB = canonicalStreamKey(projectB, scope.sourceId, scope.accountId, scope.streamId);
+  journal.pages.commitJobPage(claim, 'project-a-run', 1, openedA.passId, null, {
+    stream,
+    seq: 0,
+    next: null,
+    items: [vacancy()],
+    coverage: 'partial',
+  });
+  journal.pages.commitJobPage(claimB, 'project-b-run', 1, openedB.passId, null, {
+    stream: streamB,
+    seq: 0,
+    next: null,
+    items: [vacancy()],
+    coverage: 'partial',
+  });
+  const rulesB = [{ ...rulesV2[0]!, id: 'project-b-rule' }];
+  const nextB = journal.pages.openJobPass(claimB, 'import', 'project-b-rules', { ...pass(rulesB, 'rules-b'), projectId: projectB });
+  journal.pages.commitJobPage(claimB, 'project-b-rules', 1, nextB.passId, null, {
+    stream: streamB,
+    seq: 0,
+    next: null,
+    items: [],
+    coverage: 'partial',
+  });
+  const manual: SiteManual = {
+    seq: 1,
+    event: { scope: { projectId, ...scope }, id: 'vac-1' },
+    version: 'r1',
+    reason: 'Only project A',
+    action: 'unlink',
+  };
+  journal.pages.applyJobManual(projectId, [manual]);
+  assert.throws(() => journal.pages.applyJobManual(projectB, [manual]), /different project/i);
+  assert.equal(journal.pages.readJobQueue(projectId).cards[0]?.status, 'new');
+  assert.equal(journal.pages.readJobQueue(projectB).cards[0]?.status, 'reviewed');
+  assert.equal(
+    (dbOf(journal).prepare('SELECT version FROM job_rule_heads WHERE project=?').get(projectB) as { version: string }).version,
+    'rules-b',
+  );
+  assert.equal(Number(dbOf(journal).prepare('SELECT count(*) AS n FROM job_manual WHERE project=?').get(projectB)?.n), 0);
+  assert.throws(() => journal.pages.readJobQueue('C:/synthetic/unregistered'), /not registered/i);
+});
+
+test('one journal owner serializes job commits and stale claim cannot resume after handoff', () => {
+  const { journal, claim } = fixture();
+  const opened = journal.pages.openJobPass(claim, 'import', 'exclusive-owner-run', pass());
+  const dir = (journal as unknown as { dataDir: string }).dataDir;
+  assert.throws(() => new SqliteBackgroundJournal(dir, 25), /locked|busy/i);
+  const batch: Batch = { stream, seq: 0, next: null, items: [vacancy()], coverage: 'partial' };
+  assert.equal(journal.pages.commitJobPage(claim, 'exclusive-owner-run', 1, opened.passId, null, batch).state, 'stored');
+  assert.equal(journal.pages.commitJobPage(claim, 'exclusive-owner-run', 1, opened.passId, null, batch).state, 'replay');
+  assert.throws(
+    () => journal.pages.commitJobPage(claim, 'exclusive-owner-run', 1, opened.passId, null, { ...batch, next: 'new-cursor' }),
+    /replay conflicts/i,
+  );
+  journal.finish(claim.runId, 'passed');
+  const fresh = journal.bindings.claimCurrent('site-jobs-schedule', 1, 720_001, 'manual');
+  assert.ok(fresh);
+  assert.throws(() => journal.pages.openJobPass(claim, 'import', 'stale-claim', pass()), /stale|generation/i);
 });
 
 test('constraint failure rolls back records, queue history, receipt, and cursor before exact retry', () => {
   const { journal, claim } = fixture();
-  const opened = journal.pages.openJobPass(claim, 'execution-rollback', pass());
+  const opened = journal.pages.openJobPass(claim, 'import', 'execution-rollback', pass());
   const batch: Batch = { stream, seq: 0, next: 'cursor-rollback', items: [vacancy()], coverage: 'partial' };
   const db = dbOf(journal);
   db.exec(`CREATE TRIGGER reject_job_receipt BEFORE INSERT ON job_batch_receipts BEGIN SELECT RAISE(ABORT,'controlled abort'); END`);
   assert.throws(() => journal.pages.commitJobPage(claim, 'execution-rollback', 1, opened.passId, null, batch), /controlled abort/);
   assert.equal(Number(db.prepare('SELECT count(*) AS n FROM records').get()?.n), 0);
   assert.equal(Number(db.prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n), 0);
+  assert.equal(Number(db.prepare('SELECT count(*) AS n FROM job_batch_receipts').get()?.n), 0);
+  assert.equal(Number(db.prepare('SELECT count(*) AS n FROM job_event_admissions').get()?.n), 0);
+  assert.equal(Number(db.prepare('SELECT count(*) AS n FROM job_event_heads').get()?.n), 0);
   assert.equal(Number(db.prepare('SELECT count(*) AS n FROM job_decisions').get()?.n), 0);
+  assert.equal(Number(db.prepare('SELECT count(*) AS n FROM job_rule_heads').get()?.n), 0);
+  assert.equal(Number(db.prepare('SELECT count(*) AS n FROM job_stream_coverage').get()?.n), 0);
   assert.equal((db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string | null }).cursor, null);
   db.exec('DROP TRIGGER reject_job_receipt');
   assert.equal(journal.pages.commitJobPage(claim, 'execution-rollback', 1, opened.passId, null, batch).state, 'stored');
   assert.equal(journal.pages.readJobQueue(projectId).cards.length, 1);
+  assert.equal(Number(db.prepare('SELECT count(*) AS n FROM job_event_admissions').get()?.n), 1);
 });
 
 test('controlled child death before commit leaves nothing; death after commit preserves one receipt', async () => {
@@ -271,7 +832,7 @@ test('controlled child death before commit leaves nothing; death after commit pr
       journal.bindings.bind(schedule,null,{...body,digest:createHash('sha256').update(stable(body)).digest('hex')});
       const claim=journal.bindings.claimCurrent(schedule.id,schedule.revision,660001,'manual');
       const job={projectId:project,scope:{sourceId:source,accountId:account,streamId},ruleVersion:'rules-1',rules:[{id:'vacancy',kind:'vacancy',category:'open'}]};
-      const opened=journal.pages.openJobPass(claim,'crash-execution',job);
+      const opened=journal.pages.openJobPass(claim,'import','crash-execution',job);
       const batch={stream:JSON.stringify([project,source,account,streamId]),seq:0,next:'crash-cursor',items:[{kind:'vacancy',id:'crash-vacancy',revision:'r1',fields:{title:'Synthetic'}}],coverage:'partial'};
       if (${before}) { journal.db.function('signal_before_commit',()=>{fs.writeFileSync(${JSON.stringify(signalFile)},'entered'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,30000); return 1;}); journal.db.exec('CREATE TRIGGER signal_receipt BEFORE INSERT ON job_batch_receipts BEGIN SELECT signal_before_commit(); END'); }
       try { journal.pages.commitJobPage(claim,'crash-execution',1,opened.passId,null,batch); }
@@ -281,7 +842,12 @@ test('controlled child death before commit leaves nothing; death after commit pr
   };
   const beforeSignal = path.join(dirBefore, 'transaction-open.signal');
   const beforeSource = runChild(dirBefore, true, beforeSignal);
-  const before = spawn(process.execPath, beforeSource.args, { stdio: 'ignore' });
+  const beforeStarted = new Date().toISOString();
+  const before = spawn(process.execPath, beforeSource.args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  const beforeOut: Buffer[] = [];
+  const beforeErr: Buffer[] = [];
+  before.stdout?.on('data', (value: Buffer) => beforeOut.push(Buffer.from(value)));
+  before.stderr?.on('data', (value: Buffer) => beforeErr.push(Buffer.from(value)));
   const beforeExit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
     before.once('exit', (code, signal) => resolve({ code, signal })),
   );
@@ -290,21 +856,60 @@ test('controlled child death before commit leaves nothing; death after commit pr
   assert.ok(fs.existsSync(beforeSignal), 'child reached the in-transaction trigger');
   before.kill('SIGKILL');
   const terminated = await beforeExit;
+  saveChildEvidence(
+    'crash-before-commit',
+    {
+      pid: before.pid,
+      started: beforeStarted,
+      ended: new Date().toISOString(),
+      code: terminated.code,
+      signal: terminated.signal,
+      args: beforeSource.args,
+    },
+    Buffer.concat(beforeOut),
+    Buffer.concat(beforeErr),
+  );
   assert.ok(terminated.signal || terminated.code !== 73, 'child terminated before commit');
   const beforeJournal = new SqliteBackgroundJournal(dirBefore);
   journals.push(beforeJournal);
   assert.equal(Number(dbOf(beforeJournal).prepare('SELECT count(*) AS n FROM records').get()?.n), 0);
   assert.equal(Number(dbOf(beforeJournal).prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n), 0);
+  assert.equal(Number(dbOf(beforeJournal).prepare('SELECT count(*) AS n FROM job_batch_receipts').get()?.n), 0);
+  assert.equal(Number(dbOf(beforeJournal).prepare('SELECT count(*) AS n FROM job_event_admissions').get()?.n), 0);
+  assert.equal(Number(dbOf(beforeJournal).prepare('SELECT count(*) AS n FROM job_event_heads').get()?.n), 0);
+  assert.equal(Number(dbOf(beforeJournal).prepare('SELECT count(*) AS n FROM job_decisions').get()?.n), 0);
+  assert.equal(Number(dbOf(beforeJournal).prepare('SELECT count(*) AS n FROM job_rule_heads').get()?.n), 0);
+  assert.equal(dbOf(beforeJournal).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor, null);
   beforeJournal.close();
 
   const afterSource = runChild(dirAfter, false, 'unused.signal');
+  const afterStarted = new Date().toISOString();
   const after = spawnSync(process.execPath, afterSource.args, { encoding: 'utf8', timeout: 20_000 });
+  saveChildEvidence(
+    'crash-after-commit',
+    {
+      pid: after.pid,
+      started: afterStarted,
+      ended: new Date().toISOString(),
+      code: after.status,
+      signal: after.signal,
+      args: afterSource.args,
+    },
+    Buffer.from(after.stdout ?? ''),
+    Buffer.from(after.stderr ?? ''),
+  );
   assert.equal(after.status, 73, after.stderr);
   const afterJournal = new SqliteBackgroundJournal(dirAfter);
   journals.push(afterJournal);
   assert.equal(Number(dbOf(afterJournal).prepare('SELECT count(*) AS n FROM records').get()?.n), 1);
   assert.equal(Number(dbOf(afterJournal).prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n), 1);
   assert.equal(Number(dbOf(afterJournal).prepare('SELECT count(*) AS n FROM job_batch_receipts').get()?.n), 1);
+  assert.equal(Number(dbOf(afterJournal).prepare('SELECT count(*) AS n FROM job_event_admissions').get()?.n), 1);
+  assert.equal(Number(dbOf(afterJournal).prepare('SELECT count(*) AS n FROM job_event_heads').get()?.n), 1);
+  assert.equal(Number(dbOf(afterJournal).prepare('SELECT count(*) AS n FROM job_decisions').get()?.n), 1);
+  assert.equal(Number(dbOf(afterJournal).prepare('SELECT count(*) AS n FROM job_rule_heads').get()?.n), 1);
+  assert.equal(dbOf(afterJournal).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor, 'crash-cursor');
+  assert.equal(afterJournal.pages.readJobCoverage(projectId, scope)?.confirmation, 'unknown');
   assert.equal(afterJournal.pages.readJobQueue(projectId).cards[0]?.target.id, 'crash-vacancy');
   assert.equal(JSON.parse(streamText), stream);
 });
@@ -323,13 +928,16 @@ test('schema 4 migration adds only queue tables and retains background records',
   const raw = new DatabaseSync(path.join(dir, 'background.sqlite'));
   try {
     for (const table of [
-      'job_rules',
-      'job_manual',
-      'job_decisions',
+      'job_event_admissions',
+      'job_stream_coverage',
+      'job_rule_heads',
       'job_current_decisions',
+      'job_decisions',
       'job_event_heads',
-      'job_passes',
       'job_batch_receipts',
+      'job_manual',
+      'job_rules',
+      'job_passes',
     ])
       raw.exec(`DROP TABLE ${table}`);
     raw.exec('PRAGMA user_version=4');
@@ -338,7 +946,7 @@ test('schema 4 migration adds only queue tables and retains background records',
   }
   const migrated = new SqliteBackgroundJournal(dir);
   journals.push(migrated);
-  assert.equal(Number(dbOf(migrated).prepare('PRAGMA user_version').get()?.user_version), 5);
+  assert.equal(Number(dbOf(migrated).prepare('PRAGMA user_version').get()?.user_version), 6);
   assert.equal(
     (dbOf(migrated).prepare('SELECT record_id FROM records WHERE stream=?').get(genericStream) as { record_id: string }).record_id,
     'legacy',
@@ -348,4 +956,404 @@ test('schema 4 migration adds only queue tables and retains background records',
     'v1',
   );
   assert.equal(migrated.pages.readJobQueue(projectId).cards.length, 0);
+});
+
+test('ambiguous schema 5 job history is refused without relabeling rows or advancing the version', () => {
+  const { journal, claim } = fixture();
+  const opened = journal.pages.openJobPass(claim, 'import', 'legacy-schema-five', pass());
+  journal.pages.commitJobPage(claim, 'legacy-schema-five', 1, opened.passId, null, {
+    stream,
+    seq: 0,
+    next: null,
+    items: [vacancy()],
+    coverage: 'partial',
+  });
+  const dir = (journal as unknown as { dataDir: string }).dataDir;
+  journal.close();
+  const file = path.join(dir, 'background.sqlite');
+  const raw = new DatabaseSync(file);
+  raw.exec('DROP TABLE job_event_admissions; DROP TABLE job_stream_coverage; DROP TABLE job_rule_heads; PRAGMA user_version=5;');
+  raw.close();
+  const before = new DatabaseSync(file, { readOnly: true });
+  const rowsBefore = {
+    heads: before.prepare('SELECT stream,record_id,version FROM job_event_heads').all(),
+    receipts: before.prepare('SELECT run_id,execution_id,page_no,batch_digest,coverage FROM job_batch_receipts').all(),
+    decisions: before.prepare('SELECT project,event_key,version,rule_version,decision_json FROM job_decisions').all(),
+  };
+  before.close();
+  assert.throws(() => new SqliteBackgroundJournal(dir), /lacks unambiguous receipt membership/i);
+  const verify = new DatabaseSync(file, { readOnly: true });
+  assert.equal(Number(verify.prepare('PRAGMA user_version').get()?.user_version), 5);
+  assert.deepEqual(verify.prepare('SELECT stream,record_id,version FROM job_event_heads').all(), rowsBefore.heads);
+  assert.deepEqual(
+    verify.prepare('SELECT run_id,execution_id,page_no,batch_digest,coverage FROM job_batch_receipts').all(),
+    rowsBefore.receipts,
+  );
+  assert.deepEqual(
+    verify.prepare('SELECT project,event_key,version,rule_version,decision_json FROM job_decisions').all(),
+    rowsBefore.decisions,
+  );
+  assert.equal(Number(verify.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='job_event_admissions'").get()?.n), 0);
+  verify.close();
+});
+
+test('accepted schema 4 database migrates after SQLite image restore and keeps background behavior', () => {
+  const assetPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'fixtures/site-jobs-schema4.json');
+  const assetFile = fs.readFileSync(assetPath);
+  assert.equal(assetFile.byteLength, 13_274);
+  assert.equal(createHash('sha256').update(assetFile).digest('hex'), '47022820ec53d7daa05ab8406add3c7fc37f809573bd75037c78d9cc760098bd');
+  const assetText = assetFile.toString('utf8');
+  const asset = JSON.parse(assetText) as {
+    formatVersion: number;
+    origin: { commit: string; tree: string; storeBlob: string; storeSha256: string; archiveSha256: string; archiveBytes: number };
+    generator: {
+      scriptSha256: string;
+      source: string;
+      command: string[];
+      nodeVersion: string;
+      tsxVersion: string;
+      sqliteVersion: string;
+      vacuumScriptSha256: string;
+      vacuumScript: string;
+      vacuumCommand: string[];
+    };
+    image: {
+      encoding: string;
+      gzipSha256: string;
+      gzipBytes: number;
+      base64: string;
+      sha256: string;
+      bytes: number;
+      catalogSha256: string;
+      userVersion: number;
+      integrity: string;
+      foreignKeyErrors: number;
+    };
+    seed: {
+      claim: BackgroundClaim;
+      passId: string;
+      project: string;
+      stream: string;
+      scheduleId: string;
+      executionId: string;
+      pageNo: number;
+      recordId: string;
+      recordVersion: string;
+      cursor: string;
+      participationKind: string;
+      participationSourceId: string;
+      participationSeq: number;
+      participationRequestId: string;
+    };
+  };
+  const decode = (candidate: typeof asset): Buffer => {
+    assert.equal(candidate.formatVersion, 1);
+    assert.deepEqual(candidate.origin, {
+      commit: '4ae96d764b32603c1dd2242fa9037919addccf96',
+      tree: '129c5725bbb8a2e3bccb31a1c4eb72a118b93a1c',
+      storeBlob: 'd47972f1d8cbf4647c5a33b12bebd74da8630327',
+      storeSha256: 'b4ad46c85f73e5d55c635f74dc8fca9a698212b178439174eb949417db38012f',
+      archiveSha256: '7c003e80858345424817993e0633a7b6acb42f1aae71da38aa7d1035df23a1a4'.toUpperCase(),
+      archiveBytes: 3_000_320,
+    });
+    assert.equal(
+      candidate.generator.command.join(' '),
+      'node --import tsx seed-schema4.mjs <private-profile-dir> <accepted-core-src>/core/src/background/store.ts',
+    );
+    assert.equal(candidate.generator.scriptSha256.toLowerCase(), '21e61fe1b374d977637657720ccbd67429da43edab1a6f35a006b5f2be22e65e');
+    assert.equal(
+      createHash('sha256').update(candidate.generator.source, 'utf8').digest('hex'),
+      candidate.generator.scriptSha256.toLowerCase(),
+    );
+    assert.deepEqual(
+      [candidate.generator.nodeVersion, candidate.generator.tsxVersion, candidate.generator.sqliteVersion],
+      ['v22.23.5', '4.23.15', '3.54.1'],
+    );
+    assert.deepEqual(candidate.generator.vacuumCommand, ['node', 'vacuum-image.mjs', '<closed-background.sqlite>', '<image.sqlite>']);
+    assert.equal(
+      createHash('sha256').update(candidate.generator.vacuumScript, 'utf8').digest('hex'),
+      candidate.generator.vacuumScriptSha256.toLowerCase(),
+    );
+    assert.equal(candidate.image.encoding, 'gzip+base64');
+    const compressed = Buffer.from(candidate.image.base64, 'base64');
+    assert.equal(compressed.toString('base64'), candidate.image.base64, 'fixture base64 is canonical');
+    assert.equal(compressed.byteLength, candidate.image.gzipBytes);
+    assert.equal(createHash('sha256').update(compressed).digest('hex'), candidate.image.gzipSha256);
+    const bytes = gunzipSync(compressed, { maxOutputLength: 200_000 });
+    assert.equal(bytes.byteLength, candidate.image.bytes);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), candidate.image.sha256);
+    assert.equal(candidate.image.sha256, 'dfefff274f5bc677ecb4482ba5e8498c5e76f60be69d62f0b4f3ed8e38bb452a');
+    assert.equal(candidate.image.catalogSha256, 'fe7d09d93b718bfb4c39f21fddc8520355bcbca78230ad1c3e4988f291084238');
+    assert.equal(candidate.image.bytes, 176_128);
+    assert.equal(candidate.image.userVersion, 4);
+    return bytes;
+  };
+  const imageBytes = decode(asset);
+  assert.throws(() => decode({ ...asset, origin: { ...asset.origin, storeBlob: '0'.repeat(40) } }), /deep-equal|storeBlob/);
+  const changedBase64 = `${asset.image.base64.slice(0, 100)}${asset.image.base64[100] === 'A' ? 'B' : 'A'}${asset.image.base64.slice(101)}`;
+  assert.throws(() => decode({ ...asset, image: { ...asset.image, base64: changedBase64 } }));
+
+  const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-site-v4-image-'));
+  const restoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-site-v4-restore-'));
+  dirs.push(imageDir, restoreDir);
+  const imagePath = path.join(imageDir, 'background.sqlite');
+  fs.writeFileSync(imagePath, imageBytes);
+  const imageDb = new DatabaseSync(imagePath, { readOnly: true });
+  assert.equal((imageDb.prepare('PRAGMA integrity_check').get() as { integrity_check: string }).integrity_check, 'ok');
+  assert.deepEqual(imageDb.prepare('PRAGMA foreign_key_check').all(), []);
+  const catalog = imageDb
+    .prepare('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type COLLATE BINARY,name COLLATE BINARY,tbl_name COLLATE BINARY')
+    .all();
+  assert.equal(createHash('sha256').update(JSON.stringify(catalog), 'utf8').digest('hex'), asset.image.catalogSha256);
+  assert.equal(Number(imageDb.prepare('PRAGMA user_version').get()?.user_version), asset.image.userVersion);
+  const seeded = asset.seed;
+  const boundClaim = imageDb
+    .prepare(
+      `SELECT c.run_id,c.schedule_id,c.revision,c.slot,c.generation,c.outcome,b.snapshot_digest,b.state
+     FROM claims c JOIN claim_bindings b ON b.run_id=c.run_id WHERE c.run_id=?`,
+    )
+    .get(seeded.claim.runId) as
+    | {
+        run_id: string;
+        schedule_id: string;
+        revision: number;
+        slot: number;
+        generation: string;
+        outcome: string;
+        snapshot_digest: string;
+        state: string;
+      }
+    | undefined;
+  assert.ok(boundClaim);
+  assert.deepEqual(
+    { ...boundClaim },
+    {
+      run_id: seeded.claim.runId,
+      schedule_id: seeded.claim.scheduleId,
+      revision: seeded.claim.revision,
+      slot: seeded.claim.slot,
+      generation: seeded.claim.generation,
+      outcome: 'passed',
+      snapshot_digest: '226afc068a44038ad9b03ec62a01a3fbe190255c10dd25835fef4ec5a91430d8',
+      state: 'passed',
+    },
+  );
+  assert.equal(
+    imageDb.prepare('SELECT project FROM schedule_snapshots WHERE schedule_id=? AND revision=?').get(seeded.scheduleId, 1)?.project,
+    seeded.project,
+  );
+  assert.equal(
+    imageDb.prepare('SELECT cursor FROM streams WHERE stream=? AND generation=?').get(seeded.stream, seeded.claim.generation)?.cursor,
+    seeded.cursor,
+  );
+  assert.equal(
+    Number(
+      imageDb
+        .prepare(
+          'SELECT count(*) AS n FROM claim_import_passes WHERE run_id=? AND execution_id=? AND stream=? AND pass_id=? AND generation=?',
+        )
+        .get(seeded.claim.runId, seeded.executionId, seeded.stream, seeded.passId, seeded.claim.generation)?.n,
+    ),
+    1,
+  );
+  assert.equal(
+    Number(
+      imageDb
+        .prepare(
+          'SELECT count(*) AS n FROM graph_page_receipts WHERE run_id=? AND execution_id=? AND page_no=? AND stream=? AND pass_id=? AND next_cursor=?',
+        )
+        .get(seeded.claim.runId, seeded.executionId, seeded.pageNo, seeded.stream, seeded.passId, seeded.cursor)?.n,
+    ),
+    1,
+  );
+  assert.equal(
+    (
+      imageDb
+        .prepare('SELECT value_json FROM records WHERE stream=? AND record_id=? AND version=?')
+        .get(seeded.stream, seeded.recordId, seeded.recordVersion) as { value_json: string }
+    ).value_json,
+    '{"kind":"synthetic","retained":true}',
+  );
+  const blocker = imageDb
+    .prepare('SELECT id,project,source_kind,source_id,source_seq,state,blocker_json FROM participation_requests WHERE id=?')
+    .get(seeded.participationRequestId) as
+    | { id: string; project: string; source_kind: string; source_id: string; source_seq: number; state: string; blocker_json: string }
+    | undefined;
+  assert.ok(blocker);
+  assert.equal(blocker.project, seeded.project);
+  assert.equal(blocker.source_kind, seeded.participationKind);
+  assert.equal(blocker.source_id, seeded.participationSourceId);
+  assert.equal(blocker.source_seq, seeded.participationSeq);
+  assert.equal(blocker.state, 'open');
+  assert.deepEqual(JSON.parse(blocker.blocker_json), {
+    bindingDigest: 'b'.repeat(64),
+    expiresAt: 1_000_000,
+    link: { attempt: 1, cycle: 1, executionId: seeded.executionId, runId: seeded.claim.runId, stageId: 'legacy-import' },
+    policyHash: 'c'.repeat(64),
+    reason: 'ask',
+    scheduleId: seeded.scheduleId,
+  });
+  imageDb.close();
+  const evidenceRoot = process.env.HARNESS_SITE_EVIDENCE_DIR;
+  if (evidenceRoot) {
+    fs.writeFileSync(
+      path.join(evidenceRoot, 'accepted-v4-source.json'),
+      `${JSON.stringify({ ...asset.origin, generatorScriptSha256: asset.generator.scriptSha256, imageSha256: asset.image.sha256, catalogSha256: asset.image.catalogSha256 }, null, 2)}\n`,
+    );
+    fs.copyFileSync(imagePath, path.join(evidenceRoot, 'accepted-v4-schema4.sqlite'));
+  }
+  fs.copyFileSync(imagePath, path.join(restoreDir, 'background.sqlite'));
+  const migrated = new SqliteBackgroundJournal(restoreDir);
+  journals.push(migrated);
+  assert.equal(Number(dbOf(migrated).prepare('PRAGMA user_version').get()?.user_version), 6);
+  const migratedGeneration = (dbOf(migrated).prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string }).value;
+  assert.notEqual(migratedGeneration, seeded.claim.generation, 'migration rotates away from the fixture generation');
+  migrated.close();
+  const restored = new SqliteBackgroundJournal(restoreDir);
+  journals.push(restored);
+  const reopenedGeneration = (dbOf(restored).prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string }).value;
+  assert.notEqual(reopenedGeneration, migratedGeneration, 'reopening restores another current generation');
+  assert.equal(Number(dbOf(restored).prepare('PRAGMA user_version').get()?.user_version), 6);
+  assert.equal(dbOf(restored).prepare('SELECT cursor FROM streams WHERE stream=?').get(seeded.stream)?.cursor, 'legacy-cursor');
+  assert.equal(
+    (
+      dbOf(restored).prepare('SELECT value_json FROM records WHERE stream=? AND record_id=?').get(seeded.stream, 'legacy-record') as {
+        value_json: string;
+      }
+    ).value_json,
+    '{"kind":"synthetic","retained":true}',
+  );
+  assert.equal(
+    Number(dbOf(restored).prepare('SELECT count(*) AS n FROM graph_page_receipts WHERE run_id=?').get(seeded.claim.runId)?.n),
+    1,
+  );
+  assert.equal(restored.bindings.snapshot(seeded.scheduleId, 1).project, seeded.project);
+  assert.equal(restored.participation.list(seeded.project, 660003).length, 1);
+  assert.throws(
+    () =>
+      restored.pages.commitPage(seeded.claim, 'legacy-execution', 2, seeded.stream, seeded.passId, 'legacy-cursor', {
+        records: [],
+        nextCursor: null,
+        done: true,
+      }),
+    /stale|generation/i,
+  );
+  const fresh = restored.bindings.claimCurrent(seeded.scheduleId, 1, 720_001, 'manual');
+  assert.ok(fresh, 'a fresh claim can be issued after the SQLite image restore');
+  const importPassCount = Number(dbOf(restored).prepare('SELECT count(*) AS n FROM import_passes').get()?.n);
+  assert.throws(
+    () => restored.pages.openPass({ ...fresh, generation: seeded.claim.generation }, 'stale-generation-probe', seeded.stream),
+    /generation/i,
+  );
+  assert.equal(
+    Number(dbOf(restored).prepare('SELECT count(*) AS n FROM import_passes').get()?.n),
+    importPassCount,
+    'stale current-claim forgery is refused before mutation',
+  );
+  const freshPass = restored.pages.openPass(
+    fresh,
+    'fresh-generation-probe',
+    JSON.stringify([seeded.project, 'legacy-source', 'legacy-account', 'fresh-stream']),
+  );
+  assert.ok(freshPass.passId, 'the current claim can open an import pass after restore');
+  assert.equal(fs.readFileSync(assetPath).equals(assetFile), true, 'restoration leaves the shared fixture bytes unchanged');
+});
+
+test('populated current job queue survives SQLite image export and restore', () => {
+  const { journal, claim } = fixture();
+  const first = journal.pages.openJobPass(claim, 'import', 'image-original-run', pass());
+  const firstPage: Batch = { stream, seq: 0, next: 'image-cursor', items: [vacancy(), message()], coverage: 'complete' };
+  journal.pages.commitJobPage(claim, 'image-original-run', 1, first.passId, null, firstPage);
+  const unlink: SiteManual = {
+    seq: 1,
+    event: { scope: { projectId, ...scope }, id: 'msg-1' },
+    version: 'r1',
+    reason: 'Unlink before image',
+    action: 'unlink',
+  };
+  journal.pages.commitJobPage(
+    claim,
+    'image-original-run',
+    2,
+    first.passId,
+    'image-cursor',
+    {
+      stream,
+      seq: 1,
+      next: null,
+      items: [],
+      coverage: 'partial',
+    },
+    [unlink],
+  );
+  journal.pages.applyJobManual(projectId, [
+    {
+      ...unlink,
+      seq: 2,
+      reason: 'Relink after review',
+      action: 'link',
+      target: { scope: { projectId, ...scope }, id: 'vac-1' },
+    },
+  ]);
+  const v2 = journal.pages.openJobPass(claim, 'import', 'image-v2-run', pass(rulesV2, 'rules-2'));
+  journal.pages.commitJobPage(claim, 'image-v2-run', 1, v2.passId, 'image-cursor', {
+    stream,
+    seq: 0,
+    next: null,
+    items: [],
+    coverage: 'partial',
+  });
+  journal.finish(claim.runId, 'passed');
+  const dir = (journal as unknown as { dataDir: string }).dataDir;
+  const imageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-site-current-image-'));
+  const restoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-site-current-restore-'));
+  dirs.push(imageDir, restoreDir);
+  const originalGeneration = (dbOf(journal).prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string }).value;
+  const original = journal;
+  original.close();
+  const imagePath = path.join(imageDir, 'background.sqlite');
+  makeSqliteImage(path.join(dir, 'background.sqlite'), imagePath, 'current-job-snapshot');
+  fs.copyFileSync(imagePath, path.join(restoreDir, 'background.sqlite'));
+  const restored = new SqliteBackgroundJournal(restoreDir);
+  journals.push(restored);
+  const db = dbOf(restored);
+  assert.notEqual((db.prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string }).value, originalGeneration);
+  assert.equal((db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string }).cursor, 'image-cursor');
+  assert.equal(Number(db.prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n), 3);
+  assert.equal(Number(db.prepare('SELECT count(*) AS n FROM job_batch_receipts').get()?.n), 3);
+  assert.equal(Number(db.prepare('SELECT count(*) AS n FROM job_event_admissions').get()?.n), 2);
+  assert.equal(Number(db.prepare('SELECT count(*) AS n FROM job_manual WHERE project=?').get(projectId)?.n), 2);
+  assert.equal(Number(db.prepare('SELECT count(DISTINCT rule_version) AS n FROM job_decisions WHERE project=?').get(projectId)?.n), 2);
+  assert.equal((db.prepare('SELECT version FROM job_rule_heads WHERE project=?').get(projectId) as { version: string }).version, 'rules-2');
+  const queue = restored.pages.readJobQueue(projectId);
+  assert.equal(queue.cards[0]?.status, 'reviewed');
+  assert.equal(queue.cards[0]?.messages.length, 1);
+  assert.equal(restored.pages.readJobCoverage(projectId, scope)?.confirmation, 'unknown');
+  assert.throws(() => restored.pages.openJobPass(claim, 'import', 'stale-after-image', pass()), /stale|generation/i);
+  assert.ok(restored.bindings.claimCurrent('site-jobs-schedule', 1, 720_001, 'manual'));
+});
+
+test('unknown journal schema refuses a nonempty profile without logical changes', () => {
+  const { journal, claim } = fixture();
+  const generic = JSON.stringify([projectId, 'legacy-source', 'legacy-account', 'unknown-schema']);
+  const opened = journal.pages.openPass(claim, 'unknown-schema-run', generic);
+  journal.pages.commitPage(claim, 'unknown-schema-run', 1, generic, opened.passId, null, {
+    records: [{ id: 'kept-record', version: 'v1', value: { retained: true } }],
+    nextCursor: 'kept-cursor',
+    done: false,
+  });
+  const dir = (journal as unknown as { dataDir: string }).dataDir;
+  journal.close();
+  const file = path.join(dir, 'background.sqlite');
+  const raw = new DatabaseSync(file);
+  raw.exec('PRAGMA user_version=99');
+  raw.close();
+  const before = fs.readFileSync(file);
+  assert.throws(() => new SqliteBackgroundJournal(dir), /Unsupported background journal schema 99/i);
+  assert.deepEqual(fs.readFileSync(file), before);
+  const verify = new DatabaseSync(file, { readOnly: true });
+  assert.equal(Number(verify.prepare('PRAGMA user_version').get()?.user_version), 99);
+  assert.equal(Number(verify.prepare('SELECT count(*) AS n FROM records').get()?.n), 1);
+  assert.equal(verify.prepare('SELECT cursor FROM streams WHERE stream=?').get(generic)?.cursor, 'kept-cursor');
+  verify.close();
 });

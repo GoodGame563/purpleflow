@@ -10,7 +10,7 @@ import type {
 } from '../model/background.js';
 import { canonicalStreamKey } from './import.js';
 import type { JobPass, JobReceipt, SitePageWriter } from '../model/sites.js';
-import { latestQueueRules, persistQueue, projectStoredQueue, readProjectEvents } from '../sites/queue.js';
+import { digestManualCommands, latestQueueRules, persistQueue, projectStoredQueue, readProjectEvents } from '../sites/queue.js';
 import { projectJobQueue } from '../jobs/matching.js';
 
 export const MAX_WIRE_PAGE_BYTES = 1024 * 1024;
@@ -27,11 +27,20 @@ export class BackgroundPageError extends Error {
 }
 
 type Transaction = <T>(work: () => T) => T;
+type JobPageBinding = { runId: string; executionId: string; stageId: string };
 type PageHooks = {
   validateStream: (stream: string) => void;
   requireCurrentClaim: (claim: BackgroundClaim) => string;
   beginImport: (claim: BackgroundClaim, stream: string) => BackgroundImportCheckpoint;
-  page: (claim: BackgroundClaim, stream: string, passId: string, previous: string | null, page: BackgroundPage) => number;
+  beginJobImport: (claim: BackgroundClaim, stream: string, binding: JobPageBinding) => BackgroundImportCheckpoint;
+  page: (
+    claim: BackgroundClaim,
+    stream: string,
+    passId: string,
+    previous: string | null,
+    page: BackgroundPage,
+    jobBinding?: JobPageBinding,
+  ) => number;
 };
 
 type ReceiptRow = {
@@ -167,6 +176,9 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       hooks.validateStream(stream);
       return transaction(() => {
         hooks.requireCurrentClaim(claim);
+        if (db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId)) {
+          throw new Error('Job-bound pass cannot be reopened through the generic import path');
+        }
         const bound = db
           .prepare(
             `SELECT b.stream,b.pass_id,b.generation,p.done AS pass_done,p.owner_run_id,p.owner_generation,
@@ -223,7 +235,8 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       });
     },
 
-    openJobPass(claim, executionId, job: JobPass) {
+    openJobPass(claim, stageId, executionId, job: JobPass) {
+      if (typeof stageId !== 'string' || !stageId || stageId.length > 512) invalid('Invalid job stage ID');
       if (typeof executionId !== 'string' || !executionId || executionId.length > 512) invalid('Invalid page execution ID');
       if (
         !job ||
@@ -235,6 +248,13 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         !job.scope
       )
         invalid('Invalid job pass context');
+      if (
+        Object.keys(job.scope).sort().join(',') !== 'accountId,sourceId,streamId' ||
+        [job.scope.sourceId, job.scope.accountId, job.scope.streamId].some(
+          (value) => typeof value !== 'string' || !value || value.length > 512,
+        )
+      )
+        invalid('Invalid job import scope');
       const stream = canonicalStreamKey(job.projectId, job.scope.sourceId, job.scope.accountId, job.scope.streamId);
       hooks.validateStream(stream);
       return transaction(() => {
@@ -249,12 +269,13 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         if (!registered || registered.project !== job.projectId)
           throw new Error('Job project is not the registered project for this claim');
         const workflow = JSON.parse(registered.workflow_json) as {
-          stages?: { pageImport?: { version: number; sourceId: string; accountId: string; streamId: string } }[];
+          stages?: { id?: string; pageImport?: { version: number; sourceId: string; accountId: string; streamId: string } }[];
         };
         if (
           !Array.isArray(workflow.stages) ||
           !workflow.stages.some(
             (stage) =>
+              stage.id === stageId &&
               stage.pageImport?.version === 1 &&
               stage.pageImport.sourceId === job.scope.sourceId &&
               stage.pageImport.accountId === job.scope.accountId &&
@@ -265,13 +286,29 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         }
         const rulesJson = canonicalJson(job.rules);
         projectJobQueue({ projectId: job.projectId, events: [], ruleVersion: job.ruleVersion, rules: job.rules, manual: [] });
+        const registeredRules = db
+          .prepare('SELECT rules_json FROM job_rules WHERE project=? AND version=?')
+          .get(job.projectId, job.ruleVersion) as { rules_json: string } | undefined;
+        if (registeredRules && registeredRules.rules_json !== rulesJson) throw new Error('Rule version is immutable');
         const existing = db
-          .prepare('SELECT stream,pass_id,scope_json,rule_version,rules_json,generation FROM job_passes WHERE run_id=? AND execution_id=?')
+          .prepare(
+            'SELECT stream,pass_id,stage_id,scope_json,rule_version,rules_json,generation FROM job_passes WHERE run_id=? AND execution_id=?',
+          )
           .get(claim.runId, executionId) as
-          { stream: string; pass_id: string; scope_json: string; rule_version: string; rules_json: string; generation: string } | undefined;
+          | {
+              stream: string;
+              pass_id: string;
+              stage_id: string | null;
+              scope_json: string;
+              rule_version: string;
+              rules_json: string;
+              generation: string;
+            }
+          | undefined;
         if (existing) {
           if (
             existing.stream !== stream ||
+            existing.stage_id !== stageId ||
             existing.scope_json !== canonicalJson(job.scope) ||
             existing.rule_version !== job.ruleVersion ||
             existing.rules_json !== rulesJson ||
@@ -283,7 +320,7 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         }
         if (db.prepare('SELECT 1 FROM claim_import_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
           throw new Error('Execution is already bound to a generic import pass');
-        const checkpoint = hooks.beginImport(claim, stream);
+        const checkpoint = hooks.beginJobImport(claim, stream, { runId: claim.runId, executionId, stageId });
         const owner = db.prepare('SELECT 1 FROM claim_import_passes WHERE pass_id=?').get(checkpoint.passId);
         if (owner) throw new Error('Import pass is already bound to an execution');
         db.prepare('INSERT INTO claim_import_passes(run_id,execution_id,stream,pass_id,generation) VALUES(?,?,?,?,?)').run(
@@ -294,10 +331,11 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
           claim.generation,
         );
         db.prepare(
-          'INSERT INTO job_passes(run_id,execution_id,stream,pass_id,project,scope_json,rule_version,rules_json,generation) VALUES(?,?,?,?,?,?,?,?,?)',
+          'INSERT INTO job_passes(run_id,execution_id,stage_id,stream,pass_id,project,scope_json,rule_version,rules_json,generation) VALUES(?,?,?,?,?,?,?,?,?,?)',
         ).run(
           claim.runId,
           executionId,
+          stageId,
           stream,
           checkpoint.passId,
           job.projectId,
@@ -372,31 +410,49 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         hooks.requireCurrentClaim(claim);
         const binding = db
           .prepare(
-            `SELECT p.stream,p.pass_id,p.project,p.scope_json,p.rule_version,p.rules_json,p.generation,c.generation AS claim_generation
+            `SELECT p.stream,p.pass_id,p.stage_id,p.project,p.scope_json,p.rule_version,p.rules_json,p.generation,c.generation AS claim_generation,
+            s.project AS snapshot_project,s.workflow_json
           FROM job_passes p JOIN claim_import_passes c ON c.run_id=p.run_id AND c.execution_id=p.execution_id AND c.stream=p.stream AND c.pass_id=p.pass_id
+          JOIN claim_bindings b ON b.run_id=p.run_id JOIN schedule_snapshots s ON s.schedule_id=b.schedule_id AND s.revision=b.revision
           WHERE p.run_id=? AND p.execution_id=?`,
           )
           .get(claim.runId, executionId) as
           | {
               stream: string;
               pass_id: string;
+              stage_id: string;
               project: string;
               scope_json: string;
               rule_version: string;
               rules_json: string;
               generation: string;
               claim_generation: string;
+              snapshot_project: string;
+              workflow_json: string;
             }
           | undefined;
         if (
           !binding ||
           binding.pass_id !== passId ||
+          !binding.stage_id ||
           binding.generation !== claim.generation ||
-          binding.claim_generation !== claim.generation
+          binding.claim_generation !== claim.generation ||
+          binding.snapshot_project !== binding.project
         )
           throw new Error('Job pass is not owned by this current claim');
+        const boundWorkflow = JSON.parse(binding.workflow_json) as {
+          stages?: { id?: string; pageImport?: { version?: number; sourceId?: string; accountId?: string; streamId?: string } }[];
+        };
         const [projectId, sourceId, accountId, streamId] = JSON.parse(binding.stream) as string[];
         if (
+          !boundWorkflow.stages?.some(
+            (stage) =>
+              stage.id === binding.stage_id &&
+              stage.pageImport?.version === 1 &&
+              stage.pageImport.sourceId === sourceId &&
+              stage.pageImport.accountId === accountId &&
+              stage.pageImport.streamId === streamId,
+          ) ||
           projectId !== binding.project ||
           batch.stream !== binding.stream ||
           canonicalStreamKey(projectId!, sourceId!, accountId!, streamId!) !== batch.stream
@@ -415,10 +471,10 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         }
         const existing = db
           .prepare(
-            'SELECT pass_id,batch_digest,coverage,next_cursor FROM job_batch_receipts WHERE run_id=? AND execution_id=? AND page_no=?',
+            'SELECT pass_id,batch_digest,coverage,next_cursor,manual_digest FROM job_batch_receipts WHERE run_id=? AND execution_id=? AND page_no=?',
           )
           .get(claim.runId, executionId, pageNo) as
-          { pass_id: string; batch_digest: string; coverage: string; next_cursor: string | null } | undefined;
+          { pass_id: string; batch_digest: string; coverage: string; next_cursor: string | null; manual_digest: string } | undefined;
         const graphReceipt = db
           .prepare(
             'SELECT stream,pass_id,previous_cursor,next_cursor,receipt_digest,done,record_count,inserted_count FROM graph_page_receipts WHERE run_id=? AND execution_id=? AND page_no=?',
@@ -432,6 +488,7 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
             existing.batch_digest !== digest ||
             existing.coverage !== batch.coverage ||
             existing.next_cursor !== batch.next ||
+            existing.manual_digest !== digestManualCommands(manual) ||
             graphReceipt.pass_id !== passId ||
             graphReceipt.stream !== binding.stream ||
             graphReceipt.previous_cursor !== previous ||
@@ -445,6 +502,8 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
             pageNo,
             receiptDigest: existing.batch_digest,
             coverage: batch.coverage,
+            passTerminated: batch.next === null,
+            confirmedFullSync: 'unknown',
             cursor: batch.next,
           } satisfies JobReceipt;
         }
@@ -461,13 +520,23 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
           throw new Error('Cannot insert a job page before a later receipt');
         const insertedCount =
           batch.next === null
-            ? hooks.page(claim, binding.stream, passId, previous, { records: wire.records, nextCursor: null, done: true })
-            : hooks.page(claim, binding.stream, passId, previous, wire);
-        for (const item of batch.items)
-          db.prepare(
-            `INSERT INTO job_event_heads(stream,record_id,version) VALUES(?,?,?)
-          ON CONFLICT(stream,record_id) DO UPDATE SET version=excluded.version`,
-          ).run(binding.stream, item.id, item.revision);
+            ? hooks.page(
+                claim,
+                binding.stream,
+                passId,
+                previous,
+                { records: wire.records, nextCursor: null, done: true },
+                {
+                  runId: claim.runId,
+                  executionId,
+                  stageId: binding.stage_id,
+                },
+              )
+            : hooks.page(claim, binding.stream, passId, previous, wire, {
+                runId: claim.runId,
+                executionId,
+                stageId: binding.stage_id,
+              });
         const receiptRow: ReceiptRow = {
           stream: binding.stream,
           pass_id: passId,
@@ -494,8 +563,30 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
           insertedCount,
         );
         db.prepare(
-          'INSERT INTO job_batch_receipts(run_id,execution_id,page_no,pass_id,batch_digest,coverage,next_cursor) VALUES(?,?,?,?,?,?,?)',
-        ).run(claim.runId, executionId, pageNo, passId, digest, batch.coverage, batch.next);
+          'INSERT INTO job_batch_receipts(run_id,execution_id,page_no,pass_id,batch_digest,coverage,next_cursor,manual_digest) VALUES(?,?,?,?,?,?,?,?)',
+        ).run(claim.runId, executionId, pageNo, passId, digest, batch.coverage, batch.next, digestManualCommands(manual));
+        for (const item of batch.items) {
+          db.prepare(
+            'INSERT OR IGNORE INTO job_event_admissions(project,stream,record_id,version,run_id,execution_id,page_no) VALUES(?,?,?,?,?,?,?)',
+          ).run(binding.project, binding.stream, item.id, item.revision, claim.runId, executionId, pageNo);
+          const admitted = db
+            .prepare(
+              'SELECT 1 FROM job_event_admissions WHERE project=? AND stream=? AND record_id=? AND version=? AND run_id=? AND execution_id=? AND page_no=?',
+            )
+            .get(binding.project, binding.stream, item.id, item.revision, claim.runId, executionId, pageNo);
+          if (!admitted) throw new Error('Job event admission is missing its exact page receipt');
+        }
+        for (const item of batch.items)
+          db.prepare(
+            `INSERT INTO job_event_heads(stream,record_id,version) VALUES(?,?,?)
+          ON CONFLICT(stream,record_id) DO UPDATE SET version=excluded.version`,
+          ).run(binding.stream, item.id, item.revision);
+        db.prepare(
+          `INSERT INTO job_stream_coverage(stream,reported_coverage,pass_terminated,confirmed_cursor,confirmation,run_id,execution_id,page_no)
+           VALUES(?,?,?,NULL,'unknown',?,?,?)
+           ON CONFLICT(stream) DO UPDATE SET reported_coverage=excluded.reported_coverage,pass_terminated=excluded.pass_terminated,
+             run_id=excluded.run_id,execution_id=excluded.execution_id,page_no=excluded.page_no`,
+        ).run(binding.stream, batch.coverage, Number(batch.next === null), claim.runId, executionId, pageNo);
         const events = readProjectEvents(db, binding.project);
         persistQueue(db, {
           projectId: binding.project,
@@ -511,6 +602,8 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
           pageNo,
           receiptDigest: digest,
           coverage: batch.coverage,
+          passTerminated: batch.next === null,
+          confirmedFullSync: 'unknown',
           cursor: batch.next,
         } satisfies JobReceipt;
       });
@@ -522,6 +615,30 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         if (!db.prepare('SELECT 1 FROM schedule_snapshots WHERE project=? LIMIT 1').get(projectId))
           throw new Error('Queue project is not registered');
         return projectStoredQueue(db, projectId);
+      });
+    },
+
+    readJobCoverage(projectId, scope) {
+      if (typeof projectId !== 'string' || !projectId || !scope) throw new TypeError('Coverage context is invalid');
+      const stream = canonicalStreamKey(projectId, scope.sourceId, scope.accountId, scope.streamId);
+      hooks.validateStream(stream);
+      return transaction(() => {
+        if (!db.prepare('SELECT 1 FROM schedule_snapshots WHERE project=? LIMIT 1').get(projectId))
+          throw new Error('Queue project is not registered');
+        const row = db
+          .prepare('SELECT reported_coverage,pass_terminated,confirmed_cursor,confirmation FROM job_stream_coverage WHERE stream=?')
+          .get(stream) as
+          | { reported_coverage: 'partial' | 'complete'; pass_terminated: number; confirmed_cursor: string | null; confirmation: 'unknown' }
+          | undefined;
+        return row
+          ? {
+              stream,
+              reportedCoverage: row.reported_coverage,
+              passTerminated: row.pass_terminated === 1,
+              confirmedCursor: row.confirmed_cursor,
+              confirmation: 'unknown' as const,
+            }
+          : null;
       });
     },
 

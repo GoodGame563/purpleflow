@@ -39,12 +39,22 @@ export type JobReceipt = Readonly<{
   pageNo: number;
   receiptDigest: string;
   coverage: 'partial' | 'complete';
+  passTerminated: boolean;
+  confirmedFullSync: 'unknown';
   cursor: string | null;
+}>;
+
+export type JobCoverageState = Readonly<{
+  stream: string;
+  reportedCoverage: 'partial' | 'complete';
+  passTerminated: boolean;
+  confirmedCursor: string | null;
+  confirmation: 'unknown';
 }>;
 
 /** Private capability available only on the journal's real page writer. */
 export interface SitePageWriter {
-  openJobPass(claim: BackgroundClaim, executionId: string, job: JobPass): { passId: string; cursor: string | null };
+  openJobPass(claim: BackgroundClaim, stageId: string, executionId: string, job: JobPass): { passId: string; cursor: string | null };
   commitJobPage(
     claim: BackgroundClaim,
     executionId: string,
@@ -56,4 +66,5 @@ export interface SitePageWriter {
   ): JobReceipt;
   applyJobManual(projectId: string, commands: readonly SiteManual[]): JobQueueProjection;
   readJobQueue(projectId: string): JobQueueProjection;
+  readJobCoverage(projectId: string, scope: SiteScope): JobCoverageState | null;
 }
