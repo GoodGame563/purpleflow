@@ -235,6 +235,177 @@ test('a generic import pass on a registered source cannot be rebound as a job pa
   assert.equal(journal.pages.readJobQueue(projectId).cards.length, 0);
 });
 
+test('reviewed P6 adoption advances an active job pass in the same generation', () => {
+  const { journal, claim } = fixture();
+  const opened = journal.pages.openJobPass(claim, 'import', 'adopted-job-run', pass());
+  const first: Batch = { stream, seq: 0, next: 'adoption-cursor-1', items: [vacancy()], coverage: 'partial' };
+  journal.pages.commitJobPage(claim, 'adopted-job-run', 1, opened.passId, null, first);
+
+  const recovered = reopen(journal);
+  const adopted = recovered.bindings.adoptAfterReview(claim);
+  const next: Batch = { stream, seq: 1, next: 'adoption-cursor-2', items: [], coverage: 'partial' };
+  assert.throws(
+    () => recovered.pages.commitJobPage(claim, 'adopted-job-run', 2, opened.passId, 'adoption-cursor-1', next),
+    /stale|generation/i,
+  );
+  assert.equal(recovered.pages.commitJobPage(adopted, 'adopted-job-run', 2, opened.passId, 'adoption-cursor-1', next).state, 'stored');
+  assert.equal(
+    (dbOf(recovered).prepare('SELECT generation FROM job_passes WHERE pass_id=?').get(opened.passId) as { generation: string }).generation,
+    adopted.generation,
+  );
+  assert.equal(Number(dbOf(recovered).prepare('SELECT count(*) AS n FROM graph_page_receipts WHERE run_id=?').get(claim.runId)?.n), 2);
+  assert.equal(Number(dbOf(recovered).prepare('SELECT count(*) AS n FROM job_batch_receipts WHERE run_id=?').get(claim.runId)?.n), 2);
+
+  const reopened = reopen(recovered);
+  assert.equal(reopened.pages.readJobQueue(projectId).cards.length, 1);
+  assert.equal(
+    (dbOf(reopened).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string }).cursor,
+    'adoption-cursor-2',
+  );
+  assert.equal(Number(dbOf(reopened).prepare('SELECT count(*) AS n FROM graph_page_receipts WHERE run_id=?').get(claim.runId)?.n), 2);
+  assert.equal(Number(dbOf(reopened).prepare('SELECT count(*) AS n FROM job_batch_receipts WHERE run_id=?').get(claim.runId)?.n), 2);
+});
+
+test('job generation adoption rolls back every P6 and job binding on SQLite abort', () => {
+  const secondScope: SiteScope = { ...scope, streamId: 'other-jobs' };
+  const secondStream = canonicalStreamKey(projectId, secondScope.sourceId, secondScope.accountId, secondScope.streamId);
+  const { journal, claim } = fixture(projectId, [scope, secondScope]);
+  const completed = journal.pages.openJobPass(claim, 'import', 'completed-before-adoption', pass());
+  journal.pages.commitJobPage(claim, 'completed-before-adoption', 1, completed.passId, null, {
+    stream,
+    seq: 0,
+    next: null,
+    items: [vacancy()],
+    coverage: 'partial',
+  });
+  const generic = journal.pages.openPass(claim, 'generic-concurrent-participant', secondStream);
+  journal.pages.commitPage(claim, 'generic-concurrent-participant', 1, secondStream, generic.passId, null, {
+    records: [],
+    nextCursor: 'generic-active-cursor',
+    done: false,
+  });
+  const active = journal.pages.openJobPass(claim, 'import', 'active-before-adoption', pass());
+  journal.pages.commitJobPage(claim, 'active-before-adoption', 1, active.passId, null, {
+    stream,
+    seq: 0,
+    next: 'active-job-cursor',
+    items: [],
+    coverage: 'partial',
+  });
+
+  const recovered = reopen(journal);
+  const db = dbOf(recovered);
+  const capture = () => ({
+    claim: db.prepare('SELECT generation,outcome FROM claims WHERE run_id=?').get(claim.runId),
+    schedule: db.prepare('SELECT active_run_id,next_due,pending,paused FROM schedules WHERE id=?').get(claim.scheduleId),
+    imports: db.prepare('SELECT stream,pass_id,done,owner_run_id,owner_generation FROM import_passes ORDER BY stream,pass_id').all(),
+    current: db.prepare('SELECT stream,pass_id FROM current_imports ORDER BY stream').all(),
+    bindings: db.prepare('SELECT run_id,execution_id,stream,pass_id,generation FROM claim_import_passes ORDER BY stream').all(),
+    jobs: db.prepare('SELECT run_id,execution_id,stream,pass_id,generation FROM job_passes ORDER BY execution_id').all(),
+    streams: db.prepare('SELECT stream,cursor,done,generation FROM streams ORDER BY stream').all(),
+    receipts: db.prepare('SELECT run_id,execution_id,page_no,pass_id FROM graph_page_receipts ORDER BY execution_id,page_no').all(),
+    jobReceipts: db.prepare('SELECT run_id,execution_id,page_no,pass_id FROM job_batch_receipts ORDER BY execution_id,page_no').all(),
+  });
+  const before = capture();
+  assert.throws(() => recovered.bindings.adoptAfterReview({ ...claim, runId: 'forged-claim' }), /claim changed/i);
+  assert.deepEqual(capture(), before, 'wrong reviewed claim is refused without logical changes');
+  db.exec(`CREATE TRIGGER abort_job_generation BEFORE UPDATE OF generation ON job_passes
+    BEGIN SELECT RAISE(ABORT,'controlled job adoption abort'); END`);
+  assert.throws(() => recovered.bindings.adoptAfterReview(claim), /controlled job adoption abort/);
+  assert.deepEqual(capture(), before, 'SQLite abort rolls all reviewed-adoption tables back');
+
+  db.exec('DROP TRIGGER abort_job_generation');
+  const adopted = recovered.bindings.adoptAfterReview(claim);
+  assert.equal(
+    (db.prepare('SELECT generation FROM job_passes WHERE pass_id=?').get(active.passId) as { generation: string }).generation,
+    adopted.generation,
+  );
+  assert.equal(
+    (db.prepare('SELECT generation FROM job_passes WHERE pass_id=?').get(completed.passId) as { generation: string }).generation,
+    claim.generation,
+    'completed historical job passes retain their original generation',
+  );
+  assert.equal(
+    (db.prepare('SELECT generation FROM claim_import_passes WHERE pass_id=?').get(generic.passId) as { generation: string }).generation,
+    adopted.generation,
+    'generic P6 participant still adopts without acquiring job state',
+  );
+  const next: Batch = { stream, seq: 1, next: 'active-job-cursor-2', items: [], coverage: 'partial' };
+  assert.equal(
+    recovered.pages.commitJobPage(adopted, 'active-before-adoption', 2, active.passId, 'active-job-cursor', next).state,
+    'stored',
+  );
+});
+
+test('a job pass remains openable after reviewed adoption and restart before its next page', () => {
+  const { journal, claim } = fixture();
+  const opened = journal.pages.openJobPass(claim, 'import', 'adopted-before-page-run', pass());
+  journal.pages.commitJobPage(claim, 'adopted-before-page-run', 1, opened.passId, null, {
+    stream,
+    seq: 0,
+    next: 'restart-adoption-cursor',
+    items: [vacancy()],
+    coverage: 'partial',
+  });
+
+  const recovered = reopen(journal);
+  const adopted = recovered.bindings.adoptAfterReview(claim);
+  const reopened = reopen(recovered);
+  assert.throws(
+    () =>
+      reopened.pages.commitJobPage(adopted, 'adopted-before-page-run', 2, opened.passId, 'restart-adoption-cursor', {
+        stream,
+        seq: 1,
+        next: null,
+        items: [],
+        coverage: 'partial',
+      }),
+    /stale|generation/i,
+  );
+  const currentClaim = reopened.bindings.adoptAfterReview(adopted);
+  const next: Batch = { stream, seq: 1, next: null, items: [], coverage: 'partial' };
+  assert.equal(
+    reopened.pages.commitJobPage(currentClaim, 'adopted-before-page-run', 2, opened.passId, 'restart-adoption-cursor', next).state,
+    'stored',
+  );
+  assert.equal(reopened.pages.readJobQueue(projectId).cards.length, 1);
+});
+
+test('a completed generic checkpoint cannot seed a first job pass without job provenance', () => {
+  const { journal, claim } = fixture();
+  const generic = journal.pages.openPass(claim, 'completed-generic-before-job', stream);
+  journal.pages.commitPage(claim, 'completed-generic-before-job', 1, stream, generic.passId, null, {
+    records: [{ id: 'early-generic-vacancy', version: 'r1', value: { kind: 'vacancy', title: 'Unadmitted early vacancy' } }],
+    nextCursor: 'after-generic-only-work',
+    done: true,
+  });
+  assert.equal(journal.pages.readJobQueue(projectId).cards.length, 0);
+  const before = {
+    cursor: (dbOf(journal).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string }).cursor,
+    current: (dbOf(journal).prepare('SELECT pass_id FROM current_imports WHERE stream=?').get(stream) as { pass_id: string }).pass_id,
+    passes: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM job_passes').get()?.n),
+    jobReceipts: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM job_batch_receipts').get()?.n),
+    records: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM records').get()?.n),
+    graphReceipts: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n),
+  };
+  assert.throws(
+    () => journal.pages.openJobPass(claim, 'import', 'first-job-after-generic', pass()),
+    /checkpoint provenance|generic checkpoint/i,
+  );
+  assert.deepEqual(
+    {
+      cursor: (dbOf(journal).prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string }).cursor,
+      current: (dbOf(journal).prepare('SELECT pass_id FROM current_imports WHERE stream=?').get(stream) as { pass_id: string }).pass_id,
+      passes: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM job_passes').get()?.n),
+      jobReceipts: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM job_batch_receipts').get()?.n),
+      records: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM records').get()?.n),
+      graphReceipts: Number(dbOf(journal).prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n),
+    },
+    before,
+  );
+  assert.equal(journal.pages.readJobQueue(projectId).cards.length, 0);
+});
+
 test('SOL negative: generic records must not appear in the admitted job queue', () => {
   const { journal, claim } = fixture();
   const generic = canonicalStreamKey(projectId, 'unregistered', 'arbitrary-account', 'arbitrary-stream');
@@ -572,27 +743,9 @@ test('generic records stay outside positive job membership through refresh, manu
   });
   assert.equal(journal.pages.readJobQueue(projectId).cards.length, 0);
 
-  const registeredGeneric = journal.pages.openPass(claim, 'generic-reserved-stream', stream);
-  assert.throws(() => journal.pages.openJobPass(claim, 'import', 'generic-reserved-stream', pass()), /generic import pass/i);
-  assert.throws(
-    () => journal.pages.openJobPass(claim, 'import', 'job-cannot-adopt-generic', pass()),
-    /generic import pass cannot be rebound/i,
-  );
-  journal.pages.commitPage(claim, 'generic-reserved-stream', 1, stream, registeredGeneric.passId, null, {
-    records: [{ id: 'generic-vacancy', version: 'v1', value: { kind: 'vacancy', title: 'Registered but not admitted' } }],
-    nextCursor: 'generic-registered-cursor',
-    done: false,
-  });
-  journal.pages.commitPage(claim, 'generic-reserved-stream', 2, stream, registeredGeneric.passId, 'generic-registered-cursor', {
-    records: [],
-    nextCursor: null,
-    done: true,
-  });
-  assert.equal(journal.pages.readJobQueue(projectId).cards.length, 0);
-
   const opened = journal.pages.openJobPass(claim, 'import', 'positive-job-run', pass());
   const admitted: Batch = { stream, seq: 0, next: 'job-cursor', items: [vacancy()], coverage: 'complete' };
-  assert.equal(opened.cursor, 'generic-registered-cursor');
+  assert.equal(opened.cursor, null);
   const result = journal.pages.commitJobPage(claim, 'positive-job-run', 1, opened.passId, opened.cursor, admitted);
   assert.equal(result.coverage, 'complete', 'producer declaration remains visible');
   assert.equal(result.passTerminated, false, 'a reported complete page does not end a paginated pass');
@@ -668,7 +821,7 @@ test('generic records stay outside positive job membership through refresh, manu
     /conflicting value/i,
   );
   assert.throws(() => journal.beginImport(claim, stream), /Job-bound stream/i);
-  assert.equal(Number(dbOf(journal).prepare('SELECT count(*) AS n FROM records WHERE stream=?').get(stream)?.n), 2);
+  assert.equal(Number(dbOf(journal).prepare('SELECT count(*) AS n FROM records WHERE stream=?').get(stream)?.n), 1);
   assert.equal(
     Number(
       dbOf(journal)

@@ -54,6 +54,149 @@ type ReceiptRow = {
   inserted_count: number;
 };
 
+type JobCheckpointPass = {
+  stream: string;
+  pass_id: string;
+  done: number;
+  owner_run_id: string | null;
+  owner_generation: string | null;
+  run_id: string | null;
+  execution_id: string | null;
+  bound_generation: string | null;
+  job_run_id: string | null;
+  job_execution_id: string | null;
+  job_pass_id: string | null;
+  project: string | null;
+  scope_json: string | null;
+  job_generation: string | null;
+};
+
+/** Prove that the shared P6 cursor comes only from this stream's admitted job
+ * receipt chain. Generic passes are deliberately not promotable to job lineage. */
+function assertJobCheckpointLineage(
+  db: DatabaseSync,
+  claim: BackgroundClaim,
+  executionId: string,
+  stream: string,
+  job: JobPass,
+): string | null {
+  const state = db.prepare('SELECT cursor,done FROM streams WHERE stream=?').get(stream) as
+    { cursor: string | null; done: number } | undefined;
+  const current = db.prepare('SELECT pass_id FROM current_imports WHERE stream=?').get(stream) as { pass_id: string } | undefined;
+  const passes = db
+    .prepare(
+      `SELECT p.stream,p.pass_id,p.done,p.owner_run_id,p.owner_generation,
+              c.run_id,c.execution_id,c.generation AS bound_generation,
+              j.run_id AS job_run_id,j.execution_id AS job_execution_id,j.pass_id AS job_pass_id,
+              j.project,j.scope_json,j.generation AS job_generation
+       FROM import_passes p LEFT JOIN claim_import_passes c ON c.stream=p.stream AND c.pass_id=p.pass_id
+       LEFT JOIN job_passes j ON j.run_id=c.run_id AND j.execution_id=c.execution_id
+       WHERE p.stream=? ORDER BY p.rowid`,
+    )
+    .all(stream) as JobCheckpointPass[];
+
+  if (passes.length === 0) {
+    if (state?.cursor != null || current) throw new Error('Job checkpoint has no durable job receipt provenance');
+    return null;
+  }
+
+  let checkpoint: string | null = null;
+  let latestPass: JobCheckpointPass | undefined;
+  for (let index = 0; index < passes.length; index++) {
+    const pass = passes[index]!;
+    latestPass = pass;
+    if (
+      pass.job_run_id === null ||
+      pass.run_id === null ||
+      pass.execution_id === null ||
+      pass.bound_generation === null ||
+      pass.job_execution_id !== pass.execution_id ||
+      pass.job_run_id !== pass.run_id ||
+      pass.owner_run_id !== pass.run_id ||
+      pass.owner_generation !== pass.bound_generation ||
+      pass.job_generation !== pass.bound_generation ||
+      pass.job_pass_id !== pass.pass_id ||
+      pass.project !== job.projectId ||
+      pass.scope_json !== canonicalJson(job.scope)
+    ) {
+      throw new Error(
+        'A generic import pass cannot be rebound as a job pass because checkpoint provenance is missing or belongs to a different scope',
+      );
+    }
+
+    const receipts = db
+      .prepare(
+        `SELECT g.page_no,g.stream,g.pass_id,g.previous_cursor,g.next_cursor,g.done,
+                r.pass_id AS job_pass_id,r.next_cursor AS job_next_cursor
+         FROM graph_page_receipts g LEFT JOIN job_batch_receipts r
+           ON r.run_id=g.run_id AND r.execution_id=g.execution_id AND r.page_no=g.page_no
+         WHERE g.run_id=? AND g.execution_id=? ORDER BY g.page_no`,
+      )
+      .all(pass.run_id, pass.execution_id) as {
+      page_no: number;
+      stream: string;
+      pass_id: string;
+      previous_cursor: string | null;
+      next_cursor: string | null;
+      done: number;
+      job_pass_id: string | null;
+      job_next_cursor: string | null;
+    }[];
+    const jobReceiptCount = Number(
+      (
+        db
+          .prepare('SELECT count(*) AS count FROM job_batch_receipts WHERE run_id=? AND execution_id=?')
+          .get(pass.run_id, pass.execution_id) as { count: number }
+      ).count,
+    );
+    if (jobReceiptCount !== receipts.length) throw new Error('Job checkpoint receipt history is incomplete');
+
+    if (receipts.length === 0) {
+      const active = db
+        .prepare('SELECT pass_id,done FROM current_imports JOIN import_passes USING(stream,pass_id) WHERE stream=?')
+        .get(stream) as { pass_id: string; done: number } | undefined;
+      if (
+        index !== passes.length - 1 ||
+        active?.pass_id !== pass.pass_id ||
+        active.done !== 0 ||
+        pass.run_id !== claim.runId ||
+        pass.execution_id !== executionId ||
+        pass.bound_generation !== claim.generation
+      ) {
+        throw new Error('Job checkpoint has no admitted page receipt for its pass');
+      }
+      continue;
+    }
+
+    let lastDone = 0;
+    for (let pageIndex = 0; pageIndex < receipts.length; pageIndex++) {
+      const receipt = receipts[pageIndex]!;
+      if (
+        receipt.page_no !== pageIndex + 1 ||
+        receipt.stream !== stream ||
+        receipt.pass_id !== pass.pass_id ||
+        receipt.job_pass_id !== pass.pass_id ||
+        receipt.job_next_cursor !== receipt.next_cursor ||
+        receipt.previous_cursor !== checkpoint ||
+        receipt.done !== Number(receipt.next_cursor === null) ||
+        (pageIndex > 0 && lastDone === 1)
+      ) {
+        throw new Error('Job checkpoint receipt chain is inconsistent');
+      }
+      checkpoint = receipt.next_cursor ?? receipt.previous_cursor;
+      lastDone = receipt.done;
+    }
+    if (pass.done !== lastDone || (index < passes.length - 1 && lastDone !== 1)) {
+      throw new Error('Job checkpoint pass termination does not match its receipts');
+    }
+  }
+
+  if (!latestPass || current?.pass_id !== latestPass.pass_id || state?.cursor !== checkpoint || state.done !== latestPass.done) {
+    throw new Error('Shared import cursor does not match the admitted job receipt chain');
+  }
+  return checkpoint;
+}
+
 function exactKeys(value: object, keys: string[], label: string): void {
   const actual = Object.keys(value).sort();
   const expected = [...keys].sort();
@@ -284,6 +427,7 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         ) {
           throw new Error('Job source, account, and stream are not registered in the bound graph');
         }
+        const lineageCursor = assertJobCheckpointLineage(db, claim, executionId, stream, job);
         const rulesJson = canonicalJson(job.rules);
         projectJobQueue({ projectId: job.projectId, events: [], ruleVersion: job.ruleVersion, rules: job.rules, manual: [] });
         const registeredRules = db
@@ -292,7 +436,9 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         if (registeredRules && registeredRules.rules_json !== rulesJson) throw new Error('Rule version is immutable');
         const existing = db
           .prepare(
-            'SELECT stream,pass_id,stage_id,scope_json,rule_version,rules_json,generation FROM job_passes WHERE run_id=? AND execution_id=?',
+            `SELECT j.stream,j.pass_id,j.stage_id,j.scope_json,j.rule_version,j.rules_json,j.generation,p.done
+             FROM job_passes j JOIN import_passes p ON p.stream=j.stream AND p.pass_id=j.pass_id
+             WHERE j.run_id=? AND j.execution_id=?`,
           )
           .get(claim.runId, executionId) as
           | {
@@ -303,6 +449,7 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
               rule_version: string;
               rules_json: string;
               generation: string;
+              done: number;
             }
           | undefined;
         if (existing) {
@@ -316,11 +463,26 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
           )
             throw new Error('Job pass binding changed');
           const checkpoint = db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream) as { cursor: string | null } | undefined;
-          return { passId: existing.pass_id, cursor: checkpoint?.cursor ?? null };
+          const current = db.prepare('SELECT pass_id FROM current_imports WHERE stream=?').get(stream) as { pass_id: string } | undefined;
+          const cursor = checkpoint?.cursor ?? null;
+          if (current?.pass_id === existing.pass_id && cursor === lineageCursor) {
+            return { passId: existing.pass_id, cursor };
+          }
+          if (existing.done === 1) {
+            const firstReceipt = db
+              .prepare('SELECT previous_cursor FROM graph_page_receipts WHERE run_id=? AND execution_id=? AND page_no=1')
+              .get(claim.runId, executionId) as { previous_cursor: string | null } | undefined;
+            if (firstReceipt) return { passId: existing.pass_id, cursor: firstReceipt.previous_cursor };
+          }
+          if (current?.pass_id !== existing.pass_id || cursor !== lineageCursor) {
+            throw new Error('Active job pass checkpoint is not bound to its receipt lineage');
+          }
+          return { passId: existing.pass_id, cursor };
         }
         if (db.prepare('SELECT 1 FROM claim_import_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
           throw new Error('Execution is already bound to a generic import pass');
         const checkpoint = hooks.beginJobImport(claim, stream, { runId: claim.runId, executionId, stageId });
+        if (checkpoint.cursor !== lineageCursor) throw new Error('Job checkpoint changed before its pass was opened');
         const owner = db.prepare('SELECT 1 FROM claim_import_passes WHERE pass_id=?').get(checkpoint.passId);
         if (owner) throw new Error('Import pass is already bound to an execution');
         db.prepare('INSERT INTO claim_import_passes(run_id,execution_id,stream,pass_id,generation) VALUES(?,?,?,?,?)').run(
