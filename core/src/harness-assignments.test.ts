@@ -45,7 +45,13 @@ async function fixture(t: TestContext) {
       snapshots: () => new SnapshotsService(data, new Git('git', env), new ProjectMembersService(data, 'git', env)),
       git: () => new Git('git', env),
     });
-  const target: AssignmentTarget = { projectPath: one, runId: 'run-b1', executionId: 'execution-b1', isolation: 'project-only' };
+  const target: AssignmentTarget = {
+    projectPath: one,
+    runId: 'run-b1',
+    executionId: 'execution-b1',
+    isolation: 'project-only',
+    expectedStageSha: await git.head(one),
+  };
   return { root, data, env, g, one, two, unknown, members, project, git, reopen, target };
 }
 
@@ -211,4 +217,77 @@ test('B1 membership version change and invalidated lease fail closed on reopen',
   await f.members.changeMembers(f.project.projectId, f.project.version, [f.one]);
   await assert.rejects(f.reopen().allocate(f.target, scope), /изменились/);
   assert.equal(fs.readFileSync(path.join(f.data, 'project-leases.json'), 'utf8'), before);
+});
+
+test('B1 SHA rejects an owner commit between normal begin revision and capture before any allocation', async (t) => {
+  const f = await fixture(t);
+  const expected = await f.git.head(f.one);
+  const port = f.reopen();
+  let allocations = 0;
+  let capturedHead = '';
+  const service = new HarnessService(f.data, f.env, {
+    async capture(target) {
+      // Real owner Git operation at the trusted capture boundary, after advance read its revision.
+      fs.writeFileSync(path.join(f.one, 'owner.txt'), 'owner commits between observations');
+      f.g(f.one, 'add', '.');
+      f.g(f.one, 'commit', '-q', '-m', 'owner advance before capture');
+      capturedHead = await f.git.head(f.one);
+      return port.capture(target);
+    },
+    async allocate(target, scope) {
+      allocations++;
+      return port.allocate(target, scope);
+    },
+  });
+  const started = await service.begin(f.one, 'Retain the stage revision', workflow());
+  const run = await terminal({ getHarnessRun: (id) => service.get(id) }, started.id);
+  const row = run.attempts[0].stages[0];
+  assert.notEqual(capturedHead, expected);
+  assert.equal(row.sha, expected);
+  assert.equal(allocations, 0, 'mismatched stage SHA must stop before first allocation');
+  assert.equal(row.assignment, undefined);
+  assert.equal(fs.existsSync(path.join(f.data, 'project-leases.json')), false);
+  assert.match(row.message!, /Ревизия выбранного участника изменилась/);
+  assert.equal(row.launchState, undefined);
+  assert.equal(row.ownerPid, undefined);
+  assert.equal(run.status, 'blocked');
+});
+
+test('B1 SHA matching normal begin retains the observed stage SHA in the selected member pin', async (t) => {
+  const f = await fixture(t);
+  const expected = await f.git.head(f.one);
+  const service = new HarnessService(f.data, f.env, f.reopen());
+  const started = await service.begin(f.one, 'Match the selected stage revision', workflow());
+  const run = await terminal({ getHarnessRun: (id) => service.get(id) }, started.id);
+  const row = run.attempts[0].stages[0];
+  assert.equal(row.sha, expected);
+  assert.equal(row.assignment?.pins[f.project.members[0].repoId], expected);
+  assert.match(row.message!, /^Рабочая копия назначена;/);
+  assert.equal(row.launchState, undefined);
+});
+
+test('B1 SHA normal begin matches the physical selected member rather than membership index zero', async (t) => {
+  const f = await fixture(t);
+  const [first, selected] = f.project.members;
+  const expected = await f.git.head(f.two);
+  assert.notEqual(await f.git.head(f.one), expected);
+  const access = f.members.getProjectAccess(f.project.projectId);
+  await f.members.saveProjectAccess(f.project.projectId, f.project.version, access.accessVersion, {
+    executor: { [selected.repoId]: 'write' },
+  });
+  const service = new HarnessService(f.data, f.env, f.reopen());
+  const started = await service.begin(f.two, 'Use the actual second member', workflow());
+  const run = await terminal({ getHarnessRun: (id) => service.get(id) }, started.id);
+  const row = run.attempts[0].stages[0];
+  assert.equal(row.sha, expected);
+  assert.equal(row.assignment?.pins[selected.repoId], expected);
+  assert.notEqual(row.assignment?.pins[first.repoId], expected);
+  assert.deepEqual(row.assignment?.grants, { [selected.repoId]: 'write' });
+  assert.match(row.message!, /^Рабочая копия назначена;/);
+  const leases = await f
+    .reopen()
+    .allocate({ ...f.target, projectPath: f.two, runId: run.id, executionId: row.executionId! }, row.assignment!);
+  assert.equal(leases.length, 1);
+  assert.equal(leases[0].repoId, selected.repoId);
+  assert.equal(leases[0].base, row.sha);
 });

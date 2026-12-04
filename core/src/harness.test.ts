@@ -1559,6 +1559,7 @@ test('B1 persists execution ID then scope before allocation and keeps the workfl
       calls.push('capture');
       const saved = JSON.parse(fs.readFileSync(path.join(data, 'harness/runs', `${target.runId}.json`), 'utf8')) as HarnessRun;
       assert.equal(saved.attempts[0].stages[0].executionId, target.executionId);
+      assert.equal(saved.attempts[0].stages[0].sha, target.expectedStageSha);
       assert.equal(saved.attempts[0].stages[0].assignment, undefined);
       return scope;
     },

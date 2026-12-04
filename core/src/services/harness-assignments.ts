@@ -6,7 +6,13 @@ import type { ProjectMembersService } from './project-members.js';
 import { pinKey, type ExecutionBinding, type SnapshotsService } from './snapshots.js';
 
 export type AssignmentScope = Pick<ExecutionBinding, 'projectId' | 'memberVersion' | 'accessVersion' | 'pins' | 'grants'>;
-export type AssignmentTarget = { projectPath: string; runId: string; executionId: string; isolation: 'read-only' | 'project-only' };
+export type AssignmentTarget = {
+  projectPath: string;
+  runId: string;
+  executionId: string;
+  isolation: 'read-only' | 'project-only';
+  expectedStageSha: string;
+};
 
 /** Trusted core port; never accept authority or lease paths from IPC. */
 export interface HarnessAssignments {
@@ -41,8 +47,8 @@ export function harnessAssignments(services: {
       if (matches.length !== 1) throw new Error('Проект не зарегистрирован однозначно');
       return members.withProjectAuthority(matches[0].projectId, async ({ project, accessVersion, stages }) => {
         const current = physicalRoot(target.projectPath);
-        if (!samePath(current, root) || !project.members.some((member) => samePath(member.root, current)))
-          throw new Error('Физический участник проекта изменился');
+        const selected = project.members.find((member) => samePath(member.root, current));
+        if (!samePath(current, root) || !selected) throw new Error('Физический участник проекта изменился');
         const git = services.git();
         const pins: Record<string, string> = {};
         const grants: Record<string, 'read' | 'write'> = {};
@@ -53,6 +59,9 @@ export function harnessAssignments(services: {
           if (right === 'read' || right === 'write') grants[member.repoId] = target.isolation === 'read-only' ? 'read' : right;
         }
         pinKey(pins);
+        if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(target.expectedStageSha)) throw new Error('Нужна полная ожидаемая ревизия этапа');
+        if (pins[selected.repoId] !== target.expectedStageSha.toLowerCase())
+          throw new Error('Ревизия выбранного участника изменилась после проверки этапа');
         if (!Object.keys(grants).length) throw new Error('Исполнителю не выдан ни один доступный участник');
         return { projectId: project.projectId, memberVersion: project.version, accessVersion, pins, grants };
       });

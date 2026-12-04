@@ -1562,7 +1562,13 @@ export class HarnessService {
         if (stage.role === 'executor' && stage.adapter === 'codex' && this.assignments) {
           result.executionId ??= randomUUID();
           this.save(run);
-          const target = { projectPath: run.projectPath, runId: run.id, executionId: result.executionId, isolation: stage.isolation };
+          const target = {
+            projectPath: run.projectPath,
+            runId: run.id,
+            executionId: result.executionId,
+            isolation: stage.isolation,
+            expectedStageSha: result.sha,
+          };
           try {
             if (!result.assignment) {
               result.assignment = await this.assignments.capture(target);
