@@ -19,6 +19,7 @@ import {
 import { KIND_OPTIONS, StageEditor } from './StageEditor';
 import { GraphEditor } from './GraphEditor';
 import { RunDetails, STATUS } from './RunDetails';
+import { Schedules } from './Schedules';
 import { HarnessOperations, hasUnlimitedCycles, isOrdinaryRun, type HarnessOperation, type HarnessRequest } from './operations';
 
 export function HarnessScreen({ initialProject }: { initialProject?: string }) {
@@ -283,6 +284,16 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const refreshSelection = () => {
     setPollError('');
     setSelectionEpoch(operations.current.retrySelection());
+    redrawAuthority();
+  };
+  const openScheduleRun = (id: string) => {
+    if (operations.current.busy) return;
+    operations.current.selectRun(id, true);
+    setSelectionEpoch(operations.current.selectedGeneration);
+    setRun(operations.current.getRun(project, id));
+    setRunId(id);
+    setPollError('');
+    setHistoryReload((revision) => revision + 1);
     redrawAuthority();
   };
   const chooseProject = (path: string) => {
@@ -709,6 +720,9 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                 </section>
               </>
             )
+          )}
+          {project && (
+            <Schedules project={project} api={bridge.core} historyApi={bridge.core} workflowDirty={dirty} onOpenRun={openScheduleRun} />
           )}
           {project && (
             <section className="harness-history" aria-label="История прогонов">
