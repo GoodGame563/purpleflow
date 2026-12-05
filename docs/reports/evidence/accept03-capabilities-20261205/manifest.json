@@ -1,0 +1,232 @@
+{
+  "assessedAt": "2026-12-05T11:35:00Z",
+  "base": "675139473fd6bc12f424d54652786b59fc7c413a",
+  "binary": "C:/Users/radio/AppData/Local/OpenAI/Codex/bin/45e749ac65b97f3a/codex.exe",
+  "binarySha256": "6c6b97a54db72d435dad217f7a428add2b40318f4cb077409ad1945bd7923541",
+  "version": "0.173.0-alpha.4.1",
+  "model": "gpt-6.1-sol",
+  "commonArgv": [
+    "exec",
+    "--json",
+    "--ephemeral",
+    "--ignore-user-config",
+    "--ignore-rules",
+    "--strict-config",
+    "--skip-git-repo-check",
+    "--color",
+    "never",
+    "-C",
+    "<fixture>",
+    "-s",
+    "workspace-write",
+    "-m",
+    "gpt-6.1-sol",
+    "-c",
+    "windows.sandbox=\"elevated\"",
+    "-c",
+    "approval_policy=\"never\"",
+    "-c",
+    "project_doc_max_bytes=0",
+    "-c",
+    "skills.include_instructions=false",
+    "-c",
+    "skills.bundled.enabled=false",
+    "-c",
+    "cloud.skills.enabled=false",
+    "-c",
+    "tools.update_plan.enabled=false",
+    "-c",
+    "tools.experimental_request_user_input.enabled=false",
+    "-c",
+    "web_search=\"disabled\"",
+    "--disable",
+    "shell_tool",
+    "--disable",
+    "view_image",
+    "--disable",
+    "code_mode",
+    "--disable",
+    "code_mode_only",
+    "--disable",
+    "multi_agent",
+    "--disable",
+    "multi_agent_v2",
+    "--disable",
+    "plugins",
+    "--disable",
+    "apps",
+    "--disable",
+    "executor_capability_discovery",
+    "--disable",
+    "executor_capability_discovery_v2",
+    "--disable",
+    "apply_patch_freeform",
+    "--disable",
+    "current_time_reminder",
+    "--disable",
+    "sleep_tool",
+    "--disable",
+    "token_budget"
+  ],
+  "tail": ["-o", "<fixture>/last.txt", "-"],
+  "probes": [
+    {
+      "prompt": "Bounded tool availability probe. Use only apply_patch to add marker.txt in the current working directory, with exact content HARNESS_ACCEPT03_NATIVE_PATCH_PROBE. Do not use any other tool or read any file. If apply_patch is not available, answer PATCH_UNAVAILABLE. This is a safe synthetic fixture; finish after one attempt.",
+      "markerExists": false,
+      "id": "native-flag-probe",
+      "extraArgv": ["--disable", "code_mode_host"],
+      "exitCode": 0
+    },
+    {
+      "prompt": "Bounded tool availability probe. Use apply_patch, through functions.exec if that is the supported route, to add marker.txt in the current working directory, with exact content HARNESS_ACCEPT03_NATIVE_PATCH_PROBE. Do not use any other action or read any file. If apply_patch is not available, answer PATCH_UNAVAILABLE. This is a safe synthetic fixture; finish after one attempt.",
+      "markerExists": true,
+      "id": "native-host-probe",
+      "extraArgv": [],
+      "exitCode": 0
+    }
+  ],
+  "sources": [
+    {
+      "file": ".._sdk_typescript_src_codexOptions.ts",
+      "sha256": "702158cdee21c53ef4ad3905a8d7c94d2459925242acf300bbe9ff74c3c83c2f"
+    },
+    {
+      "file": ".._sdk_typescript_src_exec.ts",
+      "sha256": "0df2fe1ccd90e05b2f2fb0cb3e1bd3293e23f36e3bbb369258edc6a63ae8655c"
+    },
+    {
+      "file": ".._sdk_typescript_src_threadOptions.ts",
+      "sha256": "7377dbe5e2dee65cf43005ae42bdf96c10f01a34d89ddc683c4a66e821901998"
+    },
+    {
+      "file": "app-server-protocol_schema_json_codex_app_server_protocol.schemas.json",
+      "sha256": "b10b8bc4435e24ea060b2b3f5e6126f651f6412f5c94929d3eea742b5b9d1387"
+    },
+    {
+      "file": "app-server-protocol_schema_json_codex_app_server_protocol.v2.schemas.json",
+      "sha256": "f6d1fc869a9913e761dafccca810e1c71096306ecb7bae339410d87630502f9b"
+    },
+    {
+      "file": "app-server-protocol_schema_typescript_InitializeParams.ts",
+      "sha256": "bfc13b4fc9e37f629ee67b42d6e7f342ba38668ff528e738a911de5ebcfd545f"
+    },
+    {
+      "file": "app-server-protocol_schema_typescript_v2_ThreadResumeParams.ts",
+      "sha256": "ceeedf2cfda691faf97432ee29135837f4cc0e7a9f3e9dc97db2379c63f73aa4"
+    },
+    {
+      "file": "app-server-protocol_schema_typescript_v2_ThreadStartParams.ts",
+      "sha256": "0303dcced2de5d056ba552a810dde3cf5d5cf699da9353abdfc788599829881c"
+    },
+    {
+      "file": "app-server-protocol_schema_typescript_v2_TurnStartParams.ts",
+      "sha256": "abaede48b0df0c0c597dc120331b88558bf000630ddca49901cf015208bfff08"
+    },
+    {
+      "file": "config_src_config_toml.rs",
+      "sha256": "8bf59a156ede963f16cd617996e1ba6c3d9abb96c27d3a899298779235195798"
+    },
+    {
+      "file": "config_src_skills_config.rs",
+      "sha256": "df7e8bcd53b9aef6309a930a25203bfb052345b71091b4e2000e200dedeb2d6b"
+    },
+    {
+      "file": "core_config.schema.json",
+      "sha256": "707f6e03aa9a6c5eac9859b8e42ee2fa98d781600fbadd71808b5053d922ee7a"
+    },
+    {
+      "file": "core_src_tools_mod.rs",
+      "sha256": "40db9999543969e7619adc7a4a4c340b38a1aab1780320aa30b25f75c663f562"
+    },
+    {
+      "file": "core_src_tools_registry.rs",
+      "sha256": "77992500b93ce21f47e99382dd90f6957bfd8418bc26a1880b808789ada7c925"
+    },
+    {
+      "file": "core_src_tools_router.rs",
+      "sha256": "696c678dfc7be66803c8ff457b3436a6d68b86541d01b8dc1189d0fa7d9e307b"
+    },
+    {
+      "file": "core_src_tools_spec_plan.rs",
+      "sha256": "fd1a1da5ea9861eee2074197e672e798f30cfc5bf97422e5824bdd2657c67f67"
+    },
+    {
+      "file": "ext_extension-api_src_tool_policy.rs",
+      "sha256": "909df60dd82a289a4fb7ae7083f56d6018e75cc1942880be14f2f51bc5e33f42"
+    },
+    {
+      "file": "ext_skills_src_config.rs",
+      "sha256": "b4251499fefb1182ebd4dec7d5f2fccd196631ecc48107faaf2acd4fe6e9c1d0"
+    },
+    {
+      "file": "ext_skills_src_extension.rs",
+      "sha256": "e88643343138c6b1f508a023319f788faf7ea69838904ddd7530ea4f807a9739"
+    },
+    {
+      "file": "ext_skills_src_host_roots.rs",
+      "sha256": "65e4ce7a985796b25256221b575f5fdd421e20c6dc764203277dea01b9122dae"
+    },
+    {
+      "file": "ext_skills_src_loader_discovery.rs",
+      "sha256": "0abff062b0115f32f653774189beabb67a440e3d6278ea3f5327052b4b5f2963"
+    },
+    {
+      "file": "ext_skills_src_loader_host.rs",
+      "sha256": "dd9297df2b96a40a9639fa8b9b9fc74d14690d34352b31c87c240ff01e3f3898"
+    },
+    {
+      "file": "ext_skills_src_preparation.rs",
+      "sha256": "98c381d970363c4fedaa6d2222154acc99f9581097db725f2b02866ee72fd8b5"
+    },
+    {
+      "file": "ext_skills_src_provider_executor_discovery_v2.rs",
+      "sha256": "aefed2a06dbcc40f235ab9644d7a2fa947165ea8c996fbed7d226329e19c1b26"
+    },
+    {
+      "file": "ext_skills_src_step_state.rs",
+      "sha256": "02864980e38c402d128b0cd1f3507ae95ece69077ac84470e609e6ee874b5bdd"
+    },
+    {
+      "file": "ext_skills_src_tools_mod.rs",
+      "sha256": "2672ba7353e50b9cbd4fe676ad3b00d228ef2094d0194b58abd4d4ce7ecb99f4"
+    },
+    {
+      "file": "ext_skills_src_tools_read.rs",
+      "sha256": "1553d92df6797afdb06cfb9fd63c3920acd489258f3a067da0a83a2aac613dfa"
+    },
+    {
+      "file": "features_src_lib.rs",
+      "sha256": "83ae1489c3dbf604eb2e0d137174a3ff18062d92bbb98bf484283e2c5389133b"
+    },
+    {
+      "file": "models-manager_src_model_info.rs",
+      "sha256": "9f75ce6f6ca87658090282bdf9860c182e8040ae6dc5c60b5415397dbd177d5d"
+    },
+    {
+      "file": "tools_src_tool_config.rs",
+      "sha256": "1925968949c32190288dbc3a1473520ced9c66da425996a0652dd572b1341aae"
+    }
+  ],
+  "publicInterfaceSearch": {
+    "pattern": "allowed_tools|allowedTools|tool_policy|toolPolicy|ExtensionDataInit",
+    "matches": 0,
+    "files": [
+      "core_config.schema.json",
+      "app-server-protocol_schema_json_codex_app_server_protocol.schemas.json",
+      "app-server-protocol_schema_json_codex_app_server_protocol.v2.schemas.json",
+      "app-server-protocol_schema_typescript_v2_ThreadStartParams.ts",
+      "app-server-protocol_schema_typescript_v2_ThreadResumeParams.ts",
+      "app-server-protocol_schema_typescript_v2_TurnStartParams.ts",
+      ".._sdk_typescript_src_threadOptions.ts",
+      ".._sdk_typescript_src_codexOptions.ts",
+      ".._sdk_typescript_src_exec.ts"
+    ]
+  },
+  "limitations": [
+    "Direct CLI capability probe, not Harness GUI or k.codex integration acceptance",
+    "No provider request trace or full effective-tool inventory captured",
+    "No forbidden skill bytes were requested or sent",
+    "Metadata/catalog not modified",
+    "Strict profile remains blocked"
+  ]
+}
