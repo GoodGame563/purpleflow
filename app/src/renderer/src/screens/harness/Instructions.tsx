@@ -59,6 +59,29 @@ export function InstructionSelection({
           <span className="harness-meta">{LEVEL[doc.level]}</span>
         </label>
       ))}
+      {projection &&
+        Array.from(new Set([...choice.enabled, ...choice.disabled]))
+          .filter((id) => !projection?.availableDocs.some((doc) => doc.id === id))
+          .map((id) => (
+            <div className="field" key={`stale:${id}`}>
+              <span>{id} · недоступен для этого проекта/этапа</span>
+              <Button
+                aria-label={`Удалить недоступный документ ${id} из выбора`}
+                onClick={() =>
+                  onChange({
+                    ...stage,
+                    instructionChoice: {
+                      ...choice,
+                      enabled: choice.enabled.filter((entry) => entry !== id),
+                      disabled: choice.disabled.filter((entry) => entry !== id),
+                    },
+                  })
+                }
+              >
+                Удалить из выбора
+              </Button>
+            </div>
+          ))}
       <Field
         label="Дополнительная инструкция этого этапа"
         hint="Сохраняется в шаблоне и снимке запуска вместе с основной инструкцией исполнителя"
@@ -88,6 +111,7 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
+  const [conflict, setConflict] = useState(false);
   const text = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     let active = true;
@@ -111,6 +135,8 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
     };
   }, [project, reload]);
   const select = (id: string) => {
+    setConflict(false);
+    setError('');
     setEditing(id);
     const doc = documents.find((doc) => doc.id === id);
     setDraft(
@@ -138,7 +164,7 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
     setError('');
   };
   const save = async () => {
-    if (revision === undefined) return;
+    if (revision === undefined || conflict) return;
     setBusy(true);
     setError('');
     try {
@@ -148,8 +174,19 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
       setDocuments((docs) => [...docs.filter((doc) => doc.id !== saved.document.id), saved.document]);
       onSaved();
     } catch (error) {
-      setError(cleanErr(error));
-      setRevision(undefined);
+      const message = cleanErr(error);
+      setError(message);
+      if (/instruction revision conflict/i.test(message)) {
+        setConflict(true);
+        try {
+          const latest = await bridge.core.getHarnessInstructionDocuments(project);
+          setDocuments(latest.documents);
+          setRevision(latest.revision);
+        } catch (refreshError) {
+          setError(`${message} Не удалось загрузить актуальную версию: ${cleanErr(refreshError)}`);
+          setRevision(undefined);
+        }
+      }
     } finally {
       setBusy(false);
     }
@@ -182,6 +219,34 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
           />
         </Field>
         {draft.level === 'stage' && <p className="harness-meta">Область документа: этап {draft.stage ?? stageId}</p>}
+        {conflict && (
+          <div className="harness-error" role="alert">
+            <p>{error || 'Документ изменился после загрузки. Черновик сохранён и не будет записан поверх новой версии без выбора.'}</p>
+            <p>Сравните свой черновик с актуальным документом перед продолжением.</p>
+            {documents.find((doc) => doc.id === editing) && (
+              <details>
+                <summary>Актуальная версия {editing}</summary>
+                <pre className="harness-output">
+                  {JSON.stringify(
+                    documents.find((doc) => doc.id === editing),
+                    null,
+                    2,
+                  )}
+                </pre>
+              </details>
+            )}
+            <Button onClick={() => select(editing)}>Загрузить актуальный документ и отбросить мой черновик</Button>
+            <Button
+              onClick={() => {
+                setConflict(false);
+                setError('');
+              }}
+              disabled={revision === undefined}
+            >
+              Я сравнил версии; разрешить сохранить мой черновик поверх актуальной
+            </Button>
+          </div>
+        )}
         <label className="field">
           <span>
             <input
@@ -218,12 +283,16 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
             </Button>
           </section>
         ))}
-        {error && (
+        {error && !conflict && (
           <p className="harness-error" role="alert">
             {error}
           </p>
         )}
-        <Button busy={busy} disabled={revision === undefined || !draft.text.trim() || !draft.id.trim()} onClick={() => void save()}>
+        <Button
+          busy={busy}
+          disabled={revision === undefined || conflict || !draft.text.trim() || !draft.id.trim()}
+          onClick={() => void save()}
+        >
           Сохранить новую версию документа
         </Button>
         <Button onClick={() => setReload((count) => count + 1)}>Обновить список и ревизию</Button>
@@ -306,13 +375,21 @@ export function RunInstructions({ run, cycle }: { run: HarnessRun; cycle: number
   useEffect(() => {
     if (!opened) return;
     let active = true;
+    setSnapshot(undefined);
+    setError('');
     void bridge.core
       .getHarnessRunInstructions(run.projectPath, run.id, cycle)
       .then((snapshot) => {
-        if (active) setSnapshot(snapshot);
+        if (active) {
+          setSnapshot(snapshot);
+          setError('');
+        }
       })
       .catch((error) => {
-        if (active) setError(cleanErr(error));
+        if (active) {
+          setSnapshot(undefined);
+          setError(cleanErr(error));
+        }
       });
     return () => {
       active = false;

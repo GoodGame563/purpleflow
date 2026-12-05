@@ -682,7 +682,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                               onChange={updateStage}
                             />
                             <InstructionDocuments
-                              key={`${project}:${selected.id}`}
+                              key={project}
                               project={project}
                               stageId={selected.id}
                               onSaved={() => setInstructionRevision((revision) => revision + 1)}
