@@ -18,6 +18,8 @@ export function StageEditor({
   graph?: boolean;
 }) {
   const update = (patch: Partial<StageDraft>) => onChange({ ...stage, ...patch });
+  const canConfigurePageImport = graph && stage.kind === 'program';
+  const showPageImport = canConfigurePageImport || !!stage.pageImport;
   const roleOptions = graph
     ? [
         ...ROLE_OPTIONS.filter((role) => role.value === 'checks'),
@@ -64,6 +66,16 @@ export function StageEditor({
           <Input inputMode="decimal" value={stage.seconds} onChange={(e) => update({ seconds: e.target.value })} />
         </Field>
       </div>
+      {stage.kind !== 'program' && stage.pageImport && (
+        <>
+          <Field label="Постраничный импорт">
+            <input type="checkbox" checked aria-label="Постраничный импорт" onChange={() => update({ pageImport: undefined })} />
+          </Field>
+          <p className="harness-error">
+            Постраничный импорт поддерживается только для программы в графе. Отключите его или верните этап программы в граф.
+          </p>
+        </>
+      )}
       {stage.kind === 'agent' && !graph && (
         <Field label="Режим Codex">
           <Select
@@ -98,6 +110,57 @@ export function StageEditor({
           <Field label="Аргументы · JSON-массив строк" hint={'Например: ["-e", "process.stdout.write(\'harness-ok\')"]'}>
             <TextArea className="mono" rows={4} value={stage.args} onChange={(e) => update({ args: e.target.value })} />
           </Field>
+          {showPageImport && (
+            <>
+              <Field label="Постраничный импорт">
+                <input
+                  type="checkbox"
+                  checked={!!stage.pageImport}
+                  aria-label="Постраничный импорт"
+                  onChange={(event) => {
+                    if (!event.target.checked) update({ pageImport: undefined });
+                    else if (canConfigurePageImport) update({ pageImport: { version: 1, sourceId: '', accountId: '', streamId: '' } });
+                  }}
+                />
+              </Field>
+              {stage.pageImport && canConfigurePageImport && (
+                <>
+                  <p className="harness-note">
+                    Программа получает курсор в JSON через stdin и возвращает JSON-страницу через stdout; подтверждённый курсор сохраняется.
+                    Режим «Доверенный хост» даёт скрипту права учётной записи Windows и не является песочницей.
+                  </p>
+                  <div className="harness-fields">
+                    <Field label="Источник страниц">
+                      <Input
+                        value={stage.pageImport.sourceId}
+                        maxLength={512}
+                        onChange={(event) => update({ pageImport: { ...stage.pageImport!, sourceId: event.target.value } })}
+                      />
+                    </Field>
+                    <Field label="Аккаунт">
+                      <Input
+                        value={stage.pageImport.accountId}
+                        maxLength={512}
+                        onChange={(event) => update({ pageImport: { ...stage.pageImport!, accountId: event.target.value } })}
+                      />
+                    </Field>
+                    <Field label="Поток">
+                      <Input
+                        value={stage.pageImport.streamId}
+                        maxLength={512}
+                        onChange={(event) => update({ pageImport: { ...stage.pageImport!, streamId: event.target.value } })}
+                      />
+                    </Field>
+                  </div>
+                </>
+              )}
+              {stage.pageImport && !canConfigurePageImport && (
+                <p className="harness-error">
+                  Постраничный импорт поддерживается только для программы в графе. Отключите его или верните этап программы в граф.
+                </p>
+              )}
+            </>
+          )}
           <Field label="Доступ программы">
             <Select
               ariaLabel="Доступ программы"

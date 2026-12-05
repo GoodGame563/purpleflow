@@ -1,4 +1,4 @@
-import type { HarnessEdge, HarnessEvidence, HarnessRole, HarnessStage, HarnessWorkflow } from '@purpleflow/core';
+import type { HarnessEdge, HarnessEvidence, HarnessRole, HarnessStage, HarnessWorkflow, PageImport } from '@purpleflow/core';
 
 export const ROLE_OPTIONS: { value: HarnessRole; label: string }[] = [
   { value: 'planner', label: 'Планировщик' },
@@ -24,6 +24,7 @@ export interface StageDraft {
   instructions: string;
   skills: string;
   tools: string;
+  pageImport?: PageImport;
   runtime?: Extract<HarnessStage, { kind: 'agent' }>['runtime'];
 }
 export interface WorkflowDraft {
@@ -48,6 +49,7 @@ export function stageDraft(stage: HarnessStage): StageDraft {
     instructions: stage.kind === 'program' ? '' : stage.profile.instructions,
     skills: stage.kind === 'program' ? '' : stage.profile.skills.join('\n'),
     tools: stage.kind === 'program' ? '' : stage.profile.tools.join('\n'),
+    ...(stage.kind === 'program' && stage.pageImport ? { pageImport: { ...stage.pageImport } } : {}),
     ...(stage.kind === 'agent' && stage.runtime ? { runtime: { ...stage.runtime } } : {}),
   };
 }
@@ -91,6 +93,7 @@ export function buildWorkflow(draft: WorkflowDraft): HarnessWorkflow {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 86400000)
       throw new Error(`${label}: время должно быть положительным числом секунд с точностью до миллисекунды, не более 86400`);
     const base = { id: stage.id, title: stage.title.trim(), role: stage.role, timeoutMs };
+    if (stage.pageImport && draft.edges === undefined) throw new Error(`${label}: постраничный импорт доступен только для графа`);
     if (stage.kind === 'program') {
       if (!stage.command.trim()) throw new Error(`${label}: укажите исполняемый файл`);
       return {
@@ -99,8 +102,10 @@ export function buildWorkflow(draft: WorkflowDraft): HarnessWorkflow {
         command: stage.command.trim(),
         args: stringArray(stage.args, `${label}, аргументы`),
         isolation: stage.isolation === 'trusted-host' ? 'trusted-host' : 'project-only',
+        ...(stage.pageImport ? { pageImport: { ...stage.pageImport } } : {}),
       };
     }
+    if (stage.pageImport) throw new Error(`${label}: постраничный импорт доступен только для программы`);
     if (!stage.model.trim() || !stage.effort.trim()) throw new Error(`${label}: укажите модель и reasoning`);
     const profile = {
       model: stage.model.trim(),

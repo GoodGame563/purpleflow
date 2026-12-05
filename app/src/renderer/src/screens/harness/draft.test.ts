@@ -110,6 +110,70 @@ test('an edgeless graph stays parallel on reopen and edge rows edit one shared l
   assert.deepEqual(removeGraphEdge(edges, 0), []);
 });
 
+test('graph program page import round trips, can be disabled, and rejects linear or non-program use', () => {
+  const graph: HarnessWorkflow = {
+    version: 2,
+    name: 'Импорт страниц',
+    stages: [
+      {
+        id: 'import',
+        title: 'Получить страницы',
+        role: 'checks',
+        kind: 'program',
+        command: 'python',
+        args: ['pages.py'],
+        timeoutMs: 30000,
+        isolation: 'trusted-host',
+        pageImport: { version: 1, sourceId: 'site', accountId: 'primary', streamId: 'inbox' },
+      },
+      {
+        id: 'stdout',
+        title: 'Обычный вывод',
+        role: 'checks',
+        kind: 'program',
+        command: 'python',
+        args: ['-c', 'print("kept")'],
+        timeoutMs: 10000,
+        isolation: 'trusted-host',
+      },
+      {
+        id: 'review',
+        title: 'Проверка',
+        role: 'executor',
+        kind: 'agent',
+        adapter: 'codex',
+        timeoutMs: 60000,
+        isolation: 'project-only',
+        profile: { model: 'gpt-6.1-sol', effort: 'high', instructions: '', skills: [], tools: [] },
+        runtime: {
+          kind: 'purpleflow',
+          model: 'gpt-6.1-sol',
+          effort: 'high',
+          instructions: 'unchanged runtime',
+          access: 'builtin-workspace-write',
+        },
+      },
+    ],
+    edges: [],
+  };
+  const draft = workflowDraft(graph);
+  assert.deepEqual(buildWorkflow(draft), graph);
+
+  draft.stages[0].pageImport = undefined;
+  const disabled = buildWorkflow(draft);
+  assert.equal(Object.hasOwn(disabled.stages[0], 'pageImport'), false);
+  assert.deepEqual(disabled.stages[1], graph.stages[1]);
+  assert.deepEqual(disabled.stages[2], graph.stages[2]);
+
+  const linear = workflowDraft(graph);
+  linear.edges = undefined;
+  assert.throws(() => buildWorkflow(linear), /только для графа/);
+
+  const nonProgram = workflowDraft(graph);
+  nonProgram.stages[0].kind = 'external';
+  assert.throws(() => buildWorkflow(nonProgram), /только для программы/);
+});
+
 test('linear checks convert to pass edges; deleting a stage removes incident edges', () => {
   const draft = workflowDraft({ ...workflow, stages: workflow.stages.slice(0, 1).map((stage) => ({ ...stage, role: 'checks' })) });
   draft.stages.push({ ...draft.stages[0], id: 'check-2', title: 'Вторая проверка' });
