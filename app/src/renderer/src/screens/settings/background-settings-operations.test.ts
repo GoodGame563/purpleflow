@@ -119,3 +119,27 @@ test('responses after leaving settings do not update a disposed observer', async
   await read;
   assert.equal(operations.snapshot().status, null);
 });
+
+test('resolved OS read error is unknown and cannot authorize a toggle until a successful recheck', async () => {
+  const unreadable = status(false);
+  unreadable.login.error = 'Cannot read login item';
+  let reads = 0;
+  const changes: boolean[] = [];
+  const operations = new BackgroundSettingsOperations(
+    api({
+      backgroundStatus: async () => (++reads === 1 ? unreadable : status(true)),
+      setBackgroundAutostart: async (enabled) => {
+        changes.push(enabled);
+        return status(enabled);
+      },
+    }),
+  );
+  await operations.refresh();
+  await operations.setAutostart(true);
+  assert.deepEqual(changes, []);
+  assert.equal(operations.snapshot().status?.login.error, 'Cannot read login item');
+  await operations.refresh();
+  await operations.setAutostart(false);
+  assert.deepEqual(changes, [false]);
+  assert.equal(operations.snapshot().status?.login.enabled, false);
+});

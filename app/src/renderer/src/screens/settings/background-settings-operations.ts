@@ -40,7 +40,7 @@ export class BackgroundSettingsOperations {
     }
   }
   async setAutostart(enabled: boolean) {
-    if (!this.alive || this.state.busy || !this.state.status?.login.supported) return;
+    if (!this.alive || this.state.busy || !this.state.status?.login.supported || this.state.status.login.error) return;
     const epoch = ++this.epoch;
     this.update({ busy: true, loading: false, error: '' });
     try {

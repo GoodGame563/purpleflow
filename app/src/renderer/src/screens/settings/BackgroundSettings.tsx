@@ -29,20 +29,26 @@ export function BackgroundSettings({ api }: { api: BackgroundSettingsApi }) {
             {status.enabled ? 'Фоновая работа включена' : 'Фоновая работа недоступна'} ·{' '}
             {status.trayAvailable ? 'значок трея доступен' : 'значок трея недоступен'}
           </p>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={status.login.enabled}
-            className={`switch ${status.login.enabled ? 'is-on' : ''}`}
-            disabled={busy || loading || !status.login.supported}
-            onClick={() => void operations.setAutostart(!status.login.enabled)}
-          >
-            <i />
-            <span>Запускать Harness при входе в Windows</span>
-          </button>
-          <p className="field-hint">
-            {busy ? 'Изменение регистрации…' : `Состояние ОС: автозапуск ${status.login.enabled ? 'включён' : 'выключен'}`}
-          </p>
+          {status.login.error ? (
+            <p role="status">Состояние автозапуска ОС не подтверждено. Повторите проверку.</p>
+          ) : (
+            <>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={status.login.enabled}
+                className={`switch ${status.login.enabled ? 'is-on' : ''}`}
+                disabled={busy || loading || !status.login.supported}
+                onClick={() => void operations.setAutostart(!status.login.enabled)}
+              >
+                <i />
+                <span>Запускать Harness при входе в Windows</span>
+              </button>
+              <p className="field-hint">
+                {busy ? 'Изменение регистрации…' : `Состояние ОС: автозапуск ${status.login.enabled ? 'включён' : 'выключен'}`}
+              </p>
+            </>
+          )}
           {!status.login.supported && <p className="field-hint">Автозапуск доступен в установленной Windows-сборке.</p>}
           <p className="field-hint">
             Расписания работают после входа в Windows, пока компьютер включён. После сна пропущенные интервалы объединяются в один запуск.
