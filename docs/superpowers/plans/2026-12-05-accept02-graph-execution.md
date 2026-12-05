@@ -25,5 +25,5 @@
 - [x] Execute owned commands under existing graph gate; retain lock through READY/admission, immediately block admission on stop, save exact output proof before page commit.
 - [x] Persist each page boundary and resume the same execution/pass; never launch a second command from repeated beginClaim.
 - [x] Implement read-only inspectClaim, controlled stopClaim and recovery before lost-owner inspection; prove all issued stops before safe finish/abandonment. Synthetic coverage passes; actual qualification remains separate.
-- [ ] Run targeted synthetic unit tests, types/lint/format and diff. Coordinate actual owned Python evidence with Root separately.
+- [x] Run targeted synthetic unit tests, types/lint/format and diff. Coordinate actual owned Python evidence with Root separately. Exact 28dd0b9 actual happy-path evidence is recorded separately; subsequent source packet passes 54 existing Harness and 12 focused Graph tests.
 - [ ] Commit source/tests as a logical reviewed candidate, documenting provisional dependencies and remaining real execution gates.

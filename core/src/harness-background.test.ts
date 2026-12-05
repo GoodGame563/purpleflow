@@ -404,3 +404,43 @@ test('scheduled public reads quarantine ambiguous graph locks without changing p
   assert.deepEqual(fs.readFileSync(file), before);
   assert.equal(fs.readFileSync(file + '.lock', 'utf8'), '0\nHARNESS_GRAPH_V2');
 });
+
+test('ordinary graph branch lookup failure stays inside the existing fault settlement', async (t) => {
+  const f = await fixture(t, false);
+  const prototype = Object.getPrototypeOf(f.service);
+  const load = Object.getOwnPropertyDescriptor(prototype, 'load')!.value.bind(f.service) as (id: string) => HarnessRun | null;
+  const execute = Object.getOwnPropertyDescriptor(prototype, 'executeGraphProgram')!.value.bind(f.service) as (
+    id: string,
+    task: unknown,
+  ) => Promise<void>;
+  let reserved: { id: string; task: unknown } | undefined;
+  let commands = 0;
+  Object.defineProperty(f.service, 'launchGraphProgram', {
+    value: (id: string, task: unknown) => {
+      reserved = { id, task };
+    },
+  });
+  Object.defineProperty(f.service, 'executeProgram', {
+    value: async () => {
+      commands++;
+      throw new Error('ordinary fixture must not spawn');
+    },
+  });
+  const run = await f.service.begin(f.project, 'Ordinary branch read failure', f.snapshot.workflow);
+  assert.ok(reserved);
+  let fail = true;
+  Object.defineProperty(f.service, 'load', {
+    value: (id: string) => {
+      if (fail) {
+        fail = false;
+        throw new Error('injected graph branch lookup failure');
+      }
+      return load(id);
+    },
+  });
+  await assert.doesNotReject(execute(reserved.id, reserved.task));
+  const settled = await f.service.get(run.id);
+  assert.equal(commands, 0);
+  assert.equal(settled?.status, 'interrupted');
+  assert.match(settled?.storageFault ?? '', /injected graph branch lookup failure/);
+});

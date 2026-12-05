@@ -1760,7 +1760,6 @@ export class HarnessService {
   }
 
   private async executeGraphProgram(id: string, task: GraphProgramTask): Promise<void> {
-    if (this.load(id)?.background) return this.executeBackgroundGraphProgram(id, task);
     let eventWrites = Promise.resolve();
     let eventError: Error | undefined;
     let outputPromise: Promise<Awaited<ReturnType<typeof runProc>>> | undefined;
@@ -1773,6 +1772,7 @@ export class HarnessService {
         });
     };
     try {
+      if (this.load(id)?.background) return await this.executeBackgroundGraphProgram(id, task);
       await this.queuedGraph(id, () =>
         this.graphLocked(id, async () => {
           const run = this.load(id);
