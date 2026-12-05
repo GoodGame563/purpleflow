@@ -19,3 +19,9 @@ Owner get/save/start Harness теперь проверяет выбранный 
 Основная инструкция исполнителя и extra этапа представлены отдельными синтетическими документами с собственными лимитами 100 000. Общая проекция и snapshot используют одно и то же представление; объединённого скрытого лимита больше нет. Старые снимки со склеенным extra остаются читаемыми.
 
 Сохранённый шаблон с base 60 000 и extra 50 000 прошёл preview и capture, оба полных текста есть в effectiveText; snapshot равен preview. `instructions.test.ts` + owner API: 15/15 PASS, `D:/CodexTemp/accept04-size-correction.log`. Scoped lint/format/diff-check PASS. Модель/GUI не запускались.
+
+## P3: грамматика этапа в публичной записи документа
+
+Harness owner API до записи проверяет stage ID своей грамматикой: 1–80 символов, буква/цифра в начале, затем буквы/цифры/underscore/hyphen. Непригодные «stage:name», 81-символьный ID и ведущий underscore отвергаются без изменения ревизии; допустимый «check» сохраняется. Внутренний контракт общего InstructionService для прежних потребителей не сужен.
+
+Owner API regression: 1/1 PASS, `D:/CodexTemp/accept04-stageid-correction.log`. Core source/test TypeScript, scoped lint/format/diff-check PASS. Модель/GUI не запускались.

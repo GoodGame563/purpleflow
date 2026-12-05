@@ -63,6 +63,8 @@ export class HarnessInstructions implements HarnessInstructionPort {
   }
 
   saveDocument(projectPath: string, revision: number, input: HarnessDocumentInput) {
+    if (input.level === 'stage' && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(input.stage ?? ''))
+      throw new Error('Invalid Harness instruction stage ID');
     return this.inProject(projectPath, (project) =>
       this.store().saveDocument(revision, {
         ...input,

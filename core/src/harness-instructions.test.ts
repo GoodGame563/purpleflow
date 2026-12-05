@@ -41,6 +41,13 @@ test('owner instruction API derives project scope, keeps preview pure, captures 
     unknown = repo('unknown');
   const project = await core.attachProject(one);
   await core.attachProject(two);
+  for (const stage of ['stage:name', 'a'.repeat(81), '_leading']) {
+    await assert.rejects(
+      core.saveHarnessInstructionDocument(one, 0, { id: 'bad-stage', level: 'stage', stage, text: 'Stage text', rules: [] }),
+      /Invalid Harness instruction stage ID/,
+    );
+  }
+  assert.equal((await core.getHarnessInstructionDocuments(one)).revision, 0);
   const saved = await core.saveHarnessInstructionDocument(one, 0, {
     id: 'private',
     level: 'project',
@@ -110,6 +117,14 @@ test('owner instruction API derives project scope, keeps preview pure, captures 
   await assert.rejects(core.startHarnessRun(one, 'Report', workflow, undefined, preview.digest), /изменились после предпросмотра/);
   const next = await core.previewHarnessInstructions(one, 'Report', workflow);
   assert.equal(next.stages[0]!.activeDocs.find((doc) => doc.id === 'private')!.version, 2);
+  const validStage = await core.saveHarnessInstructionDocument(one, (await core.getHarnessInstructionDocuments(one)).revision, {
+    id: 'valid-stage',
+    level: 'stage',
+    stage: 'check',
+    text: 'Stage text',
+    rules: [],
+  });
+  assert.equal(validStage.document.stage, 'check');
   core.kernel.closeMemoryServices();
   assert.deepEqual((await core.getHarnessRunInstructions(one, run.id, 1))!.stages, captured!.stages);
 });
