@@ -2,7 +2,11 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { HarnessRun } from '@purpleflow/core';
 import { HarnessOperations } from './operations';
-import { selectScheduleRun } from './schedule-navigation';
+import { selectScheduleRun as navigate } from './schedule-navigation';
+
+function selectScheduleRun(options: Omit<Parameters<typeof navigate>[0], 'fail'> & { fail?: (error: unknown) => void }) {
+  return navigate({ fail: () => assert.fail('unexpected current navigation error'), ...options });
+}
 
 const project = 'C:/Projects/A';
 function run(id = 'schedule-run', projectPath = project): HarnessRun {
@@ -20,11 +24,135 @@ function run(id = 'schedule-run', projectPath = project): HarnessRun {
 }
 function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((a) => {
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((a, b) => {
     resolve = a;
+    reject = b;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
+
+test('latest same-selection open intent wins regardless of addressed read response order', async () => {
+  for (const firstResponse of ['first', 'last']) {
+    const operations = new HarnessOperations(project);
+    const selection = operations.selectionRef();
+    const first = deferred<HarnessRun | null>();
+    const last = deferred<HarnessRun | null>();
+    const commits: string[] = [];
+    const api = { getHarnessRun: (id: string) => (id === 'first' ? first.promise : last.promise) };
+    const pendingFirst = selectScheduleRun({
+      operations,
+      selection,
+      runId: 'first',
+      api,
+      mounted: () => true,
+      commit: () => commits.push('first'),
+    });
+    const pendingLast = selectScheduleRun({
+      operations,
+      selection,
+      runId: 'last',
+      api,
+      mounted: () => true,
+      commit: () => commits.push('last'),
+    });
+    if (firstResponse === 'first') {
+      first.resolve(run('first'));
+      await pendingFirst;
+      last.resolve(run('last'));
+    } else {
+      last.resolve(run('last'));
+      await pendingLast;
+      first.resolve(run('first'));
+    }
+    await Promise.all([pendingFirst, pendingLast]);
+    assert.deepEqual(commits, ['last']);
+    assert.equal(operations.selectedRunId, 'last');
+  }
+});
+
+test('older navigation errors cannot replace a pending latest intent or a completed latest selection', async () => {
+  for (const firstErrorBeforeSuccess of [true, false]) {
+    const operations = new HarnessOperations(project);
+    const selection = operations.selectionRef();
+    const first = deferred<HarnessRun | null>();
+    const last = deferred<HarnessRun | null>();
+    const failures: string[] = [];
+    const commits: string[] = [];
+    const api = { getHarnessRun: (id: string) => (id === 'first' ? first.promise : last.promise) };
+    const fail = (error: unknown) => failures.push(String(error));
+    const pendingFirst = selectScheduleRun({
+      operations,
+      selection,
+      runId: 'first',
+      api,
+      mounted: () => true,
+      commit: () => commits.push('first'),
+      fail,
+    });
+    const pendingLast = selectScheduleRun({
+      operations,
+      selection,
+      runId: 'last',
+      api,
+      mounted: () => true,
+      commit: () => commits.push('last'),
+      fail,
+    });
+    const settledFirst = Promise.allSettled([pendingFirst]);
+    if (firstErrorBeforeSuccess) {
+      first.reject(new Error('old error'));
+      await settledFirst;
+      last.resolve(run('last'));
+    } else {
+      last.resolve(run('last'));
+      await pendingLast;
+      first.reject(new Error('old error'));
+    }
+    const [result] = await settledFirst;
+    await pendingLast;
+    assert.equal(result.status, 'fulfilled');
+    assert.deepEqual(failures, []);
+    assert.deepEqual(commits, ['last']);
+  }
+});
+
+test('failure of latest navigation is shown once and does not let an older success take its place', async () => {
+  const operations = new HarnessOperations(project);
+  const selection = operations.selectionRef();
+  const first = deferred<HarnessRun | null>();
+  const last = deferred<HarnessRun | null>();
+  const failures: string[] = [];
+  const commits: string[] = [];
+  const api = { getHarnessRun: (id: string) => (id === 'first' ? first.promise : last.promise) };
+  const fail = (error: unknown) => failures.push(String(error));
+  const pendingFirst = selectScheduleRun({
+    operations,
+    selection,
+    runId: 'first',
+    api,
+    mounted: () => true,
+    commit: () => commits.push('first'),
+    fail,
+  });
+  const pendingLast = selectScheduleRun({
+    operations,
+    selection,
+    runId: 'last',
+    api,
+    mounted: () => true,
+    commit: () => commits.push('last'),
+    fail,
+  });
+  const settledLast = Promise.allSettled([pendingLast]);
+  last.reject(new Error('latest error'));
+  await settledLast;
+  first.resolve(run('first'));
+  await pendingFirst;
+  assert.deepEqual(failures, ['Error: latest error']);
+  assert.deepEqual(commits, []);
+  assert.equal(operations.selectedRunId, '');
+});
 
 test('old project callback before passive child cleanup cannot start a read or select its run under the new project', async () => {
   const operations = new HarnessOperations(project);

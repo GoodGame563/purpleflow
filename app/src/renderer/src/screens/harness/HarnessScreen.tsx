@@ -297,14 +297,14 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       mounted: () => mounted.current,
       commit: (generation) => {
         setSelectionEpoch(generation);
+        setError('');
         setRun(null);
         setRunId(id);
         setPollError('');
         setHistoryReload((revision) => revision + 1);
         redrawAuthority();
       },
-    }).catch((error) => {
-      if (mounted.current && operations.current.isCurrentSelectionRef(scheduleSelection)) setError(cleanErr(error));
+      fail: (error) => setError(cleanErr(error)),
     });
   const chooseProject = (path: string) => {
     if (operations.current.busy) return;

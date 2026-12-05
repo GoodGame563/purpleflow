@@ -39,6 +39,10 @@ export interface HarnessSelectionRef {
   readonly selectionEpoch: number;
 }
 
+export interface HarnessNavigationRef extends HarnessSelectionRef {
+  readonly sequence: number;
+}
+
 interface SnapshotRecord {
   run: HarnessRun;
   sequence: number;
@@ -62,6 +66,7 @@ export class HarnessOperations {
   private epoch = 0;
   private selectionEpoch = 0;
   private requestSequence = 0;
+  private navigationSequence = 0;
   private runId = '';
   private confirmedSelectionEpoch = -1;
   private selectionError = '';
@@ -93,6 +98,15 @@ export class HarnessOperations {
 
   isCurrentSelectionRef(ref: HarnessSelectionRef): boolean {
     return ref.project === this.project && ref.projectEpoch === this.epoch && ref.selectionEpoch === this.selectionEpoch;
+  }
+
+  issueNavigation(selection: HarnessSelectionRef): HarnessNavigationRef | null {
+    if (!this.isCurrentSelectionRef(selection)) return null;
+    return Object.freeze({ ...selection, sequence: ++this.navigationSequence });
+  }
+
+  isCurrentNavigation(ref: HarnessNavigationRef): boolean {
+    return this.isCurrentSelectionRef(ref) && ref.sequence === this.navigationSequence;
   }
 
   get selectionStatus(): 'none' | 'pending' | 'error' | 'quarantined' | 'confirmed' {
