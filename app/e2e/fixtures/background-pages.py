@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import time
 from datetime import datetime, timezone
@@ -15,7 +16,35 @@ from typing import Any, Callable
 PAGE_SIZE = 3
 GATE_TIMEOUT_SECONDS = 45.0
 CURSOR_PATTERN = re.compile(r"(?:0|[1-9][0-9]*)\Z", re.ASCII)
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+
+def find_git_root(start: Path) -> Path | None:
+    current = start.resolve()
+    if current.is_file():
+        current = current.parent
+    while True:
+        marker = current / ".git"
+        try:
+            if marker.is_dir() and (marker / "HEAD").is_file():
+                return current
+            if marker.is_file():
+                contents = marker.read_text(encoding="utf-8").strip()
+                if contents.startswith("gitdir: "):
+                    gitdir = Path(contents[len("gitdir: ") :])
+                    if not gitdir.is_absolute():
+                        gitdir = marker.parent / gitdir
+                    gitdir = gitdir.resolve()
+                    if gitdir.is_dir() and (gitdir / "HEAD").is_file() and (gitdir / "commondir").is_file():
+                        return current
+        except (OSError, UnicodeError):
+            pass
+        parent = current.parent
+        if parent == current:
+            return None
+        current = parent
+
+
+PROJECT_ROOT = find_git_root(Path(__file__))
 
 
 class FixtureError(Exception):
@@ -40,6 +69,8 @@ def utc_now() -> str:
 
 
 def resolve_external_path(raw: str, label: str, must_exist: bool) -> Path:
+    if PROJECT_ROOT is None:
+        raise FixtureError("cannot determine the Git project boundary from a .git ancestor")
     path = Path(raw)
     if not path.is_absolute():
         raise FixtureError(f"{label} path must be absolute")
@@ -48,7 +79,9 @@ def resolve_external_path(raw: str, label: str, must_exist: bool) -> Path:
     except OSError as error:
         raise FixtureError(f"{label} path cannot be resolved") from error
     try:
-        inside_project = os.path.commonpath((str(PROJECT_ROOT), str(resolved))) == str(PROJECT_ROOT)
+        project_root = os.path.normcase(str(PROJECT_ROOT))
+        resolved_path = os.path.normcase(str(resolved))
+        inside_project = os.path.commonpath((project_root, resolved_path)) == project_root
     except ValueError:
         inside_project = False
     if inside_project:
@@ -81,7 +114,35 @@ def load_records(source: Path) -> list[dict[str, Any]]:
     return records
 
 
-def append_event(log: Path, event: dict[str, Any]) -> None:
+def check_path_identities(source: Path, log: Path, gate: Path | None) -> None:
+    named_paths = [("source", source), ("log", log)]
+    if gate is not None:
+        named_paths.append(("gate", gate))
+    existing: list[tuple[str, Path]] = []
+    for label, path in named_paths:
+        try:
+            file_stat = path.stat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise FixtureError(f"cannot verify physical identity of {label} path") from error
+        if label == "log":
+            if not stat.S_ISREG(file_stat.st_mode):
+                raise FixtureError("log path must be a regular file")
+            if file_stat.st_nlink > 1:
+                raise FixtureError("log file has multiple hard links; refusing to write")
+        for previous_label, previous_path in existing:
+            try:
+                same_file = os.path.samefile(path, previous_path)
+            except OSError as error:
+                raise FixtureError("cannot verify physical identity of source, log, and gate") from error
+            if same_file:
+                raise FixtureError(f"{label} and {previous_label} refer to the same file")
+        existing.append((label, path))
+
+
+def append_event(log: Path, event: dict[str, Any], source: Path, gate: Path | None) -> None:
+    check_path_identities(source, log, gate)
     try:
         with log.open("a", encoding="utf-8", newline="\n") as stream:
             stream.write(json.dumps(event, ensure_ascii=False, separators=(",", ":"), allow_nan=False))
@@ -92,22 +153,17 @@ def append_event(log: Path, event: dict[str, Any]) -> None:
         raise FixtureError("cannot append the explicit run log") from error
 
 
-def parse_request(raw: str) -> tuple[Any, Any]:
+def parse_request(raw: str) -> str | None:
     try:
         request = json.loads(raw, object_pairs_hook=unique_json_object)
     except ValueError as error:
         raise FixtureError("stdin must be a JSON object containing only cursor") from error
-    cursor_for_log = None
-    if isinstance(request, dict) and set(request) == {"cursor"}:
-        value = request["cursor"]
-        if value is None or isinstance(value, str):
-            cursor_for_log = value
     if not isinstance(request, dict) or set(request) != {"cursor"}:
         raise FixtureError("stdin must be a JSON object containing only cursor")
     cursor = request["cursor"]
     if cursor is not None and (not isinstance(cursor, str) or not CURSOR_PATTERN.fullmatch(cursor)):
         raise FixtureError("cursor must be null or a canonical nonnegative integer string")
-    return cursor, cursor_for_log
+    return cursor
 
 
 def cursor_offset(cursor: str | None, record_count: int) -> int:
@@ -180,10 +236,10 @@ def run() -> int:
             "nextCursor": None,
             "done": None,
         }
-        append_event(log, start_event)
+        append_event(log, start_event, source, gate)
         started = True
 
-        cursor, _ = parse_request(request_text)
+        cursor = parse_request(request_text)
         offset = cursor_offset(cursor, len(records))
         if gate is not None:
             wait_for_gate(gate)
@@ -198,9 +254,9 @@ def run() -> int:
             "nextCursor": page["nextCursor"],
             "done": page["done"],
         }
-        sys.stdout.write(json.dumps(page, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n")
+        sys.stdout.write(json.dumps(page, ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n")
         sys.stdout.flush()
-        append_event(log, finish_event)
+        append_event(log, finish_event, source, gate)
         return 0
     except FixtureError as error:
         if started and log is not None:
@@ -218,6 +274,8 @@ def run() -> int:
                         "done": None,
                         "error": str(error),
                     },
+                    source,
+                    gate,
                 )
             except FixtureError:
                 pass
