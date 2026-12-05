@@ -52,6 +52,7 @@ function fixture() {
     host,
     seq: 0,
     quitting: false,
+    quitConfirmed: false,
     backgroundError: null,
     setTimeout() {
       throw new Error('Owned background close must not use a kill timeout');
@@ -128,4 +129,42 @@ test('actual before-quit preserves the live utility and accessible window when o
   assert.equal(f.context.quitting, false);
   assert.match(f.errors[0], /owned close failed/);
   assert.equal(f.pending.size, 0);
+});
+
+test('actual repeated quit stays fenced until owned drain and permits only the confirmed final quit', async () => {
+  const f = fixture();
+  let prevented = 0;
+  const event = {
+    preventDefault() {
+      prevented++;
+    },
+  };
+  f.beforeQuit(event);
+  f.beforeQuit(event);
+  assert.equal(prevented, 2);
+  assert.equal(f.counts().quits, 0);
+  f.pending.values().next().value!.resolve(null);
+  f.host.process.emit('exit', 0);
+  await settle();
+  assert.equal(f.counts().quits, 1);
+  assert.equal(f.context.quitConfirmed, true);
+  f.beforeQuit(event);
+  assert.equal(prevented, 2);
+});
+
+test('an update drain already marked quitting still vetoes external quit before confirmation', () => {
+  const f = fixture();
+  f.context.quitting = true;
+  let prevented = 0;
+  const event = {
+    preventDefault() {
+      prevented++;
+    },
+  };
+  f.beforeQuit(event);
+  assert.equal(prevented, 1);
+  assert.equal(f.pending.size, 0);
+  f.context.quitConfirmed = true;
+  f.beforeQuit(event);
+  assert.equal(prevented, 1);
 });

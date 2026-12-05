@@ -733,6 +733,7 @@ handle('background:status', () => backgroundStatus());
 handle('background:autostart', (_e, enabled: boolean) => ({ ...backgroundStatus(), login: loginItem.set(enabled) }));
 
 let quitting = false;
+let quitConfirmed = false;
 /** Owned background shutdown waits for acknowledgement and exit; the legacy no-background path retains its five-second fallback. */
 function stopHost(): Promise<void> {
   const current = host;
@@ -784,14 +785,19 @@ function stopHost(): Promise<void> {
 }
 
 app.on('before-quit', (e) => {
-  if (quitting) return;
+  if (quitConfirmed) return;
   e.preventDefault();
+  if (quitting) return;
   quitting = true;
   flushDesigns();
   void stopHost()
-    .then(() => app.quit())
+    .then(() => {
+      quitConfirmed = true;
+      app.quit();
+    })
     .catch((error) => {
       quitting = false;
+      quitConfirmed = false;
       backgroundError = error instanceof Error ? error.message : String(error);
       focusWindow();
       dialog.showErrorBox('Фоновая работа не завершена', backgroundError);
@@ -807,6 +813,7 @@ function resumeAfterInstallFailure() {
   clearTimeout(installAttempt?.timer);
   installAttempt = undefined;
   quitting = false;
+  quitConfirmed = false;
   // Пока старый процесс завершает работу, перезапуск выполнит его обработчик exit.
   if (!host && !restartWait) startHost();
 }
@@ -871,6 +878,7 @@ handle('update:install', async () => {
     }
     // Успела скачаться более новая версия — ставим её: установщик берёт последнюю скачанную.
     attempt.timer = setTimeout(() => fail('Установщик не запросил перезапуск приложения'), INSTALL_QUIT_TIMEOUT_MS);
+    quitConfirmed = true;
     installUpdate();
   } catch (error) {
     fail(error instanceof Error ? error.message : String(error));
