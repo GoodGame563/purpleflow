@@ -738,7 +738,8 @@ let quitConfirmed = false;
 function stopHost(): Promise<void> {
   const current = host;
   if (!current) return Promise.resolve();
-  current.stopping ??= new Promise((resolve, reject) => {
+  if (current.stopping) return current.stopping;
+  const stopping = new Promise<void>((resolve, reject) => {
     const { process: proc, pending } = current;
     const id = ++seq;
     const finish = () => {
@@ -765,7 +766,6 @@ function stopHost(): Promise<void> {
       clearTimeout(timer);
       pending.delete(id);
       proc.off('exit', finish);
-      current.stopping = undefined;
       reject(error);
     };
     // kill() только запрашивает завершение. Пока не пришёл exit, этот процесс остаётся текущим.
@@ -781,7 +781,11 @@ function stopHost(): Promise<void> {
       }
     }
   });
-  return current.stopping;
+  current.stopping = stopping;
+  void stopping.catch(() => {
+    if (current.stopping === stopping) current.stopping = undefined;
+  });
+  return stopping;
 }
 
 app.on('before-quit', (e) => {

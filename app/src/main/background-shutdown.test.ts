@@ -168,3 +168,23 @@ test('an update drain already marked quitting still vetoes external quit before 
   f.beforeQuit(event);
   assert.equal(prevented, 1);
 });
+
+test('actual synchronous shutdown send failure clears only its rejected attempt and an explicit retry posts again', async () => {
+  const f = fixture();
+  let posts = 0;
+  f.host.process.postMessage = () => {
+    posts++;
+    if (posts === 1) throw new Error('post refused');
+  };
+  await assert.rejects(f.stop(), /post refused/);
+  await settle();
+  const second = f.stop();
+  void second.catch(() => {});
+  assert.equal(posts, 2);
+  assert.equal(f.counts().kills, 0);
+  assert.equal(f.pending.size, 1);
+  f.pending.values().next().value!.resolve(null);
+  f.host.process.emit('exit', 0);
+  await second;
+  assert.equal(f.counts().kills, 1);
+});
