@@ -145,7 +145,7 @@ function ProjectSchedules({ project, api, runs, onOpenRun, workflowDirty }: Prop
         <div className="harness-schedule-actions">
           <Button
             disabled={busy || (!activeRunId && (!schedule.enabled || paused || view.permission?.choice !== 'allowExact'))}
-            onClick={() => void operations.run(view, (result) => onOpenRun(result.runId))}
+            onClick={() => (activeRunId ? onOpenRun(activeRunId) : void operations.run(view, (result) => onOpenRun(result.runId)))}
           >
             {activeRunId ? 'Открыть текущий прогон' : 'Запустить сейчас'}
           </Button>
