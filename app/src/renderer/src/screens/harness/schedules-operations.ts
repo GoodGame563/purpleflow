@@ -13,7 +13,7 @@ export function scheduleHistory(runs: HarnessRun[], project: string, scheduleId:
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
-function sameProjectPath(a: string, b: string) {
+export function sameProjectPath(a: string, b: string) {
   if (a === b) return true;
   // Core returns canonical Windows project paths; renderer selections can retain the user's casing/separators.
   const windowsAbsolute = /^(?:[a-z]:[\\/]|[\\/]{2})/i;

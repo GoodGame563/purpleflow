@@ -33,6 +33,12 @@ export interface HarnessRequest {
   readonly kind: 'list' | 'get' | 'action';
 }
 
+export interface HarnessSelectionRef {
+  readonly project: string;
+  readonly projectEpoch: number;
+  readonly selectionEpoch: number;
+}
+
 interface SnapshotRecord {
   run: HarnessRun;
   sequence: number;
@@ -79,6 +85,14 @@ export class HarnessOperations {
 
   get selectedGeneration(): number {
     return this.selectionEpoch;
+  }
+
+  selectionRef(): HarnessSelectionRef {
+    return Object.freeze({ project: this.project, projectEpoch: this.epoch, selectionEpoch: this.selectionEpoch });
+  }
+
+  isCurrentSelectionRef(ref: HarnessSelectionRef): boolean {
+    return ref.project === this.project && ref.projectEpoch === this.epoch && ref.selectionEpoch === this.selectionEpoch;
   }
 
   get selectionStatus(): 'none' | 'pending' | 'error' | 'quarantined' | 'confirmed' {

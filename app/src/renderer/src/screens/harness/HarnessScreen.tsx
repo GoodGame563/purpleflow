@@ -20,6 +20,7 @@ import { KIND_OPTIONS, StageEditor } from './StageEditor';
 import { GraphEditor } from './GraphEditor';
 import { RunDetails, STATUS } from './RunDetails';
 import { Schedules } from './Schedules';
+import { selectScheduleRun } from './schedule-navigation';
 import { HarnessOperations, hasUnlimitedCycles, isOrdinaryRun, type HarnessOperation, type HarnessRequest } from './operations';
 
 export function HarnessScreen({ initialProject }: { initialProject?: string }) {
@@ -286,16 +287,25 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     setSelectionEpoch(operations.current.retrySelection());
     redrawAuthority();
   };
-  const openScheduleRun = (id: string) => {
-    if (operations.current.busy) return;
-    operations.current.selectRun(id, true);
-    setSelectionEpoch(operations.current.selectedGeneration);
-    setRun(operations.current.getRun(project, id));
-    setRunId(id);
-    setPollError('');
-    setHistoryReload((revision) => revision + 1);
-    redrawAuthority();
-  };
+  const scheduleSelection = operations.current.selectionRef();
+  const openScheduleRun = (id: string) =>
+    void selectScheduleRun({
+      operations: operations.current,
+      selection: scheduleSelection,
+      runId: id,
+      api: bridge.core,
+      mounted: () => mounted.current,
+      commit: (generation) => {
+        setSelectionEpoch(generation);
+        setRun(null);
+        setRunId(id);
+        setPollError('');
+        setHistoryReload((revision) => revision + 1);
+        redrawAuthority();
+      },
+    }).catch((error) => {
+      if (mounted.current && operations.current.isCurrentSelectionRef(scheduleSelection)) setError(cleanErr(error));
+    });
   const chooseProject = (path: string) => {
     if (operations.current.busy) return;
     if (path === project) return;
