@@ -386,6 +386,74 @@ function receipt(row: ReceiptRow, executionId: string, passId: string, pageNo: n
 /** Durable page data receipts. They do not prove that the local command stopped. */
 export function createBackgroundPages(db: DatabaseSync, transaction: Transaction, hooks: PageHooks): BackgroundPages & SitePageWriter {
   return {
+    readPageReceipt(claim, executionId, pageNo, stream, passId, previous, wire) {
+      if (
+        typeof executionId !== 'string' ||
+        !executionId ||
+        executionId.length > 512 ||
+        typeof passId !== 'string' ||
+        !passId ||
+        passId.length > 512 ||
+        !Number.isSafeInteger(pageNo) ||
+        pageNo < 1
+      )
+        invalid('Invalid receipt lookup binding');
+      if (previous !== null && (typeof previous !== 'string' || Buffer.byteLength(previous, 'utf8') > MAX_WIRE_CURSOR_BYTES))
+        invalid('Invalid previous page cursor');
+      hooks.validateStream(stream);
+      validateWirePage(wire);
+      if (!wire.done) throw new Error('Historical receipt lookup requires a final page proof');
+      const digest = digestWirePage(wire);
+      return transaction(() => {
+        hooks.requireCurrentClaim(claim);
+        if (db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
+          throw new Error('Job-bound pass requires its job receipt path');
+        const binding = db
+          .prepare(
+            `SELECT b.generation,p.done,p.owner_run_id,p.owner_generation FROM claim_import_passes b
+          JOIN import_passes p ON p.stream=b.stream AND p.pass_id=b.pass_id
+          WHERE b.run_id=? AND b.execution_id=? AND b.stream=? AND b.pass_id=?`,
+          )
+          .get(claim.runId, executionId, stream, passId) as
+          { generation: string; done: number; owner_run_id: string; owner_generation: string } | undefined;
+        if (
+          !binding ||
+          binding.owner_run_id !== claim.runId ||
+          binding.owner_generation !== binding.generation ||
+          (binding.done !== 0 && binding.done !== 1) ||
+          (binding.done === 0 && binding.generation !== claim.generation)
+        )
+          throw new Error('Receipt lookup does not match the stable claim execution binding');
+        const existing = db
+          .prepare(
+            `SELECT stream,pass_id,previous_cursor,next_cursor,receipt_digest,done,record_count,inserted_count
+          FROM graph_page_receipts WHERE run_id=? AND execution_id=? AND page_no=?`,
+          )
+          .get(claim.runId, executionId, pageNo) as ReceiptRow | undefined;
+        if (!existing) {
+          if (binding.done === 0) return null;
+          throw new Error('Completed pass is missing its exact final receipt');
+        }
+        if (
+          binding.done !== 1 ||
+          existing.stream !== stream ||
+          existing.pass_id !== passId ||
+          existing.previous_cursor !== previous ||
+          existing.next_cursor !== wire.nextCursor ||
+          existing.receipt_digest !== digest ||
+          existing.done !== 1 ||
+          existing.record_count !== wire.records.length ||
+          !Number.isSafeInteger(existing.inserted_count) ||
+          existing.inserted_count < 0 ||
+          existing.inserted_count > existing.record_count ||
+          db
+            .prepare('SELECT 1 FROM graph_page_receipts WHERE run_id=? AND execution_id=? AND page_no>?')
+            .get(claim.runId, executionId, pageNo)
+        )
+          throw new Error('Receipt lookup conflicts with the exact committed final proof');
+        return receipt(existing, executionId, passId, pageNo);
+      });
+    },
     abandonPass(claim, executionId, stream, passId, stop) {
       if (
         typeof executionId !== 'string' ||

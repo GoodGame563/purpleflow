@@ -36,6 +36,16 @@ export type PageCommitReceipt = {
 };
 
 export interface BackgroundPages {
+  /** Read an exact committed final proof after reviewed adoption; never writes or advances a page. */
+  readPageReceipt(
+    claim: BackgroundClaim,
+    executionId: string,
+    pageNo: number,
+    stream: string,
+    passId: string,
+    previous: string | null,
+    wire: WirePage,
+  ): PageCommitReceipt | null;
   /** Internal privileged graph call: Graph must bind this StopRef to the persisted issued command first. */
   abandonPass(
     claim: BackgroundClaim,
