@@ -8,3 +8,7 @@
 - A new run-history snapshot request clears an earlier error, and successful loads clear stale errors.
 
 Scoped checks: renderer TypeScript (`tsc -p app/tsconfig.web.json --noEmit`), ESLint on the two changed renderer files, Prettier check on those files, and `git diff --check` passed. No UI, browser, Electron, model, full check, or build was run. This is source-level validation only; GUI acceptance and independent review remain outstanding.
+
+## Follow-up after source re-review
+
+The saved-ID removal action is also available when preview has failed and no projection exists; it removes only the explicit ID from the stage choice. Document-list revision and draft base revision are tracked separately. A list refresh that finds a newer revision marks a dirty draft conflicted without advancing its base revision. Switching documents is blocked while a dirty draft is unresolved. Reloading the latest document discards the draft explicitly; approving overwrite advances the draft base revision only after the current document list has been loaded and displayed. A later revision change triggers a new conflict, including after a prior approval. The existing React-handler state probe, adapted to this worktree, passed the failed-preview removal case, refresh-before-first-save guard, refresh-after-approval guard, stage-switch persistence, and history-error retry.

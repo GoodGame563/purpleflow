@@ -59,29 +59,30 @@ export function InstructionSelection({
           <span className="harness-meta">{LEVEL[doc.level]}</span>
         </label>
       ))}
-      {projection &&
-        Array.from(new Set([...choice.enabled, ...choice.disabled]))
-          .filter((id) => !projection?.availableDocs.some((doc) => doc.id === id))
-          .map((id) => (
-            <div className="field" key={`stale:${id}`}>
-              <span>{id} · недоступен для этого проекта/этапа</span>
-              <Button
-                aria-label={`Удалить недоступный документ ${id} из выбора`}
-                onClick={() =>
-                  onChange({
-                    ...stage,
-                    instructionChoice: {
-                      ...choice,
-                      enabled: choice.enabled.filter((entry) => entry !== id),
-                      disabled: choice.disabled.filter((entry) => entry !== id),
-                    },
-                  })
-                }
-              >
-                Удалить из выбора
-              </Button>
-            </div>
-          ))}
+      {Array.from(new Set([...choice.enabled, ...choice.disabled]))
+        .filter((id) => !projection || !projection.availableDocs.some((doc) => doc.id === id))
+        .map((id) => (
+          <div className="field" key={`stale:${id}`}>
+            <span>
+              {id} · {projection ? 'недоступен для этого проекта/этапа' : 'выбран; доступность пока не проверена'}
+            </span>
+            <Button
+              aria-label={`Удалить недоступный документ ${id} из выбора`}
+              onClick={() =>
+                onChange({
+                  ...stage,
+                  instructionChoice: {
+                    ...choice,
+                    enabled: choice.enabled.filter((entry) => entry !== id),
+                    disabled: choice.disabled.filter((entry) => entry !== id),
+                  },
+                })
+              }
+            >
+              Удалить из выбора
+            </Button>
+          </div>
+        ))}
       <Field
         label="Дополнительная инструкция этого этапа"
         hint="Сохраняется в шаблоне и снимке запуска вместе с основной инструкцией исполнителя"
@@ -107,11 +108,21 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
     defaultEnabled: true,
   });
   const [draft, setDraft] = useState<HarnessDocumentInput>(fresh);
+  const [baseDraft, setBaseDraft] = useState<HarnessDocumentInput>(draft);
   const [editing, setEditing] = useState('');
+  const [draftRevision, setDraftRevision] = useState<number>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [reload, setReload] = useState(0);
   const [conflict, setConflict] = useState(false);
+  const draftDirty = JSON.stringify(draft) !== JSON.stringify(baseDraft);
+  const asInput = (doc: InstructionDocument): HarnessDocumentInput => ({
+    id: doc.id,
+    level: doc.level,
+    ...(doc.stage ? { stage: doc.stage } : {}),
+    text: doc.text,
+    defaultEnabled: doc.defaultEnabled,
+    rules: doc.rules.map(({ key, scope, value, quote }) => ({ key, scope, value, quote })),
+  });
   const text = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     let active = true;
@@ -121,6 +132,7 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
         if (active) {
           setDocuments(result.documents);
           setRevision(result.revision);
+          setDraftRevision(result.revision);
           setError('');
         }
       })
@@ -133,24 +145,20 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
     return () => {
       active = false;
     };
-  }, [project, reload]);
+  }, [project]);
   const select = (id: string) => {
+    if (draftDirty) {
+      setError('Сначала сохраните черновик или явно загрузите актуальный документ; переключение не отбросило изменения.');
+      return;
+    }
     setConflict(false);
     setError('');
     setEditing(id);
     const doc = documents.find((doc) => doc.id === id);
-    setDraft(
-      doc
-        ? {
-            id: doc.id,
-            level: doc.level,
-            ...(doc.stage ? { stage: doc.stage } : {}),
-            text: doc.text,
-            defaultEnabled: doc.defaultEnabled,
-            rules: doc.rules.map(({ key, scope, value, quote }) => ({ key, scope, value, quote })),
-          }
-        : fresh(),
-    );
+    const nextDraft = doc ? asInput(doc) : fresh();
+    setDraft(nextDraft);
+    setBaseDraft(nextDraft);
+    setDraftRevision(revision);
   };
   const rule = (index: number, patch: Partial<InstructionRuleInput>) =>
     setDraft({ ...draft, rules: draft.rules.map((rule, position) => (position === index ? { ...rule, ...patch } : rule)) });
@@ -164,12 +172,16 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
     setError('');
   };
   const save = async () => {
-    if (revision === undefined || conflict) return;
+    if (draftRevision === undefined || conflict) return;
     setBusy(true);
     setError('');
     try {
-      const saved = await bridge.core.saveHarnessInstructionDocument(project, revision, draft);
+      const saved = await bridge.core.saveHarnessInstructionDocument(project, draftRevision, draft);
+      const savedDraft = asInput(saved.document);
       setRevision(saved.rev);
+      setDraftRevision(saved.rev);
+      setDraft(savedDraft);
+      setBaseDraft(savedDraft);
       setEditing(saved.document.id);
       setDocuments((docs) => [...docs.filter((doc) => doc.id !== saved.document.id), saved.document]);
       onSaved();
@@ -189,6 +201,29 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
       }
     } finally {
       setBusy(false);
+    }
+  };
+  const refresh = async () => {
+    setError('');
+    try {
+      const latest = await bridge.core.getHarnessInstructionDocuments(project);
+      setDocuments(latest.documents);
+      setRevision(latest.revision);
+      if (latest.revision !== draftRevision) {
+        if (draftDirty) {
+          setConflict(true);
+          setError('Список обновлён, но черновик основан на более старой ревизии. Сравните актуальный документ перед продолжением.');
+        } else {
+          const current = latest.documents.find((doc) => doc.id === editing);
+          const nextDraft = current ? asInput(current) : fresh();
+          setDraft(nextDraft);
+          setBaseDraft(nextDraft);
+          setDraftRevision(latest.revision);
+          setConflict(false);
+        }
+      }
+    } catch (error) {
+      setError(cleanErr(error));
     }
   };
   return (
@@ -235,9 +270,23 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
                 </pre>
               </details>
             )}
-            <Button onClick={() => select(editing)}>Загрузить актуальный документ и отбросить мой черновик</Button>
+            <Button
+              disabled={revision === undefined}
+              onClick={() => {
+                const current = documents.find((doc) => doc.id === editing);
+                const nextDraft = current ? asInput(current) : fresh();
+                setDraft(nextDraft);
+                setBaseDraft(nextDraft);
+                setDraftRevision(revision);
+                setConflict(false);
+                setError('');
+              }}
+            >
+              Загрузить актуальный документ и отбросить мой черновик
+            </Button>
             <Button
               onClick={() => {
+                setDraftRevision(revision);
                 setConflict(false);
                 setError('');
               }}
@@ -290,12 +339,12 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
         )}
         <Button
           busy={busy}
-          disabled={revision === undefined || conflict || !draft.text.trim() || !draft.id.trim()}
+          disabled={draftRevision === undefined || conflict || !draft.text.trim() || !draft.id.trim()}
           onClick={() => void save()}
         >
           Сохранить новую версию документа
         </Button>
-        <Button onClick={() => setReload((count) => count + 1)}>Обновить список и ревизию</Button>
+        <Button onClick={() => void refresh()}>Обновить список и ревизию</Button>
       </fieldset>
     </details>
   );
