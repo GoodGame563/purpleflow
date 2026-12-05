@@ -1,0 +1,88 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { BackgroundAuthority, backgroundDigest } from './background/authority.js';
+import { SqliteBackgroundJournal } from './background/store.js';
+import { HarnessService } from './harness.js';
+import { which } from './env.js';
+import type { HarnessGraph } from './model/harness.js';
+
+test('background preview measures exact committed Python graph without running Python or model tools', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'background-authority-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'repo');
+  fs.mkdirSync(project);
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(root, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
+  fs.writeFileSync(env.GIT_CONFIG_GLOBAL, '[user]\nname=Background Fixture\nemail=fixture@example.invalid\n');
+  const git = (...args: string[]) => execFileSync('git', ['-C', project, ...args], { env, windowsHide: true, encoding: 'utf8' }).trim();
+  git('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(project, 'script.py'), 'print("not executed by preview")\n');
+  git('add', '.');
+  git('commit', '-qm', 'script');
+  const python = which('python', env) || which('python3', env);
+  assert.ok(python, 'local Python file is required for measured preview');
+  const graph: HarnessGraph = {
+    version: 2,
+    name: 'Measured Python',
+    stages: [
+      {
+        id: 'python',
+        title: 'Python',
+        role: 'checks',
+        kind: 'program',
+        command: python,
+        args: ['script.py'],
+        isolation: 'trusted-host',
+        timeoutMs: 10000,
+      },
+    ],
+    edges: [],
+  };
+  const service = new HarnessService(path.join(root, 'data'), env);
+  await service.saveWorkflow(project, graph);
+  const authority = new BackgroundAuthority(service, env);
+  const first = await authority.preview(project, 'Preview only');
+  assert.equal(first.snapshot.baseSha, git('rev-parse', 'HEAD'));
+  assert.equal(first.programs[0].script.path, fs.realpathSync.native(path.join(project, 'script.py')));
+  assert.equal(
+    first.snapshot.digest,
+    backgroundDigest({
+      project: first.snapshot.project,
+      request: first.snapshot.request,
+      workflow: graph,
+      baseSha: first.snapshot.baseSha,
+    }),
+  );
+  assert.deepEqual(await authority.preview(project, 'Preview only'), first);
+  const journal = new SqliteBackgroundJournal(path.join(root, 'journal'));
+  try {
+    journal.bindings.bind(
+      { id: 'preview-identity', revision: 1, enabled: true, firstDue: 0, periodMs: 60000, timeZone: 'UTC' },
+      null,
+      first.snapshot,
+    );
+    assert.deepEqual(journal.bindings.snapshot('preview-identity', 1), first.snapshot);
+  } finally {
+    journal.close();
+  }
+
+  assert.throws(() => authority.inspect(project, 'Preview only', { ...graph, memoryRoute: null }), /STRICT_UNAVAILABLE/);
+  const shell = structuredClone(graph);
+  shell.stages[0] = { ...graph.stages[0], command: process.execPath };
+  assert.throws(() => authority.inspect(project, 'Preview only', shell), /Python interpreter/);
+  const inline = structuredClone(graph);
+  if (inline.stages[0].kind !== 'program') throw new Error('program');
+  inline.stages[0].args = ['-c', 'print(1)'];
+  assert.throws(() => authority.inspect(project, 'Preview only', inline), /committed script/);
+  fs.appendFileSync(path.join(project, 'script.py'), '# changed\n');
+  await assert.rejects(authority.preview(project, 'Preview only'), /clean committed/);
+  git('add', '.');
+  git('commit', '-qm', 'new script');
+  const next = await authority.preview(project, 'Preview only');
+  assert.notEqual(next.snapshot.baseSha, first.snapshot.baseSha);
+  assert.notEqual(next.programs[0].script.sha256, first.programs[0].script.sha256);
+  assert.notEqual(next.grantDigest, first.grantDigest);
+});
