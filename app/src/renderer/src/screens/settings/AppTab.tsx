@@ -3,6 +3,7 @@ import { Button } from '../../components/ui';
 import { bridge } from '../../lib/api';
 import { useStore } from '../../lib/store';
 import { StoragePanel } from './StoragePanel';
+import { BackgroundSettings } from './BackgroundSettings';
 import { THEMES } from '../../../../shared/themes';
 import { Check } from 'lucide-react';
 
@@ -94,6 +95,7 @@ export function AppTab() {
           </Button>
         </header>
       </section>
+      <BackgroundSettings api={bridge.settings} />
       <StoragePanel />
     </>
   );
