@@ -209,23 +209,47 @@ export class Orchestrator implements CoreApi {
     if (!run) throw new Error('Harness run not found');
     return this.harnessInstructions().snapshot(projectPath, run, cycle);
   }
-  getHarnessWorkflow(projectPath: string) {
+  /** Existing owner entry points may open a legacy Git root before it has registry identity.
+   * Register exactly that physical root with no stage grants; reads never invent an ID. */
+  private async prepareHarnessProject(projectPath: string): Promise<void> {
+    if (!path.isAbsolute(projectPath)) throw new Error('Registered physical project required');
+    const root = fs.realpathSync.native(projectPath);
+    const same = (left: string, right: string) =>
+      process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
+    if (!same(path.resolve(projectPath), root)) throw new Error('Physical project path required');
+    const members = this.projectMembersService();
+    const matches = members.listProjectMembers().filter((project) => project.members.some((member) => same(member.root, root)));
+    if (matches.length > 1) throw new Error('Registered project is ambiguous');
+    if (!matches.length) {
+      await members.attachProject(root);
+      return;
+    }
+    await members.withProjectAuthority(matches[0].projectId, ({ project }) => {
+      const selected = project.members.filter((member) => same(member.root, root));
+      if (selected.length !== 1) throw new Error('Project member changed');
+      members.verifyMember(selected[0]);
+    });
+  }
+  async getHarnessWorkflow(projectPath: string) {
+    await this.prepareHarnessProject(projectPath);
     return this.harness.getWorkflow(projectPath);
   }
   async previewHarnessWorkflow(workflow: HarnessWorkflow): Promise<string[]> {
     const validated = validateHarnessWorkflow(workflow);
     return validated.version === 2 ? compileGraph(validated).order : validated.stages.map((stage) => stage.id);
   }
-  saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow) {
+  async saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow) {
+    await this.prepareHarnessProject(projectPath);
     return this.harness.saveWorkflow(projectPath, workflow);
   }
-  startHarnessRun(
+  async startHarnessRun(
     projectPath: string,
     request: string,
     workflow?: HarnessWorkflow,
     selection?: HarnessProducerSelection,
     expectedInstructionDigest?: string,
   ) {
+    await this.prepareHarnessProject(projectPath);
     return this.harness.begin(projectPath, request, workflow, selection, expectedInstructionDigest);
   }
   listHarnessRuns(projectPath: string, options?: { scope: 'project-members' }) {
@@ -454,7 +478,7 @@ export class Orchestrator implements CoreApi {
   }
   private projectMembersService() {
     const { env, getSettings, dataDir } = this.kernel.opts;
-    return new ProjectMembersService(dataDir, getSettings().toolPaths.git || which('git', env) || 'git', env);
+    return new ProjectMembersService(dataDir, getSettings().toolPaths?.git || which('git', env) || 'git', env);
   }
   async createProject(input: NewProject) {
     return this.projectMembersService().createProject(input);

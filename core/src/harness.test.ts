@@ -1711,13 +1711,19 @@ test('Harness desktop API returns its durable ID while the actual program is sti
     dataDir: data,
     promptsDir: path.join(repositoryRoot, 'core/prompts'),
     env: process.env,
-    getSettings: () => ({ toolPaths: { git: 'git' } }) as CoreSettings,
+    getSettings: () => ({}) as CoreSettings,
   });
   closeMemory = () => core.kernel.closeMemoryServices();
-  await core.attachProject(project);
   const workflow = program('console.log("started");setTimeout(()=>console.log("finished"),2500)');
+  assert.deepEqual(await core.listProjectMembers(), []);
+  await core.getHarnessWorkflow(project); // The existing Open Project entry point.
+  const registered = await core.listProjectMembers();
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0]!.members[0]!.root.toLowerCase(), fs.realpathSync.native(project).toLowerCase());
+  assert.deepEqual((await core.getProjectAccess(registered[0]!.projectId)).stages, {});
   await core.saveHarnessWorkflow(project, workflow);
   const started = await core.startHarnessRun(project, 'Observe while executing', workflow);
+  assert.equal((await core.getHarnessRunInstructions(project, started.id, 1))!.project, registered[0]!.projectId);
   assert.equal(started.status, 'running');
   let current = (await core.getHarnessRun(started.id))!;
   try {

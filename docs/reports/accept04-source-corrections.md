@@ -1,0 +1,9 @@
+# ACCEPT-04: исправления независимого source review
+
+06.12.2026. Исходный REQUEST_CHANGES: `D:/CodexTemp/accept04-astra-source-b347a63/core-review.md`, SHA256 `73258AF43FCCDC1E3F43CFDFE04CFB816CEE2462F019F7A6508A8FA3C969DA45`. Вердикт не переписан, требуется повторное независимое ревью.
+
+## P1: старый Git-root и CLI
+
+Owner get/save/start Harness теперь проверяет выбранный физический Git-корень и при отсутствии регистрации создаёт ему точную запись ProjectMembers без выдачи stage grants. У существующего участника проверяется его неизменная физическая идентичность. Пересекающиеся Git-корни и worktree другого зарегистрированного участника по-прежнему отвергает существующий ProjectMembersService. Preview/doc/history операции сами не придумывают ID и не читают чужие документы. Отсутствующий toolPaths в CLI settings корректно использует существующее обнаружение Git.
+
+Именованные existing desktop/CLI program regressions: 2/2 PASS, реальные локальные Node-процессы без модели, `D:/CodexTemp/accept04-project-compat.log`. Desktop case проверяет Open Project без предварительной регистрации, точный physical root, пустые grants и равенство project ID приватного снимка. Owner API isolation/stale-digest regression: 1/1 PASS, `D:/CodexTemp/accept04-project-api-compat.log`. Core source/test TypeScript, scoped ESLint/Prettier, diff-check PASS. Таймер и GUI не запускались; полный check не повторялся.
