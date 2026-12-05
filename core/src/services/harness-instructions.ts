@@ -49,12 +49,9 @@ export class HarnessInstructions implements HarnessInstructionPort {
         id: stage.id,
         enabled: stage.instructionChoice?.enabled ?? [],
         disabled: stage.instructionChoice?.disabled ?? [],
-        extra: [
+        extra: stage.instructionChoice?.extra ?? '',
+        base:
           stage.kind === 'program' ? '' : stage.kind === 'agent' && stage.runtime ? stage.runtime.instructions : stage.profile.instructions,
-          stage.instructionChoice?.extra ?? '',
-        ]
-          .filter(Boolean)
-          .join('\n\n'),
         tools: stage.kind === 'program' ? [] : stage.profile.tools,
         skills: stage.kind === 'program' ? [] : stage.profile.skills,
       })),

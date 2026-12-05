@@ -40,6 +40,8 @@ export interface InstructionStageChoice {
   enabled: string[];
   disabled: string[];
   extra: string;
+  /** Existing executor instruction has its own supported size limit. */
+  base?: string;
   tools: string[];
   skills: string[];
 }
@@ -430,6 +432,8 @@ export function projectInstructions(
         throw new Error('Invalid requested tools or skills');
     }
     if (typeof choice.extra !== 'string' || choice.extra.length > MAX_TEXT) throw new Error('Invalid custom stage instruction');
+    if (choice.base !== undefined && (typeof choice.base !== 'string' || choice.base.length > MAX_TEXT))
+      throw new Error('Invalid base stage instruction');
     if (choice.enabled.some((id) => choice.disabled.includes(id))) throw new Error('Enabled and disabled instruction documents overlap');
     const eligible = documents.filter((doc) => applicable(doc, input.project, choice.id));
     for (const id of [...choice.enabled, ...choice.disabled])
@@ -437,6 +441,18 @@ export function projectInstructions(
     const activeDocs = eligible
       .filter((doc) => (doc.defaultEnabled || choice.enabled.includes(doc.id)) && !choice.disabled.includes(doc.id))
       .map(clone);
+    if (choice.base?.trim()) {
+      const base: InstructionDocumentInput = {
+        id: `base:${hash(canonical([input.project, choice.id, choice.base])).slice(0, 40)}`,
+        level: 'stage',
+        owner: input.project,
+        stage: choice.id,
+        defaultEnabled: true,
+        text: choice.base,
+        rules: [],
+      };
+      activeDocs.push({ ...base, defaultEnabled: true, version: 1, hash: documentHash(base), rules: [] });
+    }
     if (choice.extra.trim()) {
       const extra: InstructionDocumentInput = {
         id: `custom:${hash(canonical([input.project, choice.id, choice.extra])).slice(0, 40)}`,

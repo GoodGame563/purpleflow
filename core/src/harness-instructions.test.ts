@@ -76,6 +76,18 @@ test('owner instruction API derives project scope, keeps preview pure, captures 
       },
     ],
   };
+  const large = structuredClone(workflow);
+  const largeStage = large.stages[0]!;
+  if (largeStage.kind !== 'external') throw new Error('Expected external stage');
+  largeStage.profile.instructions = 'B'.repeat(60000);
+  largeStage.instructionChoice!.extra = 'E'.repeat(50000);
+  await core.saveHarnessWorkflow(one, large);
+  const largePreview = await core.previewHarnessInstructions(one, 'Large instructions', large);
+  const largeRun = await core.harness.start(one, 'Large instructions', large);
+  const largeSnapshot = await core.getHarnessRunInstructions(one, largeRun.id, 1);
+  assert.deepEqual(largeSnapshot!.stages, largePreview.stages);
+  assert.match(largePreview.stages[0]!.effectiveText, /B{60000}/);
+  assert.match(largePreview.stages[0]!.effectiveText, /E{50000}/);
   const preview = await core.previewHarnessInstructions(one, 'Report', workflow);
   const revision = (await core.getHarnessInstructionDocuments(one)).revision;
   await core.previewHarnessInstructions(one, 'Second draft', workflow);
