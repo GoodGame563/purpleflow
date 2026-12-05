@@ -181,6 +181,22 @@ test('stale preview cannot authorize edited request, new editor, disposed projec
   assert.equal(disposed.snapshot().preview, null);
 });
 
+test('canonical casing of the same Windows project retains the exact Core preview without allowing a foreign root', async () => {
+  const checked = preview('C:\\Projects\\Import');
+  const ops = new SchedulesOperations('c:/projects/import/', api({ previewBackgroundSchedule: async () => checked }));
+  edit(ops);
+  await ops.preview();
+  ops.choose('allowExact');
+  assert.equal(ops.snapshot().preview, checked);
+  assert.equal(ops.snapshot().choice, 'allowExact');
+  const foreign = new SchedulesOperations('c:/projects/other', api({ previewBackgroundSchedule: async () => checked }));
+  edit(foreign);
+  await foreign.preview();
+  foreign.choose('allowExact');
+  assert.equal(foreign.snapshot().preview, null);
+  assert.equal(foreign.snapshot().choice, 'deny');
+});
+
 test('busy prevents duplicate command and editing; joined manual result opens exactly returned run', async () => {
   const pending = deferred<{ runId: string; joined: boolean }>();
   const opened: string[] = [];

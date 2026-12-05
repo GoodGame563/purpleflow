@@ -181,7 +181,7 @@ export class SchedulesOperations {
       scheduleFromDraft(draft);
       const preview = await this.api.previewBackgroundSchedule(this.project, draft.request.trim());
       if (edit === this.editEpoch && epoch === this.previewEpoch) {
-        if (preview.snapshot.project !== this.project || preview.snapshot.request !== draft.request.trim())
+        if (!sameProjectPath(preview.snapshot.project, this.project) || preview.snapshot.request !== draft.request.trim())
           throw new Error('Проверка вернула другой проект или задачу. Повторите проверку');
         this.update({ preview });
       }
