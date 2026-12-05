@@ -9,8 +9,17 @@ import type {
 
 export function scheduleHistory(runs: HarnessRun[], project: string, scheduleId: string) {
   return runs
-    .filter((run) => run.projectPath === project && run.background?.claim.scheduleId === scheduleId)
+    .filter((run) => sameProjectPath(run.projectPath, project) && run.background?.claim.scheduleId === scheduleId)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+function sameProjectPath(a: string, b: string) {
+  if (a === b) return true;
+  // Core returns canonical Windows project paths; renderer selections can retain the user's casing/separators.
+  const windowsAbsolute = /^(?:[a-z]:[\\/]|[\\/]{2})/i;
+  if (!windowsAbsolute.test(a) || !windowsAbsolute.test(b)) return false;
+  const normalize = (value: string) => value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  return normalize(a) === normalize(b);
 }
 
 export type ScheduleDraft = {

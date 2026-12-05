@@ -76,6 +76,18 @@ test('schedule history includes only the selected project and schedule, newest f
     ['newer', 'older'],
   );
   assert.equal(runs[0].id, 'older');
+  const windows = run('windows', 'C:\\Projects\\Import', 'schedule');
+  assert.deepEqual(
+    scheduleHistory([windows], 'c:/projects/import/', 'schedule').map((item) => item.id),
+    ['windows'],
+  );
+  assert.deepEqual(scheduleHistory([windows], 'c:/projects/other', 'schedule'), []);
+  assert.deepEqual(scheduleHistory([run('linux', '/Projects/Import', 'schedule')], '/projects/import', 'schedule'), []);
+  const unc = run('unc', '\\\\Server\\Share\\Import', 'schedule');
+  assert.deepEqual(
+    scheduleHistory([unc], '//server/share/import', 'schedule').map((item) => item.id),
+    ['unc'],
+  );
 });
 
 test('new schedule starts in the future; ISO offset and elapsed minutes survive conversion independently of display zone', () => {
