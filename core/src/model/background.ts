@@ -164,6 +164,8 @@ export interface BackgroundJournal {
   updateSchedule(schedule: BackgroundSchedule): void;
   setEnabled(scheduleId: string, enabled: boolean): void;
   resumeSchedule(scheduleId: string, revision: number): void;
+  /** Hold a pre-dispatch failure without inventing a claim or changing its due slot. */
+  pauseSchedule(scheduleId: string, revision: number): void;
   claim(scheduleId: string, now: number, trigger: 'timer' | 'manual'): BackgroundClaim | null;
   finish(runId: string, outcome: 'passed' | 'paused'): void;
   beginImport(claim: BackgroundClaim, stream: string): BackgroundImportCheckpoint;

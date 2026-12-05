@@ -23,6 +23,7 @@ test('private graph claim marker is exact, durable and never silently adopts an 
       digest: backgroundDigest(body),
     });
     const original = journal.bindings.claimCurrent('claim-marker', 1, 0, 'manual')!;
+
     assert.equal(journal.bindings.claimState(original), 'claimed');
     for (const wrong of [
       { ...original, slot: 1 },
@@ -64,5 +65,36 @@ test('private graph claim marker is exact, durable and never silently adopts an 
     assert.throws(() => journal.bindings.markClaimIssued(current), /exact active binding/);
   } finally {
     journal.close();
+  }
+});
+
+test('pre-claim pause is revision-CAS only and preserves due, enabled, pending and history without a fake claim', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'background-preclaim-pause-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const j = new SqliteBackgroundJournal(dir);
+  try {
+    const body = {
+      project: 'C:/synthetic/pause-project',
+      request: 'Pause fixture',
+      workflow: { version: 2 as const, name: 'Marker', stages: [], edges: [] },
+      baseSha: 'a'.repeat(40),
+    };
+    j.bindings.bind({ id: 'pause-fixture', revision: 1, enabled: true, firstDue: 0, periodMs: 60000, timeZone: 'UTC' }, null, {
+      ...body,
+      digest: backgroundDigest(body),
+    });
+    const before = j.bindings.states()[0];
+    assert.throws(() => j.pauseSchedule('pause-fixture', 2), /cannot be paused/);
+    j.pauseSchedule('pause-fixture', 1);
+    assert.deepEqual({ ...j.bindings.states()[0], paused: false }, before);
+    assert.equal(j.bindings.claimCurrent('pause-fixture', 1, 180000, 'timer'), null);
+    assert.equal(j.bindings.states()[0].nextDue, before.nextDue);
+    assert.deepEqual(j.bindings.activeClaims(), []);
+    j.resumeSchedule('pause-fixture', 1);
+    const active = j.bindings.claimCurrent('pause-fixture', 1, 180000, 'timer')!;
+    assert.throws(() => j.pauseSchedule('pause-fixture', 1), /while active/);
+    assert.equal(j.bindings.activeClaims()[0].runId, active.runId);
+  } finally {
+    j.close();
   }
 });

@@ -1029,6 +1029,17 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     });
   }
 
+  pauseSchedule(scheduleId: string, revision: number): void {
+    safeInteger(revision, 'revision');
+    this.transaction(() => {
+      this.assertCurrentGeneration();
+      const result = this.db
+        .prepare('UPDATE schedules SET paused=1 WHERE id=? AND revision=? AND active_run_id IS NULL')
+        .run(scheduleId, revision);
+      if (Number(result.changes) !== 1) throw new Error('Schedule cannot be paused at this revision or while active');
+    });
+  }
+
   resumeSchedule(scheduleId: string, revision: number): void {
     safeInteger(revision, 'revision');
     this.transaction(() => {
