@@ -7,3 +7,9 @@
 Owner get/save/start Harness теперь проверяет выбранный физический Git-корень и при отсутствии регистрации создаёт ему точную запись ProjectMembers без выдачи stage grants. У существующего участника проверяется его неизменная физическая идентичность. Пересекающиеся Git-корни и worktree другого зарегистрированного участника по-прежнему отвергает существующий ProjectMembersService. Preview/doc/history операции сами не придумывают ID и не читают чужие документы. Отсутствующий toolPaths в CLI settings корректно использует существующее обнаружение Git.
 
 Именованные existing desktop/CLI program regressions: 2/2 PASS, реальные локальные Node-процессы без модели, `D:/CodexTemp/accept04-project-compat.log`. Desktop case проверяет Open Project без предварительной регистрации, точный physical root, пустые grants и равенство project ID приватного снимка. Owner API isolation/stale-digest regression: 1/1 PASS, `D:/CodexTemp/accept04-project-api-compat.log`. Core source/test TypeScript, scoped ESLint/Prettier, diff-check PASS. Таймер и GUI не запускались; полный check не повторялся.
+
+## P2: неоднозначная цитата и совместимая проза
+
+Новая запись отклоняет цитату, встречающуюся в исходном документе несколько раз: владелец должен выделить однозначный фрагмент. Проекция заменяет единственное вхождение; старые неоднозначные цитаты оставляют текст нетронутым вместо удаления чужой совместимой фразы. Исходные документы и цитаты сохраняются в истории.
+
+`instructions.test.ts`: 14/14 PASS, `D:/CodexTemp/accept04-quote-correction.log`. Регрессия ровно по source repro: «Export TXT. Archive TXT unchanged.» с цитатой «TXT» отвергается без записи; с точной «Export TXT.» и этапным MD итог сохраняет «Archive TXT unchanged.» и выбранный MD. Scoped lint/format/diff-check PASS. Модель/GUI не запускались.

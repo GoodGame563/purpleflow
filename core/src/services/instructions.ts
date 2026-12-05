@@ -462,7 +462,11 @@ export function projectInstructions(
     const body = activeDocs
       .map((doc) => {
         let prose = doc.text;
-        for (const rule of doc.rules) prose = prose.split(rule.quote).join('');
+        for (const rule of doc.rules) {
+          // Legacy ambiguous quotations remain readable and must not erase unrelated
+          // prose. New saves require one unique fragment in the original document.
+          if (doc.text.indexOf(rule.quote) === doc.text.lastIndexOf(rule.quote)) prose = prose.replace(rule.quote, '');
+        }
         const selected = rules.filter((rule) => rule.doc === doc.id && rule.version === doc.version);
         return [
           `[${doc.level} ${doc.id} v${doc.version}]`,
@@ -701,7 +705,11 @@ export function createInstructionService(options: InstructionServiceOptions): In
       if (input.level === 'stage' && !validId(input.stage)) throw new Error('Invalid stage instruction scope');
       if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > MAX_TEXT || !Array.isArray(input.rules))
         throw new Error('Invalid instruction document');
-      for (const rule of input.rules) validateRuleInput(rule, input.text);
+      for (const rule of input.rules) {
+        validateRuleInput(rule, input.text);
+        if (input.text.indexOf(rule.quote) !== input.text.lastIndexOf(rule.quote))
+          throw new Error('Instruction rule quote is ambiguous; select a unique source fragment');
+      }
       const prior = state.documents.find((doc) => doc.id === input.id);
       if (prior && (prior.owner !== input.owner || prior.level !== input.level || prior.stage !== input.stage))
         throw new Error('Instruction document identity and scope are immutable');

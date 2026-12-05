@@ -513,3 +513,39 @@ test('document identity cannot be moved to another project or level by reusing i
   assert.throws(() => service.saveDocument(service.revision, { ...original, owner: 'global', level: 'global' }), /immutable/);
   assert.equal(service.listDocuments('project-2').length, 0);
 });
+
+test('ambiguous owner quotation is rejected without erasing compatible prose from the effective input', (t) => {
+  const { service } = fixture(t);
+  assert.throws(
+    () =>
+      service.saveDocument(0, {
+        id: 'export-format',
+        level: 'global',
+        owner: 'global',
+        text: 'Export TXT. Archive TXT unchanged.',
+        rules: [{ key: 'format', scope: 'export', value: 'txt', quote: 'TXT' }],
+      }),
+    /ambiguous/,
+  );
+  assert.equal(service.revision, 0);
+  service.saveDocument(0, {
+    id: 'export-format',
+    level: 'global',
+    owner: 'global',
+    text: 'Export TXT. Archive TXT unchanged.',
+    rules: [{ key: 'format', scope: 'export', value: 'txt', quote: 'Export TXT.' }],
+  });
+  service.saveDocument(service.revision, {
+    id: 'stage-format',
+    level: 'stage',
+    owner: 'project-1',
+    stage: 'write-report',
+    text: 'Export MD.',
+    rules: [{ key: 'format', scope: 'export', value: 'md', quote: 'Export MD.' }],
+  });
+  const projected = service.preview(request()).stages[0]!;
+  assert.match(projected.effectiveText, /Archive TXT unchanged\./);
+  assert.match(projected.effectiveText, /Export MD\./);
+  assert.doesNotMatch(projected.effectiveText, /Export TXT\./);
+  assert.equal(projected.overriddenRules[0]!.quote, 'Export TXT.');
+});
