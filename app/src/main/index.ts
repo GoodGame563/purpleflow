@@ -1,8 +1,12 @@
+import './profile-startup';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   BrowserWindow,
+  Tray,
+  nativeImage,
+  powerMonitor,
   Menu,
   Notification,
   app,
@@ -19,13 +23,14 @@ import {
   type UtilityProcess,
 } from 'electron';
 import type { CoreEvent } from '@purpleflow/core';
-import type { CoreMethod, HostMessage, HostRequest, SettingsPatch } from '../shared/ipc';
+import type { BackgroundDesktopStatus, CoreMethod, HostMessage, HostRequest, SettingsPatch } from '../shared/ipc';
 import { themeOf } from '../shared/themes';
 import { coreSettings, publicSettings, seenVersion, setSeenVersion, settingsReadable, updateSettings } from './settings';
 import { releases } from './releases';
 import { bugReportUrl } from '../shared/bugReport';
 import { account } from './account';
-import { existingProfile } from './profile';
+import { backgroundLogin, backgroundProfileId, trustedBackgroundOwner } from './background';
+declare const __HARNESS_OWNER_SHA256__: string | null;
 import { cancelDownload, dictationStatus, downloadModel, fakeMicFromEnv, micAccess, removeModel, transcribe } from './dictation';
 import { isSamePage, isWebUrl } from '../shared/urls';
 import type { UpdateState } from '../shared/update';
@@ -35,12 +40,6 @@ import { killAllTerminals, killTerminal, openTerminal, resizeTerminal, writeTerm
 import { ignoreClosedOutput } from './stdio';
 import { checkForUpdatesNow, downloadUpdate, installUpdate, reportInstallFailure, startUpdater, updateState } from './updater';
 
-// Отдельный профиль для тестов и разработки.
-if (process.env.PURPLEFLOW_USER_DATA) app.setPath('userData', path.resolve(process.env.PURPLEFLOW_USER_DATA));
-else {
-  const legacy = existingProfile(app.getPath('appData'));
-  if (legacy) app.setPath('userData', legacy);
-}
 // e2e: микрофон из файла (PURPLEFLOW_FAKE_MIC) — до старта Chromium.
 fakeMicFromEnv();
 
@@ -58,6 +57,7 @@ interface CoreHost {
   ready: Promise<void>;
   pending: Map<number, PendingCall>;
   stopping?: Promise<void>;
+  background: boolean;
 }
 
 let win: BrowserWindow | null = null;
@@ -67,11 +67,86 @@ let seq = 0;
 
 /** Сквозные тесты: окно не показывается, не берёт фокус, без значка в доке и системных уведомлений. */
 const HIDDEN = Boolean(process.env.PURPLEFLOW_HIDDEN);
+const backgroundEnabled = process.platform === 'win32' && !HIDDEN;
+let backgroundStartup: Extract<HostRequest, { kind: 'init' }>['background'];
+let backgroundError: string | null = null;
+let backgroundReady = false;
+let tray: Tray | null = null;
+let trayError: string | null = null;
+const loginItem = backgroundLogin(
+  process.platform,
+  app.isPackaged,
+  process.execPath,
+  {
+    get: (options) => app.getLoginItemSettings(options),
+    set: (options) => app.setLoginItemSettings(options),
+  },
+  app.getPath('userData'),
+);
+const backgroundStatus = (): BackgroundDesktopStatus => ({
+  enabled: backgroundEnabled && backgroundReady && tray !== null,
+  trayAvailable: tray !== null,
+  error: [backgroundError, trayError].filter(Boolean).join('\n') || null,
+  login: loginItem.status(),
+});
+function prepareBackground() {
+  if (!backgroundEnabled) return;
+  if (process.arch !== 'x64') {
+    backgroundError = 'Фоновые программы поддерживаются в Harness для Windows x64';
+    return;
+  }
+  try {
+    const executable = app.isPackaged
+      ? path.join(process.resourcesPath, 'process-owner', 'win32-x64', 'ProcessOwner.exe')
+      : path.join(app.getAppPath(), 'native-bin', 'win32-x64', 'ProcessOwner.exe');
+    backgroundStartup = {
+      profileId: backgroundProfileId(app.getPath('userData')),
+      ownerBinary: trustedBackgroundOwner(executable, __HARNESS_OWNER_SHA256__),
+    };
+  } catch (error) {
+    backgroundError = error instanceof Error ? error.message : String(error);
+  }
+  try {
+    const image = nativeImage.createFromPath(
+      app.isPackaged ? path.join(process.resourcesPath, 'harness-tray.png') : path.join(app.getAppPath(), 'build', 'icon.png'),
+    );
+    if (image.isEmpty()) throw new Error('Не удалось загрузить значок трея');
+    tray = new Tray(image.resize({ width: 16, height: 16 }));
+    tray.setToolTip('Harness — фоновые сценарии');
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: 'Открыть Harness', click: () => focusWindow() },
+        { label: 'Выход', click: () => app.quit() },
+      ]),
+    );
+    tray.on('double-click', () => focusWindow());
+  } catch (error) {
+    tray?.destroy();
+    tray = null;
+    trayError = error instanceof Error ? error.message : String(error);
+    console.error('[background] tray', error);
+  }
+}
+const resumeBackground = () => {
+  if (!quitting && host && !host.stopping) {
+    try {
+      host.process.postMessage({ kind: 'background-resume' } satisfies HostRequest);
+    } catch (error) {
+      backgroundError = error instanceof Error ? error.message : String(error);
+      console.error('[background] resume', error);
+    }
+  }
+};
+
 // Сквозные тесты без звука: сигнал о готовности и звук сайта во вкладке «Браузер» глушит сам Chromium.
 if (process.env.PURPLEFLOW_MUTE || HIDDEN) app.commandLine.appendSwitch('mute-audio');
 
 function focusWindow() {
-  if (!win || HIDDEN) return;
+  if (HIDDEN || quitting) return;
+  if (!win) {
+    createWindow();
+    return;
+  }
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
@@ -154,7 +229,7 @@ function startHost(): CoreHost {
     markReady = resolve;
     failStart = reject;
   });
-  const current: CoreHost = { process: proc, ready, pending: new Map() };
+  const current: CoreHost = { process: proc, ready, pending: new Map(), background: Boolean(backgroundStartup) };
   host = current;
   startupError = null;
   let startupFailed = false;
@@ -185,6 +260,9 @@ function startHost(): CoreHost {
       restartDelay = 0;
       markReady();
       void loadBadge();
+    } else if (m.kind === 'background-status') {
+      backgroundError = m.error;
+      backgroundReady = m.error === null;
     } else if (m.kind === 'init-failed') {
       failInit(`Не удалось запустить ядро: ${m.error}`);
     } else if (m.kind === 'event') {
@@ -203,7 +281,10 @@ function startHost(): CoreHost {
     const wasCurrent = host === current;
     // Падение при запуске — не окончательный отказ: ниже ядро перезапустится с задержкой, как после любого падения.
     if (finishStartup()) failStart(new Error(`Процесс ядра завершился при запуске (код ${code})`));
-    if (wasCurrent) host = null;
+    if (wasCurrent) {
+      host = null;
+      backgroundReady = false;
+    }
     const error = new Error(`Процесс ядра завершился (код ${code})`);
     for (const p of current.pending.values()) p.reject(error);
     current.pending.clear();
@@ -229,6 +310,7 @@ function startHost(): CoreHost {
     dataDir: path.join(app.getPath('userData'), 'data'),
     promptsDir: promptsDir(),
     settings: coreSettings(),
+    background: backgroundStartup,
     chatWeb: chatWebBridge() ?? undefined,
     design: designBridge() ?? undefined,
   };
@@ -647,13 +729,15 @@ handle('cache:clear', async () => {
 });
 
 handle('shell:open', (_e, p: string) => shell.openPath(p).then(() => undefined));
+handle('background:status', () => backgroundStatus());
+handle('background:autostart', (_e, enabled: boolean) => ({ ...backgroundStatus(), login: loginItem.set(enabled) }));
 
 let quitting = false;
-/** «Стоп» для всего: убиваем деревья процессов агентов и тестов и само ядро. Зависшее ядро не держит выход дольше 5 секунд. */
+/** Owned background shutdown waits for acknowledgement and exit; the legacy no-background path retains its five-second fallback. */
 function stopHost(): Promise<void> {
   const current = host;
   if (!current) return Promise.resolve();
-  current.stopping ??= new Promise((resolve) => {
+  current.stopping ??= new Promise((resolve, reject) => {
     const { process: proc, pending } = current;
     const id = ++seq;
     const finish = () => {
@@ -669,18 +753,31 @@ function stopHost(): Promise<void> {
         console.error('[core-host] shutdown', error);
       }
     };
-    const timer = setTimeout(() => {
-      requestExit();
-      finish();
-    }, 5000);
+    // An owned background close must acknowledge and drain before utility exit.
+    const timer = current.background
+      ? undefined
+      : setTimeout(() => {
+          requestExit();
+          finish();
+        }, 5000);
+    const fail = (error: Error) => {
+      clearTimeout(timer);
+      pending.delete(id);
+      proc.off('exit', finish);
+      current.stopping = undefined;
+      reject(error);
+    };
     // kill() только запрашивает завершение. Пока не пришёл exit, этот процесс остаётся текущим.
     proc.once('exit', finish);
-    pending.set(id, { resolve: requestExit, reject: () => {} });
+    pending.set(id, { resolve: requestExit, reject: fail });
     try {
       proc.postMessage({ kind: 'shutdown', id } satisfies HostRequest);
-    } catch {
-      pending.delete(id);
-      requestExit();
+    } catch (error) {
+      if (current.background) fail(error instanceof Error ? error : new Error(String(error)));
+      else {
+        pending.delete(id);
+        requestExit();
+      }
     }
   });
   return current.stopping;
@@ -691,7 +788,14 @@ app.on('before-quit', (e) => {
   e.preventDefault();
   quitting = true;
   flushDesigns();
-  void Promise.allSettled([stopHost()]).then(() => app.quit());
+  void stopHost()
+    .then(() => app.quit())
+    .catch((error) => {
+      quitting = false;
+      backgroundError = error instanceof Error ? error.message : String(error);
+      focusWindow();
+      dialog.showErrorBox('Фоновая работа не завершена', backgroundError);
+    });
 });
 
 // Некоторые установщики запрашивают выход асинхронно.
@@ -710,6 +814,8 @@ function resumeAfterInstallFailure() {
 app.on('will-quit', () => {
   clearTimeout(installAttempt?.timer);
   killAllTerminals();
+  tray?.destroy();
+  powerMonitor.off('resume', resumeBackground);
 });
 
 const onUpdateState = (u: UpdateState) => {
@@ -796,9 +902,11 @@ app.whenReady().then(async () => {
   session.fromPartition(PREVIEW_PARTITION).setPermissionRequestHandler((_wc, _p, cb) => cb(false));
   if ((process.env.PURPLEFLOW_CAPTURE || HIDDEN) && process.platform === 'darwin') app.dock?.hide();
   watchUnreadableSettings();
+  prepareBackground();
+  powerMonitor.on('resume', resumeBackground);
   startHost();
   setupMenu();
-  createWindow();
+  if (!process.argv.includes('--background') || !backgroundEnabled || !tray) createWindow();
   startUpdater(onUpdateState);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -806,5 +914,5 @@ app.whenReady().then(async () => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  if (process.platform !== 'darwin' && !(backgroundEnabled && tray && !quitting)) app.quit();
 });

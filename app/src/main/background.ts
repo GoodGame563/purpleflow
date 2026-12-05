@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
 import type { BackgroundLoginStatus } from '../shared/background';
+import { backgroundLoginArgs } from './profile-args';
 
 export interface LoginItemPort {
   get(options: { path: string; args: string[] }): {
@@ -10,17 +11,17 @@ export interface LoginItemPort {
     executableWillLaunchAtLogin: boolean;
     launchItems: { path: string; args: string[]; scope: 'user' | 'machine'; enabled: boolean }[];
   };
-  set(options: { openAtLogin: boolean; path: string; args: string[] }): void;
+  set(options: { openAtLogin: boolean; enabled: boolean; path: string; args: string[] }): void;
 }
-const LOGIN_ARGS = ['--background'];
 /** Reads the exact current-user EXE/args, including Windows startup approval. Never registers on startup. */
-export function backgroundLogin(platform: string, packaged: boolean, executable: string, port: LoginItemPort) {
+export function backgroundLogin(platform: NodeJS.Platform, packaged: boolean, executable: string, port: LoginItemPort, profile: string) {
+  const loginArgs = backgroundLoginArgs(profile, platform);
   const supported = platform === 'win32' && packaged;
   const status = (): BackgroundLoginStatus => {
-    const result: BackgroundLoginStatus = { supported, enabled: false, executable, args: [...LOGIN_ARGS], error: null };
+    const result: BackgroundLoginStatus = { supported, enabled: false, executable, args: [...loginArgs], error: null };
     if (!supported) return result;
     try {
-      const actual = port.get({ path: executable, args: [...LOGIN_ARGS] });
+      const actual = port.get({ path: executable, args: [...loginArgs] });
       result.enabled =
         actual.openAtLogin &&
         actual.executableWillLaunchAtLogin &&
@@ -29,8 +30,8 @@ export function backgroundLogin(platform: string, packaged: boolean, executable:
             item.scope === 'user' &&
             item.enabled &&
             path.win32.normalize(item.path).toLowerCase() === path.win32.normalize(executable).toLowerCase() &&
-            item.args.length === LOGIN_ARGS.length &&
-            item.args.every((arg, index) => arg === LOGIN_ARGS[index]),
+            item.args.length === loginArgs.length &&
+            item.args.every((arg, index) => arg === loginArgs[index]),
         );
     } catch (error) {
       result.error = error instanceof Error ? error.message : String(error);
@@ -43,7 +44,7 @@ export function backgroundLogin(platform: string, packaged: boolean, executable:
       if (typeof enabled !== 'boolean') throw new TypeError('Expected an explicit autostart choice');
       if (!supported) return { ...status(), error: 'Автозапуск доступен в установленном Harness для Windows' };
       try {
-        port.set({ openAtLogin: enabled, path: executable, args: [...LOGIN_ARGS] });
+        port.set({ openAtLogin: enabled, enabled, path: executable, args: [...loginArgs] });
         const actual = status();
         if (!actual.error && actual.enabled !== enabled) actual.error = 'Windows не подтвердила выбранное состояние автозапуска';
         return actual;

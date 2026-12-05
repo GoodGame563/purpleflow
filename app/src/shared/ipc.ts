@@ -200,6 +200,13 @@ export const CORE_METHODS: Record<CoreMethod, true> = {
   stopHarnessRun: true,
   recordHarnessEvidence: true,
   retryHarnessRun: true,
+  previewBackgroundSchedule: true,
+  saveBackgroundSchedule: true,
+  listBackgroundSchedules: true,
+  runBackgroundSchedule: true,
+  resumeBackgroundSchedule: true,
+  revokeBackgroundSchedule: true,
+  stopBackgroundScheduleRun: true,
   dispatch: true,
   initRepo: true,
   listRuns: true,
@@ -475,12 +482,16 @@ export type HostRequest =
       chatWeb?: { port: number; key: string };
       /** MCP-сервер дизайна (main): ядро подписывает адрес хода агента в сессии дизайна. */
       design?: { port: number; key: string };
+      /** Main-only build identity and private profile; never accepted from renderer calls. */
+      background?: { profileId: string; ownerBinary: { exe: string; sha256: string } };
     }
+  | { kind: 'background-resume' }
   | { kind: 'settings'; settings: unknown }
   | { kind: 'call'; id: number; method: CoreMethod; args: unknown[] }
   | { kind: 'shutdown'; id: number };
 
 export type HostMessage =
+  | { kind: 'background-status'; error: string | null }
   | { kind: 'ready' }
   | { kind: 'init-failed'; error: string }
   | { kind: 'event'; event: CoreEvent }

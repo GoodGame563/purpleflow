@@ -6,6 +6,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { backgroundLogin, backgroundProfileId, trustedBackgroundOwner, type LoginItemPort } from './background';
 import { createBackgroundTimer, type BackgroundTimerCore } from './background-timer';
+const LOGIN_PROFILE = 'C:\\Users\\fixture\\AppData\\Roaming\\Harness';
+const LOGIN_ARGS = ['--background', '--background-profile=' + LOGIN_PROFILE];
 
 function loginFixture() {
   const executable = 'C:\\Program Files\\Harness\\Harness.exe';
@@ -13,7 +15,7 @@ function loginFixture() {
   let value: ReturnType<LoginItemPort['get']> = { openAtLogin: false, executableWillLaunchAtLogin: false, launchItems: [] };
   const port: LoginItemPort = {
     get: (options) => {
-      assert.deepEqual(options, { path: executable, args: ['--background'] });
+      assert.deepEqual(options, { path: executable, args: LOGIN_ARGS });
       return value;
     },
     set: (options) => {
@@ -37,16 +39,16 @@ function loginFixture() {
 
 test('login state reads exact current-user EXE/args and observes OS disable without registering', () => {
   const f = loginFixture(),
-    login = backgroundLogin('win32', true, f.executable, f.port);
+    login = backgroundLogin('win32', true, f.executable, f.port, LOGIN_PROFILE);
   assert.equal(login.status().enabled, false);
   assert.deepEqual(f.writes, []);
   assert.equal(login.set(true).enabled, true);
-  assert.deepEqual(f.writes, [{ openAtLogin: true, path: f.executable, args: ['--background'] }]);
+  assert.deepEqual(f.writes, [{ openAtLogin: true, enabled: true, path: f.executable, args: LOGIN_ARGS }]);
   for (const patch of [{ enabled: false }, { path: 'C:\\Foreign.exe' }, { args: ['--other'] }, { scope: 'machine' as const }]) {
     f.setReadback({
       openAtLogin: true,
       executableWillLaunchAtLogin: true,
-      launchItems: [{ path: f.executable, args: ['--background'], scope: 'user', enabled: true, ...patch }],
+      launchItems: [{ path: f.executable, args: LOGIN_ARGS, scope: 'user', enabled: true, ...patch }],
     });
     assert.equal(login.status().enabled, false);
   }
@@ -56,20 +58,32 @@ test('login state reads exact current-user EXE/args and observes OS disable with
 
 test('login refusal/readback mismatch is visible; dev and other platforms never register', () => {
   const f = loginFixture();
-  const refusal = backgroundLogin('win32', true, f.executable, {
-    ...f.port,
-    set() {
-      throw new Error('registration denied');
+  const refusal = backgroundLogin(
+    'win32',
+    true,
+    f.executable,
+    {
+      ...f.port,
+      set() {
+        throw new Error('registration denied');
+      },
     },
-  });
+    LOGIN_PROFILE,
+  );
   assert.match(refusal.set(true).error!, /registration denied/);
-  const mismatch = backgroundLogin('win32', true, f.executable, { ...f.port, set() {} });
+  const mismatch = backgroundLogin('win32', true, f.executable, { ...f.port, set() {} }, LOGIN_PROFILE);
   assert.match(mismatch.set(true).error!, /Windows/);
   for (const [platform, packaged] of [
     ['win32', false],
     ['linux', true],
   ] as const) {
-    const unsupported = backgroundLogin(platform, packaged, f.executable, f.port);
+    const unsupported = backgroundLogin(
+      platform,
+      packaged,
+      f.executable,
+      f.port,
+      platform === 'linux' ? '/home/fixture/Harness' : LOGIN_PROFILE,
+    );
     assert.equal(unsupported.status().supported, false);
     assert.ok(unsupported.set(true).error);
   }
