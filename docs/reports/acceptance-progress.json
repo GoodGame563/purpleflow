@@ -317,28 +317,97 @@
           "groups": ["ACCEPT-01.10"]
         }
       ]
+    },
+    {
+      "assessedAt": "2026-12-05T10:38:36.644Z",
+      "assessedRevision": "8370734604db794f63d7d3f6d0f68d5bd62536c3",
+      "codeRevision": "121cefa16c3507a5e77ba81edab46f8ef37c385e",
+      "scope": "scope-migration",
+      "decision": "D-17",
+      "updatedItems": [],
+      "movedItems": [
+        {
+          "from": "ACCEPT-01.09",
+          "to": "ACCEPT-19.01",
+          "statusPreserved": true
+        }
+      ],
+      "updatedParents": ["ACCEPT-01", "ACCEPT-19"],
+      "statusReconciliation": "No item status changes; revised nine-item ACCEPT-01 accepted after the owner moved its unaccepted .09 to post-V1 stage 19. Original ten-item parent was not accepted retroactively.",
+      "carriedForward": {
+        "fromRegistryRevision": "8370734604db794f63d7d3f6d0f68d5bd62536c3",
+        "fromRegistrySha256": "A9EC8AC2E4E2175E40EDAFC8309C43BF7238B8E7C816B1C92F22DDA68422B4C0",
+        "itemCount": 179,
+        "unchanged": true
+      },
+      "counts": {
+        "unverified": 7,
+        "planned": 39,
+        "in_progress": 89,
+        "in_review": 2,
+        "accepted": 39,
+        "blocked": 4
+      },
+      "acceptedParents": 1,
+      "parentCount": 19,
+      "itemCount": 180
     }
   ],
   "lastAssessment": {
-    "assessedAt": "2026-12-05T10:38:36.644Z",
-    "assessedRevision": "8370734604db794f63d7d3f6d0f68d5bd62536c3",
+    "assessedAt": "2026-12-05T12:17:23.237Z",
+    "assessedRevision": "ec4aa9d1833d88369ef17f98c309917f73fbbcf0",
     "codeRevision": "121cefa16c3507a5e77ba81edab46f8ef37c385e",
     "scope": "scope-migration",
-    "decision": "D-17",
+    "decision": "D-19",
     "updatedItems": [],
     "movedItems": [
       {
-        "from": "ACCEPT-01.09",
-        "to": "ACCEPT-19.01",
+        "from": "ACCEPT-03.03",
+        "to": "ACCEPT-19.02",
+        "statusPreserved": true
+      },
+      {
+        "from": "ACCEPT-03.04",
+        "to": "ACCEPT-19.03",
+        "statusPreserved": true
+      },
+      {
+        "from": "ACCEPT-03.05",
+        "to": "ACCEPT-19.04",
+        "statusPreserved": true
+      },
+      {
+        "from": "ACCEPT-03.06",
+        "to": "ACCEPT-19.05",
+        "statusPreserved": true
+      },
+      {
+        "from": "ACCEPT-03.07",
+        "to": "ACCEPT-19.06",
+        "statusPreserved": true
+      },
+      {
+        "from": "ACCEPT-03.08",
+        "to": "ACCEPT-19.07",
+        "statusPreserved": true
+      },
+      {
+        "from": "ACCEPT-03.09",
+        "to": "ACCEPT-19.08",
+        "statusPreserved": true
+      },
+      {
+        "from": "ACCEPT-03.10",
+        "to": "ACCEPT-19.09",
         "statusPreserved": true
       }
     ],
-    "updatedParents": ["ACCEPT-01", "ACCEPT-19"],
-    "statusReconciliation": "No item status changes; revised nine-item ACCEPT-01 accepted after the owner moved its unaccepted .09 to post-V1 stage 19. Original ten-item parent was not accepted retroactively.",
+    "updatedParents": ["ACCEPT-03", "ACCEPT-19"],
+    "statusReconciliation": "Owner explicitly keeps Codex and defers strict execution of requested skill/tool profiles. Eight qualifications moved intact, including accepted negative preflight .03.09→.19.08. Two GUI configuration items remain in_review; neither parent advances.",
     "carriedForward": {
-      "fromRegistryRevision": "8370734604db794f63d7d3f6d0f68d5bd62536c3",
-      "fromRegistrySha256": "A9EC8AC2E4E2175E40EDAFC8309C43BF7238B8E7C816B1C92F22DDA68422B4C0",
-      "itemCount": 179,
+      "fromRegistryRevision": "ec4aa9d1833d88369ef17f98c309917f73fbbcf0",
+      "fromRegistrySha256": "B631524385BD81DF6BE2400232D0288807361F03C46C8DD85600396FA19BD17D",
+      "itemCount": 172,
       "unchanged": true
     },
     "counts": {
@@ -943,7 +1012,7 @@
     },
     {
       "id": "ACCEPT-03",
-      "title": "Строгие навыки и инструменты этапов",
+      "title": "Настройка профилей этапов",
       "status": "open",
       "jointEvidence": [],
       "items": [
@@ -994,269 +1063,11 @@
           ],
           "blocker": null,
           "assessmentNote": "GUI сохранил другой набор B. Адресное визуальное заключение не найдено."
-        },
-        {
-          "id": "ACCEPT-03.03",
-          "requirement": "Этап A успешно выполняет разрешённое действие своим инструментом.",
-          "expectedEvidence": "Реальный вызов и результат в назначенной среде.",
-          "status": "in_progress",
-          "evidence": [
-            {
-              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
-              "scope": "P4: профиль и политика",
-              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "review": [],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            },
-            {
-              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
-              "scope": "Отдельный исходник Runtime Task2, цикл 7",
-              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            }
-          ],
-          "blocker": null,
-          "assessmentNote": "Разрешённый вызов инструмента A в строгой среде не предъявлен."
-        },
-        {
-          "id": "ACCEPT-03.04",
-          "requirement": "Этап B успешно выполняет собственное разрешённое действие.",
-          "expectedEvidence": "Реальный вызов и результат второго этапа.",
-          "status": "in_progress",
-          "evidence": [
-            {
-              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
-              "scope": "P4: профиль и политика",
-              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "review": [],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            },
-            {
-              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
-              "scope": "Отдельный исходник Runtime Task2, цикл 7",
-              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            }
-          ],
-          "blocker": null,
-          "assessmentNote": "Разрешённый вызов инструмента B в строгой среде не предъявлен."
-        },
-        {
-          "id": "ACCEPT-03.05",
-          "requirement": "Этап A получает фактический отказ на инструмент, разрешённый только B.",
-          "expectedEvidence": "Контроль запрещённого вызова и причина отказа.",
-          "status": "in_progress",
-          "evidence": [
-            {
-              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
-              "scope": "P4: профиль и политика",
-              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "review": [],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            },
-            {
-              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
-              "scope": "Отдельный исходник Runtime Task2, цикл 7",
-              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            }
-          ],
-          "blocker": null,
-          "assessmentNote": "Технический отказ на инструмент соседнего этапа в рабочем агенте не предъявлен."
-        },
-        {
-          "id": "ACCEPT-03.06",
-          "requirement": "Этап B не получает навыки A через соседство этапов.",
-          "expectedEvidence": "Попытка загрузить недоступный навык и отказ.",
-          "status": "in_progress",
-          "evidence": [
-            {
-              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
-              "scope": "P4: профиль и политика",
-              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "review": [],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            },
-            {
-              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
-              "scope": "Отдельный исходник Runtime Task2, цикл 7",
-              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            }
-          ],
-          "blocker": null,
-          "assessmentNote": "Попытка загрузить навык другого этапа в действительном исполнителе не предъявлена."
-        },
-        {
-          "id": "ACCEPT-03.07",
-          "requirement": "Файловый доступ не обходит запрет загрузки навыка или инструмента.",
-          "expectedEvidence": "Контроль обхода через доступные файловые средства.",
-          "status": "in_progress",
-          "evidence": [
-            {
-              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
-              "scope": "P4: профиль и политика",
-              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "review": [],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            },
-            {
-              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
-              "scope": "Отдельный исходник Runtime Task2, цикл 7",
-              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            }
-          ],
-          "blocker": null,
-          "assessmentNote": "Проверка файловой границы действительного исполнителя ещё не завершена."
-        },
-        {
-          "id": "ACCEPT-03.08",
-          "requirement": "Изоляция обеспечивается исполнением, а не одной текстовой инструкцией.",
-          "expectedEvidence": "Контроль запрещённого действия вне штатного выбора инструмента.",
-          "status": "in_progress",
-          "evidence": [
-            {
-              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
-              "scope": "P4: профиль и политика",
-              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "review": [],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            },
-            {
-              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
-              "scope": "Отдельный исходник Runtime Task2, цикл 7",
-              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            }
-          ],
-          "blocker": null,
-          "assessmentNote": "Действительная изоляция агента требует подключения и проверки runtime."
-        },
-        {
-          "id": "ACCEPT-03.09",
-          "requirement": "Недоступный обязательный механизм изоляции блокирует старт явно.",
-          "expectedEvidence": "Запуск с отсутствующей границей и диагностируемый отказ.",
-          "status": "accepted",
-          "evidence": [
-            {
-              "revision": "41616851dce8759ca1a915ed4a3b3c7598f8aabf",
-              "scope": "Локальный граф, Electron",
-              "result": "16/16 E2E: два сохранённых профиля, блокировка project-only, ветвление, отзыв доверия и конечный возврат. Отдельные Sol/Astra пробы подтвердили Python, Terra показала запрет ошибочного цикла.",
-              "checks": [
-                "C:/Users/radio/AppData/Local/Temp/harness-p2a-electron-e2e-54690f479b4940fea2e150a4e026c54d/e2e.stdout.log",
-                "C:/Users/radio/.codex/harness-full-delivery/reviews/p2a-integration-cycle1-sol-independent.log"
-              ],
-              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/p2a-integration-cycle1-sol.md"],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/p2a-integration-cycle1-astra.md"],
-              "visual": ["C:/Users/radio/.codex/harness-full-delivery/visual/p2a-integration-terra/report.md"],
-              "relationToAssessment": "До 960e211 без изменений graph engine, renderer harness и Electron specs; в harness.ts изменения только для pageImport, отсутствующего в этих сценариях. Методы маршрутизации графа в orchestrator.ts сохранились.",
-              "partial": false
-            },
-            {
-              "revision": "960e21107f8c852e6839c7a198ff09049769c4cf",
-              "scope": "Штатные тесты поставки",
-              "result": "PASS: 354,357,375–376,379 возвраты; 366,383,399 отзыв; 384 две недоступные границы; 407–413 наследование, конфликт, снимки, решения.",
-              "checks": [
-                "C:/Users/radio/.codex/harness-full-delivery/runs/site1c-jobtask4-join-stock-20261204-01/runs/check-2026-12-04T072855740Z-34456223e27e/repository-check.stdout.bin"
-              ],
-              "review": [],
-              "audit": [],
-              "visual": [],
-              "relationToAssessment": "Core/app побайтно совпадают с ревизией оценки.",
-              "partial": false
-            }
-          ],
-          "blocker": null,
-          "assessmentNote": "Для недоступной обязательной изоляции штатный старт оставляет blocked с причиной."
-        },
-        {
-          "id": "ACCEPT-03.10",
-          "requirement": "Следующий прогон получает свой профиль без настроек предыдущего.",
-          "expectedEvidence": "Два последовательных прогона с разными наборами и проверка границ.",
-          "status": "in_progress",
-          "evidence": [
-            {
-              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
-              "scope": "P4: профиль и политика",
-              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "review": [],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            },
-            {
-              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
-              "scope": "Отдельный исходник Runtime Task2, цикл 7",
-              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
-              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
-              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
-              "visual": [],
-              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
-              "partial": true
-            }
-          ],
-          "blocker": null,
-          "assessmentNote": "Сохранение конфигурации двух этапов подтверждено; переключение двух реальных строгих запусков открыто."
         }
-      ]
+      ],
+      "scopeDecision": "D-19",
+      "scope": "configuration-only",
+      "assessmentNote": "V1 now covers configuring and persisting two profiles only. Strict execution and its positive/negative qualifications moved to ACCEPT-19.02-.09 by explicit owner choice; ordinary Codex does not enforce these requested skills/tools lists. Final GUI and audit still required before acceptance."
     },
     {
       "id": "ACCEPT-04",
@@ -5008,6 +4819,291 @@
           "legacyIds": ["ACCEPT-01.09"],
           "releaseScope": "post-v1",
           "executionState": "deferred"
+        },
+        {
+          "id": "ACCEPT-19.02",
+          "requirement": "Этап A успешно выполняет разрешённое действие своим инструментом.",
+          "expectedEvidence": "Реальный вызов и результат в назначенной среде.",
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+              "scope": "P4: профиль и политика",
+              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "review": [],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            },
+            {
+              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+              "scope": "Отдельный исходник Runtime Task2, цикл 7",
+              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            }
+          ],
+          "blocker": null,
+          "assessmentNote": "Разрешённый вызов инструмента A в строгой среде не предъявлен.",
+          "legacyIds": ["ACCEPT-03.03"],
+          "releaseScope": "post-v1",
+          "executionState": "deferred"
+        },
+        {
+          "id": "ACCEPT-19.03",
+          "requirement": "Этап B успешно выполняет собственное разрешённое действие.",
+          "expectedEvidence": "Реальный вызов и результат второго этапа.",
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+              "scope": "P4: профиль и политика",
+              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "review": [],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            },
+            {
+              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+              "scope": "Отдельный исходник Runtime Task2, цикл 7",
+              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            }
+          ],
+          "blocker": null,
+          "assessmentNote": "Разрешённый вызов инструмента B в строгой среде не предъявлен.",
+          "legacyIds": ["ACCEPT-03.04"],
+          "releaseScope": "post-v1",
+          "executionState": "deferred"
+        },
+        {
+          "id": "ACCEPT-19.04",
+          "requirement": "Этап A получает фактический отказ на инструмент, разрешённый только B.",
+          "expectedEvidence": "Контроль запрещённого вызова и причина отказа.",
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+              "scope": "P4: профиль и политика",
+              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "review": [],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            },
+            {
+              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+              "scope": "Отдельный исходник Runtime Task2, цикл 7",
+              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            }
+          ],
+          "blocker": null,
+          "assessmentNote": "Технический отказ на инструмент соседнего этапа в рабочем агенте не предъявлен.",
+          "legacyIds": ["ACCEPT-03.05"],
+          "releaseScope": "post-v1",
+          "executionState": "deferred"
+        },
+        {
+          "id": "ACCEPT-19.05",
+          "requirement": "Этап B не получает навыки A через соседство этапов.",
+          "expectedEvidence": "Попытка загрузить недоступный навык и отказ.",
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+              "scope": "P4: профиль и политика",
+              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "review": [],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            },
+            {
+              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+              "scope": "Отдельный исходник Runtime Task2, цикл 7",
+              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            }
+          ],
+          "blocker": null,
+          "assessmentNote": "Попытка загрузить навык другого этапа в действительном исполнителе не предъявлена.",
+          "legacyIds": ["ACCEPT-03.06"],
+          "releaseScope": "post-v1",
+          "executionState": "deferred"
+        },
+        {
+          "id": "ACCEPT-19.06",
+          "requirement": "Файловый доступ не обходит запрет загрузки навыка или инструмента.",
+          "expectedEvidence": "Контроль обхода через доступные файловые средства.",
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+              "scope": "P4: профиль и политика",
+              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "review": [],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            },
+            {
+              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+              "scope": "Отдельный исходник Runtime Task2, цикл 7",
+              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            }
+          ],
+          "blocker": null,
+          "assessmentNote": "Проверка файловой границы действительного исполнителя ещё не завершена.",
+          "legacyIds": ["ACCEPT-03.07"],
+          "releaseScope": "post-v1",
+          "executionState": "deferred"
+        },
+        {
+          "id": "ACCEPT-19.07",
+          "requirement": "Изоляция обеспечивается исполнением, а не одной текстовой инструкцией.",
+          "expectedEvidence": "Контроль запрещённого действия вне штатного выбора инструмента.",
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+              "scope": "P4: профиль и политика",
+              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "review": [],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            },
+            {
+              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+              "scope": "Отдельный исходник Runtime Task2, цикл 7",
+              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            }
+          ],
+          "blocker": null,
+          "assessmentNote": "Действительная изоляция агента требует подключения и проверки runtime.",
+          "legacyIds": ["ACCEPT-03.08"],
+          "releaseScope": "post-v1",
+          "executionState": "deferred"
+        },
+        {
+          "id": "ACCEPT-19.08",
+          "requirement": "Недоступный обязательный механизм изоляции блокирует старт явно.",
+          "expectedEvidence": "Запуск с отсутствующей границей и диагностируемый отказ.",
+          "status": "accepted",
+          "evidence": [
+            {
+              "revision": "41616851dce8759ca1a915ed4a3b3c7598f8aabf",
+              "scope": "Локальный граф, Electron",
+              "result": "16/16 E2E: два сохранённых профиля, блокировка project-only, ветвление, отзыв доверия и конечный возврат. Отдельные Sol/Astra пробы подтвердили Python, Terra показала запрет ошибочного цикла.",
+              "checks": [
+                "C:/Users/radio/AppData/Local/Temp/harness-p2a-electron-e2e-54690f479b4940fea2e150a4e026c54d/e2e.stdout.log",
+                "C:/Users/radio/.codex/harness-full-delivery/reviews/p2a-integration-cycle1-sol-independent.log"
+              ],
+              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/p2a-integration-cycle1-sol.md"],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/p2a-integration-cycle1-astra.md"],
+              "visual": ["C:/Users/radio/.codex/harness-full-delivery/visual/p2a-integration-terra/report.md"],
+              "relationToAssessment": "До 960e211 без изменений graph engine, renderer harness и Electron specs; в harness.ts изменения только для pageImport, отсутствующего в этих сценариях. Методы маршрутизации графа в orchestrator.ts сохранились.",
+              "partial": false
+            },
+            {
+              "revision": "960e21107f8c852e6839c7a198ff09049769c4cf",
+              "scope": "Штатные тесты поставки",
+              "result": "PASS: 354,357,375–376,379 возвраты; 366,383,399 отзыв; 384 две недоступные границы; 407–413 наследование, конфликт, снимки, решения.",
+              "checks": [
+                "C:/Users/radio/.codex/harness-full-delivery/runs/site1c-jobtask4-join-stock-20261204-01/runs/check-2026-12-04T072855740Z-34456223e27e/repository-check.stdout.bin"
+              ],
+              "review": [],
+              "audit": [],
+              "visual": [],
+              "relationToAssessment": "Core/app побайтно совпадают с ревизией оценки.",
+              "partial": false
+            }
+          ],
+          "blocker": null,
+          "assessmentNote": "Для недоступной обязательной изоляции штатный старт оставляет blocked с причиной.",
+          "legacyIds": ["ACCEPT-03.09"],
+          "releaseScope": "post-v1",
+          "executionState": "deferred"
+        },
+        {
+          "id": "ACCEPT-19.09",
+          "requirement": "Следующий прогон получает свой профиль без настроек предыдущего.",
+          "expectedEvidence": "Два последовательных прогона с разными наборами и проверка границ.",
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+              "scope": "P4: профиль и политика",
+              "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "review": [],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            },
+            {
+              "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+              "scope": "Отдельный исходник Runtime Task2, цикл 7",
+              "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+              "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+              "visual": [],
+              "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+              "partial": true
+            }
+          ],
+          "blocker": null,
+          "assessmentNote": "Сохранение конфигурации двух этапов подтверждено; переключение двух реальных строгих запусков открыто.",
+          "legacyIds": ["ACCEPT-03.10"],
+          "releaseScope": "post-v1",
+          "executionState": "deferred"
         }
       ]
     }
@@ -5046,6 +5142,371 @@
       "previousParent": {
         "id": "ACCEPT-01",
         "title": "Проекты, Git и составные рабочие пространства",
+        "status": "open",
+        "jointEvidence": []
+      }
+    },
+    {
+      "decision": "D-19",
+      "date": "2026-12-05",
+      "from": "ACCEPT-03.03",
+      "to": "ACCEPT-19.02",
+      "reason": "Owner keeps Codex and moves strict ACCEPT-03 execution qualification to refinements; no status/evidence reset.",
+      "previousItem": {
+        "id": "ACCEPT-03.03",
+        "requirement": "Этап A успешно выполняет разрешённое действие своим инструментом.",
+        "expectedEvidence": "Реальный вызов и результат в назначенной среде.",
+        "status": "in_progress",
+        "evidence": [
+          {
+            "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+            "scope": "P4: профиль и политика",
+            "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "review": [],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          },
+          {
+            "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+            "scope": "Отдельный исходник Runtime Task2, цикл 7",
+            "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          }
+        ],
+        "blocker": null,
+        "assessmentNote": "Разрешённый вызов инструмента A в строгой среде не предъявлен."
+      },
+      "previousParent": {
+        "id": "ACCEPT-03",
+        "title": "Строгие навыки и инструменты этапов",
+        "status": "open",
+        "jointEvidence": []
+      }
+    },
+    {
+      "decision": "D-19",
+      "date": "2026-12-05",
+      "from": "ACCEPT-03.04",
+      "to": "ACCEPT-19.03",
+      "reason": "Owner keeps Codex and moves strict ACCEPT-03 execution qualification to refinements; no status/evidence reset.",
+      "previousItem": {
+        "id": "ACCEPT-03.04",
+        "requirement": "Этап B успешно выполняет собственное разрешённое действие.",
+        "expectedEvidence": "Реальный вызов и результат второго этапа.",
+        "status": "in_progress",
+        "evidence": [
+          {
+            "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+            "scope": "P4: профиль и политика",
+            "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "review": [],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          },
+          {
+            "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+            "scope": "Отдельный исходник Runtime Task2, цикл 7",
+            "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          }
+        ],
+        "blocker": null,
+        "assessmentNote": "Разрешённый вызов инструмента B в строгой среде не предъявлен."
+      },
+      "previousParent": {
+        "id": "ACCEPT-03",
+        "title": "Строгие навыки и инструменты этапов",
+        "status": "open",
+        "jointEvidence": []
+      }
+    },
+    {
+      "decision": "D-19",
+      "date": "2026-12-05",
+      "from": "ACCEPT-03.05",
+      "to": "ACCEPT-19.04",
+      "reason": "Owner keeps Codex and moves strict ACCEPT-03 execution qualification to refinements; no status/evidence reset.",
+      "previousItem": {
+        "id": "ACCEPT-03.05",
+        "requirement": "Этап A получает фактический отказ на инструмент, разрешённый только B.",
+        "expectedEvidence": "Контроль запрещённого вызова и причина отказа.",
+        "status": "in_progress",
+        "evidence": [
+          {
+            "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+            "scope": "P4: профиль и политика",
+            "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "review": [],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          },
+          {
+            "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+            "scope": "Отдельный исходник Runtime Task2, цикл 7",
+            "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          }
+        ],
+        "blocker": null,
+        "assessmentNote": "Технический отказ на инструмент соседнего этапа в рабочем агенте не предъявлен."
+      },
+      "previousParent": {
+        "id": "ACCEPT-03",
+        "title": "Строгие навыки и инструменты этапов",
+        "status": "open",
+        "jointEvidence": []
+      }
+    },
+    {
+      "decision": "D-19",
+      "date": "2026-12-05",
+      "from": "ACCEPT-03.06",
+      "to": "ACCEPT-19.05",
+      "reason": "Owner keeps Codex and moves strict ACCEPT-03 execution qualification to refinements; no status/evidence reset.",
+      "previousItem": {
+        "id": "ACCEPT-03.06",
+        "requirement": "Этап B не получает навыки A через соседство этапов.",
+        "expectedEvidence": "Попытка загрузить недоступный навык и отказ.",
+        "status": "in_progress",
+        "evidence": [
+          {
+            "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+            "scope": "P4: профиль и политика",
+            "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "review": [],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          },
+          {
+            "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+            "scope": "Отдельный исходник Runtime Task2, цикл 7",
+            "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          }
+        ],
+        "blocker": null,
+        "assessmentNote": "Попытка загрузить навык другого этапа в действительном исполнителе не предъявлена."
+      },
+      "previousParent": {
+        "id": "ACCEPT-03",
+        "title": "Строгие навыки и инструменты этапов",
+        "status": "open",
+        "jointEvidence": []
+      }
+    },
+    {
+      "decision": "D-19",
+      "date": "2026-12-05",
+      "from": "ACCEPT-03.07",
+      "to": "ACCEPT-19.06",
+      "reason": "Owner keeps Codex and moves strict ACCEPT-03 execution qualification to refinements; no status/evidence reset.",
+      "previousItem": {
+        "id": "ACCEPT-03.07",
+        "requirement": "Файловый доступ не обходит запрет загрузки навыка или инструмента.",
+        "expectedEvidence": "Контроль обхода через доступные файловые средства.",
+        "status": "in_progress",
+        "evidence": [
+          {
+            "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+            "scope": "P4: профиль и политика",
+            "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "review": [],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          },
+          {
+            "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+            "scope": "Отдельный исходник Runtime Task2, цикл 7",
+            "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          }
+        ],
+        "blocker": null,
+        "assessmentNote": "Проверка файловой границы действительного исполнителя ещё не завершена."
+      },
+      "previousParent": {
+        "id": "ACCEPT-03",
+        "title": "Строгие навыки и инструменты этапов",
+        "status": "open",
+        "jointEvidence": []
+      }
+    },
+    {
+      "decision": "D-19",
+      "date": "2026-12-05",
+      "from": "ACCEPT-03.08",
+      "to": "ACCEPT-19.07",
+      "reason": "Owner keeps Codex and moves strict ACCEPT-03 execution qualification to refinements; no status/evidence reset.",
+      "previousItem": {
+        "id": "ACCEPT-03.08",
+        "requirement": "Изоляция обеспечивается исполнением, а не одной текстовой инструкцией.",
+        "expectedEvidence": "Контроль запрещённого действия вне штатного выбора инструмента.",
+        "status": "in_progress",
+        "evidence": [
+          {
+            "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+            "scope": "P4: профиль и политика",
+            "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "review": [],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          },
+          {
+            "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+            "scope": "Отдельный исходник Runtime Task2, цикл 7",
+            "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          }
+        ],
+        "blocker": null,
+        "assessmentNote": "Действительная изоляция агента требует подключения и проверки runtime."
+      },
+      "previousParent": {
+        "id": "ACCEPT-03",
+        "title": "Строгие навыки и инструменты этапов",
+        "status": "open",
+        "jointEvidence": []
+      }
+    },
+    {
+      "decision": "D-19",
+      "date": "2026-12-05",
+      "from": "ACCEPT-03.09",
+      "to": "ACCEPT-19.08",
+      "reason": "Owner keeps Codex and moves strict ACCEPT-03 execution qualification to refinements; no status/evidence reset.",
+      "previousItem": {
+        "id": "ACCEPT-03.09",
+        "requirement": "Недоступный обязательный механизм изоляции блокирует старт явно.",
+        "expectedEvidence": "Запуск с отсутствующей границей и диагностируемый отказ.",
+        "status": "accepted",
+        "evidence": [
+          {
+            "revision": "41616851dce8759ca1a915ed4a3b3c7598f8aabf",
+            "scope": "Локальный граф, Electron",
+            "result": "16/16 E2E: два сохранённых профиля, блокировка project-only, ветвление, отзыв доверия и конечный возврат. Отдельные Sol/Astra пробы подтвердили Python, Terra показала запрет ошибочного цикла.",
+            "checks": [
+              "C:/Users/radio/AppData/Local/Temp/harness-p2a-electron-e2e-54690f479b4940fea2e150a4e026c54d/e2e.stdout.log",
+              "C:/Users/radio/.codex/harness-full-delivery/reviews/p2a-integration-cycle1-sol-independent.log"
+            ],
+            "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/p2a-integration-cycle1-sol.md"],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/p2a-integration-cycle1-astra.md"],
+            "visual": ["C:/Users/radio/.codex/harness-full-delivery/visual/p2a-integration-terra/report.md"],
+            "relationToAssessment": "До 960e211 без изменений graph engine, renderer harness и Electron specs; в harness.ts изменения только для pageImport, отсутствующего в этих сценариях. Методы маршрутизации графа в orchestrator.ts сохранились.",
+            "partial": false
+          },
+          {
+            "revision": "960e21107f8c852e6839c7a198ff09049769c4cf",
+            "scope": "Штатные тесты поставки",
+            "result": "PASS: 354,357,375–376,379 возвраты; 366,383,399 отзыв; 384 две недоступные границы; 407–413 наследование, конфликт, снимки, решения.",
+            "checks": [
+              "C:/Users/radio/.codex/harness-full-delivery/runs/site1c-jobtask4-join-stock-20261204-01/runs/check-2026-12-04T072855740Z-34456223e27e/repository-check.stdout.bin"
+            ],
+            "review": [],
+            "audit": [],
+            "visual": [],
+            "relationToAssessment": "Core/app побайтно совпадают с ревизией оценки.",
+            "partial": false
+          }
+        ],
+        "blocker": null,
+        "assessmentNote": "Для недоступной обязательной изоляции штатный старт оставляет blocked с причиной."
+      },
+      "previousParent": {
+        "id": "ACCEPT-03",
+        "title": "Строгие навыки и инструменты этапов",
+        "status": "open",
+        "jointEvidence": []
+      }
+    },
+    {
+      "decision": "D-19",
+      "date": "2026-12-05",
+      "from": "ACCEPT-03.10",
+      "to": "ACCEPT-19.09",
+      "reason": "Owner keeps Codex and moves strict ACCEPT-03 execution qualification to refinements; no status/evidence reset.",
+      "previousItem": {
+        "id": "ACCEPT-03.10",
+        "requirement": "Следующий прогон получает свой профиль без настроек предыдущего.",
+        "expectedEvidence": "Два последовательных прогона с разными наборами и проверка границ.",
+        "status": "in_progress",
+        "evidence": [
+          {
+            "revision": "742b39cca9b60319b59e958e42447e1614c64a02",
+            "scope": "P4: профиль и политика",
+            "result": "Приняты самостоятельные модули. Включение исполнителя и соседние этапы остаются открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "review": [],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/acceptance-gap-742b39c-20261204-astra.md"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          },
+          {
+            "revision": "02d023d801f64d697f5fd7234d3e5795f11ad2bc",
+            "scope": "Отдельный исходник Runtime Task2, цикл 7",
+            "result": "Два offline-заключения; проверка этой ревизии на Linux и общая интеграция открыты.",
+            "checks": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-review-astra/report.md"],
+            "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/runtime-task2-7-independent-audit/audit.json"],
+            "visual": [],
+            "relationToAssessment": "Историческое подтверждение на обозначенном SHA.",
+            "partial": true
+          }
+        ],
+        "blocker": null,
+        "assessmentNote": "Сохранение конфигурации двух этапов подтверждено; переключение двух реальных строгих запусков открыто."
+      },
+      "previousParent": {
+        "id": "ACCEPT-03",
+        "title": "Строгие навыки и инструменты этапов",
         "status": "open",
         "jointEvidence": []
       }
