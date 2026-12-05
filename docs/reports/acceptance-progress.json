@@ -351,76 +351,109 @@
       "acceptedParents": 1,
       "parentCount": 19,
       "itemCount": 180
+    },
+    {
+      "baselineCommit": "b3eadb7b275476b42626aa4ae548da3b7d45188b",
+      "path": "docs/reports/acceptance-progress.json",
+      "sha256": "1d2e150c18e79b57a52afc953e42f55d02da346e73969375ef50a5b20400f176",
+      "previousLastAssessment": {
+        "assessedAt": "2026-12-05T12:17:23.237Z",
+        "assessedRevision": "ec4aa9d1833d88369ef17f98c309917f73fbbcf0",
+        "codeRevision": "121cefa16c3507a5e77ba81edab46f8ef37c385e",
+        "scope": "scope-migration",
+        "decision": "D-19",
+        "updatedItems": [],
+        "movedItems": [
+          {
+            "from": "ACCEPT-03.03",
+            "to": "ACCEPT-19.02",
+            "statusPreserved": true
+          },
+          {
+            "from": "ACCEPT-03.04",
+            "to": "ACCEPT-19.03",
+            "statusPreserved": true
+          },
+          {
+            "from": "ACCEPT-03.05",
+            "to": "ACCEPT-19.04",
+            "statusPreserved": true
+          },
+          {
+            "from": "ACCEPT-03.06",
+            "to": "ACCEPT-19.05",
+            "statusPreserved": true
+          },
+          {
+            "from": "ACCEPT-03.07",
+            "to": "ACCEPT-19.06",
+            "statusPreserved": true
+          },
+          {
+            "from": "ACCEPT-03.08",
+            "to": "ACCEPT-19.07",
+            "statusPreserved": true
+          },
+          {
+            "from": "ACCEPT-03.09",
+            "to": "ACCEPT-19.08",
+            "statusPreserved": true
+          },
+          {
+            "from": "ACCEPT-03.10",
+            "to": "ACCEPT-19.09",
+            "statusPreserved": true
+          }
+        ],
+        "updatedParents": ["ACCEPT-03", "ACCEPT-19"],
+        "statusReconciliation": "Owner explicitly keeps Codex and defers strict execution of requested skill/tool profiles. Eight qualifications moved intact, including accepted negative preflight .03.09→.19.08. Two GUI configuration items remain in_review; neither parent advances.",
+        "carriedForward": {
+          "fromRegistryRevision": "ec4aa9d1833d88369ef17f98c309917f73fbbcf0",
+          "fromRegistrySha256": "B631524385BD81DF6BE2400232D0288807361F03C46C8DD85600396FA19BD17D",
+          "itemCount": 172,
+          "unchanged": true
+        },
+        "counts": {
+          "unverified": 7,
+          "planned": 39,
+          "in_progress": 89,
+          "in_review": 2,
+          "accepted": 39,
+          "blocked": 4
+        },
+        "acceptedParents": 1,
+        "parentCount": 19,
+        "itemCount": 180
+      }
     }
   ],
   "lastAssessment": {
-    "assessedAt": "2026-12-05T12:17:23.237Z",
-    "assessedRevision": "ec4aa9d1833d88369ef17f98c309917f73fbbcf0",
-    "codeRevision": "121cefa16c3507a5e77ba81edab46f8ef37c385e",
-    "scope": "scope-migration",
+    "assessedAt": "2026-12-05T12:58:56.864Z",
+    "assessedRevision": "b3eadb7b275476b42626aa4ae548da3b7d45188b",
+    "codeRevision": "5d5260a45e1efed8d4cee665936c9d3f79bee9cd",
+    "scope": "incremental-acceptance",
     "decision": "D-19",
-    "updatedItems": [],
-    "movedItems": [
-      {
-        "from": "ACCEPT-03.03",
-        "to": "ACCEPT-19.02",
-        "statusPreserved": true
-      },
-      {
-        "from": "ACCEPT-03.04",
-        "to": "ACCEPT-19.03",
-        "statusPreserved": true
-      },
-      {
-        "from": "ACCEPT-03.05",
-        "to": "ACCEPT-19.04",
-        "statusPreserved": true
-      },
-      {
-        "from": "ACCEPT-03.06",
-        "to": "ACCEPT-19.05",
-        "statusPreserved": true
-      },
-      {
-        "from": "ACCEPT-03.07",
-        "to": "ACCEPT-19.06",
-        "statusPreserved": true
-      },
-      {
-        "from": "ACCEPT-03.08",
-        "to": "ACCEPT-19.07",
-        "statusPreserved": true
-      },
-      {
-        "from": "ACCEPT-03.09",
-        "to": "ACCEPT-19.08",
-        "statusPreserved": true
-      },
-      {
-        "from": "ACCEPT-03.10",
-        "to": "ACCEPT-19.09",
-        "statusPreserved": true
-      }
-    ],
-    "updatedParents": ["ACCEPT-03", "ACCEPT-19"],
-    "statusReconciliation": "Owner explicitly keeps Codex and defers strict execution of requested skill/tool profiles. Eight qualifications moved intact, including accepted negative preflight .03.09→.19.08. Two GUI configuration items remain in_review; neither parent advances.",
+    "updatedItems": ["ACCEPT-03.01", "ACCEPT-03.02"],
+    "updatedParents": ["ACCEPT-03"],
+    "statusReconciliation": "Only the two retained requested-profile GUI configuration criteria are accepted after Terra and a separate final product audit. Their expected-evidence wording now follows D-19. Historical snapshots and all other item records are unchanged.",
     "carriedForward": {
-      "fromRegistryRevision": "ec4aa9d1833d88369ef17f98c309917f73fbbcf0",
-      "fromRegistrySha256": "B631524385BD81DF6BE2400232D0288807361F03C46C8DD85600396FA19BD17D",
-      "itemCount": 172,
+      "fromRegistryRevision": "b3eadb7b275476b42626aa4ae548da3b7d45188b",
+      "fromRegistrySha256": "1d2e150c18e79b57a52afc953e42f55d02da346e73969375ef50a5b20400f176",
+      "itemCount": 178,
       "unchanged": true
     },
     "counts": {
       "unverified": 7,
       "planned": 39,
       "in_progress": 89,
-      "in_review": 2,
-      "accepted": 39,
+      "in_review": 0,
+      "accepted": 41,
       "blocked": 4
     },
-    "acceptedParents": 1,
+    "acceptedParents": 2,
     "parentCount": 19,
-    "itemCount": 180
+    "itemCount": 180,
+    "nearestEndToEndOutcome": "ACCEPT-02: actual trusted Python through the public schedule API, then timer/closed-window/recovery and installed Windows login qualification."
   },
   "allowedItemStatuses": ["unverified", "planned", "in_progress", "in_review", "accepted", "blocked"],
   "criteria": [
@@ -1013,14 +1046,32 @@
     {
       "id": "ACCEPT-03",
       "title": "Настройка профилей этапов",
-      "status": "open",
-      "jointEvidence": [],
+      "status": "accepted",
+      "jointEvidence": [
+        {
+          "revision": "5d5260a45e1efed8d4cee665936c9d3f79bee9cd",
+          "tree": "e8a61d560531eeb998f75fa9b86bc77c2a2ed769",
+          "scope": "D-19: GUI configuration and persistence of requested Codex profiles only; no strict execution qualification.",
+          "result": "Terra PASS for adjacent planner A / executor B in a six-stage template. Both different profiles persisted, restored in a new Electron process, and matched physical workflow bytes. SHA256 6b92b5bd2213dc4c4df23d7da8f5bee10b703da7941dac6c9a01545a58336f7c remained unchanged. Ordinary-mode warning confirmed in an unsaved draft.",
+          "checks": [
+            "D:/codex-evidence/accept03-final-5d5260a/qa-20261205T123234Z/receipt.json",
+            "D:/codex-evidence/accept03-final-5d5260a/final-audit-manifest.json",
+            "docs/reports/accept-03-v1-acceptance.md"
+          ],
+          "review": ["D:/codex-evidence/review-d19-f74def1-stageeditor-f094f13.md"],
+          "visual": ["D:/codex-evidence/accept03-final-5d5260a/gui-fresh-2026-12-05T12-46-44-961Z/terra/final-report.json"],
+          "audit": ["D:/codex-evidence/accept03-final-5d5260a/independent-final-product-audit.md"],
+          "auditSha256": "DB39F0CA54911CE3FAD7E730F6924DA19FA41C3BA5D9C4B56A5E69E451D68122",
+          "limitation": "Both launches logged a separate project-members producer-history lookup error for the standalone fixture. The auditor traced it to a different API from workflow save/load; configuration PASS is scoped, not an error-free product or producer-history acceptance. Eight strict execution requirements remain in stage 19.",
+          "partial": false
+        }
+      ],
       "items": [
         {
           "id": "ACCEPT-03.01",
           "requirement": "Для этапа A через GUI задан и сохранён конкретный набор навыков.",
-          "expectedEvidence": "Конфигурация и эффективный профиль этапа A.",
-          "status": "in_review",
+          "expectedEvidence": "Конфигурация и сохранённый запрошенный профиль этапа A.",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "41616851dce8759ca1a915ed4a3b3c7598f8aabf",
@@ -1035,16 +1086,33 @@
               "visual": ["C:/Users/radio/.codex/harness-full-delivery/visual/p2a-integration-terra/report.md"],
               "relationToAssessment": "До 960e211 без изменений graph engine, renderer harness и Electron specs; в harness.ts изменения только для pageImport, отсутствующего в этих сценариях. Методы маршрутизации графа в orchestrator.ts сохранились.",
               "partial": true
+            },
+            {
+              "revision": "5d5260a45e1efed8d4cee665936c9d3f79bee9cd",
+              "tree": "e8a61d560531eeb998f75fa9b86bc77c2a2ed769",
+              "scope": "D-19: GUI configuration and persistence of requested Codex profiles only; no strict execution qualification.",
+              "result": "Terra PASS for adjacent planner A / executor B in a six-stage template. Both different profiles persisted, restored in a new Electron process, and matched physical workflow bytes. SHA256 6b92b5bd2213dc4c4df23d7da8f5bee10b703da7941dac6c9a01545a58336f7c remained unchanged. Ordinary-mode warning confirmed in an unsaved draft.",
+              "checks": [
+                "D:/codex-evidence/accept03-final-5d5260a/qa-20261205T123234Z/receipt.json",
+                "D:/codex-evidence/accept03-final-5d5260a/final-audit-manifest.json",
+                "docs/reports/accept-03-v1-acceptance.md"
+              ],
+              "review": ["D:/codex-evidence/review-d19-f74def1-stageeditor-f094f13.md"],
+              "visual": ["D:/codex-evidence/accept03-final-5d5260a/gui-fresh-2026-12-05T12-46-44-961Z/terra/final-report.json"],
+              "audit": ["D:/codex-evidence/accept03-final-5d5260a/independent-final-product-audit.md"],
+              "auditSha256": "DB39F0CA54911CE3FAD7E730F6924DA19FA41C3BA5D9C4B56A5E69E451D68122",
+              "limitation": "Both launches logged a separate project-members producer-history lookup error for the standalone fixture. The auditor traced it to a different API from workflow save/load; configuration PASS is scoped, not an error-free product or producer-history acceptance. Eight strict execution requirements remain in stage 19.",
+              "partial": false
             }
           ],
           "blocker": null,
-          "assessmentNote": "GUI сохранил навыки A, есть Electron F1; адресная визуальная приёмка профилей не найдена."
+          "assessmentNote": "Принят в объёме D-19: реальная GUI-настройка, сохранение и восстановление запрошенного профиля после полного перезапуска на 5d5260a; отдельный финальный аудит PASS. Строгое применение списков не утверждается."
         },
         {
           "id": "ACCEPT-03.02",
           "requirement": "Соседнему этапу B задан иной набор навыков и инструментов.",
-          "expectedEvidence": "Сравнение двух сохранённых эффективных профилей.",
-          "status": "in_review",
+          "expectedEvidence": "Сравнение двух сохранённых запрошенных профилей.",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "41616851dce8759ca1a915ed4a3b3c7598f8aabf",
@@ -1059,15 +1127,32 @@
               "visual": ["C:/Users/radio/.codex/harness-full-delivery/visual/p2a-integration-terra/report.md"],
               "relationToAssessment": "До 960e211 без изменений graph engine, renderer harness и Electron specs; в harness.ts изменения только для pageImport, отсутствующего в этих сценариях. Методы маршрутизации графа в orchestrator.ts сохранились.",
               "partial": true
+            },
+            {
+              "revision": "5d5260a45e1efed8d4cee665936c9d3f79bee9cd",
+              "tree": "e8a61d560531eeb998f75fa9b86bc77c2a2ed769",
+              "scope": "D-19: GUI configuration and persistence of requested Codex profiles only; no strict execution qualification.",
+              "result": "Terra PASS for adjacent planner A / executor B in a six-stage template. Both different profiles persisted, restored in a new Electron process, and matched physical workflow bytes. SHA256 6b92b5bd2213dc4c4df23d7da8f5bee10b703da7941dac6c9a01545a58336f7c remained unchanged. Ordinary-mode warning confirmed in an unsaved draft.",
+              "checks": [
+                "D:/codex-evidence/accept03-final-5d5260a/qa-20261205T123234Z/receipt.json",
+                "D:/codex-evidence/accept03-final-5d5260a/final-audit-manifest.json",
+                "docs/reports/accept-03-v1-acceptance.md"
+              ],
+              "review": ["D:/codex-evidence/review-d19-f74def1-stageeditor-f094f13.md"],
+              "visual": ["D:/codex-evidence/accept03-final-5d5260a/gui-fresh-2026-12-05T12-46-44-961Z/terra/final-report.json"],
+              "audit": ["D:/codex-evidence/accept03-final-5d5260a/independent-final-product-audit.md"],
+              "auditSha256": "DB39F0CA54911CE3FAD7E730F6924DA19FA41C3BA5D9C4B56A5E69E451D68122",
+              "limitation": "Both launches logged a separate project-members producer-history lookup error for the standalone fixture. The auditor traced it to a different API from workflow save/load; configuration PASS is scoped, not an error-free product or producer-history acceptance. Eight strict execution requirements remain in stage 19.",
+              "partial": false
             }
           ],
           "blocker": null,
-          "assessmentNote": "GUI сохранил другой набор B. Адресное визуальное заключение не найдено."
+          "assessmentNote": "Принят в объёме D-19: реальная GUI-настройка, сохранение и восстановление запрошенного профиля после полного перезапуска на 5d5260a; отдельный финальный аудит PASS. Строгое применение списков не утверждается."
         }
       ],
       "scopeDecision": "D-19",
       "scope": "configuration-only",
-      "assessmentNote": "V1 now covers configuring and persisting two profiles only. Strict execution and its positive/negative qualifications moved to ACCEPT-19.02-.09 by explicit owner choice; ordinary Codex does not enforce these requested skills/tools lists. Final GUI and audit still required before acceptance."
+      "assessmentNote": "Both retained D-19 configuration-only items and their joint save/restart scenario accepted on 5d5260a. Strict execution remains separately deferred to ACCEPT-19; original history is preserved."
     },
     {
       "id": "ACCEPT-04",
