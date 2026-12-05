@@ -50,6 +50,12 @@ mac:
 dmg:
   artifactName: Harness-${version}-${arch}.dmg
 win:
+  extraResources:
+    - from: native-bin/win32-x64
+      to: process-owner/win32-x64
+      filter: [ProcessOwner.exe, build.json]
+    - from: build/icon.png
+      to: harness-tray.png
   target:
     - target: nsis
       arch: [x64, arm64]

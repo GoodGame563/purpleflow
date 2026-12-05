@@ -1,4 +1,5 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -23,4 +24,16 @@ if (result.status !== 0) {
   const detail = (result.stdout || result.stderr || '').trim();
   throw new Error(`Windows process owner build failed${detail ? `:\n${detail}` : ''}`);
 }
+const sha256 = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
+// Build-time provenance; the expected digest is embedded into main, not trusted from runtime resources.
+writeFileSync(
+  resolve(dirname(output), 'build.json'),
+  JSON.stringify({
+    schema: 1,
+    exe: 'ProcessOwner.exe',
+    sha256: sha256(output),
+    sourceSha256: sha256(source),
+    buildScriptSha256: sha256(fileURLToPath(import.meta.url)),
+  }) + '\n',
+);
 console.log(`Built ${output}`);
