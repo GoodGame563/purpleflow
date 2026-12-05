@@ -458,46 +458,79 @@
         "itemCount": 180,
         "nearestEndToEndOutcome": "ACCEPT-02: actual trusted Python through the public schedule API, then timer/closed-window/recovery and installed Windows login qualification."
       }
+    },
+    {
+      "baselineCommit": "d4f67fc0316b6e320cee943681129c13fb7a8b72",
+      "path": "docs/reports/acceptance-progress.json",
+      "sha256": "3c596384d49a51d19bd545bd7f679ad7feab6e6360824f4634e846932e57ba36",
+      "previousLastAssessment": {
+        "assessedAt": "2026-12-05T15:35:17Z",
+        "assessedRevision": "603d9800560013ee7f5e3703097ea635a0c91ce3",
+        "codeRevision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+        "scope": "incremental-acceptance",
+        "decision": "ACCEPT-02 progress checkpoint",
+        "updatedItems": [
+          "ACCEPT-02.01",
+          "ACCEPT-02.02",
+          "ACCEPT-02.03",
+          "ACCEPT-02.04",
+          "ACCEPT-02.05",
+          "ACCEPT-02.06",
+          "ACCEPT-02.07",
+          "ACCEPT-02.08",
+          "ACCEPT-02.09",
+          "ACCEPT-02.10"
+        ],
+        "updatedParents": [],
+        "statusReconciliation": "Проверены свидетельства для всех десяти подпунктов ACCEPT-02 на кандидате bc239fc. Семь пунктов остаются in_review до отдельного финального аудита; .10 остаётся in_progress до отдельной проверки пересечения ручного запуска и таймера; .03 и .06 blocked до предоставления соответствующих реальных Windows-сред. Ни один пункт и родитель не принят.",
+        "carriedForward": {
+          "fromRegistryRevision": "603d9800560013ee7f5e3703097ea635a0c91ce3",
+          "fromRegistrySha256": "3caf9b011e780f5a8941376a7f130a22c88490fbd0aa9809e617ce1fc63fcda0",
+          "itemCount": 170,
+          "unchanged": true
+        },
+        "counts": {
+          "unverified": 6,
+          "planned": 37,
+          "in_progress": 83,
+          "in_review": 7,
+          "accepted": 41,
+          "blocked": 6
+        },
+        "acceptedParents": 2,
+        "parentCount": 19,
+        "itemCount": 180,
+        "nearestEndToEndOutcome": "ACCEPT-02 remains 0/10 accepted; seven items are in_review, .10 is in_progress, and .03/.06 are blocked. The separate final audit and manual/timer overlap probe are pending."
+      }
     }
   ],
   "lastAssessment": {
-    "assessedAt": "2026-12-05T15:35:17Z",
-    "assessedRevision": "603d9800560013ee7f5e3703097ea635a0c91ce3",
+    "assessedAt": "2026-12-05T15:43:27Z",
+    "assessedRevision": "d4f67fc0316b6e320cee943681129c13fb7a8b72",
     "codeRevision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
-    "scope": "incremental-acceptance",
-    "decision": "ACCEPT-02 progress checkpoint",
-    "updatedItems": [
-      "ACCEPT-02.01",
-      "ACCEPT-02.02",
-      "ACCEPT-02.03",
-      "ACCEPT-02.04",
-      "ACCEPT-02.05",
-      "ACCEPT-02.06",
-      "ACCEPT-02.07",
-      "ACCEPT-02.08",
-      "ACCEPT-02.09",
-      "ACCEPT-02.10"
-    ],
+    "scope": "incremental-progress",
+    "decision": "ACCEPT-02.10 overlap progress update",
+    "updatedItems": ["ACCEPT-02.10"],
     "updatedParents": [],
-    "statusReconciliation": "Проверены свидетельства для всех десяти подпунктов ACCEPT-02 на кандидате bc239fc. Семь пунктов остаются in_review до отдельного финального аудита; .10 остаётся in_progress до отдельной проверки пересечения ручного запуска и таймера; .03 и .06 blocked до предоставления соответствующих реальных Windows-сред. Ни один пункт и родитель не принят.",
+    "statusReconciliation": "Только ACCEPT-02.10 переведён в in_review после отдельной проверки Public Core overlap control и независимого post-execution review. Пункт и ACCEPT-02 в целом не приняты; GUI, Desktop timer и итоговый аудит этим контролем не подтверждены.",
     "carriedForward": {
-      "fromRegistryRevision": "603d9800560013ee7f5e3703097ea635a0c91ce3",
-      "fromRegistrySha256": "3caf9b011e780f5a8941376a7f130a22c88490fbd0aa9809e617ce1fc63fcda0",
-      "itemCount": 170,
+      "fromRegistryRevision": "d4f67fc0316b6e320cee943681129c13fb7a8b72",
+      "fromRegistrySha256": "3c596384d49a51d19bd545bd7f679ad7feab6e6360824f4634e846932e57ba36",
+      "itemCount": 179,
       "unchanged": true
     },
     "counts": {
       "unverified": 6,
       "planned": 37,
-      "in_progress": 83,
-      "in_review": 7,
+      "in_progress": 82,
+      "in_review": 8,
       "accepted": 41,
       "blocked": 6
     },
     "acceptedParents": 2,
     "parentCount": 19,
     "itemCount": 180,
-    "nearestEndToEndOutcome": "ACCEPT-02 remains 0/10 accepted; seven items are in_review, .10 is in_progress, and .03/.06 are blocked. The separate final audit and manual/timer overlap probe are pending."
+    "nearestEndToEndOutcome": "ACCEPT-02 remains 0/10 accepted; .10 is in_review, seven previous items remain in_review, .03/.06 remain blocked. Separate final audit is pending."
   },
   "allowedItemStatuses": ["unverified", "planned", "in_progress", "in_review", "accepted", "blocked"],
   "criteria": [
@@ -1240,7 +1273,7 @@
           "id": "ACCEPT-02.10",
           "requirement": "Совпавшие исполнители соблюдают политику пересечения одного задания.",
           "expectedEvidence": "Конкурентный контроль без двойного исполнения одной работы.",
-          "status": "in_progress",
+          "status": "in_review",
           "evidence": [
             {
               "revision": "f400ec5fc862adefec8575425738482368226da0",
@@ -1267,10 +1300,32 @@
               "visual": ["D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json"],
               "partial": true,
               "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+            },
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Public Core API manual/tick overlap control with actual wall-clock due time; no desktop timer proof",
+              "result": "Independent post-execution review passed this public Core collision control only. Manual request at 15:39:00.416Z started Python at 15:39:02.652Z; real due time was 15:39:14.911Z and explicit host tick followed at 15:39:14.922Z while the first invocation was gated. A second manual request joined run 9c5041bd-da70-43c6-be1c-096f3723d626 while pending=true, with one Python start and zero finishes captured. The scheduled run 26a4d893-af3b-4997-9746-dc35bf6f1ca7 then completed. The settled public DTO, read-only SQLite records/claims/streams/page receipts, private outcomes and six JSONL events agreed: two passed claims, three sequential Python calls with cursors null/3/5 and outputs 3/2/0, five records, final cursor 5 done, three verified local stops with exit 0 and matching digests, four zero model counters, unchanged pinned inputs and clean Git. This is a public Core control, not proof of Desktop timer behavior or final ACCEPT-02 acceptance.",
+              "checks": [
+                "D:/codex-evidence/accept02-overlap-prepared-bc239fc-7ffc673d/execution-receipt.json",
+                "D:/codex-evidence/accept02-overlap-prepared-bc239fc-7ffc673d/start.json",
+                "D:/codex-evidence/accept02-overlap-prepared-bc239fc-7ffc673d/manifest-APPROVED.json",
+                "D:/codex-evidence/accept02-overlap-prepared-bc239fc-7ffc673d/owned-fixture/result.json",
+                "D:/codex-evidence/accept02-overlap-prepared-bc239fc-7ffc673d/owned-fixture/overlap-public.json",
+                "D:/codex-evidence/accept02-overlap-prepared-bc239fc-7ffc673d/owned-fixture/settled-public.json",
+                "D:/codex-evidence/accept02-overlap-prepared-bc239fc-7ffc673d/owned-fixture/external/run.jsonl"
+              ],
+              "review": [
+                "D:/codex-evidence/accept02-overlap-astra-7ffc673d/report.txt",
+                "D:/codex-evidence/accept02-overlap-post-astra-7ffc673d/report.txt"
+              ],
+              "audit": [],
+              "visual": [],
+              "partial": true,
+              "relationToAssessment": "Дополняет прежние ограниченные доказательства второго процесса в GUI, но устанавливает только отдельный Public Core ручной/tick overlap control. ACCEPT-02.10 остаётся in_review до финального аудита; родитель остаётся открытым."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Отдельная проверка пересечения ручного запуска и таймера ещё выполняется; второй процесс не засчитывается вместо неё."
+          "assessmentNote": "Отдельный Public Core тест подтвердил соединение ручного запуска с уже активным due-run в заданной точке пересечения; прежний GUI второй процесс сам по себе такого доказательства не давал. Desktop timer и финальный аудит всего ACCEPT-02 этим тестом не подтверждаются."
         }
       ]
     },
