@@ -22,6 +22,19 @@ import { compileGraph, frontier, returnPath } from './harness-graph.js';
 import { jointPins, sameJointPins, type HarnessAssignments, type VerifiedProducer } from './services/harness-assignments.js';
 import type { HarnessCodex } from './services/harness-codex.js';
 import { pinKey } from './services/snapshots.js';
+import type { HarnessBackgroundSupport, BackgroundOwnedCommand } from './background/graph-port.js';
+import type { BackgroundClaim, BackgroundSnapshot } from './model/background.js';
+import { MAX_WIRE_PAGE_BYTES, pageImportStream, parseWirePage } from './background/pages.js';
+import { resolveBackgroundExecutable } from './background/authority.js';
+import type { OwnedLaunch } from './windows-receipts.js';
+import {
+  cleanOwnedOutcome,
+  ownedCommandStopped,
+  publicBackgroundRun,
+  sameBackgroundClaim,
+  sameStopRef,
+  validateBackgroundRun,
+} from './harness-background.js';
 
 const roles: HarnessRole[] = ['planner', 'executor', 'checks', 'reviewer', 'visual', 'auditor'];
 const now = () => new Date().toISOString();
@@ -247,11 +260,14 @@ export class HarnessService {
   private readonly graphStopRequests = new Set<string>();
   private readonly retainedLocks = new Map<string, number>();
   private readonly uncertainLocks = new Set<string>();
+  private readonly backgroundStops = new Set<string>();
+  private readonly backgroundTasks = new Map<string, Set<Promise<void>>>();
   constructor(
     dataDir: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly assignments?: HarnessAssignments,
     private readonly codex?: HarnessCodex,
+    private readonly background?: HarnessBackgroundSupport,
   ) {
     this.dir = path.join(dataDir, 'harness', 'runs');
     fs.mkdirSync(this.dir, { recursive: true });
@@ -395,7 +411,7 @@ export class HarnessService {
   }
 
   private writeRun(run: HarnessRun): void {
-    writeAtomic(this.file(run.id), JSON.stringify(run, null, 2) + '\n');
+    writeAtomic(this.file(run.id), JSON.stringify(run, null, 2) + '\n', { flush: Boolean(run.background) });
   }
 
   private rememberGraphFault(id: string, error: unknown): string {
@@ -611,6 +627,7 @@ export class HarnessService {
     this.validateJoint(run);
     if (run.cycle > 6 && !hasUnlimitedCycles(run)) throw new Error('Invalid persisted Harness run');
     this.validateGraphRun(run);
+    validateBackgroundRun(run);
     return run;
   }
 
@@ -910,6 +927,12 @@ export class HarnessService {
     const run = this.load(id);
     // Read active process snapshots without racing its writer. Waiting/finished inspection uses the same lock as mutations.
     if (!run) return run;
+    if (run.background) {
+      const fault = run.storageFault ?? this.graphFaults.get(id) ?? this.graphFenceFault(id);
+      // History remains readable after journal.finish. Reading must neither adopt
+      // an old generation nor classify a safe page boundary as a lost process.
+      return publicBackgroundRun(fault ? this.quarantineGraphSnapshot(run, fault) : run);
+    }
     if (run.workflow.version === 2 && this.uncertainLocks.has(id))
       return this.quarantineGraphSnapshot(run, 'Harness graph lock initialization failed and requires manual verification');
     if (run.workflow.version === 2 && !this.retainedLocks.has(id)) {
@@ -1033,13 +1056,14 @@ export class HarnessService {
     request: string,
     workflow?: HarnessWorkflow,
     selection?: HarnessProducerSelection,
+    background?: { claim: BackgroundClaim; snapshot: BackgroundSnapshot },
   ): Promise<HarnessRun> {
     text(request, 'request', 100000);
     const project = await this.project(projectPath);
     const config = validateHarnessWorkflow(workflow ?? (await this.getWorkflow(project)));
     if (process.platform !== 'win32' && config.stages.some((stage) => stage.kind === 'agent' && stage.runtime?.windowsSandbox))
       throw new Error('Windows sandbox backend requires Windows');
-    if (config.version === 2 && config.stages.some((stage) => stage.kind === 'program' && stage.pageImport)) {
+    if (!background && config.version === 2 && config.stages.some((stage) => stage.kind === 'program' && stage.pageImport)) {
       const error = new Error('OWNER_UNAVAILABLE: graph page imports require an installed local owner') as Error & { code: string };
       error.code = 'OWNER_UNAVAILABLE';
       throw error;
@@ -1060,7 +1084,7 @@ export class HarnessService {
     const rev = await this.revision(project);
     if (!rev.clean) throw new Error('Project must have a clean committed revision before starting');
     return {
-      id: randomUUID(),
+      id: background?.claim.runId ?? randomUUID(),
       projectPath: project,
       request,
       workflow: config,
@@ -1071,6 +1095,7 @@ export class HarnessService {
       updatedAt: now(),
       baseSha: rev.sha,
       ownerPid: process.pid,
+      ...(background ? { background: { claim: structuredClone(background.claim), snapshotDigest: background.snapshot.digest } } : {}),
       ...(selection !== undefined
         ? { selection: structuredClone(selection), joint: { phase: 'preparing' as const, cycle: 1, checkExecutionId: randomUUID() } }
         : {}),
@@ -1084,6 +1109,222 @@ export class HarnessService {
     this.save(run);
     this.launch(run);
     return structuredClone(run);
+  }
+
+  private backgroundSnapshot(run: HarnessRun, claim = run.background?.claim): BackgroundSnapshot {
+    if (!this.background || !claim) throw new Error('OWNER_UNAVAILABLE: scheduled graph owner is unavailable');
+    const snapshot = this.background.journal.bindings.snapshot(claim.scheduleId, claim.revision);
+    validateBackgroundRun(run, claim, snapshot);
+    return snapshot;
+  }
+
+  /** Private host admission. Repeated claims never advance an existing graph. */
+  async beginClaim(claim: BackgroundClaim, snapshot: BackgroundSnapshot): Promise<HarnessRun> {
+    if (!this.background) throw new Error('OWNER_UNAVAILABLE: scheduled graph owner is unavailable');
+    this.background.assertClaim(claim, snapshot);
+    const initial = await this.prepare(snapshot.project, snapshot.request, snapshot.workflow, undefined, { claim, snapshot });
+    validateBackgroundRun(initial, claim, snapshot);
+    return this.graphStep(
+      claim.runId,
+      async (run) => {
+        validateBackgroundRun(run, claim, snapshot);
+        if (run !== initial) return false;
+        if (this.background!.journal.bindings.claimState(claim) !== 'claimed')
+          throw new Error('Missing scheduled run has an issued or unresolved claim; no replacement');
+        this.background!.assertClaim(claim, snapshot);
+      },
+      initial,
+      false,
+    );
+  }
+
+  /** Read-only reconciliation; public get/list scrub the returned private proof. */
+  async inspectClaim(claim: BackgroundClaim): Promise<{ run: HarnessRun | null; safeToFinish: boolean }> {
+    if (!this.background) throw new Error('OWNER_UNAVAILABLE: scheduled graph owner is unavailable');
+    this.background.journal.bindings.claimState(claim);
+    const run = this.load(claim.runId);
+    if (!run) return { run: null, safeToFinish: false };
+    validateBackgroundRun(run, claim, this.backgroundSnapshot(run, claim));
+    const fault = run.storageFault ?? this.graphFaults.get(run.id) ?? this.graphFenceFault(run.id);
+    if (fault || this.uncertainLocks.has(run.id))
+      return { run: this.quarantineGraphSnapshot(run, fault ?? 'Uncertain graph lock'), safeToFinish: false };
+    const rows = run.attempts.flatMap((attempt) => attempt.stages);
+    const terminal = ['passed', 'failed', 'blocked', 'interrupted'].includes(run.status);
+    const safeToFinish =
+      terminal &&
+      !run.quarantineReason &&
+      !fs.existsSync(`${this.file(run.id)}.lock`) &&
+      rows.every(
+        (row) =>
+          !row.unknown &&
+          !['running', 'waiting', 'pending'].includes(row.status) &&
+          (!row.backgroundProgram ||
+            (['finished', 'abandoned'].includes(row.backgroundProgram.phase) &&
+              row.backgroundProgram.commands.every((command) => ownedCommandStopped(command, this.background!.owner)))),
+      );
+    return { run, safeToFinish };
+  }
+
+  /** Stops fresh admission synchronously, including while a helper is awaiting READY. */
+  async stopClaim(claim: BackgroundClaim): Promise<void> {
+    const saved = this.load(claim.runId);
+    if (!saved) throw new Error('Scheduled run not found');
+    this.backgroundSnapshot(saved, claim);
+    this.backgroundStops.add(claim.runId);
+    await this.queuedGraph(claim.runId, () =>
+      this.graphLocked(claim.runId, async () => {
+        const run = this.load(claim.runId)!;
+        validateBackgroundRun(run, claim);
+        if (run.status === 'passed') return;
+        this.stopGraph(run, 'interrupted', 'Scheduled run stopped by its owner');
+        this.updateGraphAggregate(run);
+        this.save(run);
+      }),
+    );
+    await killGroup(`harness-${claim.runId}`);
+    while (this.backgroundTasks.get(claim.runId)?.size) await Promise.all([...this.backgroundTasks.get(claim.runId)!]);
+    await this.queuedGraph(claim.runId, () =>
+      this.graphLocked(claim.runId, async () => {
+        const run = this.load(claim.runId)!;
+        validateBackgroundRun(run, claim);
+        if (run.status === 'passed') return;
+        for (const result of this.stages(run)) {
+          if (!result.backgroundProgram || ['finished', 'abandoned'].includes(result.backgroundProgram.phase)) continue;
+          if (!this.abandonBackgroundProgram(run, result)) result.unknown = true;
+          result.status = 'blocked';
+          result.message ??= 'Scheduled run stopped; unresolved commands remain protected';
+          delete result.ownerPid;
+        }
+        this.updateGraphAggregate(run);
+        this.save(run);
+      }),
+    );
+  }
+
+  /** Reconcile exact durable proofs before ordinary lost-owner inspection. */
+  async recoverClaim(
+    claim: BackgroundClaim,
+    snapshot: BackgroundSnapshot,
+  ): Promise<'running' | 'waiting' | 'passed' | 'paused' | 'quarantined'> {
+    if (!this.background) return 'quarantined';
+    let recreate: BackgroundClaim | undefined;
+    const launches: GraphProgramTask[] = [];
+    try {
+      const phase = await this.queuedGraph(claim.runId, () =>
+        this.graphLocked(claim.runId, async () => {
+          const marker = this.background!.journal.bindings.claimState(claim);
+          const run = this.load(claim.runId);
+          if (!run) {
+            if (marker !== 'claimed') return 'quarantined' as const;
+            recreate = this.adoptBackgroundClaim(claim);
+            this.background!.assertClaim(recreate, snapshot);
+            return 'running' as const;
+          }
+          validateBackgroundRun(run, undefined, snapshot);
+          const savedClaim = run.background!.claim;
+          if (
+            !sameBackgroundClaim({ ...savedClaim, generation: claim.generation }, claim) ||
+            run.storageFault ||
+            this.graphFaults.has(run.id) ||
+            this.graphFenceFault(run.id) ||
+            this.uncertainLocks.has(run.id)
+          )
+            return 'quarantined' as const;
+          const rows = this.stages(run);
+          for (const row of run.attempts.flatMap((attempt) => attempt.stages)) {
+            if (row.unknown) return 'quarantined' as const;
+            const execution = row.backgroundProgram;
+            if (!execution) continue;
+            for (const command of execution.commands) {
+              // A stopped process without its trustworthy result is still an
+              // unknown effect. Neither absence nor PID reuse permits replay.
+              if (command.state === 'reserved' || command.state === 'issued' || !ownedCommandStopped(command, this.background!.owner))
+                return 'quarantined' as const;
+            }
+          }
+          const adopted = this.adoptBackgroundClaim(claim);
+          run.background!.claim = adopted;
+          this.backgroundStops.delete(run.id);
+          for (const row of rows) {
+            const execution = row.backgroundProgram;
+            const command = execution?.commands.at(-1);
+            const stage = run.workflow.stages.find((item) => item.id === row.stageId);
+            if (stage?.kind !== 'program') return 'quarantined' as const;
+            if (execution && command?.state === 'proved' && cleanOwnedOutcome(command.outcome!)) {
+              if (stage.pageImport) {
+                if (!command.wire) return 'quarantined' as const;
+                command.receipt = this.background!.journal.pages.commitPage(
+                  adopted,
+                  row.executionId!,
+                  command.pageNo,
+                  execution.stream!,
+                  execution.passId!,
+                  execution.cursor,
+                  command.wire,
+                );
+                command.state = 'committed';
+                execution.cursor = command.wire.nextCursor ?? execution.cursor;
+                execution.nextPage = command.pageNo + 1;
+                execution.phase = command.wire.done ? 'finished' : 'between';
+              } else execution.phase = 'finished';
+            }
+            if (execution?.phase === 'finished') {
+              if (row.status === 'running') row.status = cleanOwnedOutcome(command!.outcome!) ? 'passed' : 'failed';
+              row.finishedAt ??= now();
+              delete row.ownerPid;
+            } else if (execution?.phase === 'abandoned') {
+              if (row.status === 'running') row.status = 'blocked';
+              delete row.ownerPid;
+            } else if (run.stop || (command?.outcome && !cleanOwnedOutcome(command.outcome))) {
+              if (!this.abandonBackgroundProgram(run, row)) return 'quarantined' as const;
+              row.status = 'blocked';
+              delete row.ownerPid;
+              this.stopGraph(run, 'blocked', 'Recovered a known stopped background command');
+            } else if (row.status === 'running') {
+              this.background!.assertClaim(adopted, snapshot);
+              row.ownerPid = process.pid;
+              row.launchState = 'reserved';
+              launches.push({
+                stageId: row.stageId,
+                executionId: row.executionId!,
+                cycle: run.cycle,
+                grant: graphGrant(run.workflow as HarnessGraph),
+                stage,
+              });
+            }
+          }
+          if (!run.stop && (launches.length || rows.some((row) => row.status === 'pending')))
+            this.background!.assertClaim(adopted, snapshot);
+          launches.push(...(await this.advanceGraph(run)));
+          this.save(run);
+          return run.status === 'passed'
+            ? ('passed' as const)
+            : run.status === 'waiting'
+              ? ('waiting' as const)
+              : run.status === 'running'
+                ? ('running' as const)
+                : ('paused' as const);
+        }),
+      );
+      if (recreate) {
+        await this.beginClaim(recreate, snapshot);
+        return 'running';
+      }
+      for (const task of launches) this.launchGraphProgram(claim.runId, task, true);
+      return phase;
+    } catch (error) {
+      trace('scheduled graph recovery', redactDiagnostics((error as Error).message, this.env));
+      return 'quarantined';
+    }
+  }
+
+  private adoptBackgroundClaim(claim: BackgroundClaim): BackgroundClaim {
+    try {
+      return this.background!.journal.bindings.adoptAfterReview(claim);
+    } catch (error) {
+      if ((error as Error).message === 'Claim is already in the current generation') return claim;
+      throw error;
+    }
   }
 
   private launch(run: HarnessRun): void {
@@ -1166,6 +1407,7 @@ export class HarnessService {
     emit: (event: NonNullable<HarnessStageResult['events']>[number]) => void,
     childEnv: NodeJS.ProcessEnv = this.env,
     strictOutput = false,
+    background?: { launch: OwnedLaunch; input?: string; page: boolean },
   ): Promise<Awaited<ReturnType<typeof runProc>>> {
     let emitError: Error | undefined;
     const pending = { stdout: '', stderr: '' };
@@ -1197,17 +1439,26 @@ export class HarnessService {
         discarded[stream] = true;
       }
     };
-    const output = await runProc(stage.command, stage.args, {
+    const output = await runProc(background ? resolveBackgroundExecutable(stage.command, childEnv) : stage.command, stage.args, {
       cwd: projectPath,
       env: childEnv,
-      ...(strictOutput ? { maxBytes: 4 * 1024 * 1024 } : {}),
+      ...(background
+        ? { mode: 'adapter' as const, owned: background.launch, input: background.input, maxBytes: MAX_WIRE_PAGE_BYTES }
+        : strictOutput
+          ? { maxBytes: 4 * 1024 * 1024 }
+          : {}),
       timeoutMs: stage.timeoutMs,
       group: `harness-${runId}`,
-      onStdout: (content) => chunk('stdout', content),
-      onStderr: (content) => chunk('stderr', content),
+      onStdout: (content) => {
+        if (!background?.page) chunk('stdout', content);
+      },
+      onStderr: (content) => {
+        if (!background?.page) chunk('stderr', content);
+      },
     });
     for (const stream of ['stdout', 'stderr'] as const) if (pending[stream]) event(stream, pending[stream]);
     if (emitError) throw emitError;
+    if (background) return output;
     return {
       ...output,
       stdout: redactDiagnostics(output.stdout, this.env).slice(-64000),
@@ -1393,7 +1644,12 @@ export class HarnessService {
   }
 
   /** Apply a graph event atomically, reserving all newly available work before any launch. */
-  private async graphStep(id: string, change: (run: HarnessRun) => Promise<boolean | void>, initial?: HarnessRun): Promise<HarnessRun> {
+  private async graphStep(
+    id: string,
+    change: (run: HarnessRun) => Promise<boolean | void>,
+    initial?: HarnessRun,
+    inspect = true,
+  ): Promise<HarnessRun> {
     const { run, launches } = await this.queuedGraph(id, () =>
       this.graphLocked(id, async () => {
         let run = this.load(id);
@@ -1405,7 +1661,7 @@ export class HarnessService {
         }
         if (run.workflow.version !== 2) throw new Error('Graph transition requires workflow version 2');
         this.validateGraphRun(run);
-        if (!fresh) await this.inspectGraph(run);
+        if (!fresh && inspect) await this.inspectGraph(run);
         const applied = await change(run);
         if (applied === false) return { run: structuredClone(run), launches: [] };
         const launches = await this.advanceGraph(run);
@@ -1414,8 +1670,28 @@ export class HarnessService {
         return { run: structuredClone(run), launches };
       }),
     );
-    for (const task of launches) void this.executeGraphProgram(id, task);
+    for (const task of launches) this.launchGraphProgram(id, task, Boolean(run.background));
     return run;
+  }
+
+  private launchGraphProgram(id: string, task: GraphProgramTask, background: boolean): void {
+    const execution = this.executeGraphProgram(id, task);
+    if (!background) {
+      void execution;
+      return;
+    }
+    let tasks = this.backgroundTasks.get(id);
+    if (!tasks) {
+      tasks = new Set();
+      this.backgroundTasks.set(id, tasks);
+    }
+    tasks.add(execution);
+    void execution
+      .finally(() => {
+        tasks!.delete(execution);
+        if (!tasks!.size) this.backgroundTasks.delete(id);
+      })
+      .catch((error: unknown) => this.rememberGraphFault(id, error));
   }
 
   private async graphEvent(id: string, executionId: string, event: NonNullable<HarnessStageResult['events']>[number]): Promise<void> {
@@ -1451,6 +1727,7 @@ export class HarnessService {
   }
 
   private async executeGraphProgram(id: string, task: GraphProgramTask): Promise<void> {
+    if (this.load(id)?.background) return this.executeBackgroundGraphProgram(id, task);
     let eventWrites = Promise.resolve();
     let eventError: Error | undefined;
     let outputPromise: Promise<Awaited<ReturnType<typeof runProc>>> | undefined;
@@ -1665,6 +1942,263 @@ export class HarnessService {
         await this.persistGraphFault(id);
       } catch (persistError) {
         trace('harness graph persistence', redactDiagnostics((persistError as Error).message, this.env));
+      }
+    }
+  }
+
+  private abandonBackgroundProgram(run: HarnessRun, result: HarnessStageResult): boolean {
+    const execution = result.backgroundProgram;
+    if (!execution || execution.phase === 'finished' || execution.phase === 'abandoned') return true;
+    const command = execution.commands.at(-1);
+    if (!command || !ownedCommandStopped(command, this.background!.owner)) return false;
+    // Both the ref and its result belong to this exact private persisted command.
+    // A receipt for an unrelated stopped process cannot release this pass.
+    if (execution.stream !== null && execution.passId !== null) {
+      this.background!.journal.pages.abandonPass(run.background!.claim, result.executionId!, execution.stream, execution.passId, {
+        ref: command.ref,
+        owner: this.background!.owner,
+      });
+    }
+    execution.phase = 'abandoned';
+    return true;
+  }
+
+  private async executeBackgroundGraphProgram(id: string, task: GraphProgramTask): Promise<void> {
+    let outputPromise: Promise<Awaited<ReturnType<typeof runProc>>> | undefined;
+    let commandRef: BackgroundOwnedCommand['ref'] | undefined;
+    let eventWrites = Promise.resolve();
+    let eventError: Error | undefined;
+    const emit = (event: NonNullable<HarnessStageResult['events']>[number]) => {
+      eventWrites = eventWrites
+        .then(() => this.graphEvent(id, task.executionId, event))
+        .catch((error: unknown) => {
+          eventError ??= error as Error;
+          this.rememberGraphFault(id, eventError);
+        });
+    };
+    try {
+      await this.queuedGraph(id, () =>
+        this.graphLocked(id, async () => {
+          const run = this.load(id);
+          if (!run || !run.background || run.workflow.version !== 2) throw new Error('Scheduled graph not found');
+          const snapshot = this.backgroundSnapshot(run);
+          const row = this.stages(run).find((item) => item.executionId === task.executionId);
+          if (
+            !row ||
+            row.status !== 'running' ||
+            row.launchState !== 'reserved' ||
+            run.cycle !== task.cycle ||
+            row.ownerPid !== process.pid
+          )
+            return;
+          if (run.stop || this.backgroundStops.has(id) || run.storageFault || this.graphFenceFault(id)) return;
+          if (
+            graphGrant(run.workflow) !== task.grant ||
+            JSON.stringify(run.workflow.stages.find((stage) => stage.id === task.stageId)) !== JSON.stringify(task.stage)
+          )
+            throw new Error('Scheduled graph route changed before issue');
+          this.checkProgramTrust(run.projectPath, run.workflow);
+          this.background!.assertClaim(run.background.claim, snapshot);
+          if (!row.backgroundProgram) {
+            const stream = task.stage.pageImport ? pageImportStream(run.projectPath, task.stage.pageImport) : null;
+            const pass = stream === null ? null : this.background!.journal.pages.openPass(run.background.claim, task.executionId, stream);
+            row.backgroundProgram = {
+              stream,
+              passId: pass?.passId ?? null,
+              cursor: pass?.cursor ?? null,
+              nextPage: 1,
+              phase: 'between',
+              commands: [],
+            };
+          }
+          const execution = row.backgroundProgram;
+          if (execution.phase !== 'between' || execution.commands.at(-1)?.state === 'reserved')
+            throw new Error('Background command reservation is unresolved');
+          const prepared = this.background!.owner.prepare();
+          commandRef = prepared.target.ref;
+          execution.commands.push({ pageNo: execution.nextPage, ref: structuredClone(commandRef), state: 'reserved' });
+          this.save(run);
+          const input = task.stage.pageImport ? JSON.stringify({ cursor: execution.cursor }) : undefined;
+          let admitted!: () => void;
+          const admission = new Promise<void>((resolve) => {
+            admitted = resolve;
+          });
+          const beforeSpawn = () => {
+            const current = this.load(id);
+            if (!current?.background || current.workflow.version !== 2) throw new Error('Scheduled run disappeared before admission');
+            const currentSnapshot = this.backgroundSnapshot(current);
+            const currentRow = this.stages(current).find((item) => item.executionId === task.executionId);
+            const currentExecution = currentRow?.backgroundProgram;
+            const command = currentExecution?.commands.at(-1);
+            if (
+              current.stop ||
+              this.backgroundStops.has(id) ||
+              current.storageFault ||
+              this.graphFaults.has(id) ||
+              this.graphFenceFault(id) ||
+              !currentRow ||
+              currentRow.status !== 'running' ||
+              currentRow.launchState !== 'reserved' ||
+              currentRow.ownerPid !== process.pid ||
+              current.cycle !== task.cycle ||
+              graphGrant(current.workflow) !== task.grant ||
+              !command ||
+              command.state !== 'reserved' ||
+              !sameStopRef(command.ref, prepared.target.ref) ||
+              currentExecution?.cursor !== execution.cursor ||
+              command.pageNo !== execution.nextPage
+            )
+              throw new Error('Scheduled command is no longer admitted');
+            this.checkProgramTrust(current.projectPath, current.workflow);
+            this.background!.assertClaim(current.background.claim, currentSnapshot);
+            this.background!.journal.bindings.markClaimIssued(current.background.claim);
+            command.state = 'issued';
+            currentExecution!.phase = 'issued';
+            currentRow.launchState = 'issued';
+            this.save(current);
+            admitted();
+          };
+          // The helper awaits READY. Keep this existing graph lock until its
+          // synchronous final admission callback and START, not for the program.
+          outputPromise = this.executeProgram(task.stage, run.projectPath, id, emit, this.env, false, {
+            launch: { ...prepared, beforeSpawn },
+            input,
+            page: Boolean(task.stage.pageImport),
+          });
+          await Promise.race([
+            admission,
+            outputPromise.then(
+              () => undefined,
+              () => undefined,
+            ),
+          ]);
+        }),
+      );
+    } catch (error) {
+      eventError ??= error as Error;
+      this.rememberGraphFault(id, error);
+      if (!outputPromise) {
+        try {
+          await this.persistGraphFault(id);
+        } catch {
+          /* Existing fence retains the failure. */
+        }
+        return;
+      }
+    }
+    if (!outputPromise || !commandRef) return;
+    let output: Awaited<ReturnType<typeof runProc>>;
+    try {
+      output = await outputPromise;
+    } catch (error) {
+      output = {
+        code: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        killed: false,
+        durationMs: 0,
+        spawnError: (error as Error).message,
+      };
+    }
+    await eventWrites;
+    let nextPage = false;
+    try {
+      await this.graphStep(id, async (run) => {
+        const result = this.stages(run).find((row) => row.executionId === task.executionId);
+        const execution = result?.backgroundProgram;
+        const command = execution?.commands.at(-1);
+        if (!result || !execution || !command || !sameStopRef(command.ref, commandRef!) || run.cycle !== task.cycle)
+          throw new Error('Owned result does not match the persisted graph command');
+        command.outcome = structuredClone(output);
+        const stopped = command.state === 'issued' && ownedCommandStopped(command, this.background!.owner);
+        if (stopped) command.state = 'proved';
+        result.durationMs = (result.durationMs ?? 0) + output.durationMs;
+        result.exitCode = output.code;
+        if (!task.stage.pageImport) {
+          result.stdout = redactDiagnostics(output.stdout, this.env).slice(-64000);
+          result.stderr = redactDiagnostics(output.stderr, this.env).slice(-64000);
+        }
+        let failure = eventError ? 'Background output could not be persisted' : undefined;
+        const revision = await this.revision(run.projectPath);
+        if (!revision.clean || revision.sha !== run.baseSha) failure = 'Project changed after background command';
+        if (!stopped) failure = 'Owned command stop is unverified; outcome unknown';
+        else if (!cleanOwnedOutcome(output))
+          failure ??= output.stopReason
+            ? `Background command stopped: ${output.stopReason}`
+            : 'Background command did not complete successfully';
+        if (!failure && task.stage.pageImport) {
+          try {
+            command.wire = parseWirePage(output.stdout);
+          } catch {
+            failure = 'PAGE_RESPONSE_INVALID: background page was rejected';
+          }
+        }
+        // Persist the exact bounded result/ref/page before committing data.
+        this.save(run);
+        if (!failure && command.wire) {
+          command.receipt = this.background!.journal.pages.commitPage(
+            run.background!.claim,
+            task.executionId,
+            command.pageNo,
+            execution.stream!,
+            execution.passId!,
+            execution.cursor,
+            command.wire,
+          );
+          command.state = 'committed';
+          execution.cursor = command.wire.nextCursor ?? execution.cursor;
+          execution.nextPage = command.pageNo + 1;
+          execution.phase = command.wire.done ? 'finished' : 'between';
+          result.message = `Page ${command.pageNo}: ${command.receipt.recordCount} records, ${command.receipt.insertedCount} inserted`;
+          if (!command.wire.done && !run.stop && !this.backgroundStops.has(id)) {
+            result.launchState = 'reserved';
+            nextPage = true;
+          } else if (command.wire.done) {
+            result.status = 'passed';
+            result.finishedAt = now();
+            delete result.ownerPid;
+          } else failure = 'Scheduled run stopped between pages';
+        } else if (!failure) {
+          execution.phase = 'finished';
+          result.status = 'passed';
+          result.finishedAt = now();
+          delete result.ownerPid;
+        }
+        if (failure) {
+          nextPage = false;
+          const abandoned = stopped && this.abandonBackgroundProgram(run, result);
+          const knownExitFailure =
+            abandoned &&
+            output.code !== null &&
+            output.code !== 0 &&
+            !output.signal &&
+            !output.timedOut &&
+            !output.killed &&
+            !output.spawnError &&
+            !output.stopReason &&
+            !output.limitExceeded &&
+            !output.encodingError &&
+            !output.callbackError &&
+            !eventError &&
+            revision.clean &&
+            revision.sha === run.baseSha;
+          result.status = knownExitFailure ? 'failed' : 'blocked';
+          result.unknown = !abandoned;
+          result.message = failure;
+          result.finishedAt = now();
+          delete result.ownerPid;
+          if (!knownExitFailure) this.stopGraph(run, abandoned ? 'blocked' : 'interrupted', failure);
+        }
+      });
+      if (nextPage && !this.backgroundStops.has(id)) this.launchGraphProgram(id, task, true);
+    } catch (error) {
+      this.rememberGraphFault(id, error);
+      try {
+        await this.persistGraphFault(id);
+      } catch {
+        /* Never replay behind a storage fence. */
       }
     }
   }
@@ -2321,6 +2855,7 @@ export class HarnessService {
       throw new Error('Passing external evidence requires at least one nonempty artifact');
     const snapshot = this.load(id);
     if (!snapshot) throw new Error('Harness run not found');
+    if (snapshot.background) throw new Error('Scheduled runs require their current claim; direct evidence is unavailable');
     if (snapshot.joint) return this.locked(id, async () => this.acceptJointEvidence(id, stageId, evidence));
     if (evidence.joint !== undefined) throw new Error('Single-revision run cannot accept joint evidence');
     if (snapshot.workflow.version === 2) {
@@ -2399,6 +2934,7 @@ export class HarnessService {
   async retry(id: string): Promise<HarnessRun> {
     const snapshot = this.load(id);
     if (!snapshot) throw new Error('Harness run not found');
+    if (snapshot.background) throw new Error('Scheduled runs require their current claim; direct retry is unavailable');
     if (snapshot.workflow.version === 2) {
       return this.graphStep(id, async (run) => {
         if (run.storageFault || this.graphFenceFault(id) || this.graphFaults.has(id))

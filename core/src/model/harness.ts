@@ -1,4 +1,5 @@
 import type { BackgroundClaim } from './background.js';
+import type { BackgroundProgramExecution } from '../background/graph-port.js';
 import type { AgentExecutionRecord } from '../services/harness-codex.js';
 import type { Grants, Pins } from './snapshot.js';
 
@@ -73,6 +74,10 @@ export interface HarnessEvidence {
 }
 
 export interface HarnessStageResult {
+  /** Private durable command proof. Public history removes this capability-bearing field. */
+  backgroundProgram?: BackgroundProgramExecution;
+  /** Read response only: measured page receipts, never execution authority. */
+  backgroundSummary?: { pages: number; records: number; inserted: number };
   stageId: string;
   status: 'pending' | 'running' | 'waiting' | 'passed' | 'failed' | 'blocked' | 'skipped';
   executionId?: string;
