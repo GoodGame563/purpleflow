@@ -140,6 +140,42 @@ test('active original claim reads nonfinal, final and abandoned prefix receipts 
     assert.deepEqual(j.pages.readPageReceipt(original, 'prefix-pass', 1, stream, pass.passId, null, first), receipt);
     assert.equal(j.pages.readPageReceipt(original, 'prefix-pass', 2, stream, pass.passId, '1', final), null);
     assert.equal(snapshot(), before);
+    const graphRow = db.prepare('SELECT * FROM graph_page_receipts WHERE run_id=? AND execution_id=?').get(original.runId, 'prefix-pass')!;
+    db.prepare('DELETE FROM graph_page_receipts WHERE run_id=? AND execution_id=?').run(original.runId, 'prefix-pass');
+    before = snapshot();
+    assert.throws(
+      () => j.pages.readPageReceipt(original, 'prefix-pass', 1, stream, pass.passId, '1', final),
+      /durable|receipt/,
+      'missing graph receipt cannot reset page numbering on an advanced durable checkpoint',
+    );
+    assert.equal(snapshot(), before);
+    db.prepare(
+      'INSERT INTO graph_page_receipts (' +
+        Object.keys(graphRow).join(',') +
+        ') VALUES (' +
+        Object.keys(graphRow)
+          .map(() => '?')
+          .join(',') +
+        ')',
+    ).run(...Object.values(graphRow));
+    const lowerRow = db.prepare('SELECT * FROM page_receipts WHERE stream=? AND pass_id=?').get(stream, pass.passId)!;
+    db.prepare('DELETE FROM page_receipts WHERE stream=? AND pass_id=?').run(stream, pass.passId);
+    before = snapshot();
+    assert.throws(
+      () => j.pages.readPageReceipt(original, 'prefix-pass', 1, stream, pass.passId, null, first),
+      /durable|receipt/,
+      'graph receipt cannot prove a page whose lower-level receipt is missing',
+    );
+    assert.equal(snapshot(), before);
+    db.prepare(
+      'INSERT INTO page_receipts (' +
+        Object.keys(lowerRow).join(',') +
+        ') VALUES (' +
+        Object.keys(lowerRow)
+          .map(() => '?')
+          .join(',') +
+        ')',
+    ).run(...Object.values(lowerRow));
     const completedStream = JSON.stringify([body.project, 'source', 'account', 'two-page-completed']);
     const completed = j.pages.openPass(original, 'two-page-completed', completedStream);
     const completedPrefix = j.pages.commitPage(original, 'two-page-completed', 1, completedStream, completed.passId, null, first);
@@ -170,6 +206,23 @@ test('active original claim reads nonfinal, final and abandoned prefix receipts 
       completedFinal,
     );
     assert.equal(snapshot(), before);
+    db.prepare('DELETE FROM page_receipts WHERE stream=? AND pass_id=?').run(stream, pass.passId);
+    before = snapshot();
+    assert.throws(
+      () => j.pages.readPageReceipt(original, 'prefix-pass', 1, stream, pass.passId, null, first),
+      /durable|receipt/,
+      'old-generation proof also requires its immutable lower-level receipt',
+    );
+    assert.equal(snapshot(), before);
+    db.prepare(
+      'INSERT INTO page_receipts (' +
+        Object.keys(lowerRow).join(',') +
+        ') VALUES (' +
+        Object.keys(lowerRow)
+          .map(() => '?')
+          .join(',') +
+        ')',
+    ).run(...Object.values(lowerRow));
     for (const [column, bad, good] of [
       ['record_count', 9, 1],
       ['inserted_count', 9, 1],

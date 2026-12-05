@@ -469,6 +469,55 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
           )
         )
           throw new Error('Receipt lookup conflicts with the durable page sequence and cursor history');
+        // A graph proof and the lower-level importer receipts describe the same
+        // immutable writes. Neither ledger alone can establish a page or absence.
+        if (existing || (claim.generation === currentGeneration && binding.generation === currentGeneration && binding.done === 0)) {
+          const lower = db
+            .prepare('SELECT previous_key,checkpoint_key,done,records_hash FROM page_receipts WHERE stream=? AND pass_id=?')
+            .all(stream, passId) as Array<{ previous_key: string; checkpoint_key: string; done: number; records_hash: string }>;
+          const expected = new Map<string, { checkpoint: string; done: number; recordsHash?: string }>();
+          const history = new Set<string>();
+          const emptyHash = createHash('sha256').update('[]').digest('hex');
+          const add = (from: string | null, to: string | null, done: number, recordsHash?: string) => {
+            const key = JSON.stringify(from);
+            if (expected.has(key)) throw new Error('Receipt lookup conflicts with duplicate durable page coordinates');
+            expected.set(key, { checkpoint: JSON.stringify(to), done, recordsHash });
+            history.add(key);
+            if (!done) history.add(JSON.stringify(to));
+          };
+          for (const row of prefix) {
+            const recordsHash =
+              row.page_no === pageNo
+                ? createHash('sha256').update(canonicalJson(wire.records)).digest('hex')
+                : row.record_count === 0
+                  ? emptyHash
+                  : undefined;
+            if (row.done && row.record_count > 0) {
+              add(row.previous_cursor, row.next_cursor, 0, recordsHash);
+              add(row.next_cursor, row.next_cursor, 1, emptyHash);
+            } else add(row.previous_cursor, row.done ? row.previous_cursor : row.next_cursor, row.done, recordsHash);
+          }
+          if (prefix.length === 0) history.add(JSON.stringify(previous));
+          const durableHistory = db
+            .prepare('SELECT cursor_key FROM cursor_history WHERE stream=? AND pass_id=?')
+            .all(stream, passId) as Array<{ cursor_key: string }>;
+          if (
+            lower.length !== expected.size ||
+            lower.some((row) => {
+              const match = expected.get(row.previous_key);
+              return (
+                !match ||
+                row.checkpoint_key !== match.checkpoint ||
+                row.done !== match.done ||
+                !/^[a-f0-9]{64}$/.test(row.records_hash) ||
+                (match.recordsHash !== undefined && row.records_hash !== match.recordsHash)
+              );
+            }) ||
+            durableHistory.length !== history.size ||
+            durableHistory.some((row) => !history.has(row.cursor_key))
+          )
+            throw new Error('Receipt lookup conflicts with lower-level durable receipt coordinates and cursor history');
+        }
         if (!existing) {
           if (claim.generation !== currentGeneration || binding.generation !== currentGeneration)
             throw new Error('Old-generation pass is missing its exact receipt');
