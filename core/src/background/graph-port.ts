@@ -14,7 +14,7 @@ import type { LocalOwnerPort, StopRef } from '../windows-receipts.js';
 export type BackgroundOwnedCommand = {
   pageNo: number;
   ref: StopRef;
-  state: 'issued' | 'proved' | 'committed';
+  state: 'reserved' | 'issued' | 'proved' | 'committed';
   /** Full bounded result of this exact owned command, saved before committing its data. */
   outcome?: RunResult;
   wire?: WirePage;
