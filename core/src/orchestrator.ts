@@ -12,6 +12,10 @@ import { ProjectMembersService } from './services/project-members.js';
 import { SnapshotsService } from './services/snapshots.js';
 import { Kernel } from './kernel.js';
 import { HarnessService, validateHarnessWorkflow } from './harness.js';
+import { CoreBackgroundRuntime } from './background/runtime.js';
+import { SqliteBackgroundJournal } from './background/store.js';
+import { createLocalOwnerPort } from './windows-receipts.js';
+import type { BackgroundSchedule, BackgroundSchedulePreview } from './model/background.js';
 import { harnessAssignments } from './services/harness-assignments.js';
 import { harnessPurpleFlowCodex } from './services/harness-purpleflow-codex.js';
 import { compileGraph } from './harness-graph.js';
@@ -74,25 +78,113 @@ Thumbs.db
 export class Orchestrator implements CoreApi {
   readonly kernel: Kernel;
   readonly harness: HarnessService;
+  private readonly backgroundRuntime?: CoreBackgroundRuntime;
 
   constructor(opts: CoreOptions) {
-    const k = new Kernel(opts);
-    k.engine = { drive: (run) => engine.drive(k, run), halt: (id) => engine.halt(k, id) };
-    this.kernel = k;
-    this.harness = new HarnessService(
-      opts.dataDir,
-      k.opts.env,
-      harnessAssignments({
-        members: () => this.projectMembersService(),
-        snapshots: () => this.snapshotsService(),
-        git: () => new Git(k.opts.getSettings().toolPaths.git || which('git', k.opts.env) || 'git', k.opts.env),
-      }),
-      harnessPurpleFlowCodex(k, {
-        members: () => this.projectMembersService(),
-        snapshots: () => this.snapshotsService(),
-        git: () => new Git(k.opts.getSettings().toolPaths.git || which('git', k.opts.env) || 'git', k.opts.env),
-      }),
-    );
+    // Acquire the existing exclusive profile writer before Kernel changes trackers/trace.
+    const journal = opts.background ? new SqliteBackgroundJournal(opts.dataDir) : undefined;
+    try {
+      const owner = opts.background
+        ? createLocalOwnerPort(opts.dataDir, opts.background.profileId, opts.background.ownerBinary)
+        : undefined;
+      const k = new Kernel(opts);
+      k.engine = { drive: (run) => engine.drive(k, run), halt: (id) => engine.halt(k, id) };
+      this.kernel = k;
+      let background: CoreBackgroundRuntime | undefined;
+      this.harness = new HarnessService(
+        opts.dataDir,
+        k.opts.env,
+        harnessAssignments({
+          members: () => this.projectMembersService(),
+          snapshots: () => this.snapshotsService(),
+          git: () => new Git(k.opts.getSettings().toolPaths.git || which('git', k.opts.env) || 'git', k.opts.env),
+        }),
+        harnessPurpleFlowCodex(k, {
+          members: () => this.projectMembersService(),
+          snapshots: () => this.snapshotsService(),
+          git: () => new Git(k.opts.getSettings().toolPaths.git || which('git', k.opts.env) || 'git', k.opts.env),
+        }),
+        journal && owner
+          ? {
+              journal,
+              owner,
+              assertClaim: (claim, snapshot) => {
+                if (!background) throw new Error('Background runtime initialization is incomplete');
+                background.assertClaim(claim, snapshot);
+              },
+            }
+          : undefined,
+      );
+      if (journal && owner)
+        background = new CoreBackgroundRuntime({
+          dataDir: opts.dataDir,
+          env: k.opts.env,
+          harness: this.harness,
+          graph: this.harness,
+          journal,
+          owner,
+          binary: opts.background!.ownerBinary,
+          onChange: opts.background!.onChange,
+        });
+      this.backgroundRuntime = background;
+    } catch (error) {
+      const cleanupErrors: unknown[] = [];
+      try {
+        journal?.close();
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError);
+      }
+      if (cleanupErrors.length)
+        throw new AggregateError([error, ...cleanupErrors], 'Core background initialization failed and cleanup reported an error', {
+          cause: error,
+        });
+      throw error;
+    }
+  }
+
+  private backgroundService(): CoreBackgroundRuntime {
+    if (!this.backgroundRuntime) throw new Error('OWNER_UNAVAILABLE: background runtime was not bound by the desktop host');
+    return this.backgroundRuntime;
+  }
+  async previewBackgroundSchedule(project: string, request: string) {
+    return this.backgroundService().previewBackgroundSchedule(project, request);
+  }
+  async saveBackgroundSchedule(
+    project: string,
+    schedule: BackgroundSchedule,
+    expectedRevision: number | null,
+    preview: BackgroundSchedulePreview,
+    hostChoice: 'deny' | 'allowExact',
+  ) {
+    return this.backgroundService().saveBackgroundSchedule(project, schedule, expectedRevision, preview, hostChoice);
+  }
+  async listBackgroundSchedules(project: string) {
+    return this.backgroundService().listBackgroundSchedules(project);
+  }
+  async runBackgroundSchedule(project: string, id: string, revision: number) {
+    return this.backgroundService().runBackgroundSchedule(project, id, revision);
+  }
+  async resumeBackgroundSchedule(project: string, id: string, revision: number) {
+    return this.backgroundService().resumeBackgroundSchedule(project, id, revision);
+  }
+  async revokeBackgroundSchedule(project: string, id: string, revision: number) {
+    return this.backgroundService().revokeBackgroundSchedule(project, id, revision);
+  }
+  async stopBackgroundScheduleRun(project: string, id: string, runId: string) {
+    return this.backgroundService().stopBackgroundScheduleRun(project, id, runId);
+  }
+  /** Trusted host lifecycle only: none of these methods enters the renderer allowlist. */
+  recoverBackground(): Promise<void> {
+    return this.backgroundRuntime?.recover() ?? Promise.resolve();
+  }
+  tickBackground(now = Date.now()): Promise<void> {
+    return this.backgroundRuntime?.tick(now) ?? Promise.resolve();
+  }
+  nextBackgroundDue(): number | null {
+    return this.backgroundRuntime?.nextDue() ?? null;
+  }
+  closeBackground(): Promise<void> {
+    return this.backgroundRuntime?.close() ?? Promise.resolve();
   }
 
   getHarnessWorkflow(projectPath: string) {

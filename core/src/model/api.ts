@@ -1,5 +1,6 @@
 // API ядра, доступное окну: каждый метод выполняется в utilityProcess и вызывается через IPC.
 // Orchestrator реализует этот интерфейс; список методов для моста — CORE_METHODS в app/src/shared/ipc.ts.
+import type { BackgroundApi } from './background.js';
 import type { ChatBrowserAction } from '../services/chatbrowser.js';
 import type {
   ChatFile,
@@ -55,7 +56,7 @@ export interface ChangeDocs {
   specs: { path: string; content: string }[];
 }
 
-export interface CoreApi {
+export interface CoreApi extends BackgroundApi {
   createProject(input: NewProject): Promise<ProjectMembers>;
   attachProject(root: string): Promise<ProjectMembers>;
   changeMembers(projectId: string, version: number, roots: string[]): Promise<ProjectMembers>;
