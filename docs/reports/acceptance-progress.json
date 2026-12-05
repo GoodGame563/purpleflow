@@ -212,32 +212,81 @@
           }
         ]
       }
+    },
+    {
+      "baselineCommit": "121cefa16c3507a5e77ba81edab46f8ef37c385e",
+      "path": "docs/reports/acceptance-progress.json",
+      "sha256": "979C68FE8941B6EEC74595D3B88F4AA2FB687AD1CB5836A62615FB5C3E08E595",
+      "previousLastAssessment": {
+        "assessedAt": "2026-12-04T22:27:46.718Z",
+        "assessedRevision": "15cc46d47045b9895eff4e3c5340bbd82a9e02cf",
+        "codeRevision": "a9a7e0e5a08398131f93efd7c6eefe75d5faff9b",
+        "processPolicyRevision": "12ff1e534f3e8dbbb83881f6ae8263d8f0748eaf",
+        "scope": "incremental",
+        "updatedItems": ["ACCEPT-01.07"],
+        "statusReconciliation": "Only .07 progresses from in_progress to accepted for dedicated branch/worktree assignment; no task-writing success is claimed.",
+        "carriedForward": {
+          "fromAssessmentRevision": "d4df1c3bcdf1c0f1cbdfce7450b0f196be73e277",
+          "fromRegistryRevision": "15cc46d47045b9895eff4e3c5340bbd82a9e02cf",
+          "fromRegistrySha256": "9E236305F9784F8605E4F803A3E4BAF1E6BAB140DE93A6C7A669BE808D08D665",
+          "itemCount": 179,
+          "unchanged": true
+        },
+        "candidateRevision": "a9a7e0e5a08398131f93efd7c6eefe75d5faff9b",
+        "candidateTree": "98bc16a6faddb530acf0d5fafd99283ccec1bd67",
+        "buildRevision": "a9a7e0e5a08398131f93efd7c6eefe75d5faff9b",
+        "counts": {
+          "unverified": 8,
+          "planned": 39,
+          "in_progress": 90,
+          "in_review": 2,
+          "accepted": 37,
+          "blocked": 4
+        },
+        "acceptedParents": 0,
+        "parentCount": 18,
+        "itemCount": 180,
+        "assessors": [
+          {
+            "role": "independent-product-review",
+            "path": "C:/Users/radio/.codex/evidence/accept01-qualification-a9a7e0e/accept-01-07-product-astra/review.md",
+            "sha256": "40EEBE8E10C8F3CFDBF8B788CDBDB4E1B50C600852395F41872F7AB33C6013C0",
+            "groups": ["ACCEPT-01.07"]
+          },
+          {
+            "role": "independent-product-audit",
+            "path": "C:/Users/radio/.codex/harness-full-delivery/reviews/accept01-07-alpha-a9a7e0e-independent-product-audit.txt",
+            "sha256": "6BF62EF2CB2E25FA7F76D7296FD4124F76B9CFB2265BCB6FC507CD611B178954",
+            "groups": ["ACCEPT-01.07"]
+          }
+        ]
+      }
     }
   ],
   "lastAssessment": {
-    "assessedAt": "2026-12-04T22:27:46.718Z",
-    "assessedRevision": "15cc46d47045b9895eff4e3c5340bbd82a9e02cf",
-    "codeRevision": "a9a7e0e5a08398131f93efd7c6eefe75d5faff9b",
+    "assessedAt": "2026-12-05T10:24:02.301Z",
+    "assessedRevision": "121cefa16c3507a5e77ba81edab46f8ef37c385e",
+    "codeRevision": "121cefa16c3507a5e77ba81edab46f8ef37c385e",
     "processPolicyRevision": "12ff1e534f3e8dbbb83881f6ae8263d8f0748eaf",
     "scope": "incremental",
-    "updatedItems": ["ACCEPT-01.07"],
-    "statusReconciliation": "Only .07 progresses from in_progress to accepted for dedicated branch/worktree assignment; no task-writing success is claimed.",
+    "updatedItems": ["ACCEPT-01.08", "ACCEPT-01.10"],
+    "statusReconciliation": "Only .08 and .10 progress to accepted. V1 scoped ACCEPT-01 is complete with explicit D-16 .09 exception; the original parent remains open.",
     "carriedForward": {
-      "fromAssessmentRevision": "d4df1c3bcdf1c0f1cbdfce7450b0f196be73e277",
-      "fromRegistryRevision": "15cc46d47045b9895eff4e3c5340bbd82a9e02cf",
-      "fromRegistrySha256": "9E236305F9784F8605E4F803A3E4BAF1E6BAB140DE93A6C7A669BE808D08D665",
-      "itemCount": 179,
+      "fromAssessmentRevision": "15cc46d47045b9895eff4e3c5340bbd82a9e02cf",
+      "fromRegistryRevision": "121cefa16c3507a5e77ba81edab46f8ef37c385e",
+      "fromRegistrySha256": "979C68FE8941B6EEC74595D3B88F4AA2FB687AD1CB5836A62615FB5C3E08E595",
+      "itemCount": 178,
       "unchanged": true
     },
-    "candidateRevision": "a9a7e0e5a08398131f93efd7c6eefe75d5faff9b",
-    "candidateTree": "98bc16a6faddb530acf0d5fafd99283ccec1bd67",
-    "buildRevision": "a9a7e0e5a08398131f93efd7c6eefe75d5faff9b",
+    "candidateRevision": "121cefa16c3507a5e77ba81edab46f8ef37c385e",
+    "candidateTree": "2d01fdb3f5275343550b21282ecc4541b90a31a1",
+    "buildRevision": "121cefa16c3507a5e77ba81edab46f8ef37c385e",
     "counts": {
-      "unverified": 8,
+      "unverified": 7,
       "planned": 39,
-      "in_progress": 90,
+      "in_progress": 89,
       "in_review": 2,
-      "accepted": 37,
+      "accepted": 39,
       "blocked": 4
     },
     "acceptedParents": 0,
@@ -246,15 +295,27 @@
     "assessors": [
       {
         "role": "independent-product-review",
-        "path": "C:/Users/radio/.codex/evidence/accept01-qualification-a9a7e0e/accept-01-07-product-astra/review.md",
-        "sha256": "40EEBE8E10C8F3CFDBF8B788CDBDB4E1B50C600852395F41872F7AB33C6013C0",
-        "groups": ["ACCEPT-01.07"]
+        "path": "C:/Users/radio/.codex/evidence/accept01-windows-backend-20261205/independent-product-accept-01-08.md",
+        "sha256": "736C8B5E419C806407D8FFF74195DAD56B4FFA0ABC644CB53B2E6EF3E3CFF255",
+        "groups": ["ACCEPT-01.08"]
       },
       {
         "role": "independent-product-audit",
-        "path": "C:/Users/radio/.codex/harness-full-delivery/reviews/accept01-07-alpha-a9a7e0e-independent-product-audit.txt",
-        "sha256": "6BF62EF2CB2E25FA7F76D7296FD4124F76B9CFB2265BCB6FC507CD611B178954",
-        "groups": ["ACCEPT-01.07"]
+        "path": "C:/Users/radio/.codex/harness-full-delivery/reviews/accept01-08-parallel-pair-independent-product-audit.txt",
+        "sha256": "2D7CA99BD7D5F32130FF81547E2F5923E524E59DCE0AB71BB66E75C90D3C6B6D",
+        "groups": ["ACCEPT-01.08"]
+      },
+      {
+        "role": "independent-product-review",
+        "path": "C:/Users/radio/.codex/evidence/accept01-final-121cefa/independent-product-joint2-astra.md",
+        "sha256": "E05B914E4C7F2FDD043A184D9F359D1EF25F8DA56E29539214302072011283A1",
+        "groups": ["ACCEPT-01.10"]
+      },
+      {
+        "role": "independent-product-audit",
+        "path": "C:/Users/radio/.codex/harness-full-delivery/reviews/accept01-10-joint2-finalui-121cefa-independent-product-audit.txt",
+        "sha256": "97CA33C499D6C1FDAF0439C57F17642D95BB23A3FC18BC36AF38418BCCF1DEB9",
+        "groups": ["ACCEPT-01.10"]
       }
     ]
   },
@@ -514,7 +575,7 @@
           "id": "ACCEPT-01.08",
           "requirement": "Два агента не изменяют рабочие копии друг друга.",
           "expectedEvidence": "Контрольное параллельное изменение и проверка обеих копий.",
-          "status": "unverified",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "90a7d07632ba90e2e00dacb02e42321dcf59a38d",
@@ -529,10 +590,30 @@
               "visual": [],
               "relationToAssessment": "Git diff до ревизии сверки пуст для project-members.ts, snapshots.ts и их сервисных тестов.",
               "partial": true
+            },
+            {
+              "revision": "2a2f0254695755b78f7cab3b0cad97e31e315e88",
+              "buildRevision": "d2e659b22ca9b8d93149ed4edf8c5fe3d2e05ac4",
+              "buildTree": "83f02455b03d8245b6fa8636e73a81dad8a2bbdb",
+              "scope": "ACCEPT-01.08 only: observed noninterference of two genuine parallel ordinary Codex tasks in dedicated worktrees. No hostile cross-write denial or strict read boundary claim.",
+              "result": "PASS from two independent product determinations. CLI terminal intervals overlap 79.424 seconds. Alpha c1d0b210-5c42-457f-a4b6-46fc3f0faa2c at 88ad64ff05c65885b20a8d6ddb51110f705c82bc and Beta c6ba4bb7-bf8a-44ea-bfc9-c9056358061a at b8e46c30e4af2fc331301a8c4a4b4f325afed198 each add exactly their three requested files. Peer files absent, both original main working copies unchanged. Commits explicitly attributed to coordinator.",
+              "checks": [
+                "C:/Users/radio/.codex/evidence/accept01-windows-backend-20261205/parallel-pair-2026-12-05T09-47-55-156Z/report.md",
+                "C:/Users/radio/.codex/evidence/accept01-windows-backend-20261205/parallel-pair-2026-12-05T09-47-55-156Z/pair-manifest.json",
+                "C:/Users/radio/.codex/evidence/accept01-windows-backend-20261205/parallel-pair-2026-12-05T09-47-55-156Z/identity-cross-checks.json",
+                "C:/Users/radio/.codex/evidence/accept01-windows-backend-20261205/parallel-originals-initial.json"
+              ],
+              "review": ["C:/Users/radio/.codex/evidence/accept01-windows-backend-20261205/independent-product-accept-01-08.md"],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/accept01-08-parallel-pair-independent-product-audit.txt"],
+              "visual": [
+                "C:/Users/radio/.codex/evidence/accept01-windows-backend-20261205/gui-codex-authorized-2026-12-05T09-37-19-314Z/terra/v4-report.json"
+              ],
+              "relationToAssessment": "Actual producer execution is bound to the named historical build; final 121cefa changes cycle admission and UI only. Assignment, ordinary Codex dispatch/commit and snapshot services retain the reviewed path. Final joint check revalidates the same Alpha producer with a newly produced Beta. No claim of rerunning these two producers on the later binary.",
+              "partial": false
             }
           ],
           "blocker": null,
-          "assessmentNote": "Проверены разные leases и неизменность пользовательского дерева; одновременная контрольная запись двух агентов не подтверждена."
+          "assessmentNote": "Принят наблюдаемый параллельный сценарий: 79.424 с перекрытия, ровно свои три файла у каждого, чистые исходные main и отсутствие взаимных изменений. Намеренная чужая запись/строгая граница чтения не проверялись."
         },
         {
           "id": "ACCEPT-01.09",
@@ -562,7 +643,7 @@
           "id": "ACCEPT-01.10",
           "requirement": "Общая проверка и её отчёты привязаны к точному набору SHA участников.",
           "expectedEvidence": "Манифест ревизий и отказ принять отчёт другого набора.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "90a7d07632ba90e2e00dacb02e42321dcf59a38d",
@@ -577,10 +658,39 @@
               "visual": [],
               "relationToAssessment": "Git diff до ревизии сверки пуст для project-members.ts, snapshots.ts и их сервисных тестов.",
               "partial": true
+            },
+            {
+              "revision": "121cefa16c3507a5e77ba81edab46f8ef37c385e",
+              "tree": "2d01fdb3f5275343550b21282ecc4541b90a31a1",
+              "buildRevision": "121cefa16c3507a5e77ba81edab46f8ef37c385e",
+              "buildArtifactsManifestSha256": "ADD26922E31DCDF7FF0A6C460EBADBF601C52799CBB5479913955AAD690EFEF7",
+              "scope": "ACCEPT-01.10 only: real GUI shared check, precise participant OIDs, stale pin rejection and durable independent report; scoped final GUI journal and cycle labels.",
+              "result": "PASS from two independent product determinations. Final joint run 00f5fc2a-a2a0-43fc-aaa9-e0e944f8b698, check 928e703f-6df8-4887-9449-6563f962d483: Alpha 88ad64ff05c65885b20a8d6ddb51110f705c82bc passed 17/17 and new Beta 5e20435e867c22a76b3fb8c4d09b43bc6bd65309 passed 25/25, no skipped/failed tests. Exact key e2ccde0f9def72c6002db4bae08e6ef2285674fc0b3bd763ac8484ae88922781. Report with old Beta b8e46c30e4af2fc331301a8c4a4b4f325afed198 rejected without changing waiting run bytes. Exact fresh Astra report persisted verbatim and passed, then reopened in GUI. Independent hash checks cover 1049 build artifacts and seven screenshots.",
+              "checks": [
+                "C:/Users/radio/.codex/evidence/accept01-final-121cefa/stock-build-20261205T100737Z/receipt.json",
+                "C:/Users/radio/.codex/evidence/accept01-final-121cefa/stock-build-20261205T100737Z/artifacts.json",
+                "C:/Users/radio/.codex/evidence/accept01-final-121cefa/source-qa.json",
+                "C:/Users/radio/.codex/evidence/accept01-final-121cefa/joint2-report-astra/report.md",
+                "C:/Users/radio/.codex/evidence/accept01-final-121cefa/joint2-report-astra/observations.json",
+                "C:/Users/radio/.codex/evidence/accept01-final-121cefa/joint2-report-astra/joint-check-stdout.jsonl",
+                "C:/Users/radio/.codex/evidence/accept01-final-121cefa/joint2-report-astra/valid.json",
+                "C:/Users/radio/.codex/evidence/accept01-final-121cefa/joint2-controls/before-stale.json",
+                "C:/Users/radio/.codex/evidence/accept01-final-121cefa/joint2-controls/after-stale.json",
+                "C:/Users/radio/.codex/evidence/accept01-final-121cefa/joint2-controls/after-valid.json"
+              ],
+              "review": ["C:/Users/radio/.codex/evidence/accept01-final-121cefa/independent-product-joint2-astra.md"],
+              "audit": [
+                "C:/Users/radio/.codex/harness-full-delivery/reviews/accept01-10-joint2-finalui-121cefa-independent-product-audit.txt"
+              ],
+              "visual": [
+                "C:/Users/radio/.codex/evidence/accept01-final-121cefa/gui-joint2-2026-12-05T10-08-51-550Z/terra/finalreport.json"
+              ],
+              "relationToAssessment": "Final built source 121cefa. Source/API regressions also validate seventh known joint retry with retained history and no replay after unknown outcomes. Earlier full native Windows-owner check remains failed and is not relabeled by this scoped acceptance. Original .09 and parent acceptance remain open.",
+              "partial": false
             }
           ],
           "blocker": null,
-          "assessmentNote": "Проверены полный набор SHA, seal и отказ при подмене pin. Нужен также сквозной отказ при подаче отчёта проверки другого набора."
+          "assessmentNote": "Принята общая проверка реальных результатов на точных SHA, отклонение прежнего Beta OID с неизменностью ожидающего прогона и сохранение полного точного отчёта после повторного открытия. .09 отложен; это не принятие всего исходного родителя или продукта."
         }
       ]
     },
