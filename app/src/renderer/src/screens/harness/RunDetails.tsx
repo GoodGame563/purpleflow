@@ -394,7 +394,7 @@ export function RunDetails({
                     {result.tools.length
                       ? result.tools.join(', ')
                       : ordinaryRun && result.events?.length
-                        ? 'События инструментов Codex доступны в журнале выполнения'
+                        ? 'См. журнал выполнения Codex'
                         : ordinaryRun
                           ? 'Журнал событий Codex пуст'
                           : 'нет зарегистрированных событий'}
