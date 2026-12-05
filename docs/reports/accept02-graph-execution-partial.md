@@ -26,3 +26,9 @@ FAIL `synthetic final SQL commit before graph receipt save recovers its exact pr
 При отказе до START открытый pass без точной реальной квитанции остаётся quarantined/safeToFinish=false. Abandonment по выдуманному boolean/чужой квитанции запрещён. Это согласованный fail-closed предел текущего порта.
 
 Первый положительный actual-owned Python probe готовится отдельно: точная ревизия, неизменный A87 helper, manifest входных SHA и собственный fixture на D подлежат полному чтению и GO Root до запуска. GUI, отдельный аудит, сборки и full stock check здесь не выполнялись. Итоговый этап потребует actual manual/timer Python, восстановления и всех финальных gates по плану ACCEPT-02.
+
+## Последующая узкая правка восстановления
+
+Отдельно перенесена предварительная зависимость 2deead62: read-only `pages.readPageReceipt` проверяет уже записанную финальную квитанцию после adoption, сохраняя запрет старого поколения на запись. В Graph recover сначала читает точную существующую финальную квитанцию; commitPage вызывается только при её отсутствии. Тот же различающий RED прошёл: `final-commit-fixed.stdout`, 1 pass, 0 fail, exit 0. TypeScript Core/test и ESLint повторно прошли (`types-fixed`, `lint-fixed`). Прежний отрицательный результат и исходный частичный коммит не переписывались. Независимую приёмку зависимости и Graph-кода выполняет Root отдельно.
+
+Публичное чтение также возвращает карантин неоднозначного/потерянного lock без изменения proof или удаления lock. После этой правки TypeScript Core/test и ESLint прошли, полный фокусный синтетический файл дал **11 pass, 0 fail, 0 skip**, exit 0 (`synthetic-freeze.stdout/.stderr`). Включён независимый контроль публичного карантина без записи. Этот результат относится к синтетическому Graph-учёту; actual-owned probe всё ещё не выполнялся.

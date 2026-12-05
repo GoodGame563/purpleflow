@@ -391,3 +391,16 @@ test('synthetic corrupted command ref and missing issued graph remain quarantine
   assert.equal(await f.service.recoverClaim(f.claim, f.snapshot), 'quarantined');
   assert.equal(f.effects.length, 1);
 });
+
+test('scheduled public reads quarantine ambiguous graph locks without changing proof', async (t) => {
+  const f = await fixture(t, false);
+  await f.service.beginClaim(f.claim, f.snapshot);
+  await f.settled();
+  const file = path.join(f.data, 'harness', 'runs', f.claim.runId + '.json');
+  const before = fs.readFileSync(file);
+  fs.writeFileSync(file + '.lock', '0\nHARNESS_GRAPH_V2');
+  assert.match((await f.service.get(f.claim.runId))?.quarantineReason ?? '', /ambiguous/);
+  assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, false);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.equal(fs.readFileSync(file + '.lock', 'utf8'), '0\nHARNESS_GRAPH_V2');
+});

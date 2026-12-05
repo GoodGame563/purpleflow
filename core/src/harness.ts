@@ -928,7 +928,7 @@ export class HarnessService {
     // Read active process snapshots without racing its writer. Waiting/finished inspection uses the same lock as mutations.
     if (!run) return run;
     if (run.background) {
-      const fault = run.storageFault ?? this.graphFaults.get(id) ?? this.graphFenceFault(id);
+      const fault = this.backgroundReadFault(run);
       // History remains readable after journal.finish. Reading must neither adopt
       // an old generation nor classify a safe page boundary as a lost process.
       return publicBackgroundRun(fault ? this.quarantineGraphSnapshot(run, fault) : run);
@@ -1118,6 +1118,28 @@ export class HarnessService {
     return snapshot;
   }
 
+  private backgroundReadFault(run: HarnessRun): string | undefined {
+    const fault = run.storageFault ?? this.graphFaults.get(run.id) ?? this.graphFenceFault(run.id);
+    if (fault) return fault;
+    if (this.uncertainLocks.has(run.id)) return 'Uncertain scheduled graph lock';
+    try {
+      const header = fs.readFileSync(`${this.file(run.id)}.lock`, 'utf8');
+      const [pid, marker, extra] = header.split(/\r?\n/);
+      if (
+        !/^\d+$/.test(pid) ||
+        !Number.isSafeInteger(Number(pid)) ||
+        Number(pid) <= 0 ||
+        marker !== 'HARNESS_GRAPH_V2' ||
+        extra !== undefined
+      )
+        return 'Scheduled graph lock is ambiguous; manual verification required';
+      if (!alive(Number(pid))) return 'Scheduled graph lock owner was lost; manual verification required';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return 'Scheduled graph lock cannot be read; manual verification required';
+    }
+    return undefined;
+  }
+
   /** Private host admission. Repeated claims never advance an existing graph. */
   async beginClaim(claim: BackgroundClaim, snapshot: BackgroundSnapshot): Promise<HarnessRun> {
     if (!this.background) throw new Error('OWNER_UNAVAILABLE: scheduled graph owner is unavailable');
@@ -1145,9 +1167,8 @@ export class HarnessService {
     const run = this.load(claim.runId);
     if (!run) return { run: null, safeToFinish: false };
     validateBackgroundRun(run, claim, this.backgroundSnapshot(run, claim));
-    const fault = run.storageFault ?? this.graphFaults.get(run.id) ?? this.graphFenceFault(run.id);
-    if (fault || this.uncertainLocks.has(run.id))
-      return { run: this.quarantineGraphSnapshot(run, fault ?? 'Uncertain graph lock'), safeToFinish: false };
+    const fault = this.backgroundReadFault(run);
+    if (fault) return { run: this.quarantineGraphSnapshot(run, fault), safeToFinish: false };
     const rows = run.attempts.flatMap((attempt) => attempt.stages);
     const terminal = ['passed', 'failed', 'blocked', 'interrupted'].includes(run.status);
     const safeToFinish =
@@ -1253,15 +1274,27 @@ export class HarnessService {
             if (execution && command?.state === 'proved' && cleanOwnedOutcome(command.outcome!)) {
               if (stage.pageImport) {
                 if (!command.wire) return 'quarantined' as const;
-                command.receipt = this.background!.journal.pages.commitPage(
-                  adopted,
-                  row.executionId!,
-                  command.pageNo,
-                  execution.stream!,
-                  execution.passId!,
-                  execution.cursor,
-                  command.wire,
-                );
+                command.receipt =
+                  (command.wire.done
+                    ? this.background!.journal.pages.readPageReceipt(
+                        adopted,
+                        row.executionId!,
+                        command.pageNo,
+                        execution.stream!,
+                        execution.passId!,
+                        execution.cursor,
+                        command.wire,
+                      )
+                    : null) ??
+                  this.background!.journal.pages.commitPage(
+                    adopted,
+                    row.executionId!,
+                    command.pageNo,
+                    execution.stream!,
+                    execution.passId!,
+                    execution.cursor,
+                    command.wire,
+                  );
                 command.state = 'committed';
                 execution.cursor = command.wire.nextCursor ?? execution.cursor;
                 execution.nextPage = command.pageNo + 1;

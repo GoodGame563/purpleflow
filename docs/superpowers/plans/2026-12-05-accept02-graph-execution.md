@@ -20,10 +20,10 @@
 
 ## Tasks
 
-- [ ] Add regression cases for privileged idempotent claim identity, ordinary admission refusal, private/public metadata separation and unknown outcomes.
-- [ ] Add background binding/command validation and flush, preserving existing lock/fence rules.
-- [ ] Execute owned commands under existing graph gate; retain lock through READY/admission, immediately block admission on stop, save exact output proof before page commit.
-- [ ] Persist each page boundary and resume the same execution/pass; never launch a second command from repeated beginClaim.
-- [ ] Implement read-only inspectClaim, controlled stopClaim and recovery before lost-owner inspection; prove all issued stops before safe finish/abandonment.
+- [x] Add regression cases for privileged idempotent claim identity, ordinary admission refusal, private/public metadata separation and unknown outcomes.
+- [x] Add background binding/command validation and flush, preserving existing lock/fence rules.
+- [x] Execute owned commands under existing graph gate; retain lock through READY/admission, immediately block admission on stop, save exact output proof before page commit.
+- [x] Persist each page boundary and resume the same execution/pass; never launch a second command from repeated beginClaim.
+- [x] Implement read-only inspectClaim, controlled stopClaim and recovery before lost-owner inspection; prove all issued stops before safe finish/abandonment. Synthetic coverage passes; actual qualification remains separate.
 - [ ] Run targeted synthetic unit tests, types/lint/format and diff. Coordinate actual owned Python evidence with Root separately.
 - [ ] Commit source/tests as a logical reviewed candidate, documenting provisional dependencies and remaining real execution gates.
