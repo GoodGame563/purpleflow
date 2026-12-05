@@ -2,13 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
-export type BackgroundLoginStatus = {
-  supported: boolean;
-  enabled: boolean;
-  executable: string;
-  args: string[];
-  error: string | null;
-};
+import type { BackgroundLoginStatus } from '../shared/background';
+
 export interface LoginItemPort {
   get(options: { path: string; args: string[] }): {
     openAtLogin: boolean;

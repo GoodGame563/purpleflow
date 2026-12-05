@@ -1,5 +1,7 @@
 // Контракт IPC: мост окна (preload), сообщения main ↔ utilityProcess ядра. Сам API ядра — CoreApi в @purpleflow/core.
 import type { WindowTheme } from './themes';
+import type { BackgroundDesktopStatus } from './background';
+export type { BackgroundDesktopStatus, BackgroundLoginStatus } from './background';
 import type { CoreApi, AgentKind, Efforts, Models, CoreEvent, Role, ToolName } from '@purpleflow/core';
 import type { UpdateState } from './update';
 import type { ProxyModels } from './models';
@@ -316,6 +318,8 @@ export interface PurpleFlowBridge {
     get(): Promise<PublicSettings>;
     set(patch: SettingsPatch): Promise<PublicSettings>;
     encryptionAvailable(): Promise<boolean>;
+    backgroundStatus(): Promise<BackgroundDesktopStatus>;
+    setBackgroundAutostart(enabled: boolean): Promise<BackgroundDesktopStatus>;
     /** Файл настроек снова прочитался после ошибки — настройки нужно перечитать. */
     onRecovered(fn: () => void): () => void;
   };

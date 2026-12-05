@@ -40,6 +40,8 @@ const bridge: PurpleFlowBridge = {
     get: () => ipcRenderer.invoke('settings:get'),
     set: (patch) => ipcRenderer.invoke('settings:set', patch),
     encryptionAvailable: () => ipcRenderer.invoke('settings:encryption'),
+    backgroundStatus: () => ipcRenderer.invoke('background:status'),
+    setBackgroundAutostart: (enabled) => ipcRenderer.invoke('background:autostart', enabled),
     onRecovered(fn) {
       const h = () => fn();
       ipcRenderer.on('settings:recovered', h);
