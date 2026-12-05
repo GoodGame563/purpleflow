@@ -168,7 +168,58 @@ export function createBackgroundBindings(
   assertCurrentGeneration: AssertCurrentGeneration,
   hooks: ScheduleHooks,
 ): BackgroundBindings {
+  const claimPhase = (expected: BackgroundClaim, requireCurrent: boolean) => {
+    validateClaim(expected);
+    const generation = assertCurrentGeneration();
+    const row = db
+      .prepare(
+        `SELECT c.schedule_id,c.revision,c.slot,c.generation,c.outcome,s.active_run_id,b.state,
+      b.snapshot_digest,v.project,v.request,v.workflow_json,v.base_sha,v.digest
+      FROM claims c JOIN schedules s ON s.id=c.schedule_id
+      JOIN claim_bindings b ON b.run_id=c.run_id AND b.schedule_id=c.schedule_id AND b.revision=c.revision
+      JOIN schedule_snapshots v ON v.schedule_id=b.schedule_id AND v.revision=b.revision
+      WHERE c.run_id=?`,
+      )
+      .get(expected.runId) as
+      | ({
+          schedule_id: string;
+          revision: number;
+          slot: number;
+          generation: string;
+          outcome: string | null;
+          active_run_id: string | null;
+          state: string;
+          snapshot_digest: string;
+        } & SnapshotRow)
+      | undefined;
+    if (
+      !row ||
+      row.schedule_id !== expected.scheduleId ||
+      row.revision !== expected.revision ||
+      row.slot !== expected.slot ||
+      row.generation !== expected.generation ||
+      row.outcome !== null ||
+      row.active_run_id !== expected.runId ||
+      (requireCurrent && expected.generation !== generation) ||
+      readSnapshot(row).digest !== row.snapshot_digest ||
+      !['claimed', 'running', 'issued', 'waiting', 'passed', 'paused', 'quarantined'].includes(row.state)
+    )
+      throw new Error('Claim state does not match the exact active binding and generation');
+    return row.state as ReturnType<BackgroundBindings['claimState']>;
+  };
   const store: BackgroundBindings = {
+    claimState(expected) {
+      return transaction(() => claimPhase(expected, false));
+    },
+    markClaimIssued(expected) {
+      transaction(() => {
+        const state = claimPhase(expected, true);
+        if (!['claimed', 'running', 'issued', 'waiting'].includes(state))
+          throw new Error('Claim cannot issue from its terminal or quarantined binding');
+        const result = db.prepare("UPDATE claim_bindings SET state='issued' WHERE run_id=? AND state=?").run(expected.runId, state);
+        if (Number(result.changes) !== 1) throw new Error('Claim state changed before owned target issue');
+      });
+    },
     bind(schedule, expectedRevision, snapshotInput) {
       validateScheduleShape(schedule);
       const { snapshot, workflowJson } = validateSnapshot(snapshotInput);

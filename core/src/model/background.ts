@@ -83,6 +83,10 @@ export type BackgroundScheduleState = {
 };
 
 export interface BackgroundBindings {
+  /** Private graph recovery marker: exact tuple, including the original generation, never an adoption. */
+  claimState(expected: BackgroundClaim): 'claimed' | 'running' | 'issued' | 'waiting' | 'passed' | 'paused' | 'quarantined';
+  /** Current generation only; durable monotone marker before any owned target can be admitted. */
+  markClaimIssued(expected: BackgroundClaim): void;
   bind(schedule: BackgroundSchedule, expectedRevision: number | null, snapshot: BackgroundSnapshot): void;
   states(): BackgroundScheduleState[];
   snapshot(id: string, revision: number): BackgroundSnapshot;
