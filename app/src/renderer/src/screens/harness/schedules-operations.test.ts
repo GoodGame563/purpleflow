@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { BackgroundApi, BackgroundSchedulePreview, BackgroundScheduleView } from '../../../../../../core/src/model/background';
-import { newScheduleDraft, scheduleFromDraft, SchedulesOperations } from './schedules-operations';
+import type { BackgroundApi, BackgroundSchedulePreview, BackgroundScheduleView, HarnessRun } from '@purpleflow/core';
+import { newScheduleDraft, scheduleFromDraft, scheduleHistory, SchedulesOperations } from './schedules-operations';
 
 const preview = (project = 'project', request = 'Import'): BackgroundSchedulePreview => ({
   snapshot: { project, request, baseSha: 'commit', digest: 'snapshot', workflow: { version: 2, name: 'Import', stages: [], edges: [] } },
@@ -48,6 +48,35 @@ function edit(ops: SchedulesOperations) {
   ops.edit();
   ops.change({ request: 'Import' });
 }
+
+test('schedule history includes only the selected project and schedule, newest first', () => {
+  const run = (id: string, projectPath: string, scheduleId: string): HarnessRun => ({
+    id,
+    projectPath,
+    request: 'Import',
+    workflow: preview().snapshot.workflow,
+    cycle: 1,
+    status: 'passed',
+    attempts: [],
+    createdAt: `2026-12-05T${id === 'newer' ? '16' : '15'}:00:00Z`,
+    updatedAt: '2026-12-05T16:00:00Z',
+    background: { claim: { scheduleId, revision: 3, runId: id, slot: 1, generation: 'internal' }, snapshotDigest: 'digest' },
+  });
+  const ordinary = run('ordinary', 'project', 'schedule');
+  delete ordinary.background;
+  const runs = [
+    run('older', 'project', 'schedule'),
+    run('foreign-project', 'other-project', 'schedule'),
+    run('foreign-schedule', 'project', 'other-schedule'),
+    ordinary,
+    run('newer', 'project', 'schedule'),
+  ];
+  assert.deepEqual(
+    scheduleHistory(runs, 'project', 'schedule').map((item) => item.id),
+    ['newer', 'older'],
+  );
+  assert.equal(runs[0].id, 'older');
+});
 
 test('new schedule starts in the future; ISO offset and elapsed minutes survive conversion independently of display zone', () => {
   const draft = {

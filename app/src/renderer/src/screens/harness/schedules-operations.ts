@@ -4,7 +4,14 @@ import type {
   BackgroundSchedule,
   BackgroundSchedulePreview,
   BackgroundScheduleView,
-} from '../../../../../../core/src/model/background';
+  HarnessRun,
+} from '@purpleflow/core';
+
+export function scheduleHistory(runs: HarnessRun[], project: string, scheduleId: string) {
+  return runs
+    .filter((run) => run.projectPath === project && run.background?.claim.scheduleId === scheduleId)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
 
 export type ScheduleDraft = {
   id: string;

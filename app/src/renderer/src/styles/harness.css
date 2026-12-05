@@ -44,6 +44,11 @@
   margin-top: 4px;
   flex-shrink: 0;
 }
+.harness-schedule-history {
+  display: grid;
+  gap: 8px;
+  padding-left: 20px;
+}
 .harness-schedule-facts {
   display: grid;
   gap: 6px;
