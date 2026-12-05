@@ -1,3 +1,4 @@
+import type { BackgroundClaim } from './background.js';
 import type { AgentExecutionRecord } from '../services/harness-codex.js';
 import type { Grants, Pins } from './snapshot.js';
 
@@ -106,6 +107,8 @@ export interface HarnessStageResult {
 }
 
 export interface HarnessRun {
+  /** Persisted coordinator binding; never accepted from a renderer launch request. */
+  background?: { claim: BackgroundClaim; snapshotDigest: string };
   id: string;
   projectPath: string;
   request: string;

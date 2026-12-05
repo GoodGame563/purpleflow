@@ -7,7 +7,7 @@ import type { runAgy } from './agents/agy.js';
 import type { CheckResult, CoreEvent, CoreSettings } from './types.js';
 
 /** Trusted desktop bootstrap only; absent for ordinary library/CLI clients. */
-export type BackgroundRuntimeOptions = { profileId: string; ownerBinary: { exe: string; sha256: string } };
+export type BackgroundRuntimeOptions = { profileId: string; ownerBinary: { exe: string; sha256: string }; onChange?: () => void };
 
 export interface CoreOptions {
   background?: BackgroundRuntimeOptions;

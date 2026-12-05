@@ -9,3 +9,13 @@ export * from './model/git.js';
 export * from './model/api.js';
 export * from './model/harness.js';
 export * from './model/adapters.js';
+
+export type {
+  BackgroundApi,
+  BackgroundDispatch,
+  BackgroundProgramIdentity,
+  BackgroundSchedule,
+  BackgroundSchedulePreview,
+  BackgroundSchedulePermission,
+  BackgroundScheduleView,
+} from './model/background.js';
