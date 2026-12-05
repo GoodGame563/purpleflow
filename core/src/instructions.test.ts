@@ -448,3 +448,68 @@ test('instruction analyzer cannot authorize using a stale registry revision', (t
   assert.equal(persisted.questions.length, 0);
   assert.deepEqual(persisted.consumed, []);
 });
+
+test('pure preview matches capture including precedence, compatible rules, selection and stable custom text without writes', (t) => {
+  const { dir, service } = fixture(t);
+  for (const [id, level, format] of [
+    ['g', 'global', 'txt'],
+    ['p', 'project', 'json'],
+    ['s', 'stage', 'md'],
+  ] as const) {
+    service.saveDocument(service.revision, {
+      id,
+      level,
+      owner: level === 'global' ? 'global' : 'project-1',
+      ...(level === 'stage' ? { stage: 'write-report' } : {}),
+      text: `Use ${format}. Speak Russian.`,
+      rules: [
+        { key: 'format', scope: 'report', value: format, quote: `Use ${format}.` },
+        ...(level === 'global' ? [{ key: 'language', scope: 'report', value: 'ru', quote: 'Speak Russian.' }] : []),
+      ],
+    });
+  }
+  const req = request();
+  req.stages[0]!.extra = 'Preserve executor base instructions.';
+  const file = path.join(dir, 'instructions', 'v1.json');
+  const before = fs.readFileSync(file, 'utf8');
+  const rev = service.revision;
+  const preview = service.preview(req);
+  assert.deepEqual(service.preview(req), preview);
+  assert.equal(service.revision, rev);
+  assert.equal(fs.readFileSync(file, 'utf8'), before);
+  assert.deepEqual(
+    preview.stages[0]!.rules.map(({ key, value }) => [key, value]),
+    [
+      ['format', 'md'],
+      ['language', 'ru'],
+    ],
+  );
+  assert.deepEqual(
+    preview.stages[0]!.overriddenRules.map((rule) => rule.value),
+    ['txt', 'json'],
+  );
+  assert.doesNotMatch(preview.stages[0]!.effectiveText, /Use txt|Use json/);
+  assert.match(preview.stages[0]!.effectiveText, /Use md.*|Speak Russian/);
+  assert.match(preview.stages[0]!.effectiveText, /Preserve executor base instructions/);
+  const captured = service.getSnapshot(service.createSnapshot(rev, req).id);
+  assert.deepEqual(captured.stages, preview.stages);
+  req.stages[0]!.disabled = ['p'];
+  const disabled = service.preview(req).stages[0]!;
+  assert.equal(
+    disabled.activeDocs.some((doc) => doc.id === 'p'),
+    false,
+  );
+  assert.equal(
+    disabled.availableDocs.some((doc) => doc.id === 'p'),
+    true,
+  );
+});
+
+test('document identity cannot be moved to another project or level by reusing its ID', (t) => {
+  const { service } = fixture(t);
+  const original = { id: 'private', level: 'project' as const, owner: 'project-1', text: 'Private source.', rules: [] };
+  service.saveDocument(0, original);
+  assert.throws(() => service.saveDocument(service.revision, { ...original, owner: 'project-2' }), /immutable/);
+  assert.throws(() => service.saveDocument(service.revision, { ...original, owner: 'global', level: 'global' }), /immutable/);
+  assert.equal(service.listDocuments('project-2').length, 0);
+});

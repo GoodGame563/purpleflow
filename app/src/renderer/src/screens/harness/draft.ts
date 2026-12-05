@@ -25,6 +25,7 @@ export interface StageDraft {
   skills: string;
   tools: string;
   pageImport?: PageImport;
+  instructionChoice?: HarnessStage['instructionChoice'];
   runtime?: Extract<HarnessStage, { kind: 'agent' }>['runtime'];
 }
 export interface WorkflowDraft {
@@ -37,6 +38,7 @@ export interface WorkflowDraft {
 export function stageDraft(stage: HarnessStage): StageDraft {
   return {
     id: stage.id,
+    ...(stage.instructionChoice ? { instructionChoice: structuredClone(stage.instructionChoice) } : {}),
     title: stage.title,
     role: stage.role,
     kind: stage.kind,
@@ -92,7 +94,13 @@ export function buildWorkflow(draft: WorkflowDraft): HarnessWorkflow {
     const timeoutMs = seconds ? Number(seconds[1]) * 1000 + Number((seconds[2] ?? '').padEnd(3, '0')) : NaN;
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 86400000)
       throw new Error(`${label}: время должно быть положительным числом секунд с точностью до миллисекунды, не более 86400`);
-    const base = { id: stage.id, title: stage.title.trim(), role: stage.role, timeoutMs };
+    const base = {
+      id: stage.id,
+      title: stage.title.trim(),
+      role: stage.role,
+      timeoutMs,
+      ...(stage.instructionChoice ? { instructionChoice: structuredClone(stage.instructionChoice) } : {}),
+    };
     if (stage.pageImport && draft.edges === undefined) throw new Error(`${label}: постраничный импорт доступен только для графа`);
     if (stage.kind === 'program') {
       if (!stage.command.trim()) throw new Error(`${label}: укажите исполняемый файл`);

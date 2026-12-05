@@ -19,3 +19,13 @@ export type {
   BackgroundSchedulePermission,
   BackgroundScheduleView,
 } from './model/background.js';
+
+export type { HarnessDocumentInput } from './services/harness-instructions.js';
+export type {
+  InstructionDocument,
+  InstructionDocumentInput,
+  InstructionProjection,
+  InstructionSnapshot,
+  InstructionStageProjection,
+  InstructionRuleInput,
+} from './services/instructions.js';

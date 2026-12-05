@@ -1,3 +1,4 @@
+import { HarnessInstructions, type HarnessDocumentInput } from './services/harness-instructions.js';
 // Фасад ядра: публичный API (CoreApi) поверх движка, стадий и сервисов.
 // Логики здесь нет — только сборка ядра и разводка команд по модулям.
 import { chatBrowserAvailable, controlChatBrowser, type ChatBrowserAction } from './services/chatbrowser.js';
@@ -114,6 +115,7 @@ export class Orchestrator implements CoreApi {
               },
             }
           : undefined,
+        this.harnessInstructions(),
       );
       if (journal && owner)
         background = new CoreBackgroundRuntime({
@@ -187,6 +189,26 @@ export class Orchestrator implements CoreApi {
     return this.backgroundRuntime?.close() ?? Promise.resolve();
   }
 
+  private harnessInstructions() {
+    return new HarnessInstructions(
+      () => this.projectMembersService(),
+      () => this.kernel.getMemoryServices().instructions,
+    );
+  }
+  async getHarnessInstructionDocuments(projectPath: string) {
+    return this.harnessInstructions().documents(projectPath);
+  }
+  async saveHarnessInstructionDocument(projectPath: string, revision: number, input: HarnessDocumentInput) {
+    return this.harnessInstructions().saveDocument(projectPath, revision, input);
+  }
+  async previewHarnessInstructions(projectPath: string, request: string, workflow: HarnessWorkflow) {
+    return this.harnessInstructions().preview(projectPath, request, validateHarnessWorkflow(workflow));
+  }
+  async getHarnessRunInstructions(projectPath: string, id: string, cycle: number) {
+    const run = await this.harness.get(id);
+    if (!run) throw new Error('Harness run not found');
+    return this.harnessInstructions().snapshot(projectPath, run, cycle);
+  }
   getHarnessWorkflow(projectPath: string) {
     return this.harness.getWorkflow(projectPath);
   }
@@ -197,8 +219,14 @@ export class Orchestrator implements CoreApi {
   saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow) {
     return this.harness.saveWorkflow(projectPath, workflow);
   }
-  startHarnessRun(projectPath: string, request: string, workflow?: HarnessWorkflow, selection?: HarnessProducerSelection) {
-    return this.harness.begin(projectPath, request, workflow, selection);
+  startHarnessRun(
+    projectPath: string,
+    request: string,
+    workflow?: HarnessWorkflow,
+    selection?: HarnessProducerSelection,
+    expectedInstructionDigest?: string,
+  ) {
+    return this.harness.begin(projectPath, request, workflow, selection, expectedInstructionDigest);
   }
   listHarnessRuns(projectPath: string, options?: { scope: 'project-members' }) {
     return this.harness.list(projectPath, options);

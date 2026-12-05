@@ -1704,13 +1704,17 @@ test('Harness failed receipts retain all six cycles and reject late responses an
 });
 
 test('Harness desktop API returns its durable ID while the actual program is still running', async (t) => {
+  let closeMemory = () => {};
+  t.after(() => closeMemory());
   const { project, data } = fixture(t);
   const core = new Orchestrator({
     dataDir: data,
     promptsDir: path.join(repositoryRoot, 'core/prompts'),
     env: process.env,
-    getSettings: () => ({}) as CoreSettings,
+    getSettings: () => ({ toolPaths: { git: 'git' } }) as CoreSettings,
   });
+  closeMemory = () => core.kernel.closeMemoryServices();
+  await core.attachProject(project);
   const workflow = program('console.log("started");setTimeout(()=>console.log("finished"),2500)');
   await core.saveHarnessWorkflow(project, workflow);
   const started = await core.startHarnessRun(project, 'Observe while executing', workflow);

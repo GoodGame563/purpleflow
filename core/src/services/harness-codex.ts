@@ -52,6 +52,8 @@ export type HarnessCodexInput = Readonly<{
   projectPath: string;
   stage: Extract<HarnessStage, { kind: 'agent' }>;
   request: string;
+  /** Core-captured projection, never taken from renderer authority. */
+  instructionText?: string;
   scope: AssignmentScope;
   leases: readonly SnapshotLease[];
   onEvent(event: NonNullable<HarnessStageResult['events']>[number]): void;

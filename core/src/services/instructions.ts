@@ -55,6 +55,23 @@ export interface InstructionSnapshotRequest {
 export interface InstructionStageSnapshot extends InstructionStageChoice {
   activeDocs: InstructionDocument[];
   rules: InstructionRule[];
+  availableDocs?: InstructionDocument[];
+  overriddenRules?: InstructionRule[];
+  effectiveText?: string;
+}
+
+export interface InstructionStageProjection extends InstructionStageSnapshot {
+  availableDocs: InstructionDocument[];
+  overriddenRules: InstructionRule[];
+  effectiveText: string;
+}
+
+export interface InstructionProjection {
+  digest: string;
+  project: string;
+  order: string;
+  plan: string;
+  stages: InstructionStageProjection[];
 }
 
 export interface InstructionSnapshot extends InstructionSnapshotRequest {
@@ -131,6 +148,8 @@ export interface InstructionServiceOptions {
 
 export interface InstructionService {
   readonly revision: number;
+  listDocuments(project: string): InstructionDocument[];
+  preview(request: Omit<InstructionSnapshotRequest, 'attempt'>): InstructionProjection;
   saveDocument(rev: number, input: InstructionDocumentInput): { rev: number; document: InstructionDocument };
   createSnapshot(rev: number, request: InstructionSnapshotRequest): { rev: number; id: string };
   getSnapshot(id: string): InstructionSnapshot;
@@ -312,6 +331,18 @@ function validateState(value: unknown): asserts value is InstructionState {
       if (!validId(stage.id) || !Array.isArray(stage.activeDocs) || !Array.isArray(stage.rules))
         throw new Error('Invalid instruction stage snapshot');
       for (const doc of stage.activeDocs) validateDocument(doc);
+      if (stage.effectiveText !== undefined || stage.availableDocs !== undefined || stage.overriddenRules !== undefined) {
+        if (!Array.isArray(stage.availableDocs) || !Array.isArray(stage.overriddenRules) || typeof stage.effectiveText !== 'string')
+          throw new Error('Incomplete instruction projection');
+        for (const doc of stage.availableDocs) validateDocument(doc);
+        const expected = projectInstructions(stage.availableDocs, {
+          project: snapshot.project,
+          order: snapshot.order,
+          plan: snapshot.plan,
+          stages: [stage],
+        }).stages[0]!;
+        if (canonical(expected) !== canonical(stage)) throw new Error('Instruction projection mismatch');
+      }
       for (const rule of stage.rules) {
         if (!stage.activeDocs.some((doc) => doc.id === rule.doc && doc.version === rule.version))
           throw new Error('Instruction rule has no active document');
@@ -376,6 +407,79 @@ function applicable(doc: InstructionDocument, project: string, stage: string): b
   if (doc.level === 'global') return doc.owner === 'global';
   if (doc.owner !== project) return false;
   return doc.level === 'project' || (doc.level === 'stage' && doc.stage === stage);
+}
+
+/** Pure projection shared by preview and capture. It never writes or invokes an agent. */
+export function projectInstructions(
+  documents: InstructionDocument[],
+  input: Omit<InstructionSnapshotRequest, 'attempt'>,
+): InstructionProjection {
+  if (!validId(input.project) || typeof input.order !== 'string' || typeof input.plan !== 'string')
+    throw new Error('Invalid instruction projection request');
+  if (!Array.isArray(input.stages) || !input.stages.length) throw new Error('Instruction projection requires stages');
+  const stageIds = new Set<string>();
+  const stages = input.stages.map((choice): InstructionStageProjection => {
+    if (!validId(choice.id) || stageIds.has(choice.id)) throw new Error('Invalid or duplicate instruction stage');
+    stageIds.add(choice.id);
+    for (const list of [choice.enabled, choice.disabled]) {
+      if (!Array.isArray(list) || list.some((item) => !validId(item)) || new Set(list).size !== list.length)
+        throw new Error('Invalid instruction stage selection');
+    }
+    for (const list of [choice.tools, choice.skills]) {
+      if (!Array.isArray(list) || list.some((item) => typeof item !== 'string' || item.length > 10000 || item.includes('\0')))
+        throw new Error('Invalid requested tools or skills');
+    }
+    if (typeof choice.extra !== 'string' || choice.extra.length > MAX_TEXT) throw new Error('Invalid custom stage instruction');
+    if (choice.enabled.some((id) => choice.disabled.includes(id))) throw new Error('Enabled and disabled instruction documents overlap');
+    const eligible = documents.filter((doc) => applicable(doc, input.project, choice.id));
+    for (const id of [...choice.enabled, ...choice.disabled])
+      if (!eligible.some((doc) => doc.id === id)) throw new Error(`Unknown or inapplicable instruction document: ${id}`);
+    const activeDocs = eligible
+      .filter((doc) => (doc.defaultEnabled || choice.enabled.includes(doc.id)) && !choice.disabled.includes(doc.id))
+      .map(clone);
+    if (choice.extra.trim()) {
+      const extra: InstructionDocumentInput = {
+        id: `custom:${hash(canonical([input.project, choice.id, choice.extra])).slice(0, 40)}`,
+        level: 'stage',
+        owner: input.project,
+        stage: choice.id,
+        defaultEnabled: true,
+        text: choice.extra,
+        rules: [],
+      };
+      activeDocs.push({ ...extra, defaultEnabled: true, version: 1, hash: documentHash(extra), rules: [] });
+    }
+    const grouped = new Map<string, InstructionRule[]>();
+    for (const doc of activeDocs)
+      for (const rule of doc.rules) {
+        const key = JSON.stringify([rule.key, rule.scope]);
+        grouped.set(key, [...(grouped.get(key) ?? []), rule]);
+      }
+    const rules = [...grouped.values()].flatMap(strongest);
+    const overriddenRules = [...grouped.values()].flat().filter((rule) => !rules.includes(rule));
+    // Remove only owner-annotated rule quotations from free text; emit the winning
+    // quotations separately. Full originals and overridden rules remain in history.
+    const body = activeDocs
+      .map((doc) => {
+        let prose = doc.text;
+        for (const rule of doc.rules) prose = prose.split(rule.quote).join('');
+        const selected = rules.filter((rule) => rule.doc === doc.id && rule.version === doc.version);
+        return [
+          `[${doc.level} ${doc.id} v${doc.version}]`,
+          prose.trim(),
+          ...selected.map((rule) => `[${rule.scope}/${rule.key}=${rule.value}] ${rule.quote}`),
+        ]
+          .filter(Boolean)
+          .join('\n');
+      })
+      .join('\n\n');
+    const effectiveText = body
+      ? `Приоритет инструкций: stage > project > global. Совместимые правила всех уровней сохраняются.\n\n${body}`
+      : '';
+    return { ...clone(choice), activeDocs, rules, availableDocs: clone(eligible), overriddenRules, effectiveText };
+  });
+  const projection = { project: input.project, order: input.order, plan: input.plan, stages };
+  return { ...projection, digest: hash(canonical(projection)) };
 }
 
 export function createInstructionService(options: InstructionServiceOptions): InstructionService {
@@ -581,6 +685,13 @@ export function createInstructionService(options: InstructionServiceOptions): In
     get revision() {
       return state.rev;
     },
+    listDocuments(project) {
+      if (!validId(project)) throw new Error('Invalid instruction project');
+      return clone(currentDocs().filter((doc) => doc.level === 'global' || doc.owner === project));
+    },
+    preview(input) {
+      return projectInstructions(currentDocs(), input);
+    },
     saveDocument(rev, input) {
       if (!validId(input.id) || !['global', 'project', 'stage'].includes(input.level) || !validId(input.owner))
         throw new Error('Invalid instruction document identity');
@@ -591,6 +702,9 @@ export function createInstructionService(options: InstructionServiceOptions): In
       if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > MAX_TEXT || !Array.isArray(input.rules))
         throw new Error('Invalid instruction document');
       for (const rule of input.rules) validateRuleInput(rule, input.text);
+      const prior = state.documents.find((doc) => doc.id === input.id);
+      if (prior && (prior.owner !== input.owner || prior.level !== input.level || prior.stage !== input.stage))
+        throw new Error('Instruction document identity and scope are immutable');
       const version = state.documents.filter((doc) => doc.id === input.id).reduce((max, doc) => Math.max(max, doc.version), 0) + 1;
       const rules = input.rules.map((rule) => ({ ...clone(rule), doc: input.id, version, level: input.level }));
       const document: InstructionDocument = {
@@ -608,65 +722,10 @@ export function createInstructionService(options: InstructionServiceOptions): In
       return { rev: committed, document: clone(document) };
     },
     createSnapshot(rev, input) {
-      if (
-        !validId(input.attempt) ||
-        !validId(input.project) ||
-        typeof input.order !== 'string' ||
-        !input.order.trim() ||
-        typeof input.plan !== 'string' ||
-        !input.plan.trim()
-      )
-        throw new Error('Invalid instruction snapshot request');
-      if (!Array.isArray(input.stages) || !input.stages.length) throw new Error('Instruction snapshot requires stages');
-      const latest = currentDocs();
-      const stageIds = new Set<string>();
+      if (!validId(input.attempt) || !input.order?.trim() || !input.plan?.trim()) throw new Error('Invalid instruction snapshot request');
+      const projection = projectInstructions(currentDocs(), input);
       const snapshotId = randomBytes(18).toString('hex');
-      const stages = input.stages.map((choice): InstructionStageSnapshot => {
-        if (!validId(choice.id) || stageIds.has(choice.id)) throw new Error('Invalid or duplicate instruction stage');
-        stageIds.add(choice.id);
-        for (const list of [choice.enabled, choice.disabled, choice.tools, choice.skills]) {
-          if (!Array.isArray(list) || list.some((item) => !validId(item)) || new Set(list).size !== list.length)
-            throw new Error('Invalid instruction stage selection');
-        }
-        if (typeof choice.extra !== 'string' || choice.extra.length > MAX_TEXT) throw new Error('Invalid custom stage instruction');
-        const overlap = choice.enabled.filter((id) => choice.disabled.includes(id));
-        if (overlap.length) throw new Error('Enabled and disabled instruction documents overlap');
-        const eligible = latest.filter((doc) => applicable(doc, input.project, choice.id));
-        const byId = new Map(eligible.map((doc) => [doc.id, doc]));
-        for (const id of [...choice.enabled, ...choice.disabled])
-          if (!byId.has(id)) throw new Error(`Unknown or inapplicable instruction document: ${id}`);
-        const enabled = new Set(choice.enabled);
-        const disabled = new Set(choice.disabled);
-        const activeDocs = eligible.filter((doc) => (doc.defaultEnabled || enabled.has(doc.id)) && !disabled.has(doc.id)).map(clone);
-        if (choice.extra.trim()) {
-          const extra: InstructionDocumentInput = {
-            id: `custom:${hash(`${snapshotId}:${choice.id}`).slice(0, 40)}`,
-            level: 'stage',
-            owner: input.project,
-            stage: choice.id,
-            defaultEnabled: true,
-            text: choice.extra,
-            rules: [],
-          };
-          activeDocs.push({
-            ...extra,
-            defaultEnabled: true,
-            version: 1,
-            hash: documentHash(extra),
-            rules: [],
-          });
-        }
-        const grouped = new Map<string, InstructionRule[]>();
-        for (const doc of activeDocs)
-          for (const rule of doc.rules) {
-            const key = JSON.stringify([rule.key, rule.scope]);
-            const group = grouped.get(key) ?? [];
-            group.push(rule);
-            grouped.set(key, group);
-          }
-        const rules = [...grouped.values()].flatMap(strongest);
-        return { ...clone(choice), activeDocs, rules };
-      });
+      const stages = projection.stages;
       const snapshot: InstructionSnapshot = {
         ...clone(input),
         id: snapshotId,

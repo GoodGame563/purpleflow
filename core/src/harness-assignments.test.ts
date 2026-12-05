@@ -10,6 +10,7 @@ import { Git } from './git.js';
 import { Kernel } from './kernel.js';
 import { emptyUsage } from './agents/common.js';
 import { harnessPurpleFlowCodex } from './services/harness-purpleflow-codex.js';
+import { HarnessInstructions } from './services/harness-instructions.js';
 import { HarnessService, defaultHarnessWorkflow, validateHarnessWorkflow } from './harness.js';
 import type { HarnessRun, HarnessWorkflow } from './model/harness.js';
 import { Orchestrator } from './orchestrator.js';
@@ -20,7 +21,11 @@ import type { CoreSettings } from './types.js';
 
 async function fixture(t: TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-b1-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cleanup: (() => void)[] = [];
+  t.after(() => {
+    for (const close of cleanup) close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   const config = path.join(root, 'gitconfig');
   fs.writeFileSync(config, '[user]\nname = B1 Owner\nemail = b1@example.invalid\n');
   const env = { ...process.env, GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1' };
@@ -56,7 +61,7 @@ async function fixture(t: TestContext) {
     isolation: 'project-only',
     expectedStageSha: await git.head(one),
   };
-  return { root, data, env, g, one, two, unknown, members, project, git, reopen, target };
+  return { root, data, env, g, one, two, unknown, members, project, git, reopen, target, cleanup };
 }
 
 function workflow(isolation: 'read-only' | 'project-only' = 'project-only'): HarnessWorkflow {
@@ -125,6 +130,7 @@ test('B1 public begin binds executor ACL with both member pins and one real leas
       },
     },
   });
+  f.cleanup.push(() => core.kernel.closeMemoryServices());
   const started = await core.startHarnessRun(f.one, 'Assign an existing executor stage', workflow());
   const run = await terminal(core, started.id);
   const row = run.attempts[0].stages[0];
@@ -192,6 +198,7 @@ test(
     const invocation = path.join(f.root, 'SYNTHETIC-codex-invocation.cmd');
     fs.writeFileSync(invocation, 'SYNTHETIC fixture only; never executed');
     let calls = 0;
+    let frozenPrompt = '';
     let outcome: 'success' | 'turnFailed' | 'callbackError' | 'missingTerminal' | 'held' | 'retryHeld' | 'stopAtCommitCheck' = 'success';
     let releaseRetry = () => {};
     let enterRetry = () => {};
@@ -230,6 +237,11 @@ test(
         codex: async (o) => {
           calls++;
           assert.equal(o.userConfig, false);
+          if (calls === 1) {
+            assert.equal(o.systemPrompt, frozenPrompt);
+            assert.match(o.systemPrompt!, /Frozen project document v1/);
+          }
+          assert.match(o.systemPrompt!, /Fixture/);
           assert.equal(o.sandbox, 'workspace-write');
           assert.equal(o.windowsSandbox, process.platform === 'win32' ? 'elevated' : undefined);
           assert.equal(o.addDirs, undefined);
@@ -300,10 +312,43 @@ test(
       /одноэтапный/,
     );
     assert.equal(calls, 0, 'mixed preflight never dispatches an executor or downstream program');
-    const service = new HarnessService(f.data, f.env, f.reopen(), backend());
+    const instructionPort = new HarnessInstructions(
+      () => f.members,
+      () => k.getMemoryServices().instructions,
+    );
+    f.cleanup.push(() => k.closeMemoryServices());
+    const savedDocument = await instructionPort.saveDocument(f.two, 0, {
+      id: 'frozen-policy',
+      level: 'project',
+      text: 'Frozen project document v1',
+      rules: [],
+    });
+    const expectedInstructions = await instructionPort.preview(f.two, 'Synthetic ordinary runner task', config);
+    frozenPrompt = expectedInstructions.stages[0]!.effectiveText;
+    const service = new HarnessService(f.data, f.env, f.reopen(), backend(), undefined, instructionPort);
     const started = await service.begin(f.two, 'Synthetic ordinary runner task', config);
     const run = await terminal({ getHarnessRun: (id) => service.get(id) }, started.id);
     assert.equal(run.status, 'passed');
+    const frozen = await instructionPort.snapshot(f.two, run, 1);
+    assert.deepEqual(frozen!.stages, expectedInstructions.stages);
+    await instructionPort.saveDocument(f.two, k.getMemoryServices().instructions.revision, {
+      id: 'frozen-policy',
+      level: 'project',
+      text: 'Frozen project document v2',
+      rules: [],
+    });
+    assert.deepEqual((await instructionPort.snapshot(f.two, run, 1))!.stages, expectedInstructions.stages);
+    assert.equal(savedDocument.document.owner, f.project.projectId);
+    assert.throws(() => instructionPort.snapshot(f.one, run, 1), /another project member/);
+    const nextInstructions = await instructionPort.preview(f.two, 'Synthetic ordinary runner task', config);
+    assert.notDeepEqual(nextInstructions.stages, expectedInstructions.stages);
+    // Restore content for later scenarios; versions still advance and the first attempt stays v1.
+    await instructionPort.saveDocument(f.two, k.getMemoryServices().instructions.revision, {
+      id: 'frozen-policy',
+      level: 'project',
+      text: 'Frozen project document v1',
+      rules: [],
+    });
     const row = run.attempts[0].stages[0];
     const record = row.agentExecution;
     assert.equal(record?.backend, 'purpleflow-codex-v1');

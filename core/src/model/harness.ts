@@ -1,3 +1,4 @@
+import type { InstructionStageChoice } from '../services/instructions.js';
 import type { BackgroundClaim } from './background.js';
 import type { BackgroundProgramExecution } from '../background/graph-port.js';
 import type { AgentExecutionRecord } from '../services/harness-codex.js';
@@ -23,7 +24,13 @@ export interface HarnessPurpleFlowRuntime {
   windowsSandbox?: 'elevated';
 }
 
-export type HarnessStage = { id: string; title: string; role: HarnessRole; timeoutMs: number } & (
+export type HarnessStage = {
+  id: string;
+  title: string;
+  role: HarnessRole;
+  timeoutMs: number;
+  instructionChoice?: Pick<InstructionStageChoice, 'enabled' | 'disabled' | 'extra'>;
+} & (
   | {
       kind: 'program';
       command: string;
@@ -123,7 +130,7 @@ export interface HarnessRun {
   stop?: 'failed' | 'blocked' | 'interrupted';
   storageFault?: string;
   quarantineReason?: string;
-  attempts: { cycle: number; stages: HarnessStageResult[] }[];
+  attempts: { cycle: number; instructionSnapshot?: string; stages: HarnessStageResult[] }[];
   createdAt: string;
   updatedAt: string;
   candidateSha?: string;

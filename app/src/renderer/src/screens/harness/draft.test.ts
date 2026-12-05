@@ -301,3 +301,13 @@ test('external report requires real actor, model, full SHA, verdict and typed ar
 test('external report preserves an explicitly supplied execution ID', () => {
   assert.equal(parseEvidence(JSON.stringify({ ...evidence, executionId: 'old-execution-7' })).executionId, 'old-execution-7');
 });
+
+test('stage document selection and custom instruction survive the editor round trip without changing legacy profiles', () => {
+  const selected = structuredClone(workflow);
+  selected.stages[0]!.instructionChoice = { enabled: ['project-style'], disabled: ['global-style'], extra: 'Only this stage.' };
+  const draft = workflowDraft(selected);
+  assert.deepEqual(buildWorkflow(draft), selected);
+  draft.stages[0]!.instructionChoice!.disabled.push('other');
+  assert.deepEqual(selected.stages[0]!.instructionChoice!.disabled, ['global-style']);
+  assert.deepEqual(buildWorkflow(workflowDraft(workflow)), workflow);
+});

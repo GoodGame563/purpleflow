@@ -100,7 +100,7 @@ export function harnessPurpleFlowCodex(
           cwd: lease.path,
           env: k.opts.env,
           prompt: `${input.request}\n\nРаботайте в выданной рабочей копии. Измените файлы задачи; не меняйте другие проекты или пользовательскую ветку.`,
-          systemPrompt: runtime.instructions,
+          systemPrompt: input.instructionText ?? runtime.instructions,
           model: runtime.model,
           effort: runtime.effort,
           sandbox: runtime.access === 'builtin-workspace-write' ? 'workspace-write' : 'read-only',

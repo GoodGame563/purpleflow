@@ -1,3 +1,4 @@
+import type { HarnessInstructionPort } from './services/harness-instructions.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -89,6 +90,23 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
     text(s.id, 'stage ID', 80);
     if (!idPattern.test(s.id) || ids.has(s.id)) throw new Error('Invalid or duplicate stage ID');
     ids.add(s.id);
+    if (s.instructionChoice !== undefined) {
+      object(s.instructionChoice);
+      if (Object.keys(s.instructionChoice).sort().join(',') !== 'disabled,enabled,extra') throw new Error('Invalid instruction choice');
+      for (const list of [s.instructionChoice.enabled, s.instructionChoice.disabled]) {
+        strings(list, 'instruction selection');
+        if (list.some((id) => !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)) || new Set(list).size !== list.length)
+          throw new Error('Invalid instruction selection');
+      }
+      if ((s.instructionChoice.enabled as string[]).some((id) => (s.instructionChoice as { disabled: string[] }).disabled.includes(id)))
+        throw new Error('Enabled and disabled instruction documents overlap');
+      if (
+        typeof s.instructionChoice.extra !== 'string' ||
+        s.instructionChoice.extra.length > 100000 ||
+        s.instructionChoice.extra.includes('\0')
+      )
+        throw new Error('Invalid extra instruction');
+    }
     text(s.title, 'stage title', 200);
     if (!roles.includes(s.role as HarnessRole)) throw new Error('Invalid stage role');
     if (!Number.isSafeInteger(s.timeoutMs) || (s.timeoutMs as number) < 1 || (s.timeoutMs as number) > 86400000)
@@ -270,6 +288,7 @@ export class HarnessService {
     private readonly assignments?: HarnessAssignments,
     private readonly codex?: HarnessCodex,
     private readonly background?: HarnessBackgroundSupport,
+    private readonly instructions?: HarnessInstructionPort,
   ) {
     this.dir = path.join(dataDir, 'harness', 'runs');
     fs.mkdirSync(this.dir, { recursive: true });
@@ -1059,6 +1078,7 @@ export class HarnessService {
     workflow?: HarnessWorkflow,
     selection?: HarnessProducerSelection,
     background?: { claim: BackgroundClaim; snapshot: BackgroundSnapshot },
+    expectedInstructionDigest?: string,
   ): Promise<HarnessRun> {
     text(request, 'request', 100000);
     const project = await this.project(projectPath);
@@ -1085,7 +1105,7 @@ export class HarnessService {
     this.checkProgramTrust(project, config);
     const rev = await this.revision(project);
     if (!rev.clean) throw new Error('Project must have a clean committed revision before starting');
-    return {
+    const run: HarnessRun = {
       id: background?.claim.runId ?? randomUUID(),
       projectPath: project,
       request,
@@ -1102,11 +1122,35 @@ export class HarnessService {
         ? { selection: structuredClone(selection), joint: { phase: 'preparing' as const, cycle: 1, checkExecutionId: randomUUID() } }
         : {}),
     };
+    await this.captureInstructions(run, expectedInstructionDigest);
+    return run;
+  }
+
+  private async captureInstructions(run: HarnessRun, expectedDigest?: string): Promise<void> {
+    if (!this.instructions) {
+      if (run.workflow.stages.some((stage) => stage.instructionChoice)) throw new Error('Instruction service unavailable');
+      return;
+    }
+    const attempt = run.attempts.at(-1)!;
+    attempt.instructionSnapshot = await this.instructions.capture(
+      run.projectPath,
+      run.id,
+      run.cycle,
+      run.request,
+      run.workflow,
+      expectedDigest,
+    );
   }
 
   /** Desktop start: persist its ID before running in the living core host. */
-  async begin(projectPath: string, request: string, workflow?: HarnessWorkflow, selection?: HarnessProducerSelection): Promise<HarnessRun> {
-    const run = await this.prepare(projectPath, request, workflow, selection);
+  async begin(
+    projectPath: string,
+    request: string,
+    workflow?: HarnessWorkflow,
+    selection?: HarnessProducerSelection,
+    expectedInstructionDigest?: string,
+  ): Promise<HarnessRun> {
+    const run = await this.prepare(projectPath, request, workflow, selection, undefined, expectedInstructionDigest);
     if (run.workflow.version === 2) return this.graphStep(run.id, async () => {}, run);
     this.save(run);
     this.launch(run);
@@ -2806,12 +2850,17 @@ export class HarnessService {
               result.events = [];
               result.launchState = 'issued';
               this.save(run);
+              const frozenInstructions = await this.instructions?.snapshot(run.projectPath, run, run.cycle);
+              const stageInstructions = frozenInstructions?.stages.find((entry) => entry.id === stage.id);
+              if (this.instructions && typeof stageInstructions?.effectiveText !== 'string')
+                throw new Error('Frozen stage instructions unavailable');
               const record = await this.codex.execute({
                 runId: run.id,
                 executionId: result.executionId,
                 cycle: run.cycle,
                 projectPath: run.projectPath,
                 stage,
+                ...(stageInstructions ? { instructionText: stageInstructions.effectiveText } : {}),
                 request: run.request,
                 scope: result.assignment,
                 leases,
@@ -3026,6 +3075,7 @@ export class HarnessService {
         delete run.stop;
         run.status = 'running';
         run.attempts.push(this.attempt(run.workflow, run.cycle));
+        await this.captureInstructions(run);
       });
     }
     const renewed = await this.locked(id, async () => {
@@ -3047,6 +3097,7 @@ export class HarnessService {
       delete run.stop;
       delete run.candidateSha;
       run.attempts.push(this.attempt(run.workflow, run.cycle));
+      await this.captureInstructions(run);
       if (run.joint) run.joint = { phase: 'preparing', cycle: run.cycle, checkExecutionId: randomUUID() };
       if (ordinary) {
         run.status = 'running';

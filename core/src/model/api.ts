@@ -1,3 +1,5 @@
+import type { HarnessDocumentInput } from '../services/harness-instructions.js';
+import type { InstructionDocument, InstructionProjection, InstructionSnapshot } from '../services/instructions.js';
 // API ядра, доступное окну: каждый метод выполняется в utilityProcess и вызывается через IPC.
 // Orchestrator реализует этот интерфейс; список методов для моста — CORE_METHODS в app/src/shared/ipc.ts.
 import type { BackgroundApi } from './background.js';
@@ -69,6 +71,14 @@ export interface CoreApi extends BackgroundApi {
     accessVersion: number,
     stages: ProjectAccess['stages'],
   ): Promise<ProjectAccess>;
+  getHarnessInstructionDocuments(projectPath: string): Promise<{ revision: number; documents: InstructionDocument[] }>;
+  saveHarnessInstructionDocument(
+    projectPath: string,
+    revision: number,
+    input: HarnessDocumentInput,
+  ): Promise<{ rev: number; document: InstructionDocument }>;
+  previewHarnessInstructions(projectPath: string, request: string, workflow: HarnessWorkflow): Promise<InstructionProjection>;
+  getHarnessRunInstructions(projectPath: string, id: string, cycle: number): Promise<InstructionSnapshot | null>;
   getHarnessWorkflow(projectPath: string): Promise<HarnessWorkflow>;
   previewHarnessWorkflow(workflow: HarnessWorkflow): Promise<string[]>;
   saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow): Promise<HarnessWorkflow>;
@@ -77,6 +87,7 @@ export interface CoreApi extends BackgroundApi {
     request: string,
     workflow?: HarnessWorkflow,
     selection?: HarnessProducerSelection,
+    expectedInstructionDigest?: string,
   ): Promise<HarnessRun>;
   listHarnessRuns(projectPath: string, options?: { scope: 'project-members' }): Promise<HarnessRun[]>;
   getHarnessRun(id: string): Promise<HarnessRun | null>;
