@@ -18,6 +18,7 @@ export interface HarnessPurpleFlowRuntime {
   effort: string;
   instructions: string;
   access: 'builtin-workspace-write' | 'builtin-read-only';
+  windowsSandbox?: 'elevated';
 }
 
 export type HarnessStage = { id: string; title: string; role: HarnessRole; timeoutMs: number } & (

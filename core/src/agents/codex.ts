@@ -24,6 +24,7 @@ import type { ChatTodo } from '../types.js';
 export interface CodexOptions extends AgentRunOptions {
   /** danger-full-access — визуальной проверке: браузер, кэш npm и скриншоты вне рабочей копии. */
   sandbox: 'read-only' | 'workspace-write' | 'danger-full-access';
+  windowsSandbox?: 'elevated';
   /** JSON Schema финального ответа (--output-schema). */
   outputSchema?: object;
   /** Сохранить сессию (без --ephemeral), чтобы продолжить её в следующем ходе чата. */
@@ -68,15 +69,30 @@ export function codexProxyBase(p: NonNullable<AgentRunOptions['proxy']>): string
 export function codexArgs(
   o: Pick<
     CodexOptions,
-    'cwd' | 'model' | 'effort' | 'sandbox' | 'proxy' | 'images' | 'userConfig' | 'persist' | 'resumeThread' | 'mcpApprove' | 'media' | 'mcp'
+    | 'cwd'
+    | 'model'
+    | 'effort'
+    | 'sandbox'
+    | 'windowsSandbox'
+    | 'proxy'
+    | 'images'
+    | 'userConfig'
+    | 'persist'
+    | 'resumeThread'
+    | 'mcpApprove'
+    | 'media'
+    | 'mcp'
   >,
   extra: { schemaFile?: string; lastFile: string },
 ): string[] {
+  if (Object.hasOwn(o, 'windowsSandbox') && (o.windowsSandbox !== 'elevated' || o.sandbox === 'danger-full-access'))
+    throw new Error('Invalid Windows sandbox selection');
   o = { ...o, proxy: personalProxy(o.proxy) };
   // У resume нет -C и -s: папка — рабочая папка процесса, песочница — через -c.
   const args = o.resumeThread
     ? ['exec', 'resume', '--json', '--skip-git-repo-check', '-c', `sandbox_mode="${o.sandbox}"`]
     : ['exec', '--json', ...(o.persist ? [] : ['--ephemeral']), '--skip-git-repo-check', '--color', 'never', '-C', o.cwd, '-s', o.sandbox];
+  if (o.windowsSandbox === 'elevated') args.push('-c', 'windows.sandbox="elevated"', '-c', 'approval_policy="never"');
   if (o.userConfig === false) args.push('--ignore-user-config');
   if (o.proxy?.baseUrl || o.proxy?.codexBaseUrl) {
     // С настройками пользователя его config.toml (MCP и прочее) остаётся, провайдер переопределяется поверх через -c.

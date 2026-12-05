@@ -71,12 +71,17 @@ test('ordinary Codex runtime round trip keeps its explicit settings separate fro
     model: 'gpt-6.1-sol',
     effort: 'high',
     instructions: 'Native instructions',
+    windowsSandbox: 'elevated',
     access: 'builtin-workspace-write',
   };
   const draft = workflowDraft(native);
   assert.deepEqual(buildWorkflow(draft), native);
   assert.deepEqual(stage.profile.skills, []);
   assert.deepEqual(stage.profile.tools, []);
+  delete draft.stages[2].runtime!.windowsSandbox;
+  const unselected = buildWorkflow(draft).stages[2];
+  if (unselected.kind !== 'agent') throw new Error('Expected agent');
+  assert.equal(Object.hasOwn(unselected.runtime!, 'windowsSandbox'), false);
   draft.stages[2].runtime = undefined;
   const strict = buildWorkflow(draft).stages[2];
   assert.equal(strict.kind, 'agent');

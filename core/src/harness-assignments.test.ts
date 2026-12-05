@@ -229,6 +229,7 @@ test(
           calls++;
           assert.equal(o.userConfig, false);
           assert.equal(o.sandbox, 'workspace-write');
+          assert.equal(o.windowsSandbox, process.platform === 'win32' ? 'elevated' : undefined);
           assert.equal(o.addDirs, undefined);
           assert.equal(o.mcp, undefined);
           assert.notEqual(o.cwd, f.one);
@@ -279,6 +280,7 @@ test(
       effort: 'high',
       instructions: 'Fixture',
       access: 'builtin-workspace-write',
+      ...(process.platform === 'win32' ? { windowsSandbox: 'elevated' as const } : {}),
     };
     const mixed = structuredClone(config);
     mixed.stages.push({
@@ -1184,3 +1186,46 @@ for (const phase of ['prepared', 'issued'] as const)
       assert.equal((await f.open().get(complete.id))?.status, 'passed');
     }
   });
+
+test('Windows backend optional schema is exact, portable on read, and rejects non-Windows before capture', async (t) => {
+  const config = workflow();
+  const stage = config.stages[0];
+  if (stage.kind !== 'agent') throw new Error('Expected agent');
+  stage.runtime = { kind: 'purpleflow', model: 'gpt-6.1-sol', effort: 'high', instructions: '', access: 'builtin-read-only' };
+  assert.deepEqual(validateHarnessWorkflow(config), config);
+  stage.runtime.windowsSandbox = 'elevated';
+  assert.deepEqual(validateHarnessWorkflow(structuredClone(config)), config);
+  for (const windowsSandbox of [undefined, null, 'disabled', 'elevated\nmalicious=true']) {
+    const invalid = structuredClone(config);
+    Object.assign((invalid.stages[0] as typeof stage).runtime!, { windowsSandbox });
+    assert.throws(() => validateHarnessWorkflow(invalid), /Invalid ordinary runtime/);
+  }
+  const extra = structuredClone(config);
+  Object.assign((extra.stages[0] as typeof stage).runtime!, { unexpected: true });
+  assert.throws(() => validateHarnessWorkflow(extra), /Invalid ordinary runtime/);
+  const f = await fixture(t);
+  await new HarnessService(f.data, f.env).saveWorkflow(f.one, config);
+  const reopened = await new HarnessService(f.data, f.env).getWorkflow(f.one);
+  assert.deepEqual(reopened, config);
+  assert.deepEqual(structuredClone(reopened), config);
+  let captured = 0;
+  let allocated = 0;
+  const assignments = f.reopen();
+  assignments.allocate = async () => {
+    allocated++;
+    throw new Error('must not allocate');
+  };
+  assignments.capture = async () => {
+    captured++;
+    throw new Error('must not capture');
+  };
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  try {
+    Object.defineProperty(process, 'platform', { value: 'linux' });
+    await assert.rejects(new HarnessService(f.data, f.env, assignments).begin(f.one, 'Unsupported platform', config), /requires Windows/);
+    assert.equal(captured, 0);
+    assert.equal(allocated, 0);
+  } finally {
+    Object.defineProperty(process, 'platform', descriptor);
+  }
+});

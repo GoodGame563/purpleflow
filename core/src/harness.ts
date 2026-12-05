@@ -107,7 +107,14 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
           throw new Error('Ordinary runtime requires a linear executor');
         object(s.runtime);
         const runtime = s.runtime;
-        if (Object.keys(runtime).sort().join(',') !== 'access,effort,instructions,kind,model' || runtime.kind !== 'purpleflow')
+        if (
+          Object.keys(runtime)
+            .filter((key) => key !== 'windowsSandbox')
+            .sort()
+            .join(',') !== 'access,effort,instructions,kind,model' ||
+          (Object.hasOwn(runtime, 'windowsSandbox') && runtime.windowsSandbox !== 'elevated') ||
+          runtime.kind !== 'purpleflow'
+        )
           throw new Error('Invalid ordinary runtime');
         text(runtime.model, 'runtime model', 200);
         text(runtime.effort, 'runtime effort', 50);
@@ -1025,6 +1032,8 @@ export class HarnessService {
     text(request, 'request', 100000);
     const project = await this.project(projectPath);
     const config = validateHarnessWorkflow(workflow ?? (await this.getWorkflow(project)));
+    if (process.platform !== 'win32' && config.stages.some((stage) => stage.kind === 'agent' && stage.runtime?.windowsSandbox))
+      throw new Error('Windows sandbox backend requires Windows');
     if (config.version === 2 && config.stages.some((stage) => stage.kind === 'program' && stage.pageImport)) {
       const error = new Error('OWNER_UNAVAILABLE: graph page imports require an installed local owner') as Error & { code: string };
       error.code = 'OWNER_UNAVAILABLE';
@@ -2177,6 +2186,7 @@ export class HarnessService {
             expectedStageSha: result.sha,
           };
           try {
+            if (stage.runtime?.windowsSandbox && process.platform !== 'win32') throw new Error('Windows sandbox backend requires Windows');
             if (!result.assignment) {
               result.assignment = await this.assignments.capture(target);
               this.save(run);

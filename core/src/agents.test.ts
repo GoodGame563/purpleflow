@@ -769,3 +769,23 @@ test('MCP дизайна у всех агентов чата: claude — в --mc
   assert.deepEqual(acpMcp(mcp), [{ type: 'http', name: 'purpleflow-design', url: mcp[0].url, headers: [] }]);
   assert.deepEqual(JSON.parse(opencodeConfig({ mcp })!).mcp, { 'purpleflow-design': { type: 'remote', url: mcp[0].url, enabled: true } });
 });
+
+test('codexArgs: explicit Windows backend preserves restricted fresh/resume args without changing absent selection', () => {
+  for (const sandbox of ['read-only', 'workspace-write'] as const)
+    for (const resumeThread of [undefined, 'thread']) {
+      const base = { cwd: '/w', sandbox, userConfig: false, ...(resumeThread ? { resumeThread } : {}) };
+      const old = codexArgs(base, { lastFile: '/l' });
+      const selected = codexArgs({ ...base, windowsSandbox: 'elevated' }, { lastFile: '/l' });
+      const at = selected.indexOf('windows.sandbox="elevated"') - 1;
+      assert.deepEqual(selected.slice(at, at + 4), ['-c', 'windows.sandbox="elevated"', '-c', 'approval_policy="never"']);
+      selected.splice(at, 4);
+      assert.deepEqual(selected, old);
+      assert.ok(old.includes('--ignore-user-config'));
+      assert.ok(!old.some((arg) => arg.includes('windows.sandbox') || arg.includes('approval_policy')));
+    }
+  for (const value of [undefined, null, 'disabled', 'elevated\nmalicious=true'])
+    assert.throws(
+      () => codexArgs({ cwd: '/w', sandbox: 'read-only', windowsSandbox: value } as unknown as CodexOptions, { lastFile: '/l' }),
+      /Invalid Windows/,
+    );
+});

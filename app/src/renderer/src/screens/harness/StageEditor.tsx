@@ -141,6 +141,26 @@ export function StageEditor({
               />
             </Field>
           </div>
+          <Field label="Windows-песочница Codex (явный выбор)">
+            <Select
+              ariaLabel="Windows-песочница Codex"
+              value={stage.runtime.windowsSandbox ?? 'default'}
+              options={[
+                { value: 'default', label: 'Не передавать backend' },
+                { value: 'elevated', label: 'Windows · elevated' },
+              ]}
+              onChange={(value) => {
+                const runtime = { ...stage.runtime! };
+                if (value === 'elevated') runtime.windowsSandbox = 'elevated';
+                else delete runtime.windowsSandbox;
+                update({ runtime });
+              }}
+            />
+            <p className="harness-note">
+              Codex может обновить права доступа или восстановить настройку Windows-песочницы. Выбор доступен для запуска только на Windows
+              и не подтверждает фактическую политику процесса.
+            </p>
+          </Field>
           <Field label="Инструкции штатного Codex">
             <TextArea
               rows={7}

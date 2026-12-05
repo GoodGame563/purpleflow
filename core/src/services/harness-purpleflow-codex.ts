@@ -104,6 +104,7 @@ export function harnessPurpleFlowCodex(
           model: runtime.model,
           effort: runtime.effort,
           sandbox: runtime.access === 'builtin-workspace-write' ? 'workspace-write' : 'read-only',
+          ...(runtime.windowsSandbox ? { windowsSandbox: runtime.windowsSandbox } : {}),
           userConfig: false,
           timeoutMs: input.stage.timeoutMs,
           idleTimeoutMs: Math.max(1, settings.agentTimeoutMin) * 60000,
