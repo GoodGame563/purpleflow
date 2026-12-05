@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { HarnessEdge, HarnessEvidence, HarnessRun, ProjectListItem } from '@purpleflow/core';
+import type { HarnessEdge, HarnessEvidence, HarnessRun, InstructionProjection, ProjectListItem } from '@purpleflow/core';
 import { ArrowDown, ArrowUp, FolderOpen, Plus, Play, Save, Trash2, Workflow } from 'lucide-react';
 import { Button, Empty, Field, Input, TextArea, Topbar } from '../../components/ui';
 import { Select } from '../../components/Dropdown';
@@ -19,6 +19,7 @@ import {
 import { KIND_OPTIONS, StageEditor } from './StageEditor';
 import { GraphEditor } from './GraphEditor';
 import { RunDetails, STATUS } from './RunDetails';
+import { InstructionDocuments, InstructionSelection, InstructionView } from './Instructions';
 import { Schedules } from './Schedules';
 import { prepareScheduleNavigation } from './schedule-navigation';
 import { HarnessOperations, hasUnlimitedCycles, isOrdinaryRun, type HarnessOperation, type HarnessRequest } from './operations';
@@ -73,6 +74,8 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [historyReload, setHistoryReload] = useState(0);
   const [notice, setNotice] = useState('');
   const [preview, setPreview] = useState<{ key: string; order: string[]; error: string } | null>(null);
+  const [instructionRevision, setInstructionRevision] = useState(0);
+  const [instructionPreview, setInstructionPreview] = useState<{ key: string; value?: InstructionProjection; error?: string }>();
   const mounted = useRef(true);
   const operations = useRef(new HarnessOperations(initialProject ?? ''));
   const redrawAuthority = () => setAuthorityRevision((revision) => revision + 1);
@@ -232,6 +235,8 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const selectionConfirmed = operations.current.isSelectionConfirmed(runId);
   const quarantinedRunSelected = !!runId && (operations.current.isQuarantined(project, runId) || !!run?.quarantineReason);
   const draftKey = draft ? `${project}\u0000${JSON.stringify(draft)}` : '';
+  const instructionKey = `${draftKey}\u0000${request.trim()}\u0000${instructionRevision}`;
+  const currentInstructions = instructionPreview?.key === instructionKey ? instructionPreview : undefined;
   const programs = draft?.stages.filter((stage) => stage.kind === 'program') ?? [];
   let validation = '';
   if (draft) {
@@ -278,6 +283,26 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       active = false;
     };
   }, [project, draft]);
+  useEffect(() => {
+    if (!project || !draft) return;
+    let active = true;
+    try {
+      const workflow = buildWorkflow(draft);
+      void bridge.core
+        .previewHarnessInstructions(project, request.trim(), workflow)
+        .then((value) => {
+          if (active) setInstructionPreview({ key: instructionKey, value });
+        })
+        .catch((error) => {
+          if (active) setInstructionPreview({ key: instructionKey, error: cleanErr(error) });
+        });
+    } catch (error) {
+      setInstructionPreview({ key: instructionKey, error: cleanErr(error) });
+    }
+    return () => {
+      active = false;
+    };
+  }, [project, draft, request, instructionKey]);
   const selected = draft?.stages.find((stage) => stage.id === stageId);
   const updateStage = (stage: StageDraft) => {
     if (draft) setDraft({ ...draft, stages: draft.stages.map((item) => (item.id === stage.id ? stage : item)) });
@@ -412,6 +437,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const start = () =>
     action(async (operation) => {
       if (!draft) return;
+      if (!currentInstructions?.value) throw new Error('Дождитесь итогового предпросмотра инструкций');
       if (!operations.current.isCurrentSelection(operation) || !operations.current.canStart()) {
         throw new Error('Сначала завершите проверку выбранного прогона');
       }
@@ -419,20 +445,26 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       if (!operations.current.isCurrentSelection(operation) || !operations.current.canStart()) {
         throw new Error('Проверка выбранного прогона завершилась. Запустите действие ещё раз');
       }
-      const next = await bridge.core.startHarnessRun(
-        operation.project,
-        request.trim(),
-        buildWorkflow(draft),
-        producerIds.length
-          ? {
-              producers: producerIds.map((id) => {
-                const choice = producerChoices.find((p) => p.executionId === id);
-                if (!choice) throw new Error('Выбранный производитель больше не подтверждён');
-                return { runId: choice.runId, executionId: choice.executionId };
-              }),
-            }
-          : undefined,
-      );
+      const next = await bridge.core
+        .startHarnessRun(
+          operation.project,
+          request.trim(),
+          buildWorkflow(draft),
+          producerIds.length
+            ? {
+                producers: producerIds.map((id) => {
+                  const choice = producerChoices.find((p) => p.executionId === id);
+                  if (!choice) throw new Error('Выбранный производитель больше не подтверждён');
+                  return { runId: choice.runId, executionId: choice.executionId };
+                }),
+              }
+            : undefined,
+          currentInstructions.value.digest,
+        )
+        .catch((error) => {
+          setInstructionRevision((revision) => revision + 1);
+          throw error;
+        });
       if (mounted.current && operations.current.isCurrentSelection(operation)) {
         acceptRun(next, operation, requestToken, true);
         setNotice('Прогон создан с текущими параметрами');
@@ -644,6 +676,17 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                               <Button title="Удалить этап" aria-label="Удалить этап" icon={<Trash2 size={15} />} onClick={deleteStage} />
                             </div>
                             <StageEditor stage={selected} graph={draft.edges !== undefined} onChange={updateStage} />
+                            <InstructionSelection
+                              stage={selected}
+                              projection={currentInstructions?.value?.stages.find((stage) => stage.id === selected.id)}
+                              onChange={updateStage}
+                            />
+                            <InstructionDocuments
+                              key={`${project}:${selected.id}`}
+                              project={project}
+                              stageId={selected.id}
+                              onSaved={() => setInstructionRevision((revision) => revision + 1)}
+                            />
                           </>
                         ) : (
                           <p className="harness-note">Добавьте этап, чтобы настроить его исполнение</p>
@@ -707,6 +750,23 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                       placeholder="Опишите результат и критерии проверки"
                     />
                   </Field>
+                  <details className="harness-snapshot" open>
+                    <summary>Итог перед запуском: инструкции и источники</summary>
+                    {currentInstructions?.error ? (
+                      <p className="harness-error" role="alert">
+                        {currentInstructions.error}
+                      </p>
+                    ) : currentInstructions?.value ? (
+                      <InstructionView stages={currentInstructions.value.stages} workflow={buildWorkflow(draft)} />
+                    ) : (
+                      <p className="harness-meta" role="status">
+                        Проверка итоговых инструкций…
+                      </p>
+                    )}
+                    <Button disabled={busy} onClick={() => setInstructionRevision((revision) => revision + 1)}>
+                      Обновить итог инструкций
+                    </Button>
+                  </details>
                   <div className="harness-section-head">
                     <p className="harness-note">
                       Запускаются текущие параметры редактора. Новые и изменённые команды программы нужно сначала сохранить и разрешить.
@@ -718,6 +778,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                       busy={busy}
                       disabled={
                         !!validation ||
+                        !currentInstructions?.value ||
                         !previewReady ||
                         !!previewError ||
                         !!unsupportedGraphStages.length ||

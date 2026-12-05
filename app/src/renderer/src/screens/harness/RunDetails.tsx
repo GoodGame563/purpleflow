@@ -6,6 +6,7 @@ import { cleanErr } from '../../lib/api';
 import { duration } from '../../lib/format';
 import { parseEvidence, ROLE_OPTIONS } from './draft';
 import { hasUnlimitedCycles, isOrdinaryRun } from './operations';
+import { RunInstructions } from './Instructions';
 
 export const STATUS: Record<HarnessRun['status'] | HarnessStageResult['status'], string> = {
   pending: 'В очереди',
@@ -256,6 +257,7 @@ export function RunDetails({
       {run.attempts.map((attempt) => (
         <section className="harness-attempt" key={attempt.cycle}>
           <h3>Цикл {attempt.cycle}</h3>
+          <RunInstructions key={`${run.id}:${attempt.cycle}`} run={run} cycle={attempt.cycle} />
           <ol className="harness-timeline">
             {attempt.stages.map((result, resultIndex) => {
               const stage = run.workflow.stages.find((s) => s.id === result.stageId);

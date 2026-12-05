@@ -1,0 +1,337 @@
+import { useEffect, useRef, useState } from 'react';
+import type {
+  HarnessDocumentInput,
+  HarnessRun,
+  HarnessWorkflow,
+  InstructionDocument,
+  InstructionRuleInput,
+  InstructionSnapshot,
+  InstructionStageProjection,
+} from '@purpleflow/core';
+import { Button, Field, Input, TextArea } from '../../components/ui';
+import { Select } from '../../components/Dropdown';
+import { bridge, cleanErr } from '../../lib/api';
+import type { StageDraft } from './draft';
+
+const LEVEL = { global: 'Общие правила · приоритет 3', project: 'Проект · приоритет 2', stage: 'Этап · приоритет 1' };
+
+export function InstructionSelection({
+  stage,
+  projection,
+  onChange,
+}: {
+  stage: StageDraft;
+  projection?: InstructionStageProjection;
+  onChange(stage: StageDraft): void;
+}) {
+  const choice = stage.instructionChoice ?? { enabled: [], disabled: [], extra: '' };
+  return (
+    <section aria-label="Выбор инструкций этапа">
+      <h3>Документы этапа</h3>
+      <p className="harness-note">
+        Этап → проект → общие правила. Совместимые правила сохраняются. Выбор документов не меняет права доступа.
+      </p>
+      {!projection && <p className="harness-meta">Документы появятся после проверки параметров сценария.</p>}
+      {projection?.availableDocs.map((doc) => (
+        <label className="field" key={doc.id}>
+          <span>
+            <input
+              type="checkbox"
+              aria-label={`Использовать документ ${doc.id}`}
+              checked={(doc.defaultEnabled || choice.enabled.includes(doc.id)) && !choice.disabled.includes(doc.id)}
+              onChange={(event) =>
+                onChange({
+                  ...stage,
+                  instructionChoice: {
+                    ...choice,
+                    enabled: event.target.checked
+                      ? [...choice.enabled.filter((id) => id !== doc.id), doc.id]
+                      : choice.enabled.filter((id) => id !== doc.id),
+                    disabled: event.target.checked
+                      ? choice.disabled.filter((id) => id !== doc.id)
+                      : [...choice.disabled.filter((id) => id !== doc.id), doc.id],
+                  },
+                })
+              }
+            />{' '}
+            {doc.id} · версия {doc.version}
+          </span>
+          <span className="harness-meta">{LEVEL[doc.level]}</span>
+        </label>
+      ))}
+      <Field
+        label="Дополнительная инструкция этого этапа"
+        hint="Сохраняется в шаблоне и снимке запуска вместе с основной инструкцией исполнителя"
+      >
+        <TextArea
+          rows={4}
+          value={choice.extra}
+          onChange={(event) => onChange({ ...stage, instructionChoice: { ...choice, extra: event.target.value } })}
+        />
+      </Field>
+    </section>
+  );
+}
+
+export function InstructionDocuments({ project, stageId, onSaved }: { project: string; stageId: string; onSaved(): void }) {
+  const [documents, setDocuments] = useState<InstructionDocument[]>([]);
+  const [revision, setRevision] = useState<number>();
+  const fresh = (): HarnessDocumentInput => ({
+    id: `doc-${crypto.randomUUID()}`,
+    level: 'project',
+    text: '',
+    rules: [],
+    defaultEnabled: true,
+  });
+  const [draft, setDraft] = useState<HarnessDocumentInput>(fresh);
+  const [editing, setEditing] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [reload, setReload] = useState(0);
+  const text = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    let active = true;
+    void bridge.core
+      .getHarnessInstructionDocuments(project)
+      .then((result) => {
+        if (active) {
+          setDocuments(result.documents);
+          setRevision(result.revision);
+          setError('');
+        }
+      })
+      .catch((error) => {
+        if (active) {
+          setError(cleanErr(error));
+          setRevision(undefined);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [project, reload]);
+  const select = (id: string) => {
+    setEditing(id);
+    const doc = documents.find((doc) => doc.id === id);
+    setDraft(
+      doc
+        ? {
+            id: doc.id,
+            level: doc.level,
+            ...(doc.stage ? { stage: doc.stage } : {}),
+            text: doc.text,
+            defaultEnabled: doc.defaultEnabled,
+            rules: doc.rules.map(({ key, scope, value, quote }) => ({ key, scope, value, quote })),
+          }
+        : fresh(),
+    );
+  };
+  const rule = (index: number, patch: Partial<InstructionRuleInput>) =>
+    setDraft({ ...draft, rules: draft.rules.map((rule, position) => (position === index ? { ...rule, ...patch } : rule)) });
+  const addRule = () => {
+    const quote = draft.text.slice(text.current?.selectionStart ?? 0, text.current?.selectionEnd ?? 0);
+    if (!quote.trim()) {
+      setError('Выделите точную цитату правила в тексте документа.');
+      return;
+    }
+    setDraft({ ...draft, rules: [...draft.rules, { key: '', scope: stageId, value: '', quote }] });
+    setError('');
+  };
+  const save = async () => {
+    if (revision === undefined) return;
+    setBusy(true);
+    setError('');
+    try {
+      const saved = await bridge.core.saveHarnessInstructionDocument(project, revision, draft);
+      setRevision(saved.rev);
+      setEditing(saved.document.id);
+      setDocuments((docs) => [...docs.filter((doc) => doc.id !== saved.document.id), saved.document]);
+      onSaved();
+    } catch (error) {
+      setError(cleanErr(error));
+      setRevision(undefined);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <details className="harness-snapshot">
+      <summary>Редактор документов инструкций</summary>
+      <fieldset disabled={busy}>
+        <Field label="Документ">
+          <Select
+            ariaLabel="Редактируемый документ"
+            value={editing}
+            options={[
+              { value: '', label: 'Новый документ' },
+              ...documents.map((doc) => ({ value: doc.id, label: `${doc.id} · v${doc.version} · ${LEVEL[doc.level]}` })),
+            ]}
+            onChange={select}
+          />
+        </Field>
+        <Field label="Название / ID документа">
+          <Input disabled={!!editing} value={draft.id} onChange={(event) => setDraft({ ...draft, id: event.target.value })} />
+        </Field>
+        <Field label="Уровень инструкции">
+          <Select
+            ariaLabel="Уровень инструкции"
+            disabled={!!editing}
+            value={draft.level}
+            options={Object.entries(LEVEL).map(([value, label]) => ({ value: value as HarnessDocumentInput['level'], label }))}
+            onChange={(level) => setDraft({ ...draft, level, ...(level === 'stage' ? { stage: stageId } : { stage: undefined }) })}
+          />
+        </Field>
+        {draft.level === 'stage' && <p className="harness-meta">Область документа: этап {draft.stage ?? stageId}</p>}
+        <label className="field">
+          <span>
+            <input
+              type="checkbox"
+              checked={draft.defaultEnabled ?? true}
+              onChange={(event) => setDraft({ ...draft, defaultEnabled: event.target.checked })}
+            />{' '}
+            Включён по умолчанию в своей области
+          </span>
+        </label>
+        <Field
+          label="Текст документа"
+          hint="Для формального правила выделите точную цитату, затем добавьте ключ, область и ожидаемое значение. Остальной текст требует содержательной проверки."
+        >
+          <TextArea ref={text} rows={7} value={draft.text} onChange={(event) => setDraft({ ...draft, text: event.target.value })} />
+        </Field>
+        <Button onClick={addRule}>Добавить выделенное правило</Button>
+        {draft.rules.map((item, index) => (
+          <section key={index} aria-label={`Правило ${index + 1}`}>
+            <blockquote>{item.quote}</blockquote>
+            <div className="harness-fields">
+              <Field label="Ключ правила">
+                <Input value={item.key} onChange={(event) => rule(index, { key: event.target.value })} />
+              </Field>
+              <Field label="Область правила">
+                <Input value={item.scope} onChange={(event) => rule(index, { scope: event.target.value })} />
+              </Field>
+              <Field label="Ожидаемое значение">
+                <Input value={item.value} onChange={(event) => rule(index, { value: event.target.value })} />
+              </Field>
+            </div>
+            <Button onClick={() => setDraft({ ...draft, rules: draft.rules.filter((_, position) => position !== index) })}>
+              Удалить правило {index + 1}
+            </Button>
+          </section>
+        ))}
+        {error && (
+          <p className="harness-error" role="alert">
+            {error}
+          </p>
+        )}
+        <Button busy={busy} disabled={revision === undefined || !draft.text.trim() || !draft.id.trim()} onClick={() => void save()}>
+          Сохранить новую версию документа
+        </Button>
+        <Button onClick={() => setReload((count) => count + 1)}>Обновить список и ревизию</Button>
+      </fieldset>
+    </details>
+  );
+}
+
+export function InstructionView({ stages, workflow }: { stages: InstructionSnapshot['stages']; workflow: HarnessWorkflow }) {
+  return (
+    <div>
+      {stages.map((stage) => {
+        const config = workflow.stages.find((entry) => entry.id === stage.id);
+        const runtime = config?.kind === 'agent' ? config.runtime : undefined;
+        const profile = config && config.kind !== 'program' ? config.profile : undefined;
+        return (
+          <section key={stage.id} aria-label={`Итог инструкций ${stage.id}`}>
+            <h4>{config?.title ?? stage.id}</h4>
+            <p className="harness-meta">
+              {runtime
+                ? `Штатный PurpleFlow · ${runtime.model} · ${runtime.effort} · ${runtime.access}`
+                : profile
+                  ? `${config?.kind === 'agent' ? 'Строгий профиль' : 'Внешняя сессия'} · ${profile.model} · ${profile.effort}`
+                  : 'Программа · без модели'}
+            </p>
+            <p className="harness-meta">
+              Запрошенные инструменты: {stage.tools.join(', ') || 'не заданы'} · навыки: {stage.skills.join(', ') || 'не заданы'}. Списки не
+              ограничивают встроенный CLI (D-19).
+            </p>
+            {stage.activeDocs.map((doc) => (
+              <details key={doc.id}>
+                <summary>
+                  {doc.id} · версия {doc.version} · {LEVEL[doc.level]}
+                </summary>
+                <p className="harness-meta mono">
+                  Источник {doc.owner}
+                  {doc.stage ? ` / ${doc.stage}` : ''} · SHA256 {doc.hash}
+                </p>
+                <pre className="harness-output">{doc.text}</pre>
+              </details>
+            ))}
+            {!!stage.rules.length && (
+              <ul>
+                {stage.rules.map((rule, index) => (
+                  <li key={index}>
+                    {rule.scope} / {rule.key} = {rule.value} · {rule.doc} v{rule.version}
+                    <blockquote>{rule.quote}</blockquote>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {!!stage.overriddenRules?.length && (
+              <details>
+                <summary>Перекрытые правила ({stage.overriddenRules.length})</summary>
+                <ul>
+                  {stage.overriddenRules.map((rule, index) => (
+                    <li key={index}>
+                      {rule.scope} / {rule.key} = {rule.value} · {rule.doc} v{rule.version}
+                      <blockquote>{rule.quote}</blockquote>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
+            <details>
+              <summary>Собранный текст исполнителя</summary>
+              <pre className="harness-output">{stage.effectiveText ?? 'Текст проекции не сохранялся в этой старой версии истории.'}</pre>
+            </details>
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+export function RunInstructions({ run, cycle }: { run: HarnessRun; cycle: number }) {
+  const [snapshot, setSnapshot] = useState<InstructionSnapshot | null>();
+  const [error, setError] = useState('');
+  const [opened, setOpened] = useState(false);
+  useEffect(() => {
+    if (!opened) return;
+    let active = true;
+    void bridge.core
+      .getHarnessRunInstructions(run.projectPath, run.id, cycle)
+      .then((snapshot) => {
+        if (active) setSnapshot(snapshot);
+      })
+      .catch((error) => {
+        if (active) setError(cleanErr(error));
+      });
+    return () => {
+      active = false;
+    };
+  }, [opened, run.projectPath, run.id, cycle]);
+  return (
+    <details className="harness-snapshot" onToggle={(event) => setOpened(event.currentTarget.open)}>
+      <summary>Инструкции и версии этого цикла</summary>
+      {error ? (
+        <p className="harness-error" role="alert">
+          {error}
+        </p>
+      ) : snapshot === undefined ? (
+        <p>Загрузка снимка…</p>
+      ) : snapshot === null ? (
+        <p>Старый прогон: отдельный снимок инструкций не сохранялся.</p>
+      ) : (
+        <InstructionView stages={snapshot.stages} workflow={run.workflow} />
+      )}
+    </details>
+  );
+}
