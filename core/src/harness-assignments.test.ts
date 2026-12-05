@@ -180,7 +180,9 @@ test('B1 reopened allocation refuses broad, wrong-member and write-in-read-only 
 
 test(
   'PurpleFlow public begin uses selected member two, saves coordinator commit and verifies after restart without runner replay',
-  { timeout: 60000 },
+  // Nine synthetic-runner scenarios share real Git setup; each terminal wait
+  // keeps its 15 s bound while this budget covers their aggregate work.
+  { timeout: 180000 },
   async (t) => {
     const f = await fixture(t);
     const access = f.members.getProjectAccess(f.project.projectId);
