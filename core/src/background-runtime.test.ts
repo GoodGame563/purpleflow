@@ -134,6 +134,7 @@ async function fixture(t: TestContext) {
     interpreter,
     helper,
     runtime,
+    graph,
     journal,
     save,
     settle,
@@ -327,4 +328,47 @@ test('public Core background facade binds only trusted startup, saves deny by ex
   await assert.rejects(ordinary.previewBackgroundSchedule(f.project, 'No private startup capability'), /OWNER_UNAVAILABLE/);
   await ordinary.closeBackground();
   assert.equal(models, 0);
+});
+
+test('synthetic waiting stop reconciles the exact claim and failed close surfaces before a running watcher ends', async (t) => {
+  const f = await fixture(t);
+  const saved = await f.save();
+  const run = await f.runtime.runBackgroundSchedule(f.project, saved.state.schedule.id, 1);
+  f.runs.get(run.runId)!.status = 'waiting';
+  await delay(60);
+  const stopped = await f.runtime.stopBackgroundScheduleRun(f.project, saved.state.schedule.id, run.runId);
+  assert.equal(stopped.state.activeRunId, null);
+  await f.runtime.resumeBackgroundSchedule(f.project, saved.state.schedule.id, 1);
+  const next = await f.runtime.runBackgroundSchedule(f.project, saved.state.schedule.id, 1);
+  const original = f.graph.stopClaim;
+  f.graph.stopClaim = async () => {
+    throw new Error('synthetic stop rejection');
+  };
+  await assert.rejects(
+    Promise.race([
+      f.runtime.close(),
+      delay(1000).then(() => {
+        throw new Error('close hung');
+      }),
+    ]),
+    /Background close remains unverified/,
+  );
+  assert.equal(f.journal.bindings.activeClaims()[0].runId, next.runId);
+  f.graph.stopClaim = original;
+  await f.runtime.close();
+});
+
+test('synthetic failed binding cannot revoke committed allow or strand a corrected permission retry', async (t) => {
+  const f = await fixture(t),
+    saved = await f.save();
+  const preview = await f.runtime.previewBackgroundSchedule(f.project, 'Synthetic scheduling control');
+  const schedule = { ...saved.state.schedule, revision: 2 };
+  const bind = f.journal.bindings.bind;
+  f.journal.bindings.bind = () => {
+    throw new Error('synthetic bind failure');
+  };
+  await assert.rejects(f.runtime.saveBackgroundSchedule(f.project, schedule, 1, preview, 'deny'), /synthetic bind failure/);
+  assert.equal((await f.runtime.listBackgroundSchedules(f.project))[0].permission?.choice, 'allowExact');
+  f.journal.bindings.bind = bind;
+  assert.equal((await f.runtime.saveBackgroundSchedule(f.project, schedule, 1, preview, 'allowExact')).permission?.choice, 'allowExact');
 });

@@ -130,6 +130,12 @@ export class CoreBackgroundRuntime implements BackgroundApi {
   }
   private revoked(id: string, revision: number): boolean {
     const file = path.join(this.dir, `${id}.revoked.json`);
+    const current = this.state(id).schedule.revision;
+    for (let committed = revision; committed <= current; committed++) {
+      this.deps.journal.bindings.snapshot(id, committed);
+      const permission = this.permission(id, committed);
+      if (!permission || permission.choice === 'deny') return true;
+    }
     if (!fs.existsSync(file)) return false;
     const value: unknown = JSON.parse(this.readPrivate(file));
     if (
@@ -270,19 +276,9 @@ export class CoreBackgroundRuntime implements BackgroundApi {
     if (!same(fresh, preview)) throw new Error('Background preview is stale');
     const bytes = JSON.stringify({ preview: fresh, choice: hostChoice }) + '\n',
       file = this.permissionFile(schedule.id, schedule.revision);
-    if (fs.existsSync(file)) {
-      if (fs.readFileSync(file, 'utf8') !== bytes) throw new Error('Existing immutable background grant differs');
-    } else {
-      const fd = fs.openSync(file, 'wx');
-      try {
-        fs.writeFileSync(fd, bytes);
-        fs.fsyncSync(fd);
-      } finally {
-        fs.closeSync(fd);
-      }
-    }
-    if (hostChoice === 'deny')
-      writeAtomic(path.join(this.dir, `${schedule.id}.revoked.json`), JSON.stringify({ through: schedule.revision }), { flush: true });
+    // This revision is not committed (the synchronous CAS above still holds).
+    // An orphan from a failed bind has no authority and may be replaced on explicit retry.
+    writeAtomic(file, bytes, { flush: true });
     this.deps.journal.bindings.bind(schedule, expectedRevision, fresh.snapshot);
     this.changed();
     return this.view(project, schedule.id);
@@ -556,6 +552,9 @@ export class CoreBackgroundRuntime implements BackgroundApi {
     this.stopping.add(runId);
     await this.deps.graph.stopClaim(claim);
     await this.active.get(runId);
+    if (this.deps.journal.bindings.activeClaims().some((item) => item.runId === runId))
+      this.watch(claim, this.deps.journal.bindings.snapshot(id, claim.revision));
+    await this.active.get(runId);
     this.changed();
     return this.view(project, id);
   }
@@ -574,6 +573,10 @@ export class CoreBackgroundRuntime implements BackgroundApi {
       await Promise.allSettled([...this.dispatches.values()]);
       const results = await Promise.allSettled(this.deps.journal.bindings.activeClaims().map((claim) => this.deps.graph.stopClaim(claim)));
       for (const result of results) if (result.status === 'rejected') errors.push(result.reason);
+      // A rejected stop cannot depend on a watcher observing an outcome that may never arrive.
+      if (errors.length) throw new AggregateError(errors, 'Background close remains unverified', { cause: errors[0] });
+      for (const claim of this.deps.journal.bindings.activeClaims())
+        this.watch(claim, this.deps.journal.bindings.snapshot(claim.scheduleId, claim.revision));
       for (const result of await Promise.allSettled([...this.active.values()]))
         if (result.status === 'rejected') errors.push(result.reason);
       for (const claim of this.deps.journal.bindings.activeClaims()) {
