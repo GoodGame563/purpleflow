@@ -1229,3 +1229,49 @@ test('Windows backend optional schema is exact, portable on read, and rejects no
     Object.defineProperty(process, 'platform', descriptor);
   }
 });
+
+test('D13 joint known failures retry through cycle seven and reopen without replaying unknown outcome', { timeout: 120000 }, async (t) => {
+  const f = await jointFixture(t);
+  let run = await f.start();
+  const firstEvidence = f.evidence(run);
+  for (let cycle = 1; cycle <= 6; cycle++) {
+    assert.equal(run.cycle, cycle);
+    const failed = await f.open().evidence(run.id, 'joint-report', { ...f.evidence(run), verdict: 'fail' });
+    const history = structuredClone(failed.attempts);
+    const previousCheck = failed.joint!.checkExecutionId;
+    assert.equal((await f.open().get(run.id))?.cycle, cycle);
+    run = await f.open().retry(run.id);
+    assert.equal(run.id, failed.id);
+    assert.equal(run.cycle, cycle + 1);
+    assert.equal(run.status, 'waiting');
+    assert.notEqual(run.joint!.checkExecutionId, previousCheck);
+    assert.deepEqual(run.attempts.slice(0, cycle), history);
+  }
+  assert.equal(run.attempts.length, 7);
+  assert.equal((await f.open().get(run.id))?.cycle, 7);
+  assert.equal((await f.open().list(f.one)).find((item) => item.id === run.id)?.cycle, 7);
+  await assert.rejects(f.open().evidence(run.id, 'joint-report', firstEvidence));
+  const file = path.join(f.data, 'harness', 'runs', run.id + '.json');
+  const valid = fs.readFileSync(file, 'utf8');
+  const malformed = JSON.parse(valid);
+  delete malformed.selection;
+  fs.writeFileSync(file, JSON.stringify(malformed));
+  await assert.rejects(f.open().get(run.id));
+  const unknown = JSON.parse(valid);
+  unknown.status = 'interrupted';
+  delete unknown.candidateSha;
+  unknown.joint.phase = 'issued';
+  delete unknown.joint.receipt;
+  unknown.attempts.at(-1).stages = unknown.workflow.stages.map((stage: { id: string }, index: number) => ({
+    stageId: stage.id,
+    status: index === 0 ? 'interrupted' : 'pending',
+    tools: [],
+    artifacts: [],
+    ...(index === 0 ? { unknown: true, executionId: unknown.joint.checkExecutionId } : {}),
+  }));
+  fs.writeFileSync(file, JSON.stringify(unknown));
+  const count = fs.readFileSync(f.marker, 'utf8');
+  assert.equal((await f.open().get(run.id))?.status, 'interrupted');
+  await assert.rejects(f.open().retry(run.id), /Unknown joint/);
+  assert.equal(fs.readFileSync(f.marker, 'utf8'), count);
+});

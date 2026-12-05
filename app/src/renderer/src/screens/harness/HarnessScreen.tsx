@@ -19,7 +19,7 @@ import {
 import { KIND_OPTIONS, StageEditor } from './StageEditor';
 import { GraphEditor } from './GraphEditor';
 import { RunDetails, STATUS } from './RunDetails';
-import { HarnessOperations, isOrdinaryRun, type HarnessOperation, type HarnessRequest } from './operations';
+import { HarnessOperations, hasUnlimitedCycles, isOrdinaryRun, type HarnessOperation, type HarnessRequest } from './operations';
 
 export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [project, setProject] = useState(initialProject ?? '');
@@ -805,7 +805,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                             {new Date(item.createdAt).toLocaleString('ru-RU')} ·{' '}
                             {item.quarantineReason
                               ? `последний сохранённый статус: ${STATUS[item.status]} (не подтверждён)`
-                              : `цикл ${item.cycle}${isOrdinaryRun(item) ? '' : '/6'}`}
+                              : `цикл ${item.cycle}${hasUnlimitedCycles(item) ? '' : '/6'}`}
                           </small>
                         </button>
                       ))}

@@ -6,6 +6,17 @@ export const isOrdinaryRun = (run: HarnessRun): boolean =>
   run.workflow.stages[0].kind === 'agent' &&
   run.workflow.stages[0].runtime?.kind === 'purpleflow';
 
+/** Cycle policy only: joint success is not ordinary executor completion. */
+export const hasUnlimitedCycles = (run: HarnessRun): boolean =>
+  isOrdinaryRun(run) ||
+  (run.workflow.version === 1 &&
+    Boolean(run.joint && run.selection) &&
+    run.workflow.stages.length === 2 &&
+    run.workflow.stages[0].kind === 'program' &&
+    run.workflow.stages[0].role === 'checks' &&
+    run.workflow.stages[0].isolation === 'trusted-host' &&
+    run.workflow.stages[1].kind === 'external');
+
 export interface HarnessOperation {
   readonly project: string;
   readonly runId: string;
@@ -160,7 +171,8 @@ export class HarnessOperations {
     return Boolean(
       run &&
       (run.status === 'failed' || run.status === 'blocked' || (run.status === 'interrupted' && run.workflow.version !== 2)) &&
-      (isOrdinaryRun(run) || run.cycle < 6),
+      !(run.joint && (run.joint.phase === 'issued' || run.status === 'interrupted')) &&
+      (hasUnlimitedCycles(run) || run.cycle < 6),
     );
   }
 

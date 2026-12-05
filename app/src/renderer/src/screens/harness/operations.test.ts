@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { HarnessEvidence, HarnessRun } from '@purpleflow/core';
-import { HarnessOperations } from './operations';
+import { HarnessOperations, hasUnlimitedCycles, isOrdinaryRun } from './operations';
 
 const time = (seconds: number) => new Date(Date.UTC(2026, 11, 3, 0, 0, seconds)).toISOString();
 
@@ -192,4 +192,57 @@ test('evidence and retry handlers require a confirmed current run and matching e
   assert.equal(operations.canRetrySelectedRun(), true);
   operations.selectRun('run-a', true);
   assert.equal(operations.canRetrySelectedRun(), false);
+});
+
+test('joint cycle policy permits seventh known retry without changing ordinary status or unknown admission', () => {
+  const operations = new HarnessOperations('project-joint');
+  operations.selectRun('joint');
+  const run = snapshot('joint', 'failed');
+  run.projectPath = 'project-joint';
+  run.cycle = 7;
+  run.workflow = {
+    version: 1,
+    name: 'Joint',
+    stages: [
+      {
+        id: 'check',
+        title: 'Checks',
+        role: 'checks',
+        kind: 'program',
+        isolation: 'trusted-host',
+        timeoutMs: 1000,
+        command: 'node',
+        args: [],
+      },
+      {
+        id: 'report',
+        title: 'Report',
+        role: 'reviewer',
+        kind: 'external',
+        timeoutMs: 1000,
+        profile: { model: 'm', effort: 'high', instructions: '', skills: [], tools: [] },
+      },
+    ],
+  };
+  run.selection = {
+    producers: [
+      { runId: 'a', executionId: 'a' },
+      { runId: 'b', executionId: 'b' },
+    ],
+  };
+  run.joint = { phase: 'preparing', cycle: 7, checkExecutionId: 'next' };
+  assert.equal(hasUnlimitedCycles(run), true);
+  assert.equal(isOrdinaryRun(run), false);
+  operations.mergeSnapshot(run, operations.issueRequest('get', run.id));
+  assert.equal(operations.canRetrySelectedRun(), true);
+  const interrupted = { ...run, status: 'interrupted' as const, updatedAt: time(2) };
+  operations.mergeSnapshot(interrupted, operations.issueRequest('get', run.id));
+  assert.equal(operations.canRetrySelectedRun(), false);
+  const issued = structuredClone(run);
+  Object.assign(issued.joint!, { phase: 'issued' });
+  issued.updatedAt = time(3);
+  operations.mergeSnapshot(issued, operations.issueRequest('get', run.id));
+  assert.equal(operations.canRetrySelectedRun(), false);
+  const malformed = { ...run, selection: undefined };
+  assert.equal(hasUnlimitedCycles(malformed), false);
 });

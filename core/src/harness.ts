@@ -154,6 +154,11 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
   return workflow;
 }
 
+// Joint state is validated before this policy is used; ordinary status semantics stay separate.
+function hasUnlimitedCycles(run: HarnessRun): boolean {
+  return isOrdinaryWorkflow(run.workflow) || (run.workflow.version === 1 && Boolean(run.joint && run.selection));
+}
+
 function isOrdinaryWorkflow(workflow: HarnessWorkflow): boolean {
   return (
     workflow.version === 1 &&
@@ -593,7 +598,6 @@ export class HarnessService {
     if (run.id !== id || !Array.isArray(run.attempts) || !Number.isSafeInteger(run.cycle) || run.cycle < 1)
       throw new Error('Invalid persisted Harness run');
     validateHarnessWorkflow(run.workflow);
-    if (run.cycle > 6 && !isOrdinaryWorkflow(run.workflow)) throw new Error('Invalid persisted Harness run');
     if (run.workflow.version === 2 && run.storageFault !== undefined) text(run.storageFault, 'graph storage fault', 2000);
     if (
       run.workflow.version === 2 &&
@@ -605,6 +609,7 @@ export class HarnessService {
     )
       throw new Error('Invalid persisted graph execution ID');
     this.validateJoint(run);
+    if (run.cycle > 6 && !hasUnlimitedCycles(run)) throw new Error('Invalid persisted Harness run');
     this.validateGraphRun(run);
     return run;
   }
@@ -2426,7 +2431,7 @@ export class HarnessService {
         throw new Error('Unknown joint program outcome; no replay');
       if (!['failed', 'blocked', 'interrupted'].includes(run.status)) throw new Error('Only failed, blocked or interrupted runs can retry');
       const ordinary = !run.joint && isOrdinaryWorkflow(run.workflow);
-      if (!ordinary && run.cycle >= 6) throw new Error('Six cycles exhausted; user decision required');
+      if (!hasUnlimitedCycles(run) && run.cycle >= 6) throw new Error('Six cycles exhausted; user decision required');
       if (!Number.isSafeInteger(run.cycle + 1)) throw new Error('Cycle identity exceeds safe integer range');
       this.checkProgramTrust(run.projectPath, run.workflow);
       const rev = await this.revision(run.projectPath);
