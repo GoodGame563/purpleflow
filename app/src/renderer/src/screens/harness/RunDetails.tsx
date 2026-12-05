@@ -349,6 +349,21 @@ export function RunDetails({
                       <pre className="harness-output">{result.stderr}</pre>
                     </div>
                   )}
+                  {ordinaryRun && !!result.events?.length && (
+                    <details className="harness-receipt">
+                      <summary>Журнал выполнения Codex</summary>
+                      <ol className="harness-timeline">
+                        {result.events.map((event, eventIndex) => (
+                          <li key={`${event.at}:${eventIndex}`}>
+                            <span className="harness-meta">
+                              {date(event.at)} · {event.stream}
+                            </span>
+                            <pre className="harness-output">{event.text}</pre>
+                          </li>
+                        ))}
+                      </ol>
+                    </details>
+                  )}
                   {result.sha && <div className="harness-meta mono harness-wrap">SHA: {result.sha}</div>}
                   {result.agentExecution?.backend === 'purpleflow-codex-v1' && (
                     <div className="harness-note">
@@ -375,7 +390,14 @@ export function RunDetails({
                     </div>
                   )}
                   <div className="harness-meta harness-wrap">
-                    Инструменты: {result.tools.length ? result.tools.join(', ') : 'нет зарегистрированных событий'}
+                    Инструменты:{' '}
+                    {result.tools.length
+                      ? result.tools.join(', ')
+                      : ordinaryRun && result.events?.length
+                        ? 'События инструментов Codex доступны в журнале выполнения'
+                        : ordinaryRun
+                          ? 'Журнал событий Codex пуст'
+                          : 'нет зарегистрированных событий'}
                   </div>
                   {!!result.artifacts.length && (
                     <div className="harness-artifacts">
