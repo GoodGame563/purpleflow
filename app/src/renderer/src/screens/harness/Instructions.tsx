@@ -113,8 +113,29 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
   const [draftRevision, setDraftRevision] = useState<number>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [conflict, setConflict] = useState(false);
+  const editorState = useRef({ draft, baseDraft, editing, draftRevision });
+  editorState.current = { draft, baseDraft, editing, draftRevision };
+  const refreshPending = useRef(false);
+  const refreshToken = useRef(0);
   const draftDirty = JSON.stringify(draft) !== JSON.stringify(baseDraft);
+  const updateDraft = (next: HarnessDocumentInput) => {
+    editorState.current = { ...editorState.current, draft: next };
+    setDraft(next);
+  };
+  const updateBaseDraft = (next: HarnessDocumentInput) => {
+    editorState.current = { ...editorState.current, baseDraft: next };
+    setBaseDraft(next);
+  };
+  const updateEditing = (next: string) => {
+    editorState.current = { ...editorState.current, editing: next };
+    setEditing(next);
+  };
+  const updateDraftRevision = (next: number | undefined) => {
+    editorState.current = { ...editorState.current, draftRevision: next };
+    setDraftRevision(next);
+  };
   const asInput = (doc: InstructionDocument): HarnessDocumentInput => ({
     id: doc.id,
     level: doc.level,
@@ -132,7 +153,7 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
         if (active) {
           setDocuments(result.documents);
           setRevision(result.revision);
-          setDraftRevision(result.revision);
+          updateDraftRevision(result.revision);
           setError('');
         }
       })
@@ -147,42 +168,46 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
     };
   }, [project]);
   const select = (id: string) => {
+    if (refreshPending.current) {
+      setError('Дождитесь обновления списка; выбор документа пока заблокирован.');
+      return;
+    }
     if (draftDirty) {
       setError('Сначала сохраните черновик или явно загрузите актуальный документ; переключение не отбросило изменения.');
       return;
     }
     setConflict(false);
     setError('');
-    setEditing(id);
+    updateEditing(id);
     const doc = documents.find((doc) => doc.id === id);
     const nextDraft = doc ? asInput(doc) : fresh();
-    setDraft(nextDraft);
-    setBaseDraft(nextDraft);
-    setDraftRevision(revision);
+    updateDraft(nextDraft);
+    updateBaseDraft(nextDraft);
+    updateDraftRevision(revision);
   };
   const rule = (index: number, patch: Partial<InstructionRuleInput>) =>
-    setDraft({ ...draft, rules: draft.rules.map((rule, position) => (position === index ? { ...rule, ...patch } : rule)) });
+    updateDraft({ ...draft, rules: draft.rules.map((rule, position) => (position === index ? { ...rule, ...patch } : rule)) });
   const addRule = () => {
     const quote = draft.text.slice(text.current?.selectionStart ?? 0, text.current?.selectionEnd ?? 0);
     if (!quote.trim()) {
       setError('Выделите точную цитату правила в тексте документа.');
       return;
     }
-    setDraft({ ...draft, rules: [...draft.rules, { key: '', scope: stageId, value: '', quote }] });
+    updateDraft({ ...draft, rules: [...draft.rules, { key: '', scope: stageId, value: '', quote }] });
     setError('');
   };
   const save = async () => {
-    if (draftRevision === undefined || conflict) return;
+    if (draftRevision === undefined || conflict || busy || refreshPending.current) return;
     setBusy(true);
     setError('');
     try {
       const saved = await bridge.core.saveHarnessInstructionDocument(project, draftRevision, draft);
       const savedDraft = asInput(saved.document);
       setRevision(saved.rev);
-      setDraftRevision(saved.rev);
-      setDraft(savedDraft);
-      setBaseDraft(savedDraft);
-      setEditing(saved.document.id);
+      updateDraftRevision(saved.rev);
+      updateDraft(savedDraft);
+      updateBaseDraft(savedDraft);
+      updateEditing(saved.document.id);
       setDocuments((docs) => [...docs.filter((doc) => doc.id !== saved.document.id), saved.document]);
       onSaved();
     } catch (error) {
@@ -204,32 +229,52 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
     }
   };
   const refresh = async () => {
+    if (busy || refreshPending.current) return;
+    refreshPending.current = true;
+    const request = ++refreshToken.current;
+    setRefreshing(true);
     setError('');
     try {
       const latest = await bridge.core.getHarnessInstructionDocuments(project);
+      if (request !== refreshToken.current) return;
       setDocuments(latest.documents);
       setRevision(latest.revision);
-      if (latest.revision !== draftRevision) {
-        if (draftDirty) {
+      const current = editorState.current;
+      const currentDraftDirty = JSON.stringify(current.draft) !== JSON.stringify(current.baseDraft);
+      if (latest.revision !== current.draftRevision) {
+        if (currentDraftDirty) {
           setConflict(true);
           setError('Список обновлён, но черновик основан на более старой ревизии. Сравните актуальный документ перед продолжением.');
         } else {
-          const current = latest.documents.find((doc) => doc.id === editing);
-          const nextDraft = current ? asInput(current) : fresh();
-          setDraft(nextDraft);
-          setBaseDraft(nextDraft);
-          setDraftRevision(latest.revision);
+          const currentDoc = latest.documents.find((doc) => doc.id === current.editing);
+          const nextDraft = currentDoc ? asInput(currentDoc) : fresh();
+          updateDraft(nextDraft);
+          updateBaseDraft(nextDraft);
+          updateDraftRevision(latest.revision);
           setConflict(false);
         }
       }
     } catch (error) {
-      setError(cleanErr(error));
+      if (request === refreshToken.current) setError(cleanErr(error));
+    } finally {
+      if (request === refreshToken.current) {
+        refreshPending.current = false;
+        setRefreshing(false);
+      }
     }
   };
+  useEffect(
+    () => () => {
+      refreshToken.current += 1;
+      refreshPending.current = false;
+    },
+    [project],
+  );
   return (
     <details className="harness-snapshot">
       <summary>Редактор документов инструкций</summary>
-      <fieldset disabled={busy}>
+      <fieldset disabled={busy || refreshing}>
+        {refreshing && <p className="harness-meta">Обновление списка документов… Редактор временно заблокирован.</p>}
         <Field label="Документ">
           <Select
             ariaLabel="Редактируемый документ"
@@ -242,7 +287,7 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
           />
         </Field>
         <Field label="Название / ID документа">
-          <Input disabled={!!editing} value={draft.id} onChange={(event) => setDraft({ ...draft, id: event.target.value })} />
+          <Input disabled={!!editing} value={draft.id} onChange={(event) => updateDraft({ ...draft, id: event.target.value })} />
         </Field>
         <Field label="Уровень инструкции">
           <Select
@@ -250,7 +295,7 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
             disabled={!!editing}
             value={draft.level}
             options={Object.entries(LEVEL).map(([value, label]) => ({ value: value as HarnessDocumentInput['level'], label }))}
-            onChange={(level) => setDraft({ ...draft, level, ...(level === 'stage' ? { stage: stageId } : { stage: undefined }) })}
+            onChange={(level) => updateDraft({ ...draft, level, ...(level === 'stage' ? { stage: stageId } : { stage: undefined }) })}
           />
         </Field>
         {draft.level === 'stage' && <p className="harness-meta">Область документа: этап {draft.stage ?? stageId}</p>}
@@ -273,11 +318,12 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
             <Button
               disabled={revision === undefined}
               onClick={() => {
+                if (refreshPending.current) return;
                 const current = documents.find((doc) => doc.id === editing);
                 const nextDraft = current ? asInput(current) : fresh();
-                setDraft(nextDraft);
-                setBaseDraft(nextDraft);
-                setDraftRevision(revision);
+                updateDraft(nextDraft);
+                updateBaseDraft(nextDraft);
+                updateDraftRevision(revision);
                 setConflict(false);
                 setError('');
               }}
@@ -286,7 +332,8 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
             </Button>
             <Button
               onClick={() => {
-                setDraftRevision(revision);
+                if (refreshPending.current) return;
+                updateDraftRevision(revision);
                 setConflict(false);
                 setError('');
               }}
@@ -301,7 +348,7 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
             <input
               type="checkbox"
               checked={draft.defaultEnabled ?? true}
-              onChange={(event) => setDraft({ ...draft, defaultEnabled: event.target.checked })}
+              onChange={(event) => updateDraft({ ...draft, defaultEnabled: event.target.checked })}
             />{' '}
             Включён по умолчанию в своей области
           </span>
@@ -310,7 +357,7 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
           label="Текст документа"
           hint="Для формального правила выделите точную цитату, затем добавьте ключ, область и ожидаемое значение. Остальной текст требует содержательной проверки."
         >
-          <TextArea ref={text} rows={7} value={draft.text} onChange={(event) => setDraft({ ...draft, text: event.target.value })} />
+          <TextArea ref={text} rows={7} value={draft.text} onChange={(event) => updateDraft({ ...draft, text: event.target.value })} />
         </Field>
         <Button onClick={addRule}>Добавить выделенное правило</Button>
         {draft.rules.map((item, index) => (
@@ -327,7 +374,7 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
                 <Input value={item.value} onChange={(event) => rule(index, { value: event.target.value })} />
               </Field>
             </div>
-            <Button onClick={() => setDraft({ ...draft, rules: draft.rules.filter((_, position) => position !== index) })}>
+            <Button onClick={() => updateDraft({ ...draft, rules: draft.rules.filter((_, position) => position !== index) })}>
               Удалить правило {index + 1}
             </Button>
           </section>
