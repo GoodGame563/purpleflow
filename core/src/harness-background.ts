@@ -1,10 +1,11 @@
 import { backgroundDigest } from './background/authority.js';
-import { MAX_WIRE_PAGE_BYTES, parseWirePage, pageImportStream } from './background/pages.js';
+import { MAX_WIRE_PAGE_BYTES, MAX_WIRE_CURSOR_BYTES, parseWirePage, pageImportStream } from './background/pages.js';
 import type { BackgroundOwnedCommand } from './background/graph-port.js';
 import type { BackgroundClaim, BackgroundSnapshot } from './model/background.js';
 import type { HarnessRun } from './model/harness.js';
 import type { RunResult } from './proc.js';
 import type { LocalOwnerPort, StopRef } from './windows-receipts.js';
+import { compileGraph } from './harness-graph.js';
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const hash = /^[a-f0-9]{64}$/;
@@ -45,6 +46,23 @@ export function backgroundOutcomeFault(run: HarnessRun): string | undefined {
   for (const row of rows) {
     const execution = row.backgroundProgram;
     const last = execution?.commands.at(-1);
+    for (const [index, command] of (execution?.commands ?? []).entries()) {
+      if (
+        !Object.hasOwn(command, 'previousCursor') ||
+        (command.previousCursor !== null &&
+          (typeof command.previousCursor !== 'string' || Buffer.byteLength(command.previousCursor) > MAX_WIRE_CURSOR_BYTES))
+      )
+        return 'Background command has no exact bounded input cursor';
+      if (execution!.stream === null && command.previousCursor !== null) return 'Ordinary background command has an import cursor';
+      const prior = execution!.commands[index - 1];
+      if (prior && (!prior.wire || prior.wire.done || command.previousCursor !== prior.wire.nextCursor))
+        return 'Background command input cursor contradicts its prior page';
+    }
+    if (execution && execution.stream !== null && last) {
+      const cursor = last.state === 'committed' ? (last.wire?.nextCursor ?? last.previousCursor) : last.previousCursor;
+      if (execution.cursor !== cursor || execution.nextPage !== last.pageNo + Number(last.state === 'committed'))
+        return 'Background page boundary contradicts its exact command input';
+    }
     if (
       row.status === 'passed' &&
       (!execution ||
@@ -73,6 +91,23 @@ export function backgroundOutcomeFault(run: HarnessRun): string | undefined {
       rows.some((row) => row.unknown || ['pending', 'running', 'waiting', 'blocked'].includes(row.status)))
   )
     return 'Passed background graph contradicts its stage outcomes';
+  if (run.status === 'passed' && run.workflow.version === 2) {
+    const graph = run.workflow;
+    const current = run.attempts.at(-1)!.stages;
+    const latest = new Map(current.map((row) => [row.stageId, row]));
+    for (const row of current) {
+      if (row.status !== 'failed' || row.returned) continue;
+      const failures = graph.edges.filter((edge) => edge.from === row.stageId && edge.on === 'fail');
+      if (!failures.length || failures.some((edge) => Object.hasOwn(edge, 'maxReturns')))
+        return 'Passed background graph has an unhandled failed execution';
+    }
+    for (const id of compileGraph(graph).order) {
+      const incoming = graph.edges.filter((edge) => edge.to === id && !Object.hasOwn(edge, 'maxReturns'));
+      const selected =
+        !incoming.length || incoming.some((edge) => latest.get(edge.from)?.status === (edge.on === 'pass' ? 'passed' : 'failed'));
+      if ((latest.get(id)?.status === 'skipped') === selected) return 'Passed background graph contradicts its selected route';
+    }
+  }
   return undefined;
 }
 export function ownedCommandStopped(command: BackgroundOwnedCommand, owner: LocalOwnerPort): boolean {

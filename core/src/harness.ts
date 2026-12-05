@@ -25,7 +25,7 @@ import { pinKey } from './services/snapshots.js';
 import type { HarnessBackgroundSupport, BackgroundOwnedCommand } from './background/graph-port.js';
 import type { BackgroundClaim, BackgroundSnapshot } from './model/background.js';
 import { MAX_WIRE_PAGE_BYTES, pageImportStream, parseWirePage } from './background/pages.js';
-import { resolveBackgroundExecutable } from './background/authority.js';
+import { backgroundDigest, resolveBackgroundExecutable } from './background/authority.js';
 import type { OwnedLaunch } from './windows-receipts.js';
 import {
   cleanOwnedOutcome,
@@ -1142,6 +1142,32 @@ export class HarnessService {
     return undefined;
   }
 
+  private backgroundPageFault(run: HarnessRun, claim: BackgroundClaim): string | undefined {
+    try {
+      for (const row of run.attempts.flatMap((attempt) => attempt.stages)) {
+        const execution = row.backgroundProgram;
+        if (!execution || execution.stream === null || execution.passId === null) continue;
+        for (const command of execution.commands) {
+          if (command.state !== 'committed') continue;
+          const actual = this.background!.journal.pages.readPageReceipt(
+            claim,
+            row.executionId!,
+            command.pageNo,
+            execution.stream,
+            execution.passId,
+            command.previousCursor,
+            command.wire!,
+          );
+          if (!actual || backgroundDigest(actual) !== backgroundDigest(command.receipt))
+            return 'Background graph receipt conflicts with its exact SQLite proof';
+        }
+      }
+    } catch {
+      return 'Background graph receipt cannot be verified against SQLite';
+    }
+    return undefined;
+  }
+
   /** Private host admission. Repeated claims never advance an existing graph. */
   async beginClaim(claim: BackgroundClaim, snapshot: BackgroundSnapshot): Promise<HarnessRun> {
     if (!this.background) throw new Error('OWNER_UNAVAILABLE: scheduled graph owner is unavailable');
@@ -1171,7 +1197,7 @@ export class HarnessService {
     const run = this.load(claim.runId);
     if (!run) return { run: null, safeToFinish: false };
     validateBackgroundRun(run, claim, this.backgroundSnapshot(run, claim));
-    const fault = this.backgroundReadFault(run);
+    const fault = this.backgroundReadFault(run) ?? this.backgroundPageFault(run, claim);
     if (fault) return { run: this.quarantineGraphSnapshot(run, fault), safeToFinish: false };
     const rows = run.attempts.flatMap((attempt) => attempt.stages);
     const terminal = ['passed', 'failed', 'blocked', 'interrupted'].includes(run.status);
@@ -1268,6 +1294,7 @@ export class HarnessService {
                 return 'quarantined' as const;
             }
           }
+          if (this.backgroundPageFault(run, claim)) return 'quarantined' as const;
           const adopted = this.adoptBackgroundClaim(claim);
           run.background!.claim = adopted;
           this.backgroundStops.delete(run.id);
@@ -1280,24 +1307,22 @@ export class HarnessService {
               if (stage.pageImport) {
                 if (!command.wire) return 'quarantined' as const;
                 command.receipt =
-                  (command.wire.done
-                    ? this.background!.journal.pages.readPageReceipt(
-                        adopted,
-                        row.executionId!,
-                        command.pageNo,
-                        execution.stream!,
-                        execution.passId!,
-                        execution.cursor,
-                        command.wire,
-                      )
-                    : null) ??
+                  this.background!.journal.pages.readPageReceipt(
+                    adopted,
+                    row.executionId!,
+                    command.pageNo,
+                    execution.stream!,
+                    execution.passId!,
+                    command.previousCursor,
+                    command.wire,
+                  ) ??
                   this.background!.journal.pages.commitPage(
                     adopted,
                     row.executionId!,
                     command.pageNo,
                     execution.stream!,
                     execution.passId!,
-                    execution.cursor,
+                    command.previousCursor,
                     command.wire,
                   );
                 command.state = 'committed';
@@ -1706,6 +1731,8 @@ export class HarnessService {
         }
         if (run.workflow.version !== 2) throw new Error('Graph transition requires workflow version 2');
         this.validateGraphRun(run);
+        const outcomeFault = backgroundOutcomeFault(run);
+        if (outcomeFault) throw new Error(outcomeFault);
         if (!fresh && inspect) await this.inspectGraph(run);
         const applied = await change(run);
         if (applied === false) return { run: structuredClone(run), launches: [] };
@@ -2061,7 +2088,12 @@ export class HarnessService {
             throw new Error('Background command reservation is unresolved');
           const prepared = this.background!.owner.prepare();
           commandRef = prepared.target.ref;
-          execution.commands.push({ pageNo: execution.nextPage, ref: structuredClone(commandRef), state: 'reserved' });
+          execution.commands.push({
+            pageNo: execution.nextPage,
+            previousCursor: execution.cursor,
+            ref: structuredClone(commandRef),
+            state: 'reserved',
+          });
           this.save(run);
           const input = task.stage.pageImport ? JSON.stringify({ cursor: execution.cursor }) : undefined;
           let admitted!: () => void;
@@ -2079,6 +2111,7 @@ export class HarnessService {
               current.stop ||
               this.backgroundStops.has(id) ||
               current.storageFault ||
+              backgroundOutcomeFault(current) ||
               this.graphFaults.has(id) ||
               this.graphFenceFault(id) ||
               !currentRow ||
@@ -2090,6 +2123,7 @@ export class HarnessService {
               !command ||
               command.state !== 'reserved' ||
               !sameStopRef(command.ref, prepared.target.ref) ||
+              command.previousCursor !== execution.cursor ||
               currentExecution?.cursor !== execution.cursor ||
               command.pageNo !== execution.nextPage
             )
@@ -2194,7 +2228,7 @@ export class HarnessService {
             command.pageNo,
             execution.stream!,
             execution.passId!,
-            execution.cursor,
+            command.previousCursor,
             command.wire,
           );
           command.state = 'committed';

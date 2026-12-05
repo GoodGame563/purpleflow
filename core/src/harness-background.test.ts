@@ -16,7 +16,7 @@ import { createLocalOwnerPort, type OwnedLaunch } from './windows-receipts.js';
 
 // These tests use synthetic command results/stop receipts, never a native helper
 // or Python execution. They qualify graph bookkeeping, not Windows ownership.
-async function fixture(t: TestContext, page = true, loop = false) {
+async function fixture(t: TestContext, page = true, loop = false, pageSize = 3, handledFailure = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-background-'));
   const tempRoot = path.resolve(os.tmpdir());
   assert.ok(path.resolve(dir).startsWith(tempRoot + path.sep));
@@ -48,6 +48,10 @@ async function fixture(t: TestContext, page = true, loop = false) {
     ],
     edges: loop ? [{ from: 'python', to: 'python', on: 'fail', maxReturns: 1 }] : [],
   };
+  if (handledFailure) {
+    workflow.stages.push({ ...workflow.stages[0], id: 'handled' });
+    workflow.edges.push({ from: 'python', to: 'handled', on: 'fail' });
+  }
   let journal = new SqliteBackgroundJournal(data);
   const owner = createLocalOwnerPort(data, randomUUID(), {
     exe: process.execPath,
@@ -78,6 +82,7 @@ async function fixture(t: TestContext, page = true, loop = false) {
   let beforeReady: (() => Promise<void>) | undefined;
   let receipt = true;
   let exitCodes = [0];
+  let recordCount = 5;
   const fake = (target: HarnessService) =>
     Object.defineProperty(target, 'executeProgram', {
       configurable: true,
@@ -97,7 +102,7 @@ async function fixture(t: TestContext, page = true, loop = false) {
             JSON.stringify({ version: 1, ...execution.launch.target.ref, localStop: 'verified' }),
           );
         const start = Number(cursor ?? 0);
-        const end = Math.min(start + 3, 5);
+        const end = Math.min(start + pageSize, recordCount);
         const stdout = execution.page
           ? JSON.stringify({
               records: Array.from({ length: end - start }, (_, i) => ({
@@ -106,7 +111,7 @@ async function fixture(t: TestContext, page = true, loop = false) {
                 value: 'PRIVATE_PAGE_VALUE',
               })),
               nextCursor: end > start ? String(end) : null,
-              done: end === 5,
+              done: end === recordCount,
             })
           : 'ordinary result';
         return {
@@ -169,6 +174,9 @@ async function fixture(t: TestContext, page = true, loop = false) {
     withExitCodes: (codes: number[]) => {
       exitCodes = codes;
     },
+    withRecordCount: (count: number) => {
+      recordCount = count;
+    },
     settled,
     async reopen() {
       journal.close();
@@ -181,6 +189,77 @@ async function fixture(t: TestContext, page = true, loop = false) {
     },
   };
 }
+
+async function provedBeforeSqlFixture(t: TestContext) {
+  const f = await fixture(t);
+  const write = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(f.service), 'writeRun')!.value.bind(f.service) as (
+    run: HarnessRun,
+  ) => void;
+  let exact = '';
+  Object.defineProperty(f.service, 'writeRun', {
+    value: (run: HarnessRun) => {
+      write(run);
+      const command = run.attempts[0].stages[0].backgroundProgram?.commands[0];
+      if (!run.storageFault && command?.state === 'proved' && command.wire && !command.wire.done)
+        exact = fs.readFileSync(path.join(f.data, 'harness', 'runs', f.claim.runId + '.json'), 'utf8');
+    },
+  });
+  Object.defineProperty(f.journal.pages, 'commitPage', {
+    value: () => {
+      throw new Error('synthetic crash before SQL commit');
+    },
+  });
+  await f.service.beginClaim(f.claim, f.snapshot);
+  const tasks = Reflect.get(f.service, 'backgroundTasks') as Map<string, Set<Promise<void>>>;
+  while (tasks.get(f.claim.runId)?.size) await Promise.all([...tasks.get(f.claim.runId)!]);
+  assert.ok(exact, 'capture the actual proof flush before any SQL page transaction');
+  const file = path.join(f.data, 'harness', 'runs', f.claim.runId + '.json');
+  fs.writeFileSync(file, exact);
+  const old = structuredClone(f.claim);
+  const proof = JSON.parse(exact) as HarnessRun;
+  await f.reopen();
+  return { f, old, proof, file, exact };
+}
+
+test('proved page before SQL adopts then commits a genuine null without replaying the process', async (t) => {
+  const { f, old, proof } = await provedBeforeSqlFixture(t);
+  const row = proof.attempts[0].stages[0];
+  const program = row.backgroundProgram!;
+  const command = program.commands[0];
+  assert.throws(
+    () =>
+      f.journal.pages.readPageReceipt(old, row.executionId!, 1, program.stream!, program.passId!, command.previousCursor, command.wire!),
+    /old|missing/i,
+  );
+  assert.equal(await f.service.recoverClaim(old, f.snapshot), 'running');
+  f.refreshClaim();
+  const done = await f.settled();
+  assert.equal(done.run?.status, 'passed');
+  assert.equal(done.safeToFinish, true);
+  assert.equal(done.run!.attempts[0].stages[0].backgroundProgram!.commands[0].ref.attemptId, command.ref.attemptId);
+  assert.deepEqual(
+    f.effects.map((effect) => effect.cursor),
+    [null, '3'],
+  );
+});
+
+test('unknown receipt at a proved pre-SQL boundary prevents commit and a new process', async (t) => {
+  const { f, old, proof, file, exact } = await provedBeforeSqlFixture(t);
+  Object.defineProperty(f.journal.pages, 'readPageReceipt', {
+    value: () => {
+      throw new Error('receipt state is unknown');
+    },
+  });
+  const phase = await f.service.recoverClaim(old, f.snapshot);
+  f.refreshClaim();
+  if (phase === 'running') await f.settled(); // Drain only the pre-fix synthetic counterexample.
+  assert.equal(phase, 'quarantined');
+  assert.equal(f.effects.length, 1);
+  const row = proof.attempts[0].stages[0];
+  const program = row.backgroundProgram!;
+  assert.equal(f.journal.pages.openPass(f.claim, row.executionId!, program.stream!).cursor, null);
+  assert.equal(fs.readFileSync(file, 'utf8'), exact);
+});
 
 test('synthetic owned graph commits 3+2 pages once and public history omits private proof', async (t) => {
   const f = await fixture(t);
@@ -573,6 +652,176 @@ test('contradictory terminal owned outcomes quarantine reads and recovery withou
     const before = fs.readFileSync(file);
     assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, false);
     assert.ok((await f.service.get(f.claim.runId))?.quarantineReason);
+    assert.equal(await f.service.recoverClaim(f.claim, f.snapshot), 'quarantined');
+    assert.deepEqual(f.journal.bindings.activeClaims()[0], f.claim);
+    assert.deepEqual(fs.readFileSync(file), before);
+  }
+});
+
+test('review passed aggregate with a sole unhandled genuine failure', async (t) => {
+  const f = await fixture(t, false, false);
+  f.withExitCodes([7]);
+  await f.service.beginClaim(f.claim, f.snapshot);
+  const completed = await f.settled();
+  assert.equal(completed.run?.status, 'failed');
+  const file = path.join(f.data, 'harness', 'runs', f.claim.runId + '.json');
+  const run = JSON.parse(fs.readFileSync(file, 'utf8'));
+  run.status = 'passed';
+  delete run.stop;
+  run.candidateSha = run.baseSha;
+  fs.writeFileSync(file, JSON.stringify(run));
+  const checked = await f.service.inspectClaim(f.claim);
+  assert.equal(checked.safeToFinish, false, 'sole unhandled failure cannot justify passed aggregate');
+});
+
+test('a handled genuine failure remains eligible for a passed aggregate', async (t) => {
+  const f = await fixture(t, false, false, 3, true);
+  f.withExitCodes([7, 0]);
+  await f.service.beginClaim(f.claim, f.snapshot);
+  const done = await f.settled();
+  assert.equal(done.run?.status, 'passed');
+  assert.equal(done.safeToFinish, true);
+  assert.equal(done.run!.attempts[0].stages[0].status, 'failed');
+  assert.equal(done.run!.attempts[0].stages[0].returned, undefined);
+  const old = structuredClone(f.claim);
+  await f.reopen();
+  assert.equal(await f.service.recoverClaim(old, f.snapshot), 'passed');
+  f.refreshClaim();
+  assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, true);
+  assert.equal(f.effects.length, 2);
+});
+
+test('an exhausted bounded failure cannot become a passed aggregate by changing only the header', async (t) => {
+  const f = await fixture(t, false, true);
+  f.withExitCodes([7]);
+  await f.service.beginClaim(f.claim, f.snapshot);
+  assert.equal((await f.settled()).run?.status, 'failed');
+  const file = path.join(f.data, 'harness', 'runs', f.claim.runId + '.json');
+  const run = JSON.parse(fs.readFileSync(file, 'utf8')) as HarnessRun;
+  run.status = 'passed';
+  delete run.stop;
+  run.candidateSha = run.baseSha;
+  fs.writeFileSync(file, JSON.stringify(run));
+  assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, false);
+  assert.equal(await f.service.recoverClaim(f.claim, f.snapshot), 'quarantined');
+  assert.equal(f.effects.length, 2);
+});
+
+test('review committed graph receipt conflicts with actual SQLite receipt', async (t) => {
+  const f = await fixture(t);
+  await f.service.beginClaim(f.claim, f.snapshot);
+  await f.settled();
+  const file = path.join(f.data, 'harness', 'runs', f.claim.runId + '.json');
+  const run: HarnessRun = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const row = run.attempts[0].stages[0];
+  const e = row.backgroundProgram!;
+  const [first, final] = e.commands;
+  assert.ok(final.wire!.done);
+  const sql = f.journal.pages.readPageReceipt(
+    f.claim,
+    row.executionId!,
+    final.pageNo,
+    e.stream!,
+    e.passId!,
+    first.wire!.nextCursor!,
+    final.wire!,
+  );
+  assert.equal(sql?.insertedCount, 2);
+  final.receipt!.insertedCount = 0;
+  fs.writeFileSync(file, JSON.stringify(run));
+  const old = structuredClone(f.claim);
+  await f.reopen();
+  assert.equal(await f.service.recoverClaim(old, f.snapshot), 'quarantined', 'conflicting SQLite/graph receipt must not pass');
+});
+
+test('all committed JSON page receipts must match SQLite before finish or claim adoption', async (t) => {
+  const f = await fixture(t);
+  await f.service.beginClaim(f.claim, f.snapshot);
+  assert.equal((await f.settled()).safeToFinish, true, 'genuine nonterminal and terminal receipts verify');
+  const file = path.join(f.data, 'harness', 'runs', f.claim.runId + '.json');
+  const original = JSON.parse(fs.readFileSync(file, 'utf8')) as HarnessRun;
+  for (const index of [0, 1]) {
+    const changed = structuredClone(original);
+    changed.attempts[0].stages[0].backgroundProgram!.commands[index].receipt!.insertedCount = 0;
+    fs.writeFileSync(file, JSON.stringify(changed));
+    assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, false);
+  }
+  const old = structuredClone(f.claim);
+  await f.reopen();
+  const before = fs.readFileSync(file);
+  const claims = f.journal.bindings.activeClaims();
+  const database = fs.readFileSync(path.join(f.data, 'background.sqlite'));
+  assert.equal(await f.service.recoverClaim(old, f.snapshot), 'quarantined');
+  assert.deepEqual(f.journal.bindings.activeClaims(), claims);
+  assert.deepEqual(fs.readFileSync(file), before);
+  assert.deepEqual(fs.readFileSync(path.join(f.data, 'background.sqlite')), database);
+  assert.equal(f.effects.length, 2);
+});
+
+test('one-page nonempty finals retain their exact nonzero input cursor', async (t) => {
+  const f = await fixture(t, true, false, 5);
+  await f.service.beginClaim(f.claim, f.snapshot);
+  assert.equal((await f.settled()).safeToFinish, true);
+  f.journal.finish(f.claim.runId, 'passed');
+  f.withRecordCount(10);
+  f.journal.bindings.claimCurrent('schedule', 1, 1, 'manual');
+  f.refreshClaim();
+  await f.service.beginClaim(f.claim, f.snapshot);
+  const done = await f.settled();
+  assert.equal(done.safeToFinish, true);
+  const command = done.run!.attempts[0].stages[0].backgroundProgram!.commands[0];
+  assert.equal(command.previousCursor, '5');
+  assert.equal(command.wire!.nextCursor, '10');
+  assert.equal(command.wire!.done, true);
+  const old = structuredClone(f.claim);
+  await f.reopen();
+  assert.equal(await f.service.recoverClaim(old, f.snapshot), 'passed');
+  f.refreshClaim();
+  assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, true);
+  assert.deepEqual(
+    f.effects.map((effect) => effect.cursor),
+    [null, '5'],
+  );
+});
+
+test('abandoned page prefixes remain verifiable after a bounded fail return and adoption', async (t) => {
+  const f = await fixture(t, true, true);
+  f.withExitCodes([0, 7, 0]);
+  await f.service.beginClaim(f.claim, f.snapshot);
+  const done = await f.settled();
+  assert.equal(done.run?.status, 'passed');
+  assert.equal(done.safeToFinish, true);
+  const rows = done.run!.attempts[0].stages;
+  assert.equal(rows[0].returned, true);
+  assert.equal(rows[0].backgroundProgram!.phase, 'abandoned');
+  assert.equal(rows[0].backgroundProgram!.commands[0].receipt!.insertedCount, 3);
+  assert.equal(rows[1].backgroundProgram!.commands[0].previousCursor, '3');
+  assert.deepEqual(
+    f.effects.map((effect) => effect.cursor),
+    [null, '3', '3'],
+  );
+  const old = structuredClone(f.claim);
+  await f.reopen();
+  assert.equal(await f.service.recoverClaim(old, f.snapshot), 'passed');
+  f.refreshClaim();
+  assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, true);
+  assert.equal(f.effects.length, 3);
+});
+
+test('missing, altered or oversized input cursors quarantine without inferring legacy proof', async (t) => {
+  const f = await fixture(t);
+  await f.service.beginClaim(f.claim, f.snapshot);
+  await f.settled();
+  const file = path.join(f.data, 'harness', 'runs', f.claim.runId + '.json');
+  const original = JSON.parse(fs.readFileSync(file, 'utf8')) as HarnessRun;
+  for (const cursor of [undefined, 'wrong', 'x'.repeat(16 * 1024 + 1)]) {
+    const run = structuredClone(original);
+    const command = run.attempts[0].stages[0].backgroundProgram!.commands[1];
+    if (cursor === undefined) delete (command as Partial<typeof command>).previousCursor;
+    else command.previousCursor = cursor;
+    fs.writeFileSync(file, JSON.stringify(run));
+    const before = fs.readFileSync(file);
+    assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, false);
     assert.equal(await f.service.recoverClaim(f.claim, f.snapshot), 'quarantined');
     assert.deepEqual(f.journal.bindings.activeClaims()[0], f.claim);
     assert.deepEqual(fs.readFileSync(file), before);

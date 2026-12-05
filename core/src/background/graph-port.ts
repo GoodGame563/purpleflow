@@ -13,6 +13,8 @@ import type { LocalOwnerPort, StopRef } from '../windows-receipts.js';
 /** Private durable graph metadata. Never accepted as renderer authority. */
 export type BackgroundOwnedCommand = {
   pageNo: number;
+  /** Exact input cursor, persisted at reservation before READY/START. */
+  previousCursor: string | null;
   ref: StopRef;
   state: 'reserved' | 'issued' | 'proved' | 'committed';
   /** Full bounded result of this exact owned command, saved before committing its data. */
