@@ -1,4 +1,5 @@
 import type { HarnessGraph } from './harness.js';
+import type { LocalOwnerPort, StopRef } from '../windows-receipts.js';
 
 /** Persistent background scheduling and import journal contracts. */
 export type BackgroundClaim = {
@@ -35,6 +36,14 @@ export type PageCommitReceipt = {
 };
 
 export interface BackgroundPages {
+  /** Internal privileged graph call: Graph must bind this StopRef to the persisted issued command first. */
+  abandonPass(
+    claim: BackgroundClaim,
+    executionId: string,
+    stream: string,
+    passId: string,
+    stop: { ref: StopRef; owner: LocalOwnerPort },
+  ): { outcome: 'abandoned'; cursor: string | null };
   openPass(claim: BackgroundClaim, executionId: string, stream: string): BackgroundImportCheckpoint;
   commitPage(
     claim: BackgroundClaim,

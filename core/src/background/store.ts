@@ -20,7 +20,7 @@ import { validatePage } from './import.js';
 import { ensureJobQueueSchema, migrateJobQueueSchema5 } from '../sites/queue.js';
 
 const MINUTE = 60_000;
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 
 function safeInteger(value: number, label: string): void {
   if (!Number.isSafeInteger(value)) throw new RangeError(`${label} must be a safe integer`);
@@ -110,11 +110,18 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         currentVersion !== 3 &&
         currentVersion !== 4 &&
         currentVersion !== 5 &&
+        currentVersion !== 6 &&
         currentVersion !== SCHEMA_VERSION
       ) {
         throw new Error(`Unsupported background journal schema ${currentVersion}`);
       }
-      if (currentVersion === 3 || currentVersion === 4 || currentVersion === 5 || currentVersion === SCHEMA_VERSION) {
+      if (
+        currentVersion === 3 ||
+        currentVersion === 4 ||
+        currentVersion === 5 ||
+        currentVersion === 6 ||
+        currentVersion === SCHEMA_VERSION
+      ) {
         const recoveryRows = this.db
           .prepare("SELECT blocker_json FROM participation_requests WHERE state IN ('applying','uncertain')")
           .all() as { blocker_json: unknown }[];
@@ -123,7 +130,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       this.db.exec('BEGIN IMMEDIATE');
       backgroundTransactionOpen = true;
       if (
-        currentVersion === SCHEMA_VERSION &&
+        (currentVersion === 6 || currentVersion === SCHEMA_VERSION) &&
         [
           'schedule_snapshots',
           'claim_bindings',
@@ -141,7 +148,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           'job_stream_coverage',
         ].some((table) => !this.hasTable(table))
       ) {
-        throw new Error('Schema 6 background job queue tables are incomplete; explicit repair is required');
+        throw new Error(`Schema ${currentVersion} background job queue tables are incomplete; explicit repair is required`);
       }
       if (
         currentVersion === 5 &&
@@ -157,6 +164,8 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       ) {
         throw new Error('Schema 4 background import tables are incomplete; explicit repair is required');
       }
+      if (currentVersion === SCHEMA_VERSION && !this.hasTable('graph_pass_abandonments'))
+        throw new Error('Schema 7 background abandonment table is incomplete');
       if (this.hasTable('claim_import_passes')) this.assertNoDuplicateGraphExecutions();
       this.db.exec(`
         CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -265,6 +274,14 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           PRIMARY KEY(run_id,execution_id,page_no),
           FOREIGN KEY(stream,pass_id) REFERENCES import_passes(stream,pass_id)
         );
+        CREATE TABLE IF NOT EXISTS graph_pass_abandonments (
+          run_id TEXT NOT NULL, execution_id TEXT NOT NULL, stream TEXT NOT NULL, pass_id TEXT NOT NULL,
+          generation TEXT NOT NULL, stop_ref_json TEXT NOT NULL, cursor TEXT,
+          outcome TEXT NOT NULL CHECK(outcome='abandoned'),
+          PRIMARY KEY(run_id,execution_id),
+          FOREIGN KEY(run_id,execution_id,stream) REFERENCES claim_import_passes(run_id,execution_id,stream),
+          FOREIGN KEY(stream,pass_id) REFERENCES import_passes(stream,pass_id)
+        );
         PRAGMA user_version=${SCHEMA_VERSION};
       `);
       ensureJobQueueSchema(this.db);
@@ -278,6 +295,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           this.db.exec('ALTER TABLE import_passes ADD COLUMN owner_generation TEXT');
         }
       }
+      this.assertGraphAbandonments();
       this.assertGraphImportBindings();
       this.assertJobQueueBindings();
       this.assertUniqueIndex('one_graph_execution_per_import_pass', ['pass_id']);
@@ -411,6 +429,76 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     }
   }
 
+  private assertGraphAbandonments(): void {
+    if (this.db.prepare("PRAGMA foreign_key_check('graph_pass_abandonments')").all().length)
+      throw new Error('Abandoned pass foreign key is corrupt');
+    const rows = this.db
+      .prepare(
+        `SELECT a.*,p.generation AS binding_generation,p.pass_id AS binding_pass,p.stream AS binding_stream,
+      i.done,i.owner_run_id,i.owner_generation,c.pass_id AS current_pass
+      FROM graph_pass_abandonments a LEFT JOIN claim_import_passes p ON p.run_id=a.run_id AND p.execution_id=a.execution_id
+      LEFT JOIN import_passes i ON i.stream=a.stream AND i.pass_id=a.pass_id
+      LEFT JOIN current_imports c ON c.stream=a.stream`,
+      )
+      .all() as Array<{
+      run_id: string;
+      execution_id: string;
+      stream: string;
+      pass_id: string;
+      generation: string;
+      stop_ref_json: string;
+      cursor: string | null;
+      outcome: string;
+      binding_generation: string;
+      binding_pass: string;
+      binding_stream: string;
+      done: number;
+      owner_run_id: string;
+      owner_generation: string;
+      current_pass: string | null;
+    }>;
+    for (const row of rows) {
+      let ref: Record<string, unknown>;
+      try {
+        ref = JSON.parse(row.stop_ref_json);
+      } catch {
+        throw new Error('Abandoned stop reference is corrupt');
+      }
+      if (
+        !ref ||
+        Object.keys(ref).sort().join(',') !== 'attemptId,ownerId,profileId' ||
+        Object.values(ref).some(
+          (value) => typeof value !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value),
+        ) ||
+        JSON.stringify(ref) !== row.stop_ref_json
+      )
+        throw new Error('Abandoned stop reference is corrupt');
+      const last = this.db
+        .prepare('SELECT next_cursor,done FROM graph_page_receipts WHERE run_id=? AND execution_id=? ORDER BY page_no DESC LIMIT 1')
+        .get(row.run_id, row.execution_id) as { next_cursor: string | null; done: number } | undefined;
+      const cursorKey = JSON.stringify(row.cursor);
+      if (
+        row.outcome !== 'abandoned' ||
+        row.binding_generation !== row.generation ||
+        row.binding_pass !== row.pass_id ||
+        row.binding_stream !== row.stream ||
+        row.done !== 0 ||
+        row.owner_run_id !== row.run_id ||
+        row.owner_generation !== row.generation ||
+        row.current_pass === row.pass_id ||
+        (row.cursor !== null && (typeof row.cursor !== 'string' || Buffer.byteLength(row.cursor, 'utf8') > 16384)) ||
+        last?.done === 1 ||
+        (last && last.next_cursor !== row.cursor) ||
+        !this.db
+          .prepare('SELECT 1 FROM cursor_history WHERE stream=? AND pass_id=? AND cursor_key=?')
+          .get(row.stream, row.pass_id, cursorKey) ||
+        this.db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(row.run_id, row.execution_id)
+      )
+        throw new Error('Abandoned unfinished pass binding or cursor is corrupt');
+      this.validateStream(row.stream);
+    }
+  }
+
   private assertGraphImportBindings(): void {
     const bindingViolations = this.db.prepare("PRAGMA foreign_key_check('claim_import_passes')").all();
     const receiptViolations = this.db.prepare("PRAGMA foreign_key_check('graph_page_receipts')").all();
@@ -422,11 +510,12 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       .prepare(
         `SELECT p.run_id,p.execution_id,p.stream,p.pass_id,p.generation,
                 i.done AS pass_done,i.owner_run_id,i.owner_generation,
-                c.generation AS claim_generation,b.run_id AS binding_run
+                c.generation AS claim_generation,b.run_id AS binding_run,a.run_id AS abandoned_run
          FROM claim_import_passes p
          LEFT JOIN import_passes i ON i.stream=p.stream AND i.pass_id=p.pass_id
          LEFT JOIN claims c ON c.run_id=p.run_id
          LEFT JOIN claim_bindings b ON b.run_id=p.run_id
+         LEFT JOIN graph_pass_abandonments a ON a.run_id=p.run_id AND a.execution_id=p.execution_id
          ORDER BY p.run_id,p.execution_id`,
       )
       .all() as {
@@ -440,6 +529,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       owner_generation: string | null;
       claim_generation: string | null;
       binding_run: string | null;
+      abandoned_run: string | null;
     }[];
     const boundExecutions = new Set<string>();
     const passBindings = new Map<string, (typeof passes)[number]>();
@@ -468,7 +558,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         typeof row.binding_run !== 'string' ||
         row.owner_run_id !== row.run_id ||
         row.owner_generation !== row.generation ||
-        (row.pass_done === 0 && row.claim_generation !== row.generation) ||
+        (row.pass_done === 0 && row.claim_generation !== row.generation && row.abandoned_run !== row.run_id) ||
         row.binding_run !== row.run_id
       ) {
         throw new Error('Graph execution page binding is incomplete or inconsistent');
