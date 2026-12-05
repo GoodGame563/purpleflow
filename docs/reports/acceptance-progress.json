@@ -617,41 +617,84 @@
           "jointEvidence": []
         }
       ]
+    },
+    {
+      "baselineCommit": "d26c04a27a7732f0e333cb2274449362bbe9075a",
+      "path": "docs/reports/acceptance-progress.json",
+      "sha256": "9ee057425c212470044453a9376d4b81ddb079bc3d73d1b2e11acd4e742102f0",
+      "previousLastAssessment": {
+        "assessedAt": "2026-12-05T23:00:21.781Z",
+        "assessedRevision": "b087b4173c406922d88054204cfe5424e0f7bcac",
+        "codeRevision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+        "scope": "owner-scope-update-before-final-audit",
+        "decision": "D-20",
+        "updatedItems": ["ACCEPT-02.03", "ACCEPT-19.10"],
+        "movedItems": [
+          {
+            "from": "ACCEPT-02.06",
+            "to": "ACCEPT-19.10"
+          }
+        ],
+        "updatedParents": ["ACCEPT-02", "ACCEPT-19"],
+        "statusReconciliation": "Условие чистого ПК снято владельцем; новая .02.03 in_review, прежняя непроверка сохранена в истории. .02.06 перенесён целиком в .19.10, blocked с известным Windows ON / Harness OFF и отсутствующим новым login. Остальные 178 строк глубоко неизменны. Все девять текущих строк 02 in_review, родитель open до отдельного финального аудита; owner witness выхода через трей не является машинным exit 0.",
+        "carriedForward": {
+          "fromRegistryRevision": "a2315b25c97d17815cb537f3039067aa91ae9f1a",
+          "fromRegistrySha256": "74abe5a45442e9be0d86bb6dd2284bb71d3861d5f15e80e347ecb47f0753690e",
+          "itemCount": 178,
+          "unchanged": true
+        },
+        "counts": {
+          "unverified": 6,
+          "planned": 37,
+          "in_progress": 82,
+          "in_review": 9,
+          "accepted": 41,
+          "blocked": 5
+        },
+        "acceptedParents": 2,
+        "parentCount": 19,
+        "itemCount": 180,
+        "nearestEndToEndOutcome": "ACCEPT-02: nine current items in_review, 0/9 accepted; separate final audit and joint decision pending. ACCEPT-03 accepted in D-19 configuration scope. ACCEPT-19.10 remains blocked/deferred; no autostart implementation is started."
+      }
     }
   ],
   "lastAssessment": {
-    "assessedAt": "2026-12-05T23:00:21.781Z",
-    "assessedRevision": "b087b4173c406922d88054204cfe5424e0f7bcac",
+    "assessedAt": "2026-12-05T23:11:50Z",
+    "assessedRevision": "d26c04a27a7732f0e333cb2274449362bbe9075a",
     "codeRevision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
-    "scope": "owner-scope-update-before-final-audit",
-    "decision": "D-20",
-    "updatedItems": ["ACCEPT-02.03", "ACCEPT-19.10"],
-    "movedItems": [
-      {
-        "from": "ACCEPT-02.06",
-        "to": "ACCEPT-19.10"
-      }
+    "scope": "incremental-final-acceptance",
+    "decision": "D-20 final audit PASS",
+    "updatedItems": [
+      "ACCEPT-02.01",
+      "ACCEPT-02.02",
+      "ACCEPT-02.03",
+      "ACCEPT-02.04",
+      "ACCEPT-02.05",
+      "ACCEPT-02.07",
+      "ACCEPT-02.08",
+      "ACCEPT-02.09",
+      "ACCEPT-02.10"
     ],
-    "updatedParents": ["ACCEPT-02", "ACCEPT-19"],
-    "statusReconciliation": "Условие чистого ПК снято владельцем; новая .02.03 in_review, прежняя непроверка сохранена в истории. .02.06 перенесён целиком в .19.10, blocked с известным Windows ON / Harness OFF и отсутствующим новым login. Остальные 178 строк глубоко неизменны. Все девять текущих строк 02 in_review, родитель open до отдельного финального аудита; owner witness выхода через трей не является машинным exit 0.",
+    "updatedParents": ["ACCEPT-02"],
+    "statusReconciliation": "Независимый финальный аудит подтвердил PASS девяти действующих подпунктов ACCEPT-02 и совместного сценария в объёме D-20. ACCEPT-02 принят. ACCEPT-19.10 остаётся blocked и отложен; прежнее owner-reported свидетельство сохранено отдельно без приписывания машинной трассы.",
     "carriedForward": {
-      "fromRegistryRevision": "a2315b25c97d17815cb537f3039067aa91ae9f1a",
-      "fromRegistrySha256": "74abe5a45442e9be0d86bb6dd2284bb71d3861d5f15e80e347ecb47f0753690e",
-      "itemCount": 178,
+      "fromRegistryRevision": "d26c04a27a7732f0e333cb2274449362bbe9075a",
+      "fromRegistrySha256": "9ee057425c212470044453a9376d4b81ddb079bc3d73d1b2e11acd4e742102f0",
+      "itemCount": 171,
       "unchanged": true
     },
     "counts": {
       "unverified": 6,
       "planned": 37,
       "in_progress": 82,
-      "in_review": 9,
-      "accepted": 41,
+      "in_review": 0,
+      "accepted": 50,
       "blocked": 5
     },
-    "acceptedParents": 2,
+    "acceptedParents": 3,
     "parentCount": 19,
     "itemCount": 180,
-    "nearestEndToEndOutcome": "ACCEPT-02: nine current items in_review, 0/9 accepted; separate final audit and joint decision pending. ACCEPT-03 accepted in D-19 configuration scope. ACCEPT-19.10 remains blocked/deferred; no autostart implementation is started."
+    "nearestEndToEndOutcome": "ACCEPT-02: 9/9 current D-20 items accepted; 50/180 items and 3/19 parents accepted. This is a scoped acceptance and does not imply completion of other roadmap criteria. ACCEPT-19.10 remains blocked/deferred."
   },
   "allowedItemStatuses": ["unverified", "planned", "in_progress", "in_review", "accepted", "blocked"],
   "criteria": [
@@ -1019,7 +1062,7 @@
     {
       "id": "ACCEPT-02",
       "title": "Скриптовое исполнение и расписания",
-      "status": "open",
+      "status": "accepted",
       "jointEvidence": [
         {
           "revision": null,
@@ -1037,6 +1080,26 @@
           "sourceSha256": "57AD2C661C16503114EF79D80561F37F649BBEBE5FC7516462982155FCB55A53",
           "secondPcBuildIndependentlyVerified": false,
           "relationToAssessment": "Не измеренный здесь прогон: SHA второй сборки, PID, exit code, сырые логи и приборный счётчик LLM не представлены. Инструментальные доказательства bc239fc учитываются отдельно; D-20 и owner witness не заменяют финальный аудит."
+        },
+        {
+          "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+          "scope": "ACCEPT-02 V1 joint scenario under D-20; nine retained items .01–.05 and .07–.10",
+          "result": "Final independent audit PASS for all nine current items and the revised joint scenario. Recommend acceptance of ACCEPT-02; total 50/180 accepted items and 3/19 accepted parents. Existing owner-reported partial evidence remains preserved. Owner tray-exit report is a personal witness only; no measured external PID/exit/SHA is claimed. ACCEPT-19.10 remains blocked/deferred for autostart discrepancy and missing real Windows login.",
+          "checks": [
+            "D:/codex-evidence/accept02-final-bc239fc/stock-receipt.json",
+            "D:/codex-evidence/accept02-public-core-bc239fc/receipt.json",
+            "D:/codex-evidence/accept02-overlap-post-astra-7ffc673d/report.txt",
+            "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json",
+            "D:/codex-evidence/accept02-owner-followup-20261206/owner-statement.json"
+          ],
+          "review": [],
+          "audit": ["D:/codex-evidence/accept02-d20-final-independent-d26c04a/final-audit.md"],
+          "visual": ["D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json"],
+          "partial": false,
+          "auditor": "Independent final product audit under D-20",
+          "auditSha256": "b8241fc45a4fbcd2d0d14c407a17edfa67cde8dacee1556d2a8f1d22a8938caa",
+          "manifestSha256": "813c4bcf380ef80987084f195e818b950c7c17f947fc307f87bb3ec9c5bceb3e",
+          "relationToAssessment": "Joint acceptance is limited to the nine current ACCEPT-02 items under D-20 and tested code revision bc239fc; no acceptance of ACCEPT-19.10 or other roadmap criteria."
         }
       ],
       "items": [
@@ -1044,7 +1107,7 @@
           "id": "ACCEPT-02.01",
           "requirement": "Python-сценарий запускается вручную из GUI и возвращает результат.",
           "expectedEvidence": "Действия, выход процесса и артефакт запуска.",
-          "status": "in_review",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "41616851dce8759ca1a915ed4a3b3c7598f8aabf",
@@ -1079,16 +1142,30 @@
               "visual": ["D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json"],
               "partial": true,
               "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+            },
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Финальный независимый аудит ACCEPT-02 по D-20, подпункт ACCEPT-02.01",
+              "result": "Аудитор: PASS. Ручной Run now завершился passed и отображался в GUI; итоговое независимое аудирование подтвердило критерий.",
+              "checks": [
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json",
+                "D:/codex-evidence/accept02-final-bc239fc/stock-receipt.json"
+              ],
+              "review": [],
+              "audit": ["D:/codex-evidence/accept02-d20-final-independent-d26c04a/final-audit.md"],
+              "visual": ["D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json"],
+              "partial": false,
+              "relationToAssessment": "Финальное независимое подтверждение ACCEPT-02.01 в действующем объёме D-20; см. общий jointEvidence ACCEPT-02 и финальный отчёт аудитора."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Ручной GUI запуск завершился результатом на кандидате bc239fc; отдельный финальный аудит ACCEPT-02 ожидается."
+          "assessmentNote": "Ручной Run now завершился passed и отображался в GUI; итоговое независимое аудирование подтвердило критерий."
         },
         {
           "id": "ACCEPT-02.02",
           "requirement": "Тот же сценарий запускается по сохранённому расписанию.",
           "expectedEvidence": "Конфигурация расписания и фактический запуск.",
-          "status": "in_review",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "f400ec5fc862adefec8575425738482368226da0",
@@ -1119,16 +1196,30 @@
               "visual": ["D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json"],
               "partial": true,
               "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+            },
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Финальный независимый аудит ACCEPT-02 по D-20, подпункт ACCEPT-02.02",
+              "result": "Аудитор: PASS. Сохранённое расписание выполнило автономные desktop timer-запуски; первый удержанный gate timeout сохранён, последующий запуск после resume прошёл.",
+              "checks": [
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json",
+                "D:/codex-evidence/accept02-final-bc239fc/stock-receipt.json"
+              ],
+              "review": [],
+              "audit": ["D:/codex-evidence/accept02-d20-final-independent-d26c04a/final-audit.md"],
+              "visual": ["D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json"],
+              "partial": false,
+              "relationToAssessment": "Финальное независимое подтверждение ACCEPT-02.02 в действующем объёме D-20; см. общий jointEvidence ACCEPT-02 и финальный отчёт аудитора."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Сохранённое расписание запускалось; первый запуск на удержанном gate завершился ошибкой, последующий успешен. Финальный аудит ожидается."
+          "assessmentNote": "Сохранённое расписание выполнило автономные desktop timer-запуски; первый удержанный gate timeout сохранён, последующий запуск после resume прошёл."
         },
         {
           "id": "ACCEPT-02.03",
           "requirement": "Сценарий Python выполняется как программный этап без подключения и запуска агента и без OpenSpec; установленные агентные CLI допускаются.",
           "expectedEvidence": "Программный запуск без подключённого/запущенного агента и вызова OpenSpec; наличие установленного CLI не является блокером.",
-          "status": "in_review",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "41616851dce8759ca1a915ed4a3b3c7598f8aabf",
@@ -1171,17 +1262,31 @@
               "sourceSha256": "57AD2C661C16503114EF79D80561F37F649BBEBE5FC7516462982155FCB55A53",
               "secondPcBuildIndependentlyVerified": false,
               "relationToAssessment": "Не измеренный здесь прогон: SHA второй сборки, PID, exit code, сырые логи и приборный счётчик LLM не представлены. Инструментальные доказательства bc239fc учитываются отдельно; D-20 и owner witness не заменяют финальный аудит."
+            },
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Финальный независимый аудит ACCEPT-02 по D-20, подпункт ACCEPT-02.03",
+              "result": "Аудитор: PASS. Программный Python-этап выполняется без подключения/запуска агента и без OpenSpec. Установленный CLI допускается по D-20; чистый ПК не заявляется.",
+              "checks": [
+                "D:/codex-evidence/accept02-final-bc239fc/stock-receipt.json",
+                "D:/codex-evidence/accept02-owner-followup-20261206/owner-statement.json"
+              ],
+              "review": [],
+              "audit": ["D:/codex-evidence/accept02-d20-final-independent-d26c04a/final-audit.md"],
+              "visual": [],
+              "partial": false,
+              "relationToAssessment": "Финальное независимое подтверждение ACCEPT-02.03 в действующем объёме D-20; см. общий jointEvidence ACCEPT-02 и финальный отчёт аудитора."
             }
           ],
           "blocker": null,
-          "assessmentNote": "D-20 снимает только условие отсутствия установленного CLI. Старые requirement/expectedEvidence/status/blocker/evidence целиком сохранены в assessmentHistory; чистый стенд не подтверждён задним числом. Программный путь без подключения/запуска агента и без OpenSpec — in_review, .02.04 сохраняет собственную парную проверку нуля модельных вызовов.",
+          "assessmentNote": "Программный Python-этап выполняется без подключения/запуска агента и без OpenSpec. Установленный CLI допускается по D-20; чистый ПК не заявляется.",
           "scopeDecision": "D-20"
         },
         {
           "id": "ACCEPT-02.04",
           "requirement": "Ручной и фоновый запуски не вызывают LLM.",
           "expectedEvidence": "Свидетельство отсутствия модельных вызовов в обоих запусках.",
-          "status": "in_review",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "41616851dce8759ca1a915ed4a3b3c7598f8aabf",
@@ -1212,16 +1317,30 @@
               "visual": ["D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json"],
               "partial": true,
               "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+            },
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Финальный независимый аудит ACCEPT-02 по D-20, подпункт ACCEPT-02.04",
+              "result": "Аудитор: PASS. Public Core manual/tick и collision controls подтвердили нулевые четыре runner counters в проверенном программном пути. Network trace и GUI counter не заявлены.",
+              "checks": [
+                "D:/codex-evidence/accept02-public-core-bc239fc/receipt.json",
+                "D:/codex-evidence/accept02-overlap-post-astra-7ffc673d/report.txt"
+              ],
+              "review": [],
+              "audit": ["D:/codex-evidence/accept02-d20-final-independent-d26c04a/final-audit.md"],
+              "visual": [],
+              "partial": false,
+              "relationToAssessment": "Финальное независимое подтверждение ACCEPT-02.04 в действующем объёме D-20; см. общий jointEvidence ACCEPT-02 и финальный отчёт аудитора."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Public Core control показал нулевые вызовы модели; scoped native controls прошли. Сетевой trace и GUI-счётчик этим не подтверждены; финальный аудит ожидается."
+          "assessmentNote": "Public Core manual/tick и collision controls подтвердили нулевые четыре runner counters в проверенном программном пути. Network trace и GUI counter не заявлены."
         },
         {
           "id": "ACCEPT-02.05",
           "requirement": "Работа продолжается после закрытия окна приложения.",
           "expectedEvidence": "Фоновый результат после фактического закрытия окна.",
-          "status": "in_review",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
@@ -1240,16 +1359,30 @@
               ],
               "partial": true,
               "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+            },
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Финальный независимый аудит ACCEPT-02 по D-20, подпункт ACCEPT-02.05",
+              "result": "Аудитор: PASS. После фактического закрытия окна Python импортировал записи до reopen; Terra подтвердила историю после повторного открытия.",
+              "checks": [
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json",
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/background-before-reopen.json"
+              ],
+              "review": [],
+              "audit": ["D:/codex-evidence/accept02-d20-final-independent-d26c04a/final-audit.md"],
+              "visual": ["D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json"],
+              "partial": false,
+              "relationToAssessment": "Финальное независимое подтверждение ACCEPT-02.05 в действующем объёме D-20; см. общий jointEvidence ACCEPT-02 и финальный отчёт аудитора."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Импорт в фоне завершился после закрытия окна и до повторного открытия. Normal quit и tray этим не подтверждены; финальный аудит ожидается."
+          "assessmentNote": "После фактического закрытия окна Python импортировал записи до reopen; Terra подтвердила историю после повторного открытия."
         },
         {
           "id": "ACCEPT-02.07",
           "requirement": "Несколько пропущенных интервалов объединяются в один свежий запуск.",
           "expectedEvidence": "Контроль сна/простоя и число созданных запусков.",
-          "status": "in_review",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "f400ec5fc862adefec8575425738482368226da0",
@@ -1282,16 +1415,30 @@
               ],
               "partial": true,
               "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+            },
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Финальный независимый аудит ACCEPT-02 по D-20, подпункт ACCEPT-02.07",
+              "result": "Аудитор: PASS. Аудитор подтвердил recovery catch-up после контролируемого завершения; штатный tray exit подтверждён владельцем только как личное наблюдение, без измеренного exit code.",
+              "checks": [
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/restart-after-downtime.json",
+                "D:/codex-evidence/accept02-owner-followup-20261206/owner-statement.json"
+              ],
+              "review": [],
+              "audit": ["D:/codex-evidence/accept02-d20-final-independent-d26c04a/final-audit.md"],
+              "visual": ["D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json"],
+              "partial": false,
+              "relationToAssessment": "Финальное независимое подтверждение ACCEPT-02.07 в действующем объёме D-20; см. общий jointEvidence ACCEPT-02 и финальный отчёт аудитора."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Подтверждены фоновый запуск и восстановление после controlled crash. Normal quit/tray не подтверждены; финальный аудит ожидается."
+          "assessmentNote": "Аудитор подтвердил recovery catch-up после контролируемого завершения; штатный tray exit подтверждён владельцем только как личное наблюдение, без измеренного exit code."
         },
         {
           "id": "ACCEPT-02.08",
           "requirement": "Свежий запуск читает все накопившиеся записи с сохранённого курсора.",
           "expectedEvidence": "Контрольный набор накопленных записей и конечный курсор.",
-          "status": "in_review",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "f400ec5fc862adefec8575425738482368226da0",
@@ -1337,16 +1484,30 @@
               ],
               "partial": true,
               "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+            },
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Финальный независимый аудит ACCEPT-02 по D-20, подпункт ACCEPT-02.08",
+              "result": "Аудитор: PASS. Catch-up импортировал записи страницами 3+2 и достиг cursor 12/done.",
+              "checks": [
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/restart-after-downtime.json",
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/final-gui-state.json"
+              ],
+              "review": [],
+              "audit": ["D:/codex-evidence/accept02-d20-final-independent-d26c04a/final-audit.md"],
+              "visual": ["D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json"],
+              "partial": false,
+              "relationToAssessment": "Финальное независимое подтверждение ACCEPT-02.08 в действующем объёме D-20; см. общий jointEvidence ACCEPT-02 и финальный отчёт аудитора."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Подтверждены страницы 3+2, курсоры 7 и 12, уникальные записи. Финальный аудит ACCEPT-02 ожидается."
+          "assessmentNote": "Catch-up импортировал записи страницами 3+2 и достиг cursor 12/done."
         },
         {
           "id": "ACCEPT-02.09",
           "requirement": "Повторный запуск и рестарт не создают пропусков или дублей записей.",
           "expectedEvidence": "Сравнение ожидаемых и фактически импортированных идентификаторов.",
-          "status": "in_review",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "f400ec5fc862adefec8575425738482368226da0",
@@ -1394,16 +1555,30 @@
               ],
               "partial": true,
               "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+            },
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Финальный независимый аудит ACCEPT-02 по D-20, подпункт ACCEPT-02.09",
+              "result": "Аудитор: PASS. Финальная read-only сверка показала все 12 ожидаемых ID/version ровно один раз и cursor 12/done; pending work отсутствует.",
+              "checks": [
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/restart-after-downtime.json",
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/final-gui-state.json"
+              ],
+              "review": [],
+              "audit": ["D:/codex-evidence/accept02-d20-final-independent-d26c04a/final-audit.md"],
+              "visual": ["D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json"],
+              "partial": false,
+              "relationToAssessment": "Финальное независимое подтверждение ACCEPT-02.09 в действующем объёме D-20; см. общий jointEvidence ACCEPT-02 и финальный отчёт аудитора."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Подтверждён catch-up после controlled crash и отдельный следующий timer запуск. Normal quit/tray не подтверждены; финальный аудит ожидается."
+          "assessmentNote": "Финальная read-only сверка показала все 12 ожидаемых ID/version ровно один раз и cursor 12/done; pending work отсутствует."
         },
         {
           "id": "ACCEPT-02.10",
           "requirement": "Совпавшие исполнители соблюдают политику пересечения одного задания.",
           "expectedEvidence": "Конкурентный контроль без двойного исполнения одной работы.",
-          "status": "in_review",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "f400ec5fc862adefec8575425738482368226da0",
@@ -1452,10 +1627,21 @@
               "visual": [],
               "partial": true,
               "relationToAssessment": "Дополняет прежние ограниченные доказательства второго процесса в GUI, но устанавливает только отдельный Public Core ручной/tick overlap control. ACCEPT-02.10 остаётся in_review до финального аудита; родитель остаётся открытым."
+            },
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Финальный независимый аудит ACCEPT-02 по D-20, подпункт ACCEPT-02.10",
+              "result": "Аудитор: PASS. Public Core manual/timer collision control подтвердил join активного run, отдельный due claim, два passed claims, три последовательных вызова и отсутствие остаточного pending/active claim. Это не GUI race и не доказательство desktop timer button race.",
+              "checks": ["D:/codex-evidence/accept02-overlap-post-astra-7ffc673d/report.txt"],
+              "review": [],
+              "audit": ["D:/codex-evidence/accept02-d20-final-independent-d26c04a/final-audit.md"],
+              "visual": [],
+              "partial": false,
+              "relationToAssessment": "Финальное независимое подтверждение ACCEPT-02.10 в действующем объёме D-20; см. общий jointEvidence ACCEPT-02 и финальный отчёт аудитора."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Отдельный Public Core тест подтвердил соединение ручного запуска с уже активным due-run в заданной точке пересечения; прежний GUI второй процесс сам по себе такого доказательства не давал. Desktop timer и финальный аудит всего ACCEPT-02 этим тестом не подтверждаются."
+          "assessmentNote": "Public Core manual/timer collision control подтвердил join активного run, отдельный due claim, два passed claims, три последовательных вызова и отсутствие остаточного pending/active claim. Это не GUI race и не доказательство desktop timer button race."
         }
       ],
       "scopeDecision": "D-20",
