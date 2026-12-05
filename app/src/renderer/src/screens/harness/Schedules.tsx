@@ -9,7 +9,7 @@ type Props = {
   project: string;
   api: BackgroundApi;
   historyApi: Pick<CoreApi, 'listHarnessRuns'>;
-  onOpenRun: (id: string) => void;
+  prepareOpenRun: () => (id: string) => void;
   workflowDirty: boolean;
 };
 
@@ -78,7 +78,7 @@ function Programs({ preview }: { preview: BackgroundSchedulePreview }) {
   );
 }
 
-function ProjectSchedules({ project, api, historyApi, onOpenRun, workflowDirty }: Props) {
+function ProjectSchedules({ project, api, historyApi, prepareOpenRun, workflowDirty }: Props) {
   const [operations] = useState(() => new SchedulesOperations(project, api));
   const [runs, setRuns] = useState<HarnessRun[]>([]);
   const [historyError, setHistoryError] = useState('');
@@ -163,7 +163,7 @@ function ProjectSchedules({ project, api, historyApi, onOpenRun, workflowDirty }
         {activeRunId && (
           <p className="harness-note">
             Активный прогон:{' '}
-            <button className="harness-run-link mono" onClick={() => onOpenRun(activeRunId)}>
+            <button className="harness-run-link mono" onClick={() => prepareOpenRun()(activeRunId)}>
               {activeRunId}
             </button>
           </p>
@@ -171,7 +171,11 @@ function ProjectSchedules({ project, api, historyApi, onOpenRun, workflowDirty }
         <div className="harness-schedule-actions">
           <Button
             disabled={busy || (!activeRunId && (!schedule.enabled || paused || view.permission?.choice !== 'allowExact'))}
-            onClick={() => (activeRunId ? onOpenRun(activeRunId) : void operations.run(view, (result) => onOpenRun(result.runId)))}
+            onClick={() => {
+              const open = prepareOpenRun();
+              if (activeRunId) open(activeRunId);
+              else void operations.run(view, (result) => open(result.runId));
+            }}
           >
             {activeRunId ? 'Открыть текущий прогон' : 'Запустить сейчас'}
           </Button>
@@ -197,7 +201,7 @@ function ProjectSchedules({ project, api, historyApi, onOpenRun, workflowDirty }
             <ol className="harness-schedule-history">
               {history.map((run) => (
                 <li key={run.id}>
-                  <button className="harness-run-link" onClick={() => onOpenRun(run.id)}>
+                  <button className="harness-run-link" onClick={() => prepareOpenRun()(run.id)}>
                     {date(Date.parse(run.createdAt), schedule.timeZone)} · {STATUS[run.status]} · <span className="mono">{run.id}</span>
                   </button>
                   {run.quarantineReason && <p className="harness-error">История не подтверждена: {run.quarantineReason}</p>}

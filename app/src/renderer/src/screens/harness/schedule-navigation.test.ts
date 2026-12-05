@@ -2,10 +2,16 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { HarnessRun } from '@purpleflow/core';
 import { HarnessOperations } from './operations';
-import { selectScheduleRun as navigate } from './schedule-navigation';
+import { prepareScheduleNavigation } from './schedule-navigation';
 
-function selectScheduleRun(options: Omit<Parameters<typeof navigate>[0], 'fail'> & { fail?: (error: unknown) => void }) {
-  return navigate({ fail: () => assert.fail('unexpected current navigation error'), ...options });
+function selectScheduleRun({
+  runId,
+  ...options
+}: Omit<Parameters<typeof prepareScheduleNavigation>[0], 'fail'> & { runId: string; fail?: (error: unknown) => void }) {
+  return (
+    prepareScheduleNavigation({ fail: () => assert.fail('unexpected current navigation error'), ...options })?.open(runId) ??
+    Promise.resolve(false)
+  );
 }
 
 const project = 'C:/Projects/A';

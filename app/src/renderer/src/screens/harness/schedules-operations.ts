@@ -225,7 +225,7 @@ export class SchedulesOperations {
     return this.mutate(async () => {
       const result = await this.api.runBackgroundSchedule(this.project, view.state.schedule.id, view.state.schedule.revision);
       if (this.alive) onRun(result);
-      return `${result.joined ? 'Уже выполняется, открыт прогон' : 'Создан прогон'} ${result.runId}`;
+      return `${result.joined ? 'Уже выполняется прогон' : 'Создан прогон'} ${result.runId}`;
     });
   }
   resume(view: BackgroundScheduleView) {

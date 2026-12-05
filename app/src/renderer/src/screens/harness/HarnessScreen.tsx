@@ -20,7 +20,7 @@ import { KIND_OPTIONS, StageEditor } from './StageEditor';
 import { GraphEditor } from './GraphEditor';
 import { RunDetails, STATUS } from './RunDetails';
 import { Schedules } from './Schedules';
-import { selectScheduleRun } from './schedule-navigation';
+import { prepareScheduleNavigation } from './schedule-navigation';
 import { HarnessOperations, hasUnlimitedCycles, isOrdinaryRun, type HarnessOperation, type HarnessRequest } from './operations';
 
 export function HarnessScreen({ initialProject }: { initialProject?: string }) {
@@ -288,14 +288,13 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     redrawAuthority();
   };
   const scheduleSelection = operations.current.selectionRef();
-  const openScheduleRun = (id: string) =>
-    void selectScheduleRun({
+  const prepareScheduleRun = () => {
+    const navigation = prepareScheduleNavigation({
       operations: operations.current,
       selection: scheduleSelection,
-      runId: id,
       api: bridge.core,
       mounted: () => mounted.current,
-      commit: (generation) => {
+      commit: (generation, id) => {
         setSelectionEpoch(generation);
         setError('');
         setRun(null);
@@ -306,6 +305,10 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       },
       fail: (error) => setError(cleanErr(error)),
     });
+    return (id: string) => {
+      void navigation?.open(id);
+    };
+  };
   const chooseProject = (path: string) => {
     if (operations.current.busy) return;
     if (path === project) return;
@@ -732,7 +735,13 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
             )
           )}
           {project && (
-            <Schedules project={project} api={bridge.core} historyApi={bridge.core} workflowDirty={dirty} onOpenRun={openScheduleRun} />
+            <Schedules
+              project={project}
+              api={bridge.core}
+              historyApi={bridge.core}
+              workflowDirty={dirty}
+              prepareOpenRun={prepareScheduleRun}
+            />
           )}
           {project && (
             <section className="harness-history" aria-label="История прогонов">
