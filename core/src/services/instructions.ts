@@ -55,6 +55,7 @@ export interface InstructionSnapshotRequest {
 }
 
 export interface InstructionStageSnapshot extends InstructionStageChoice {
+  projectionVersion?: 2;
   activeDocs: InstructionDocument[];
   rules: InstructionRule[];
   availableDocs?: InstructionDocument[];
@@ -63,6 +64,7 @@ export interface InstructionStageSnapshot extends InstructionStageChoice {
 }
 
 export interface InstructionStageProjection extends InstructionStageSnapshot {
+  projectionVersion: 2;
   availableDocs: InstructionDocument[];
   overriddenRules: InstructionRule[];
   effectiveText: string;
@@ -333,17 +335,29 @@ function validateState(value: unknown): asserts value is InstructionState {
       if (!validId(stage.id) || !Array.isArray(stage.activeDocs) || !Array.isArray(stage.rules))
         throw new Error('Invalid instruction stage snapshot');
       for (const doc of stage.activeDocs) validateDocument(doc);
-      if (stage.effectiveText !== undefined || stage.availableDocs !== undefined || stage.overriddenRules !== undefined) {
+      if (stage.projectionVersion !== undefined && stage.projectionVersion !== 2)
+        throw new Error('Unsupported instruction projection version');
+      if (
+        stage.projectionVersion !== undefined ||
+        stage.effectiveText !== undefined ||
+        stage.availableDocs !== undefined ||
+        stage.overriddenRules !== undefined
+      ) {
         if (!Array.isArray(stage.availableDocs) || !Array.isArray(stage.overriddenRules) || typeof stage.effectiveText !== 'string')
           throw new Error('Incomplete instruction projection');
         for (const doc of stage.availableDocs) validateDocument(doc);
-        const expected = projectInstructions(stage.availableDocs, {
-          project: snapshot.project,
-          order: snapshot.order,
-          plan: snapshot.plan,
-          stages: [stage],
-        }).stages[0]!;
-        if (canonical(expected) !== canonical(stage)) throw new Error('Instruction projection mismatch');
+        // Historical snapshots keep their exact frozen text. Only a declared
+        // algorithm version may be checked by the corresponding calculation.
+        const expected =
+          stage.projectionVersion === 2
+            ? projectInstructions(stage.availableDocs, {
+                project: snapshot.project,
+                order: snapshot.order,
+                plan: snapshot.plan,
+                stages: [stage],
+              }).stages[0]!
+            : undefined;
+        if (expected && canonical(expected) !== canonical(stage)) throw new Error('Instruction projection mismatch');
       }
       for (const rule of stage.rules) {
         if (!stage.activeDocs.some((doc) => doc.id === rule.doc && doc.version === rule.version))
@@ -496,7 +510,7 @@ export function projectInstructions(
     const effectiveText = body
       ? `Приоритет инструкций: stage > project > global. Совместимые правила всех уровней сохраняются.\n\n${body}`
       : '';
-    return { ...clone(choice), activeDocs, rules, availableDocs: clone(eligible), overriddenRules, effectiveText };
+    return { ...clone(choice), projectionVersion: 2, activeDocs, rules, availableDocs: clone(eligible), overriddenRules, effectiveText };
   });
   const projection = { project: input.project, order: input.order, plan: input.plan, stages };
   return { ...projection, digest: hash(canonical(projection)) };

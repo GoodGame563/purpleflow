@@ -2027,3 +2027,27 @@ test('Harness candidate drift blocks an active workflow before later evidence', 
   assert.equal(invalidated!.status, 'blocked');
   assert.match(invalidated!.attempts[0].stages.at(-1)!.message!, /Candidate changed/);
 });
+
+test('Harness public get/save template support an unborn Git root while launch still requires a commit', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-unborn-'));
+  const project = path.join(dir, 'project');
+  fs.mkdirSync(project);
+  execFileSync('git', ['init', '-q', project]);
+  const core = new Orchestrator({
+    dataDir: path.join(dir, 'data'),
+    promptsDir: path.resolve('core/prompts'),
+    env: process.env,
+    getSettings: () => ({}) as CoreSettings,
+  });
+  t.after(() => {
+    core.kernel.closeMemoryServices();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  assert.deepEqual(await core.getHarnessWorkflow(project), defaultHarnessWorkflow());
+  const template = program("require('fs').writeFileSync('.harness/unborn-effect','x')");
+  await core.saveHarnessWorkflow(project, template);
+  assert.deepEqual(await core.getHarnessWorkflow(project), template);
+  assert.deepEqual(await core.listProjectMembers(), []);
+  await assert.rejects(core.startHarnessRun(project, 'Do not launch without a commit', template));
+  assert.equal(fs.existsSync(path.join(project, '.harness', 'unborn-effect')), false);
+});

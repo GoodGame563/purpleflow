@@ -549,3 +549,26 @@ test('ambiguous owner quotation is rejected without erasing compatible prose fro
   assert.doesNotMatch(projected.effectiveText, /Export TXT\./);
   assert.equal(projected.overriddenRules[0]!.quote, 'Export TXT.');
 });
+
+test('unversioned historical projection stays byte-exact while new captures declare their calculation version', (t) => {
+  const { dir, service } = fixture(t);
+  const captured = service.getSnapshot(service.createSnapshot(0, request()).id);
+  assert.equal(captured.stages[0]!.projectionVersion, 2);
+  const file = path.join(dir, 'instructions', 'v1.json');
+  const prior = JSON.parse(fs.readFileSync(file, 'utf8'));
+  delete prior.snapshots[0].stages[0].projectionVersion;
+  prior.snapshots[0].stages[0].effectiveText = 'Exact historical rendered text from its older algorithm.';
+  const bytes = JSON.stringify(prior, null, 2) + '\n';
+  service.close();
+  fs.writeFileSync(file, bytes);
+  const reopened = createInstructionService({ dataDir: dir });
+  try {
+    assert.deepEqual(reopened.getSnapshot(captured.id), prior.snapshots[0]);
+    assert.equal(fs.readFileSync(file, 'utf8'), bytes);
+    const next = reopened.getSnapshot(reopened.createSnapshot(reopened.revision, request({ attempt: 'new-attempt' })).id);
+    assert.equal(next.stages[0]!.projectionVersion, 2);
+    assert.deepEqual(reopened.getSnapshot(captured.id), prior.snapshots[0]);
+  } finally {
+    reopened.close();
+  }
+});

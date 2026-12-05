@@ -9,6 +9,7 @@ import * as engine from './engine.js';
 import { decide } from './gates.js';
 import { detectTools, which } from './env.js';
 import { Git } from './git.js';
+import { run as runProc } from './proc.js';
 import { ProjectMembersService } from './services/project-members.js';
 import { SnapshotsService } from './services/snapshots.js';
 import { Kernel } from './kernel.js';
@@ -232,15 +233,29 @@ export class Orchestrator implements CoreApi {
     });
   }
   async getHarnessWorkflow(projectPath: string) {
-    await this.prepareHarnessProject(projectPath);
-    return this.harness.getWorkflow(projectPath);
+    const workflow = await this.harness.getWorkflow(projectPath);
+    if (await this.harnessProjectHasHead(projectPath)) await this.prepareHarnessProject(projectPath);
+    return workflow;
+  }
+  private async harnessProjectHasHead(projectPath: string): Promise<boolean> {
+    const { env, getSettings } = this.kernel.opts;
+    const result = await runProc(
+      getSettings().toolPaths?.git || which('git', env) || 'git',
+      ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'],
+      { cwd: projectPath, env, timeoutMs: 5000 },
+    );
+    if (result.code === 1 && !result.stdout.trim() && !result.stderr.trim()) return false;
+    if (result.code !== 0 || !/^[a-f0-9]{40,64}$/.test(result.stdout.trim())) throw new Error('Cannot verify project HEAD');
+    return true;
   }
   async previewHarnessWorkflow(workflow: HarnessWorkflow): Promise<string[]> {
     const validated = validateHarnessWorkflow(workflow);
     return validated.version === 2 ? compileGraph(validated).order : validated.stages.map((stage) => stage.id);
   }
   async saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow) {
-    await this.prepareHarnessProject(projectPath);
+    // Saving a template is permitted before the first commit. A launch still
+    // requires HEAD, trust, and exact registered membership in prepare().
+    if (await this.harnessProjectHasHead(projectPath)) await this.prepareHarnessProject(projectPath);
     return this.harness.saveWorkflow(projectPath, workflow);
   }
   async startHarnessRun(
