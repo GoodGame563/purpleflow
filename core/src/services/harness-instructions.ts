@@ -23,6 +23,7 @@ export class HarnessInstructions implements HarnessInstructionPort {
   constructor(
     private readonly members: () => ProjectMembersService,
     private readonly store: () => InstructionService,
+    private readonly prepareLaunchProject?: (projectPath: string) => Promise<void>,
   ) {}
 
   private async inProject<T>(projectPath: string, fn: (projectId: string) => T): Promise<T> {
@@ -77,7 +78,10 @@ export class HarnessInstructions implements HarnessInstructionPort {
     return this.inProject(projectPath, (project) => this.store().preview(this.input(project, request, workflow)));
   }
 
-  capture(projectPath: string, runId: string, cycle: number, request: string, workflow: HarnessWorkflow, expectedDigest?: string) {
+  async capture(projectPath: string, runId: string, cycle: number, request: string, workflow: HarnessWorkflow, expectedDigest?: string) {
+    // Both owner starts and the already-authorized scheduled claim use prepare().
+    // Register the exact legacy physical root before snapshot binding, never on a read.
+    await this.prepareLaunchProject?.(projectPath);
     return this.inProject(projectPath, (project) => {
       const input = this.input(project, request, workflow);
       if (expectedDigest !== undefined && this.store().preview(input).digest !== expectedDigest)

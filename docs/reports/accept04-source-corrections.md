@@ -25,3 +25,9 @@ Owner get/save/start Harness теперь проверяет выбранный 
 Harness owner API до записи проверяет stage ID своей грамматикой: 1–80 символов, буква/цифра в начале, затем буквы/цифры/underscore/hyphen. Непригодные «stage:name», 81-символьный ID и ведущий underscore отвергаются без изменения ревизии; допустимый «check» сохраняется. Внутренний контракт общего InstructionService для прежних потребителей не сужен.
 
 Owner API regression: 1/1 PASS, `D:/CodexTemp/accept04-stageid-correction.log`. Core source/test TypeScript, scoped lint/format/diff-check PASS. Модель/GUI не запускались.
+
+## P1: прямой подготовленный запуск и расписание
+
+Production capture использует тот же узкий callback регистрации точного legacy physical root перед привязкой снимка. Он находится на общей границе HarnessService.prepare, которую также использует уже разрешённый beginClaim. Запросы preview/doc/history callback не вызывают. Существующий механизм claim/trust/access не заменён и никаких stage grants регистрация не выдаёт.
+
+Owner API integration через прямой `core.harness.start` (тот же prepare без публичного start wrapper): 1/1 PASS, `D:/CodexTemp/accept04-prepared-project-compat.log`. Проверены новая точная ProjectMembers запись, пустые grants, совпадение ID снимка и отсутствие документа другого проекта. Native owner, таймер, GUI и модель не запускались: это source/prepare regression, а не новый живой timer witness. Core source/test TypeScript, scoped lint/format/diff-check PASS. Все четыре исходных Core finding исправлены в отдельных логических коммитах; итог ждёт независимой перепроверки.

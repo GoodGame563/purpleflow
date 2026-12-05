@@ -117,6 +117,18 @@ test('owner instruction API derives project scope, keeps preview pure, captures 
   await assert.rejects(core.startHarnessRun(one, 'Report', workflow, undefined, preview.digest), /изменились после предпросмотра/);
   const next = await core.previewHarnessInstructions(one, 'Report', workflow);
   assert.equal(next.stages[0]!.activeDocs.find((doc) => doc.id === 'private')!.version, 2);
+  // The trusted prepared launch path also enters prepare() without the public
+  // start wrapper, as an already-authorized scheduled claim does.
+  const legacyRun = await core.harness.start(unknown, 'Legacy prepared route', workflow);
+  const legacyProject = (await core.listProjectMembers()).find((project) => project.members.some((member) => member.root === unknown))!;
+  assert.ok(legacyProject);
+  assert.deepEqual((await core.getProjectAccess(legacyProject.projectId)).stages, {});
+  const legacySnapshot = await core.getHarnessRunInstructions(unknown, legacyRun.id, 1);
+  assert.equal(legacySnapshot!.project, legacyProject.projectId);
+  assert.equal(
+    legacySnapshot!.stages[0]!.activeDocs.some((doc) => doc.id === 'private'),
+    false,
+  );
   const validStage = await core.saveHarnessInstructionDocument(one, (await core.getHarnessInstructionDocuments(one)).revision, {
     id: 'valid-stage',
     level: 'stage',

@@ -193,6 +193,7 @@ export class Orchestrator implements CoreApi {
     return new HarnessInstructions(
       () => this.projectMembersService(),
       () => this.kernel.getMemoryServices().instructions,
+      (projectPath) => this.prepareHarnessProject(projectPath),
     );
   }
   async getHarnessInstructionDocuments(projectPath: string) {
