@@ -1917,8 +1917,38 @@ def wait_target_exit(handle):
     assert k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)), ctypes.get_last_error()
     return exit_code.value
 
-def wait_only_helper(job, helper, phase):
-    deadline = time.monotonic() + 15000 / 1000
+def handle_wait(handle, timeout_ms, phase):
+    before = time.monotonic()
+    result = int(k32.WaitForSingleObject(handle, timeout_ms))
+    error = ctypes.get_last_error() if result == 0xFFFFFFFF else None
+    print('HANDLE_WAIT', json.dumps(dict(phase=phase, before=before, after=time.monotonic(), timeoutMs=timeout_ms,
+                                        result=result, lastError=error)), flush=True)
+    if result == 0xFFFFFFFF:
+        raise AssertionError(('WAIT_FAILED', phase, error))
+    assert result in (WAIT_OBJECT_0, 0x102), ('unexpected wait result', phase, result)
+    return result
+
+def require_known_signals(root, aux, phase):
+    assert handle_wait(root, 0, phase + ' root') == WAIT_OBJECT_0, ('WAIT_TIMEOUT', phase, 'root')
+    if aux:
+        assert handle_wait(aux, 0, phase + ' aux') == WAIT_OBJECT_0, ('WAIT_TIMEOUT', phase, 'aux')
+    else:
+        print('NO_AUX_HANDLE', phase, flush=True)
+
+def wait_aux_signal(aux, deadline, phase):
+    initial = handle_wait(aux, 0, phase + ' initial diagnostic')
+    if initial == WAIT_OBJECT_0:
+        return
+    remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+    assert handle_wait(aux, remaining_ms, phase + ' remaining barrier budget') == WAIT_OBJECT_0, ('WAIT_TIMEOUT', phase, remaining_ms)
+
+def require_helper_only(job, helper, phase):
+    assert helper.poll() is None, ('helper exited before barrier', phase, helper.returncode)
+    state = outer_snapshot(job)
+    assert state == {'active': 1, 'assigned': 1, 'listed': 1, 'pids': (helper.pid,)}, ('outer membership changed', phase, state)
+    return state
+
+def wait_only_helper(job, helper, phase, deadline):
     last = None
     while time.monotonic() < deadline:
         assert helper.poll() is None, ('helper exited before barrier', phase, helper.returncode)
@@ -2023,12 +2053,15 @@ def run_trial(channel, count, late_stop, receipt, split=False):
                 assert receipt_path.exists(), 'receipt did not prove the owned job empty'
                 assert json.loads(receipt_path.read_text()) == {'version': 1, 'profileId': profile,
                        'ownerId': owner, 'attemptId': attempt, 'localStop': 'verified'}
+                require_known_signals(target_handle, aux_handle, 'exact bound receipt before outer poll')
                 phase('exact receipt verified', receipt=json.loads(receipt_path.read_text()))
             else:
                 phase('standalone uses outer-job empty observation')
-            barrier = wait_only_helper(outer, helper, 'after root HANDLE signal')
-            if aux_handle:
-                assert k32.WaitForSingleObject(aux_handle, 0) == WAIT_OBJECT_0, 'root-owned conhost remained live after empty-job barrier'
+            barrier_deadline = time.monotonic() + 15000 / 1000
+            barrier = wait_only_helper(outer, helper, 'after root HANDLE signal', barrier_deadline)
+            if aux_handle and not receipt:
+                wait_aux_signal(aux_handle, barrier_deadline, 'standalone retained conhost')
+            barrier = require_helper_only(outer, helper, 'after known HANDLE signal, before late STOP')
             phase('complete target job empty; only helper active', state=barrier)
             assert helper.poll() is None, 'helper exited before drain barrier and late control'
             if late_stop:
@@ -2063,6 +2096,7 @@ def run_trial(channel, count, late_stop, receipt, split=False):
                 assert done.get('limitStream') == channel, done
             else:
                 assert 'limitStream' not in done, done
+            require_known_signals(target_handle, aux_handle, 'complete validated DONE before EOF/helper wait')
             assert helper.wait(timeout=5) == 0
             assert_stdout_eof(helper.stdout)
             assert helper.stderr.read() == b''
@@ -2112,3 +2146,101 @@ for receipt in (False, True):
     assert.equal(result.stdout.split(/\r?\n/).filter((line) => line.startsWith('PASS ')).length, 16, result.stdout);
   },
 );
+
+test('pure embedded LIMIT observer preserves shared deadlines and rejects premature verified publication', () => {
+  const source = readFileSync(fileURLToPath(import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const nativeStart = source.indexOf("'native records LIMIT before output backpressure in standalone and receipt protocols'");
+  const marker = 'const script = String.raw' + String.fromCharCode(96);
+  const start = source.indexOf(marker, nativeStart) + marker.length;
+  const end = source.indexOf(String.fromCharCode(96) + ';', start);
+  assert.ok(start >= marker.length && end > start, 'extract the actual embedded observer');
+  const controls = String.raw`import ast, json, sys, types
+source = sys.stdin.read()
+tree = ast.parse(source)
+names = {'handle_wait', 'require_known_signals', 'wait_aux_signal', 'require_helper_only', 'wait_only_helper'}
+definitions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+assert {node.name for node in definitions} == names
+clock = [0.0]
+calls = []
+waits = []
+errors = []
+class FakeKernel:
+    def WaitForSingleObject(self, handle, milliseconds):
+        calls.append((handle, milliseconds))
+        assert waits, 'unexpected extra wait'
+        return waits.pop(0)
+def last_error():
+    errors.append('immediate GetLastError')
+    return 6
+namespace = dict(k32=FakeKernel(), ctypes=types.SimpleNamespace(get_last_error=last_error),
+                 time=types.SimpleNamespace(monotonic=lambda: clock[0]), WAIT_OBJECT_0=0, json=json,
+                 print=lambda *args, **kwargs: None)
+exec(compile(ast.Module(body=definitions, type_ignores=[]), '<actual embedded observer definitions>', 'exec'), namespace)
+def reset(values, now=0.0):
+    waits[:] = values
+    calls.clear()
+    errors.clear()
+    clock[0] = now
+def rejects(action, text):
+    try:
+        action()
+    except AssertionError as error:
+        assert text in str(error), (text, error)
+    else:
+        raise AssertionError('observer accepted ' + text)
+# Transient zero-time timeout then a positive wait using only the original deadline remainder.
+reset([258, 0], 14.5)
+namespace['wait_aux_signal'](11, 15.0, 'transient')
+assert calls == [(11, 0), (11, 500)]
+# Exhaustion permits a zero-time check, never a new 15-second budget.
+reset([258, 258], 16.0)
+rejects(lambda: namespace['wait_aux_signal'](11, 15.0, 'exhausted'), 'WAIT_TIMEOUT')
+assert calls == [(11, 0), (11, 0)]
+# WAIT_FAILED is distinct and captures GetLastError immediately; no retry converts it to success.
+reset([0xFFFFFFFF, 0])
+rejects(lambda: namespace['wait_aux_signal'](11, 15.0, 'failed'), 'WAIT_FAILED')
+assert calls == [(11, 0)] and errors == ['immediate GetLastError'] and waits == [0]
+reset([258, 0xFFFFFFFF])
+rejects(lambda: namespace['wait_aux_signal'](11, 15.0, 'failed bounded'), 'WAIT_FAILED')
+assert errors == ['immediate GetLastError']
+# The actual outer polling loop and auxiliary wait share ONE deadline, including scheduling delay.
+helper = types.SimpleNamespace(pid=9, returncode=None, poll=lambda: None)
+reset([258, 0])
+outer_states = iter([dict(active=2, assigned=2, listed=2, pids=(9, 12)), dict(active=1, assigned=1, listed=1, pids=(9,))])
+namespace['outer_snapshot'] = lambda job: next(outer_states)
+namespace['time'].sleep = lambda seconds: clock.__setitem__(0, clock[0] + 14.5)
+namespace['wait_only_helper']('owned', helper, 'shared original deadline', 15.0)
+namespace['wait_aux_signal'](11, 15.0, 'after outer polling')
+assert calls == [(11, 0), (11, 500)]
+# Recheck exact complete helper membership after the retained auxiliary handle signals.
+namespace['outer_snapshot'] = lambda job: dict(active=1, assigned=1, listed=1, pids=(9,))
+assert namespace['require_helper_only']('owned', helper, 'valid')['pids'] == (9,)
+namespace['outer_snapshot'] = lambda job: dict(active=2, assigned=2, listed=2, pids=(9, 12))
+rejects(lambda: namespace['require_helper_only']('owned', helper, 'changed'), 'outer membership changed')
+helper.poll = lambda: 0
+rejects(lambda: namespace['require_helper_only']('owned', helper, 'dead helper'), 'helper exited')
+# Receipt oracle has no bounded wait or outer poll: timeout fails NOW despite later signal.
+namespace['outer_snapshot'] = lambda job: (_ for _ in ()).throw(AssertionError('receipt must not poll outer job'))
+reset([0, 258, 0])
+rejects(lambda: namespace['require_known_signals'](10, 11, 'verified receipt'), 'WAIT_TIMEOUT')
+assert calls == [(10, 0), (11, 0)] and waits == [0]
+reset([258, 0])
+rejects(lambda: namespace['require_known_signals'](10, 11, 'verified receipt root'), 'WAIT_TIMEOUT')
+assert calls == [(10, 0)] and waits == [0]
+reset([0, 0])
+namespace['require_known_signals'](10, 11, 'validated DONE')
+assert calls == [(10, 0), (11, 0)]
+reset([0])
+namespace['require_known_signals'](10, None, 'no eligible aux')
+assert calls == [(10, 0)]
+print('PURE_OBSERVER_PASS transient/deadline/WAIT_FAILED/membership/premature-receipt/DONE/no-aux; no WinDLL/helper imported')
+`;
+  const result = spawnSync(process.platform === 'win32' ? 'C:\\Python312\\python.exe' : 'python3', ['-I', '-B', '-c', controls], {
+    input: source.slice(start, end),
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 5000,
+  });
+  assert.equal(result.status, 0, `pure Python observer controls failed: ${result.stdout}\n${result.stderr}`);
+  assert.match(result.stdout, /PURE_OBSERVER_PASS/);
+});
