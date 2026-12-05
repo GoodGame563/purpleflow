@@ -36,7 +36,8 @@ export type PageCommitReceipt = {
 };
 
 export interface BackgroundPages {
-  /** Read an exact committed final proof after reviewed adoption; never writes or advances a page. */
+  /** Read an exact immutable receipt under an active old/current claim; never adopts or writes.
+   * null means only the current-generation exact next live checkpoint has no receipt. */
   readPageReceipt(
     claim: BackgroundClaim,
     executionId: string,

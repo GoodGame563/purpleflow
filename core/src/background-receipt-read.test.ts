@@ -55,7 +55,7 @@ test('current reviewed claim reads exact immutable completed final receipt acros
       oldBinding,
     );
     assert.deepEqual(db.prepare('SELECT * FROM import_passes WHERE stream=? AND pass_id=?').get(stream, pass.passId), oldPass);
-    assert.throws(() => j.pages.readPageReceipt(original, execution, 1, stream, pass.passId, null, wire), /Stale background/);
+    assert.throws(() => j.pages.readPageReceipt(original, execution, 1, stream, pass.passId, null, wire), /active binding/);
     const negativeBindings: Array<[string, string, string, string | null, WirePage]> = [
       ['other', stream, pass.passId, null, wire],
       [execution, JSON.stringify([body.project, 'source', 'account', 'other']), pass.passId, null, wire],
@@ -98,9 +98,144 @@ test('current reviewed claim reads exact immutable completed final receipt acros
     db.prepare('DELETE FROM graph_page_receipts WHERE run_id=? AND execution_id=?').run(current.runId, execution);
     assert.throws(
       () => j.pages.readPageReceipt(current, execution, 1, stream, pass.passId, null, wire),
-      /missing its exact final receipt/,
+      /missing its exact receipt/,
       'corrupt completed pass is never null/absent',
     );
+  } finally {
+    j.close();
+    db.close();
+  }
+});
+
+test('active original claim reads nonfinal, final and abandoned prefix receipts without adoption or mutation', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'background-receipt-prefix-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let j = new SqliteBackgroundJournal(dir);
+  const db = new DatabaseSync(path.join(dir, 'background.sqlite'));
+  try {
+    const body = {
+      project: 'C:/synthetic/prefix',
+      request: 'Prefix',
+      workflow: { version: 2 as const, name: 'Pages', stages: [], edges: [] },
+      baseSha: 'b'.repeat(40),
+    };
+    j.bindings.bind({ id: 'prefix', revision: 1, enabled: true, firstDue: 0, periodMs: 60000, timeZone: 'UTC' }, null, {
+      ...body,
+      digest: backgroundDigest(body),
+    });
+    const original = j.bindings.claimCurrent('prefix', 1, 0, 'manual')!;
+    const stream = JSON.stringify([body.project, 'source', 'account', 'stream']);
+    const pass = j.pages.openPass(original, 'prefix-pass', stream);
+    const first: WirePage = { records: [{ id: 'a', version: '1', value: 1 }], nextCursor: '1', done: false };
+    const final: WirePage = { records: [{ id: 'b', version: '1', value: 2 }], nextCursor: '2', done: true };
+    const receipt = j.pages.commitPage(original, 'prefix-pass', 1, stream, pass.passId, null, first);
+    const snapshot = () =>
+      JSON.stringify(
+        db
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+          .all()
+          .map((row) => [row.name, db.prepare('SELECT * FROM "' + row.name + '" ORDER BY rowid').all()]),
+      );
+    let before = snapshot();
+    assert.deepEqual(j.pages.readPageReceipt(original, 'prefix-pass', 1, stream, pass.passId, null, first), receipt);
+    assert.equal(j.pages.readPageReceipt(original, 'prefix-pass', 2, stream, pass.passId, '1', final), null);
+    assert.equal(snapshot(), before);
+    const completedStream = JSON.stringify([body.project, 'source', 'account', 'two-page-completed']);
+    const completed = j.pages.openPass(original, 'two-page-completed', completedStream);
+    const completedPrefix = j.pages.commitPage(original, 'two-page-completed', 1, completedStream, completed.passId, null, first);
+    const completedFinal = j.pages.commitPage(original, 'two-page-completed', 2, completedStream, completed.passId, '1', final);
+    before = snapshot();
+    assert.deepEqual(
+      j.pages.readPageReceipt(original, 'two-page-completed', 1, completedStream, completed.passId, null, first),
+      completedPrefix,
+    );
+    assert.deepEqual(
+      j.pages.readPageReceipt(original, 'two-page-completed', 2, completedStream, completed.passId, '1', final),
+      completedFinal,
+    );
+    assert.equal(snapshot(), before);
+    j.close();
+    j = new SqliteBackgroundJournal(dir);
+    before = snapshot();
+    const bytes = fs.readFileSync(path.join(dir, 'background.sqlite'));
+    assert.deepEqual(j.pages.readPageReceipt(original, 'prefix-pass', 1, stream, pass.passId, null, first), receipt);
+    assert.equal(snapshot(), before);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'background.sqlite')), bytes);
+    assert.deepEqual(
+      j.pages.readPageReceipt(original, 'two-page-completed', 1, completedStream, completed.passId, null, first),
+      completedPrefix,
+    );
+    assert.deepEqual(
+      j.pages.readPageReceipt(original, 'two-page-completed', 2, completedStream, completed.passId, '1', final),
+      completedFinal,
+    );
+    assert.equal(snapshot(), before);
+    for (const [column, bad, good] of [
+      ['record_count', 9, 1],
+      ['inserted_count', 9, 1],
+      ['previous_cursor', 'foreign', null],
+      ['next_cursor', 'foreign', '1'],
+      ['receipt_digest', '0'.repeat(64), receipt.receiptDigest],
+      ['done', 1, 0],
+    ] as const) {
+      db.prepare('UPDATE graph_page_receipts SET ' + column + '=? WHERE run_id=? AND execution_id=?').run(
+        bad,
+        original.runId,
+        'prefix-pass',
+      );
+      assert.throws(() => j.pages.readPageReceipt(original, 'prefix-pass', 1, stream, pass.passId, null, first), /conflicts/);
+      db.prepare('UPDATE graph_page_receipts SET ' + column + '=? WHERE run_id=? AND execution_id=?').run(
+        good,
+        original.runId,
+        'prefix-pass',
+      );
+    }
+    db.prepare('UPDATE schedule_snapshots SET digest=? WHERE schedule_id=?').run('0'.repeat(64), original.scheduleId);
+    assert.throws(() => j.pages.readPageReceipt(original, 'prefix-pass', 1, stream, pass.passId, null, first), /snapshot/);
+    db.prepare('UPDATE schedule_snapshots SET digest=? WHERE schedule_id=?').run(backgroundDigest(body), original.scheduleId);
+    assert.throws(() => j.pages.readPageReceipt(original, 'prefix-pass', 2, stream, pass.passId, '1', final), /Old-generation/);
+    for (const wrong of [
+      { ...original, slot: 1 },
+      { ...original, revision: 2 },
+      { ...original, scheduleId: 'other' },
+      { ...original, generation: 'other' },
+      { ...original, runId: 'other' },
+    ])
+      assert.throws(() => j.pages.readPageReceipt(wrong, 'prefix-pass', 1, stream, pass.passId, null, first), /active binding/);
+    assert.throws(() => j.pages.commitPage(original, 'prefix-pass', 2, stream, pass.passId, '1', final), /Stale/);
+    const current = j.bindings.adoptAfterReview(original);
+    assert.deepEqual(j.pages.readPageReceipt(current, 'prefix-pass', 1, stream, pass.passId, null, first), receipt);
+    assert.equal(j.pages.readPageReceipt(current, 'prefix-pass', 2, stream, pass.passId, '1', final), null);
+    // Abandon an actual nonfinal pass in the current generation, then read its
+    // immutable prefix after both the head and generation have changed.
+    const scope = JSON.stringify([body.project, 'source', 'account', 'abandoned-prefix']);
+    const abandoned = j.pages.openPass(current, 'abandoned-prefix', scope);
+    const prefix = j.pages.commitPage(current, 'abandoned-prefix', 1, scope, abandoned.passId, null, first);
+    const owner = createLocalOwnerPort(dir, randomUUID(), {
+      exe: process.execPath,
+      sha256: createHash('sha256').update(fs.readFileSync(process.execPath)).digest('hex'),
+    });
+    const prepared = owner.prepare();
+    fs.writeFileSync(
+      path.join(prepared.target.root, prepared.target.ref.attemptId + '.json'),
+      JSON.stringify({ version: 1, ...prepared.target.ref, localStop: 'verified' }),
+    );
+    j.pages.abandonPass(current, 'abandoned-prefix', scope, abandoned.passId, { ref: prepared.target.ref, owner });
+    const next = j.pages.openPass(current, 'after-abandoned', scope);
+    const finalReceipt = j.pages.commitPage(current, 'after-abandoned', 1, scope, next.passId, '1', final);
+    before = snapshot();
+    assert.deepEqual(j.pages.readPageReceipt(current, 'abandoned-prefix', 1, scope, abandoned.passId, null, first), prefix);
+    assert.deepEqual(j.pages.readPageReceipt(current, 'after-abandoned', 1, scope, next.passId, '1', final), finalReceipt);
+    assert.equal(snapshot(), before);
+    j.close();
+    j = new SqliteBackgroundJournal(dir);
+    before = snapshot();
+    assert.deepEqual(j.pages.readPageReceipt(current, 'abandoned-prefix', 1, scope, abandoned.passId, null, first), prefix);
+    assert.deepEqual(j.pages.readPageReceipt(current, 'after-abandoned', 1, scope, next.passId, '1', final), finalReceipt);
+    assert.equal(snapshot(), before);
+    assert.throws(() => j.pages.readPageReceipt(current, 'abandoned-prefix', 2, scope, abandoned.passId, '1', final), /Old-generation/);
+    db.prepare('UPDATE graph_page_receipts SET done=1 WHERE run_id=? AND execution_id=?').run(current.runId, 'abandoned-prefix');
+    assert.throws(() => j.pages.readPageReceipt(current, 'abandoned-prefix', 1, scope, abandoned.passId, null, first), /conflicts/);
   } finally {
     j.close();
     db.close();
