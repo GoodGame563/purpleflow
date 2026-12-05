@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { BackgroundAuthority, backgroundDigest } from './background/authority.js';
+import { BackgroundAuthority, backgroundDigest, resolveBackgroundExecutable } from './background/authority.js';
 import { SqliteBackgroundJournal } from './background/store.js';
 import { HarnessService } from './harness.js';
 import { which } from './env.js';
@@ -69,6 +69,32 @@ test('background preview measures exact committed Python graph without running P
     journal.close();
   }
 
+  const sourceBytes = fs.readFileSync(path.join(project, 'script.py'));
+  for (const [setFlag, clearFlag] of [
+    ['--assume-unchanged', '--no-assume-unchanged'],
+    ['--skip-worktree', '--no-skip-worktree'],
+  ]) {
+    git('update-index', setFlag, 'script.py');
+    try {
+      fs.writeFileSync(path.join(project, 'script.py'), 'print("hidden uncommitted bytes")\n');
+      assert.equal(git('status', '--porcelain'), '');
+      await assert.rejects(authority.preview(project, 'Preview only'), /bytes do not match.*HEAD/);
+    } finally {
+      fs.writeFileSync(path.join(project, 'script.py'), sourceBytes);
+      git('update-index', clearFlag, 'script.py');
+    }
+  }
+  git('config', 'core.autocrlf', 'true');
+  fs.writeFileSync(path.join(project, 'script.py'), sourceBytes.toString('utf8').replace(/\n/g, '\r\n'));
+  git('add', '--renormalize', 'script.py');
+  assert.equal(git('diff', '--cached', '--name-only'), '', 'line endings must preserve HEAD blob');
+  const converted = await authority.preview(project, 'Preview only');
+  assert.equal(converted.snapshot.baseSha, first.snapshot.baseSha);
+  assert.notEqual(converted.programs[0].script.sha256, first.programs[0].script.sha256);
+  fs.writeFileSync(path.join(project, 'script.py'), sourceBytes);
+  git('config', '--unset', 'core.autocrlf');
+  git('add', '--renormalize', 'script.py');
+  assert.equal(git('diff', '--cached', '--name-only'), '');
   assert.throws(() => authority.inspect(project, 'Preview only', { ...graph, memoryRoute: null }), /STRICT_UNAVAILABLE/);
   const shell = structuredClone(graph);
   if (shell.stages[0].kind !== 'program') throw new Error('program');
@@ -78,6 +104,20 @@ test('background preview measures exact committed Python graph without running P
   if (inline.stages[0].kind !== 'program') throw new Error('program');
   inline.stages[0].args = ['-c', 'print(1)'];
   assert.throws(() => authority.inspect(project, 'Preview only', inline), /committed script/);
+  const binDir = path.join(root, 'bin');
+  fs.mkdirSync(binDir);
+  fs.writeFileSync(path.join(binDir, 'python.exe'), 'SYNTHETIC resolver-only file, never executed');
+  assert.equal(resolveBackgroundExecutable('python.exe', { PATH: binDir }), path.join(binDir, 'python.exe'));
+  const relativeName = 'python-cwd-collision';
+  const cwdCollision = path.join(root, relativeName);
+  fs.writeFileSync(cwdCollision, 'never executed');
+  const previousCwd = process.cwd();
+  try {
+    process.chdir(root);
+    assert.throws(() => resolveBackgroundExecutable(relativeName, { PATH: '' }), /not on.*PATH/);
+  } finally {
+    process.chdir(previousCwd);
+  }
   fs.appendFileSync(path.join(project, 'script.py'), '# changed\n');
   await assert.rejects(authority.preview(project, 'Preview only'), /clean committed/);
   git('add', '.');
@@ -86,4 +126,15 @@ test('background preview measures exact committed Python graph without running P
   assert.notEqual(next.snapshot.baseSha, first.snapshot.baseSha);
   assert.notEqual(next.programs[0].script.sha256, first.programs[0].script.sha256);
   assert.notEqual(next.grantDigest, first.grantDigest);
+  fs.writeFileSync(path.join(project, 'literal1.py'), 'print("tracked different filename")\n');
+  git('add', 'literal1.py');
+  git('commit', '-qm', 'literal control');
+  fs.appendFileSync(path.join(project, '.git', 'info', 'exclude'), '\nliteral*\n');
+  fs.writeFileSync(path.join(project, 'literal[1].py'), 'print("untracked ignored file")\n');
+  assert.equal(git('status', '--porcelain'), '');
+  assert.equal(git('ls-files', '--error-unmatch', '--', 'literal[1].py'), 'literal1.py', 'old pathspec query accepts a different file');
+  const literal = structuredClone(graph);
+  if (literal.stages[0].kind !== 'program') throw new Error('program');
+  literal.stages[0].args = ['literal[1].py'];
+  assert.throws(() => authority.inspect(project, 'Literal identity', literal), /no exact regular-file entry at HEAD/);
 });

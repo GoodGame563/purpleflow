@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { which } from '../env.js';
 import { validateHarnessWorkflow, type HarnessService } from '../harness.js';
 import type { BackgroundSchedulePreview, BackgroundProgramIdentity } from '../model/background.js';
 
@@ -32,6 +31,26 @@ export function backgroundDigest(value: unknown): string {
     );
   };
   return createHash('sha256').update(canonical(value)).digest('hex');
+}
+
+/** Resolve only absolute files or an absolute PATH directory; never the host cwd. */
+export function resolveBackgroundExecutable(command: string, env: NodeJS.ProcessEnv): string {
+  if (path.isAbsolute(command)) return command;
+  if (command.includes('/') || command.includes('\\')) throw new Error('Background executable must be absolute or a PATH name');
+  const entry = Object.entries(env).find(([key]) => key.toLowerCase() === 'path')?.[1] ?? '';
+  const suffix = process.platform === 'win32' && !path.extname(command) ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';') : [''];
+  for (const dir of entry.split(path.delimiter)) {
+    if (!path.isAbsolute(dir)) continue;
+    for (const ext of suffix) {
+      const file = path.join(dir, command + ext);
+      try {
+        if (fs.statSync(file).isFile()) return file;
+      } catch {
+        /* Continue exact PATH search. */
+      }
+    }
+  }
+  throw new Error('Background executable is not on the configured PATH');
 }
 
 export function measuredFile(file: string): { path: string; sha256: string } {
@@ -77,7 +96,7 @@ export class BackgroundAuthority {
   }
 
   private git(project: string, ...args: string[]): string {
-    return execFileSync(which('git', this.env) || 'git', ['--no-optional-locks', '-C', project, ...args], {
+    return execFileSync(resolveBackgroundExecutable('git', this.env), ['--no-optional-locks', '-C', project, ...args], {
       env: { ...this.env, GIT_OPTIONAL_LOCKS: '0' },
       windowsHide: true,
       encoding: 'utf8',
@@ -105,7 +124,7 @@ export class BackgroundAuthority {
     for (const stage of workflow.stages) {
       if (stage.kind !== 'program' || stage.isolation !== 'trusted-host')
         throw new Error('Background v1 supports trusted-host program graphs only');
-      const interpreter = measuredFile(path.isAbsolute(stage.command) ? stage.command : which(stage.command, this.env) || stage.command);
+      const interpreter = measuredFile(resolveBackgroundExecutable(stage.command, this.env));
       if (!/^python(?:[0-9.]+)?(?:\.exe)?$/i.test(path.basename(interpreter.path)))
         throw new Error('Background v1 requires a selected Python interpreter');
       let index = 0;
@@ -116,7 +135,33 @@ export class BackgroundAuthority {
       const relative = path.relative(project, script.path);
       if (!relative || relative.startsWith('..' + path.sep) || relative === '..' || path.isAbsolute(relative) || !/\.py$/i.test(relative))
         throw new Error('Background script must be inside the physical project');
-      this.git(project, 'ls-files', '--error-unmatch', '--', relative);
+      const gitPath = relative.split(path.sep).join('/');
+      const tree = execFileSync(
+        resolveBackgroundExecutable('git', this.env),
+        ['-C', project, 'ls-tree', '-z', baseSha, '--', ':(literal)' + gitPath],
+        { env: this.env, windowsHide: true, timeout: 10000, maxBuffer: 1024 * 1024 },
+      ).toString('utf8');
+      const entries = tree.split('\0').filter(Boolean);
+      const entry = entries.length === 1 ? /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t([\s\S]+)$/.exec(entries[0]) : null;
+      if (!entry || entry[3] !== gitPath) throw new Error('Background script has no exact regular-file entry at HEAD');
+      const committed = execFileSync(resolveBackgroundExecutable('git', this.env), ['-C', project, 'cat-file', 'blob', entry[2]], {
+        env: this.env,
+        windowsHide: true,
+        timeout: 10000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      const working = fs.readFileSync(script.path);
+      if (createHash('sha256').update(working).digest('hex') !== script.sha256)
+        throw new Error('Background script changed during inspection');
+      if (!working.equals(committed)) {
+        // Deliberately support only UTF-8 text LF/CRLF checkout conversion, never external Git filters.
+        const decode = (bytes: Buffer) => {
+          const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          if (text.includes('\0')) throw new Error('Background script checkout conversion is unsupported');
+          return text.replace(/\r\n/g, '\n');
+        };
+        if (decode(working) !== decode(committed)) throw new Error('Background script bytes do not match the captured HEAD');
+      }
       programs.push({ stageId: stage.id, interpreter, script });
     }
     const body = { project, request, workflow, baseSha };
