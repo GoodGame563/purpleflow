@@ -35,12 +35,17 @@ export function backgroundDigest(value: unknown): string {
 
 /** Resolve only absolute files or an absolute PATH directory; never the host cwd. */
 export function resolveBackgroundExecutable(command: string, env: NodeJS.ProcessEnv): string {
-  if (path.isAbsolute(command)) return command;
+  const qualified = (value: string) =>
+    path.isAbsolute(value) && (process.platform !== 'win32' || /^(?:[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+[\\/])/i.test(value));
+  if (path.isAbsolute(command)) {
+    if (!qualified(command)) throw new Error('Background executable must be a fully qualified absolute path');
+    return command;
+  }
   if (command.includes('/') || command.includes('\\')) throw new Error('Background executable must be absolute or a PATH name');
   const entry = Object.entries(env).find(([key]) => key.toLowerCase() === 'path')?.[1] ?? '';
   const suffix = process.platform === 'win32' && !path.extname(command) ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';') : [''];
   for (const dir of entry.split(path.delimiter)) {
-    if (!path.isAbsolute(dir)) continue;
+    if (!qualified(dir)) continue;
     for (const ext of suffix) {
       const file = path.join(dir, command + ext);
       try {
@@ -156,7 +161,7 @@ export class BackgroundAuthority {
       if (!working.equals(committed)) {
         // Deliberately support only UTF-8 text LF/CRLF checkout conversion, never external Git filters.
         const decode = (bytes: Buffer) => {
-          const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
           if (text.includes('\0')) throw new Error('Background script checkout conversion is unsupported');
           return text.replace(/\r\n/g, '\n');
         };

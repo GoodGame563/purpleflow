@@ -84,6 +84,14 @@ test('background preview measures exact committed Python graph without running P
       git('update-index', clearFlag, 'script.py');
     }
   }
+  git('update-index', '--assume-unchanged', 'script.py');
+  try {
+    fs.writeFileSync(path.join(project, 'script.py'), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), sourceBytes]));
+    await assert.rejects(authority.preview(project, 'Preview only'), /bytes do not match.*HEAD/);
+  } finally {
+    fs.writeFileSync(path.join(project, 'script.py'), sourceBytes);
+    git('update-index', '--no-assume-unchanged', 'script.py');
+  }
   git('config', 'core.autocrlf', 'true');
   fs.writeFileSync(path.join(project, 'script.py'), sourceBytes.toString('utf8').replace(/\n/g, '\r\n'));
   git('add', '--renormalize', 'script.py');
@@ -108,6 +116,11 @@ test('background preview measures exact committed Python graph without running P
   fs.mkdirSync(binDir);
   fs.writeFileSync(path.join(binDir, 'python.exe'), 'SYNTHETIC resolver-only file, never executed');
   assert.equal(resolveBackgroundExecutable('python.exe', { PATH: binDir }), path.join(binDir, 'python.exe'));
+  if (process.platform === 'win32') {
+    assert.throws(() => resolveBackgroundExecutable('\\python.exe', { PATH: binDir }), /fully qualified/);
+    assert.throws(() => resolveBackgroundExecutable('python.exe', { PATH: binDir.slice(2) }), /not on.*PATH/);
+  }
+
   const relativeName = 'python-cwd-collision';
   const cwdCollision = path.join(root, relativeName);
   fs.writeFileSync(cwdCollision, 'never executed');
