@@ -502,35 +502,156 @@
         "itemCount": 180,
         "nearestEndToEndOutcome": "ACCEPT-02 remains 0/10 accepted; seven items are in_review, .10 is in_progress, and .03/.06 are blocked. The separate final audit and manual/timer overlap probe are pending."
       }
+    },
+    {
+      "baselineCommit": "a2315b25c97d17815cb537f3039067aa91ae9f1a",
+      "path": "docs/reports/acceptance-progress.json",
+      "sha256": "74abe5a45442e9be0d86bb6dd2284bb71d3861d5f15e80e347ecb47f0753690e",
+      "decision": "D-20",
+      "date": "2026-12-06",
+      "note": "Exact pre-D-20 items, parent headers and assessment; withdrawn clean-PC condition is not retroactively passed.",
+      "previousLastAssessment": {
+        "assessedAt": "2026-12-05T15:43:27Z",
+        "assessedRevision": "d4f67fc0316b6e320cee943681129c13fb7a8b72",
+        "codeRevision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+        "scope": "incremental-progress",
+        "decision": "ACCEPT-02.10 overlap progress update",
+        "updatedItems": ["ACCEPT-02.10"],
+        "updatedParents": [],
+        "statusReconciliation": "Только ACCEPT-02.10 переведён в in_review после отдельной проверки Public Core overlap control и независимого post-execution review. Пункт и ACCEPT-02 в целом не приняты; GUI, Desktop timer и итоговый аудит этим контролем не подтверждены.",
+        "carriedForward": {
+          "fromRegistryRevision": "d4f67fc0316b6e320cee943681129c13fb7a8b72",
+          "fromRegistrySha256": "3c596384d49a51d19bd545bd7f679ad7feab6e6360824f4634e846932e57ba36",
+          "itemCount": 179,
+          "unchanged": true
+        },
+        "counts": {
+          "unverified": 6,
+          "planned": 37,
+          "in_progress": 82,
+          "in_review": 8,
+          "accepted": 41,
+          "blocked": 6
+        },
+        "acceptedParents": 2,
+        "parentCount": 19,
+        "itemCount": 180,
+        "nearestEndToEndOutcome": "ACCEPT-02 remains 0/10 accepted; .10 is in_review, seven previous items remain in_review, .03/.06 remain blocked. Separate final audit is pending."
+      },
+      "previousItems": [
+        {
+          "id": "ACCEPT-02.03",
+          "requirement": "Сценарий работает без установленных агентных CLI и OpenSpec.",
+          "expectedEvidence": "Запуск в проверенной среде без этих зависимостей.",
+          "status": "blocked",
+          "evidence": [
+            {
+              "revision": "41616851dce8759ca1a915ed4a3b3c7598f8aabf",
+              "scope": "Electron, Python, история",
+              "result": "Renderer IPC вернул ID через 392 мс, затем passed и stdout; история и вывод открыты после рестарта.",
+              "checks": [
+                "C:/Users/radio/.codex/harness-full-delivery/visual/p2a-integration-terra/python-restart.log",
+                "C:/Users/radio/.codex/harness-full-delivery/visual/p2a-integration-terra/python-restart.cjs"
+              ],
+              "review": ["C:/Users/radio/.codex/harness-full-delivery/reviews/p2a-integration-cycle1-sol.md"],
+              "audit": ["C:/Users/radio/.codex/harness-full-delivery/reviews/p2a-integration-cycle1-astra.md"],
+              "visual": ["C:/Users/radio/.codex/harness-full-delivery/visual/p2a-integration-terra/report.md"],
+              "partial": true,
+              "relationToAssessment": "Ограниченная проверка на указанной ревизии; совместный пользовательский сценарий остаётся открытым."
+            },
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Среда Windows без установленных agent CLI и OpenSpec",
+              "result": "Проверка среды, удовлетворяющая критерию без CLI/OpenSpec, не предъявлена. Запрос такого стенда остаётся ожидающим; синтетический HOME/PATH не доказывает отсутствие установленных зависимостей.",
+              "checks": ["D:/codex-evidence/accept02-final-bc239fc/stock-receipt.json"],
+              "review": ["D:/CodexCache/accept02-886-review-astra/report.md"],
+              "audit": [],
+              "visual": [],
+              "partial": true,
+              "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+            }
+          ],
+          "blocker": "Нет отдельного Windows-стенда с подтверждённым отсутствием agent CLI и OpenSpec; запрос стенда ожидает выполнения.",
+          "assessmentNote": "Остаётся blocked до предъявления реальной требуемой среды; синтетическая изоляция HOME/PATH не считается подтверждением."
+        },
+        {
+          "id": "ACCEPT-02.06",
+          "requirement": "После входа владельца в Windows задания восстанавливаются автоматически.",
+          "expectedEvidence": "Проверка принятого механизма автозапуска и восстановления.",
+          "status": "blocked",
+          "evidence": [
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Новый вход Windows",
+              "result": "Реальный новый вход в Windows на требуемом стенде не выполнен. Перезапуск EXE/профиля не заменяет новый login; запрос стенда остаётся ожидающим.",
+              "checks": [
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json",
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/final-gui-state.json"
+              ],
+              "review": ["D:/CodexCache/accept02-886-review-astra/report.md"],
+              "audit": [],
+              "visual": [
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json",
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/final-gui-state.json"
+              ],
+              "partial": true,
+              "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+            }
+          ],
+          "blocker": "Нет подтверждённого нового входа пользователя Windows; ожидается отдельный стенд/сеанс. Перезапуск приложения не засчитывается.",
+          "assessmentNote": "Остаётся blocked до фактической проверки нового Windows login."
+        }
+      ],
+      "previousParents": [
+        {
+          "id": "ACCEPT-02",
+          "title": "Скриптовое исполнение и расписания",
+          "status": "open",
+          "jointEvidence": []
+        },
+        {
+          "id": "ACCEPT-19",
+          "title": "Доработки",
+          "status": "open",
+          "releaseScope": "post-v1",
+          "jointEvidence": []
+        }
+      ]
     }
   ],
   "lastAssessment": {
-    "assessedAt": "2026-12-05T15:43:27Z",
-    "assessedRevision": "d4f67fc0316b6e320cee943681129c13fb7a8b72",
+    "assessedAt": "2026-12-05T23:00:21.781Z",
+    "assessedRevision": "b087b4173c406922d88054204cfe5424e0f7bcac",
     "codeRevision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
-    "scope": "incremental-progress",
-    "decision": "ACCEPT-02.10 overlap progress update",
-    "updatedItems": ["ACCEPT-02.10"],
-    "updatedParents": [],
-    "statusReconciliation": "Только ACCEPT-02.10 переведён в in_review после отдельной проверки Public Core overlap control и независимого post-execution review. Пункт и ACCEPT-02 в целом не приняты; GUI, Desktop timer и итоговый аудит этим контролем не подтверждены.",
+    "scope": "owner-scope-update-before-final-audit",
+    "decision": "D-20",
+    "updatedItems": ["ACCEPT-02.03", "ACCEPT-19.10"],
+    "movedItems": [
+      {
+        "from": "ACCEPT-02.06",
+        "to": "ACCEPT-19.10"
+      }
+    ],
+    "updatedParents": ["ACCEPT-02", "ACCEPT-19"],
+    "statusReconciliation": "Условие чистого ПК снято владельцем; новая .02.03 in_review, прежняя непроверка сохранена в истории. .02.06 перенесён целиком в .19.10, blocked с известным Windows ON / Harness OFF и отсутствующим новым login. Остальные 178 строк глубоко неизменны. Все девять текущих строк 02 in_review, родитель open до отдельного финального аудита; owner witness выхода через трей не является машинным exit 0.",
     "carriedForward": {
-      "fromRegistryRevision": "d4f67fc0316b6e320cee943681129c13fb7a8b72",
-      "fromRegistrySha256": "3c596384d49a51d19bd545bd7f679ad7feab6e6360824f4634e846932e57ba36",
-      "itemCount": 179,
+      "fromRegistryRevision": "a2315b25c97d17815cb537f3039067aa91ae9f1a",
+      "fromRegistrySha256": "74abe5a45442e9be0d86bb6dd2284bb71d3861d5f15e80e347ecb47f0753690e",
+      "itemCount": 178,
       "unchanged": true
     },
     "counts": {
       "unverified": 6,
       "planned": 37,
       "in_progress": 82,
-      "in_review": 8,
+      "in_review": 9,
       "accepted": 41,
-      "blocked": 6
+      "blocked": 5
     },
     "acceptedParents": 2,
     "parentCount": 19,
     "itemCount": 180,
-    "nearestEndToEndOutcome": "ACCEPT-02 remains 0/10 accepted; .10 is in_review, seven previous items remain in_review, .03/.06 remain blocked. Separate final audit is pending."
+    "nearestEndToEndOutcome": "ACCEPT-02: nine current items in_review, 0/9 accepted; separate final audit and joint decision pending. ACCEPT-03 accepted in D-19 configuration scope. ACCEPT-19.10 remains blocked/deferred; no autostart implementation is started."
   },
   "allowedItemStatuses": ["unverified", "planned", "in_progress", "in_review", "accepted", "blocked"],
   "criteria": [
@@ -899,7 +1020,25 @@
       "id": "ACCEPT-02",
       "title": "Скриптовое исполнение и расписания",
       "status": "open",
-      "jointEvidence": [],
+      "jointEvidence": [
+        {
+          "revision": null,
+          "scope": "Присланный владельцем отчёт с другого ПК и последующее прямое указание, 06.12.2026",
+          "result": "Установлен Codex CLI; один Python-этап без подключения агента. В отчёте: ручные 2 записи, повтор 0, после закрытия окна ещё 3+2 и курсор 7, открытие через трей в том же процессе. Выход через трей лично подтверждён владельцем. Windows ON с ожидаемыми EXE/аргументами, Harness OFF; нового Windows login не было.",
+          "checks": [
+            "D:/codex-evidence/accept02-owner-followup-20261206/owner-statement.json",
+            "docs/reports/accept02-owner-separate-pc.md"
+          ],
+          "review": [],
+          "audit": [],
+          "visual": [],
+          "partial": true,
+          "provenance": "owner-reported",
+          "sourceSha256": "57AD2C661C16503114EF79D80561F37F649BBEBE5FC7516462982155FCB55A53",
+          "secondPcBuildIndependentlyVerified": false,
+          "relationToAssessment": "Не измеренный здесь прогон: SHA второй сборки, PID, exit code, сырые логи и приборный счётчик LLM не представлены. Инструментальные доказательства bc239fc учитываются отдельно; D-20 и owner witness не заменяют финальный аудит."
+        }
+      ],
       "items": [
         {
           "id": "ACCEPT-02.01",
@@ -987,9 +1126,9 @@
         },
         {
           "id": "ACCEPT-02.03",
-          "requirement": "Сценарий работает без установленных агентных CLI и OpenSpec.",
-          "expectedEvidence": "Запуск в проверенной среде без этих зависимостей.",
-          "status": "blocked",
+          "requirement": "Сценарий Python выполняется как программный этап без подключения и запуска агента и без OpenSpec; установленные агентные CLI допускаются.",
+          "expectedEvidence": "Программный запуск без подключённого/запущенного агента и вызова OpenSpec; наличие установленного CLI не является блокером.",
+          "status": "in_review",
           "evidence": [
             {
               "revision": "41616851dce8759ca1a915ed4a3b3c7598f8aabf",
@@ -1015,10 +1154,28 @@
               "visual": [],
               "partial": true,
               "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+            },
+            {
+              "revision": null,
+              "scope": "Присланный владельцем отчёт с другого ПК и последующее прямое указание, 06.12.2026",
+              "result": "Владелец сообщил о выполнении одного программного Python-этапа без подключения агента при установленном Codex CLI и явно снял условие чистого ПК. Новая область ожидает отдельного финального аудита.",
+              "checks": [
+                "D:/codex-evidence/accept02-owner-followup-20261206/owner-statement.json",
+                "docs/reports/accept02-owner-separate-pc.md"
+              ],
+              "review": [],
+              "audit": [],
+              "visual": [],
+              "partial": true,
+              "provenance": "owner-reported",
+              "sourceSha256": "57AD2C661C16503114EF79D80561F37F649BBEBE5FC7516462982155FCB55A53",
+              "secondPcBuildIndependentlyVerified": false,
+              "relationToAssessment": "Не измеренный здесь прогон: SHA второй сборки, PID, exit code, сырые логи и приборный счётчик LLM не представлены. Инструментальные доказательства bc239fc учитываются отдельно; D-20 и owner witness не заменяют финальный аудит."
             }
           ],
-          "blocker": "Нет отдельного Windows-стенда с подтверждённым отсутствием agent CLI и OpenSpec; запрос стенда ожидает выполнения.",
-          "assessmentNote": "Остаётся blocked до предъявления реальной требуемой среды; синтетическая изоляция HOME/PATH не считается подтверждением."
+          "blocker": null,
+          "assessmentNote": "D-20 снимает только условие отсутствия установленного CLI. Старые requirement/expectedEvidence/status/blocker/evidence целиком сохранены в assessmentHistory; чистый стенд не подтверждён задним числом. Программный путь без подключения/запуска агента и без OpenSpec — in_review, .02.04 сохраняет собственную парную проверку нуля модельных вызовов.",
+          "scopeDecision": "D-20"
         },
         {
           "id": "ACCEPT-02.04",
@@ -1087,33 +1244,6 @@
           ],
           "blocker": null,
           "assessmentNote": "Импорт в фоне завершился после закрытия окна и до повторного открытия. Normal quit и tray этим не подтверждены; финальный аудит ожидается."
-        },
-        {
-          "id": "ACCEPT-02.06",
-          "requirement": "После входа владельца в Windows задания восстанавливаются автоматически.",
-          "expectedEvidence": "Проверка принятого механизма автозапуска и восстановления.",
-          "status": "blocked",
-          "evidence": [
-            {
-              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
-              "scope": "Новый вход Windows",
-              "result": "Реальный новый вход в Windows на требуемом стенде не выполнен. Перезапуск EXE/профиля не заменяет новый login; запрос стенда остаётся ожидающим.",
-              "checks": [
-                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json",
-                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/final-gui-state.json"
-              ],
-              "review": ["D:/CodexCache/accept02-886-review-astra/report.md"],
-              "audit": [],
-              "visual": [
-                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json",
-                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/final-gui-state.json"
-              ],
-              "partial": true,
-              "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
-            }
-          ],
-          "blocker": "Нет подтверждённого нового входа пользователя Windows; ожидается отдельный стенд/сеанс. Перезапуск приложения не засчитывается.",
-          "assessmentNote": "Остаётся blocked до фактической проверки нового Windows login."
         },
         {
           "id": "ACCEPT-02.07",
@@ -1327,7 +1457,9 @@
           "blocker": null,
           "assessmentNote": "Отдельный Public Core тест подтвердил соединение ручного запуска с уже активным due-run в заданной точке пересечения; прежний GUI второй процесс сам по себе такого доказательства не давал. Desktop timer и финальный аудит всего ACCEPT-02 этим тестом не подтверждаются."
         }
-      ]
+      ],
+      "scopeDecision": "D-20",
+      "assessmentNote": "Revised nine-item V1 scope (.01-.05, .07-.10) remains open/in_review until the separate final audit and joint scenario decision. Clean-host condition withdrawn; automatic login recovery deferred intact to ACCEPT-19.10. No acceptance from owner scope instruction alone."
     },
     {
       "id": "ACCEPT-03",
@@ -5475,6 +5607,53 @@
           "legacyIds": ["ACCEPT-03.10"],
           "releaseScope": "post-v1",
           "executionState": "deferred"
+        },
+        {
+          "id": "ACCEPT-19.10",
+          "requirement": "После входа владельца в Windows задания восстанавливаются автоматически.",
+          "expectedEvidence": "Проверка принятого механизма автозапуска и восстановления.",
+          "status": "blocked",
+          "evidence": [
+            {
+              "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+              "scope": "Новый вход Windows",
+              "result": "Реальный новый вход в Windows на требуемом стенде не выполнен. Перезапуск EXE/профиля не заменяет новый login; запрос стенда остаётся ожидающим.",
+              "checks": [
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json",
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/final-gui-state.json"
+              ],
+              "review": ["D:/CodexCache/accept02-886-review-astra/report.md"],
+              "audit": [],
+              "visual": [
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json",
+                "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/final-gui-state.json"
+              ],
+              "partial": true,
+              "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+            },
+            {
+              "revision": null,
+              "scope": "Owner-reported Windows login item versus Harness status; новый login не выполнен",
+              "result": "ОС показывает автозапуск ON с ожидаемыми EXE и аргументами тестового профиля, Harness показывает OFF. Расхождение известно; нового входа Windows не было. После V1 проверить и при необходимости доработать, не считать исправленным.",
+              "checks": [
+                "D:/codex-evidence/accept02-owner-followup-20261206/owner-statement.json",
+                "docs/reports/accept02-owner-separate-pc.md"
+              ],
+              "review": [],
+              "audit": [],
+              "visual": [],
+              "partial": true,
+              "provenance": "owner-reported",
+              "sourceSha256": "57AD2C661C16503114EF79D80561F37F649BBEBE5FC7516462982155FCB55A53",
+              "secondPcBuildIndependentlyVerified": false,
+              "relationToAssessment": "Не измеренный здесь прогон: SHA второй сборки, PID, exit code, сырые логи и приборный счётчик LLM не представлены. Инструментальные доказательства bc239fc учитываются отдельно; D-20 и owner witness не заменяют финальный аудит."
+            }
+          ],
+          "blocker": "Нет подтверждённого нового входа пользователя Windows; ожидается отдельный стенд/сеанс. Перезапуск приложения не засчитывается. Дополнительно владелец сообщил: Windows ON с ожидаемыми EXE/аргументами, Harness OFF. Расхождение требует проверки и при необходимости доработки после V1.",
+          "assessmentNote": "D-20 переносит исходную .02.06 целиком в .19.10; прежний item и parent headers сохранены без правок. Статус blocked, исходные требование/ожидаемая проверка и старые evidence сохранены; новый разрыв ON/OFF и отсутствие фактического login не сняты. Этап 19 не реализуется сейчас.",
+          "legacyIds": ["ACCEPT-02.06"],
+          "releaseScope": "post-v1",
+          "executionState": "deferred"
         }
       ]
     }
@@ -5879,6 +6058,53 @@
         "id": "ACCEPT-03",
         "title": "Строгие навыки и инструменты этапов",
         "status": "open",
+        "jointEvidence": []
+      }
+    },
+    {
+      "decision": "D-20",
+      "date": "2026-12-06",
+      "from": "ACCEPT-02.06",
+      "to": "ACCEPT-19.10",
+      "reason": "Owner defers automatic Windows-login recovery to post-V1 refinements; keep blocked, original requirement/evidence and observed ON/OFF mismatch.",
+      "previousItem": {
+        "id": "ACCEPT-02.06",
+        "requirement": "После входа владельца в Windows задания восстанавливаются автоматически.",
+        "expectedEvidence": "Проверка принятого механизма автозапуска и восстановления.",
+        "status": "blocked",
+        "evidence": [
+          {
+            "revision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+            "scope": "Новый вход Windows",
+            "result": "Реальный новый вход в Windows на требуемом стенде не выполнен. Перезапуск EXE/профиля не заменяет новый login; запрос стенда остаётся ожидающим.",
+            "checks": [
+              "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json",
+              "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/final-gui-state.json"
+            ],
+            "review": ["D:/CodexCache/accept02-886-review-astra/report.md"],
+            "audit": [],
+            "visual": [
+              "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/terra/final-gui-report.json",
+              "D:/CodexAcceptance/accept02-bc239fc-8018c7de-ebd8-4fbd-93a1-56db033eb87f/external/final-gui-state.json"
+            ],
+            "partial": true,
+            "relationToAssessment": "Частичное подтверждение для указанного кандидата; финальный независимый аудит ACCEPT-02 не выполнен, совместное принятие остаётся открытым."
+          }
+        ],
+        "blocker": "Нет подтверждённого нового входа пользователя Windows; ожидается отдельный стенд/сеанс. Перезапуск приложения не засчитывается.",
+        "assessmentNote": "Остаётся blocked до фактической проверки нового Windows login."
+      },
+      "previousParent": {
+        "id": "ACCEPT-02",
+        "title": "Скриптовое исполнение и расписания",
+        "status": "open",
+        "jointEvidence": []
+      },
+      "previousTargetParent": {
+        "id": "ACCEPT-19",
+        "title": "Доработки",
+        "status": "open",
+        "releaseScope": "post-v1",
         "jointEvidence": []
       }
     }
