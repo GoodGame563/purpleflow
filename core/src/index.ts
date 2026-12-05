@@ -1,5 +1,11 @@
 export * from './types.js';
 export type {
+  BackgroundApi,
+  BackgroundDispatch,
+  BackgroundProgramIdentity,
+  BackgroundSchedulePreview,
+  BackgroundSchedulePermission,
+  BackgroundScheduleView,
   BackgroundClaim,
   BackgroundImportCheckpoint,
   BackgroundPage,
@@ -7,7 +13,7 @@ export type {
   BackgroundJournal,
 } from './model/background.js';
 export { Orchestrator } from './orchestrator.js';
-export type { CoreOptions } from './runtime.js';
+export type { CoreOptions, BackgroundRuntimeOptions } from './runtime.js';
 export { STAGE_TITLES } from './stage-info.js';
 export { parseReview, parseQuestions, errorCount } from './parse.js';
 export { loadLoginShellEnv, detectTools, which } from './env.js';

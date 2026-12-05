@@ -157,3 +157,48 @@ export interface BackgroundJournal {
   page(claim: BackgroundClaim, stream: string, passId: string, previous: string | null, page: BackgroundPage): number;
   close(): void;
 }
+
+/** Measured by Core from a clean committed project, never supplied as authority by the renderer. */
+export type BackgroundProgramIdentity = {
+  stageId: string;
+  interpreter: { path: string; sha256: string };
+  script: { path: string; sha256: string };
+};
+
+export type BackgroundSchedulePreview = {
+  snapshot: BackgroundSnapshot;
+  programs: BackgroundProgramIdentity[];
+  grantDigest: string;
+};
+
+export type BackgroundSchedulePermission = {
+  choice: 'deny' | 'allowExact';
+  grantDigest: string;
+  programs: BackgroundProgramIdentity[];
+};
+
+export type BackgroundScheduleView = {
+  state: BackgroundScheduleState;
+  snapshot: BackgroundSnapshot;
+  permission: BackgroundSchedulePermission | null;
+  participation: NeedsParticipation[];
+};
+
+export type BackgroundDispatch = { runId: string; joined: boolean };
+
+/** Project-scoped owner UI operations; no generation, helper identity or receipt authority is accepted here. */
+export interface BackgroundApi {
+  previewBackgroundSchedule(project: string, request: string): Promise<BackgroundSchedulePreview>;
+  saveBackgroundSchedule(
+    project: string,
+    schedule: BackgroundSchedule,
+    expectedRevision: number | null,
+    preview: BackgroundSchedulePreview,
+    hostChoice: 'deny' | 'allowExact',
+  ): Promise<BackgroundScheduleView>;
+  listBackgroundSchedules(project: string): Promise<BackgroundScheduleView[]>;
+  runBackgroundSchedule(project: string, id: string, revision: number): Promise<BackgroundDispatch>;
+  resumeBackgroundSchedule(project: string, id: string, revision: number): Promise<BackgroundScheduleView>;
+  revokeBackgroundSchedule(project: string, id: string, revision: number): Promise<BackgroundScheduleView>;
+  stopBackgroundScheduleRun(project: string, id: string, runId: string): Promise<BackgroundScheduleView>;
+}

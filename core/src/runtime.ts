@@ -6,7 +6,11 @@ import type { runOpencode } from './agents/opencode.js';
 import type { runAgy } from './agents/agy.js';
 import type { CheckResult, CoreEvent, CoreSettings } from './types.js';
 
+/** Trusted desktop bootstrap only; absent for ordinary library/CLI clients. */
+export type BackgroundRuntimeOptions = { profileId: string; ownerBinary: { exe: string; sha256: string } };
+
 export interface CoreOptions {
+  background?: BackgroundRuntimeOptions;
   dataDir: string;
   promptsDir: string;
   /** Окружение login-шелла пользователя (см. loadLoginShellEnv). */
