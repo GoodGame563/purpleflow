@@ -29,6 +29,8 @@ import { resolveBackgroundExecutable } from './background/authority.js';
 import type { OwnedLaunch } from './windows-receipts.js';
 import {
   cleanOwnedOutcome,
+  failedOwnedOutcome,
+  backgroundOutcomeFault,
   ownedCommandStopped,
   publicBackgroundRun,
   sameBackgroundClaim,
@@ -1119,7 +1121,7 @@ export class HarnessService {
   }
 
   private backgroundReadFault(run: HarnessRun): string | undefined {
-    const fault = run.storageFault ?? this.graphFaults.get(run.id) ?? this.graphFenceFault(run.id);
+    const fault = run.storageFault ?? this.graphFaults.get(run.id) ?? this.graphFenceFault(run.id) ?? backgroundOutcomeFault(run);
     if (fault) return fault;
     if (this.uncertainLocks.has(run.id)) return 'Uncertain scheduled graph lock';
     try {
@@ -1150,6 +1152,8 @@ export class HarnessService {
       claim.runId,
       async (run) => {
         validateBackgroundRun(run, claim, snapshot);
+        const outcomeFault = backgroundOutcomeFault(run);
+        if (outcomeFault) throw new Error(outcomeFault);
         if (run !== initial) return false;
         if (this.background!.journal.bindings.claimState(claim) !== 'claimed')
           throw new Error('Missing scheduled run has an issued or unresolved claim; no replacement');
@@ -1245,6 +1249,7 @@ export class HarnessService {
           const savedClaim = run.background!.claim;
           if (
             !sameBackgroundClaim({ ...savedClaim, generation: claim.generation }, claim) ||
+            backgroundOutcomeFault(run) ||
             run.storageFault ||
             this.graphFaults.has(run.id) ||
             this.graphFenceFault(run.id) ||
@@ -1307,6 +1312,11 @@ export class HarnessService {
               delete row.ownerPid;
             } else if (execution?.phase === 'abandoned') {
               if (row.status === 'running') row.status = 'blocked';
+              delete row.ownerPid;
+            } else if (!run.stop && command?.state === 'proved' && command.outcome && failedOwnedOutcome(command.outcome)) {
+              if (!this.abandonBackgroundProgram(run, row)) return 'quarantined' as const;
+              row.status = 'failed';
+              row.finishedAt ??= now();
               delete row.ownerPid;
             } else if (run.stop || (command?.outcome && !cleanOwnedOutcome(command.outcome))) {
               if (!this.abandonBackgroundProgram(run, row)) return 'quarantined' as const;
@@ -1557,6 +1567,8 @@ export class HarnessService {
 
   private async advanceGraph(run: HarnessRun): Promise<GraphProgramTask[]> {
     if (run.workflow.version !== 2) throw new Error('Graph transition requires workflow version 2');
+    const outcomeFault = backgroundOutcomeFault(run);
+    if (outcomeFault) throw new Error(outcomeFault);
     const graph = run.workflow;
     const currentRows = this.stages(run);
     const launches: GraphProgramTask[] = [];
@@ -2168,6 +2180,11 @@ export class HarnessService {
             failure = 'PAGE_RESPONSE_INVALID: background page was rejected';
           }
         }
+        const knownExitFailure =
+          !run.stop && stopped && failedOwnedOutcome(output) && !eventError && revision.clean && revision.sha === run.baseSha;
+        // Preserve the classification at the proof flush. A later recovery
+        // must not reinterpret a drift/storage/stop failure as a retryable exit.
+        if (failure && !knownExitFailure) this.stopGraph(run, stopped ? 'blocked' : 'interrupted', failure);
         // Persist the exact bounded result/ref/page before committing data.
         this.save(run);
         if (!failure && command.wire) {
@@ -2202,22 +2219,7 @@ export class HarnessService {
         if (failure) {
           nextPage = false;
           const abandoned = stopped && this.abandonBackgroundProgram(run, result);
-          const knownExitFailure =
-            abandoned &&
-            output.code !== null &&
-            output.code !== 0 &&
-            !output.signal &&
-            !output.timedOut &&
-            !output.killed &&
-            !output.spawnError &&
-            !output.stopReason &&
-            !output.limitExceeded &&
-            !output.encodingError &&
-            !output.callbackError &&
-            !eventError &&
-            revision.clean &&
-            revision.sha === run.baseSha;
-          result.status = knownExitFailure ? 'failed' : 'blocked';
+          result.status = knownExitFailure && abandoned ? 'failed' : 'blocked';
           result.unknown = !abandoned;
           result.message = failure;
           result.finishedAt = now();

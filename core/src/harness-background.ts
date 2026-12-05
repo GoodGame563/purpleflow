@@ -34,6 +34,47 @@ export function cleanOwnedOutcome(outcome: RunResult): boolean {
     !outcome.stopReason
   );
 }
+export function failedOwnedOutcome(outcome: RunResult): boolean {
+  return outcome.code !== null && outcome.code !== 0 && cleanOwnedOutcome({ ...outcome, code: 0 });
+}
+
+/** Structural validity is insufficient to authorize a terminal completion. */
+export function backgroundOutcomeFault(run: HarnessRun): string | undefined {
+  if (!run.background) return undefined;
+  const rows = run.attempts.flatMap((attempt) => attempt.stages);
+  for (const row of rows) {
+    const execution = row.backgroundProgram;
+    const last = execution?.commands.at(-1);
+    if (
+      row.status === 'passed' &&
+      (!execution ||
+        execution.phase !== 'finished' ||
+        !last?.outcome ||
+        !cleanOwnedOutcome(last.outcome) ||
+        row.exitCode !== last.outcome.code)
+    )
+      return 'Passed background stage contradicts its owned outcome';
+    if (
+      row.status === 'failed' &&
+      (!execution ||
+        !['finished', 'abandoned'].includes(execution.phase) ||
+        !last?.outcome ||
+        !failedOwnedOutcome(last.outcome) ||
+        row.exitCode !== last.outcome.code)
+    )
+      return 'Failed background stage contradicts its owned outcome';
+    if (execution?.phase === 'finished' && !['passed', 'failed'].includes(row.status))
+      return 'Finished background program contradicts its stage status';
+  }
+  if (
+    run.status === 'passed' &&
+    (run.stop ||
+      run.candidateSha !== run.baseSha ||
+      rows.some((row) => row.unknown || ['pending', 'running', 'waiting', 'blocked'].includes(row.status)))
+  )
+    return 'Passed background graph contradicts its stage outcomes';
+  return undefined;
+}
 export function ownedCommandStopped(command: BackgroundOwnedCommand, owner: LocalOwnerPort): boolean {
   return command.state !== 'reserved' && command.outcome?.localStop === 'verified' && owner.lookup(command.ref) === 'verified';
 }

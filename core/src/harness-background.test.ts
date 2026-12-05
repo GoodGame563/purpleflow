@@ -444,3 +444,137 @@ test('ordinary graph branch lookup failure stays inside the existing fault settl
   assert.equal(settled?.status, 'interrupted');
   assert.match(settled?.storageFault ?? '', /injected graph branch lookup failure/);
 });
+
+test('review persisted terminal stage contradicts real owned code', async (t) => {
+  const f = await fixture(t, false);
+  await f.service.beginClaim(f.claim, f.snapshot);
+  await f.settled();
+  const file = path.join(f.data, 'harness', 'runs', f.claim.runId + '.json');
+  const run = JSON.parse(fs.readFileSync(file, 'utf8'));
+  run.attempts[0].stages[0].backgroundProgram.commands[0].outcome.code = 7;
+  fs.writeFileSync(file, JSON.stringify(run));
+  const inspected = await f.service.inspectClaim(f.claim);
+  assert.equal(inspected.safeToFinish, false, 'contradictory terminal proof cannot finish');
+});
+
+test('review ordinary known failure at proof boundary retains fail route', async (t) => {
+  const f = await fixture(t, false, true);
+  f.withExitCodes([7, 0]);
+  const write = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(f.service), 'writeRun')!.value.bind(f.service);
+  let exact = '';
+  const launch = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(f.service), 'launchGraphProgram')!.value.bind(f.service);
+  let count = 0;
+  let signal!: () => void;
+  const boundary = new Promise<void>((r) => {
+    signal = r;
+  });
+  Object.defineProperty(f.service, 'launchGraphProgram', {
+    value: (...args: unknown[]) => {
+      if (++count === 1) launch(...args);
+      else signal();
+    },
+  });
+  Object.defineProperty(f.service, 'writeRun', {
+    value: (run: HarnessRun) => {
+      write(run);
+      const row = run.attempts[0].stages[0];
+      if (
+        row.backgroundProgram?.phase === 'issued' &&
+        row.backgroundProgram.commands[0].state === 'proved' &&
+        row.backgroundProgram.commands[0].outcome?.code === 7
+      )
+        exact = fs.readFileSync(path.join(f.data, 'harness', 'runs', f.claim.runId + '.json'), 'utf8');
+    },
+  });
+  await f.service.beginClaim(f.claim, f.snapshot);
+  await boundary;
+  await delay(20);
+  assert.ok(exact);
+  fs.writeFileSync(path.join(f.data, 'harness', 'runs', f.claim.runId + '.json'), exact);
+  const old = structuredClone(f.claim);
+  await f.reopen();
+  assert.equal(await f.service.recoverClaim(old, f.snapshot), 'running', 'verified failure should follow unused return edge');
+});
+
+test('known failure proof recovery consumes the return once without replaying the completed command', async (t) => {
+  const f = await fixture(t, false, true);
+  f.withExitCodes([7, 0]);
+  const prototype = Object.getPrototypeOf(f.service);
+  const write = Object.getOwnPropertyDescriptor(prototype, 'writeRun')!.value.bind(f.service) as (run: HarnessRun) => void;
+  const launch = Object.getOwnPropertyDescriptor(prototype, 'launchGraphProgram')!.value.bind(f.service) as (...args: unknown[]) => void;
+  let exact = '';
+  let launches = 0;
+  let signal!: () => void;
+  const boundary = new Promise<void>((resolve) => {
+    signal = resolve;
+  });
+  Object.defineProperty(f.service, 'launchGraphProgram', {
+    value: (...args: unknown[]) => {
+      if (++launches === 1) launch(...args);
+      else signal();
+    },
+  });
+  Object.defineProperty(f.service, 'writeRun', {
+    value: (run: HarnessRun) => {
+      write(run);
+      const row = run.attempts[0].stages[0];
+      const command = row.backgroundProgram?.commands[0];
+      if (row.backgroundProgram?.phase === 'issued' && command?.state === 'proved' && command.outcome?.code === 7)
+        exact = fs.readFileSync(path.join(f.data, 'harness', 'runs', f.claim.runId + '.json'), 'utf8');
+    },
+  });
+  await f.service.beginClaim(f.claim, f.snapshot);
+  await boundary;
+  await delay(20);
+  assert.ok(exact);
+  assert.equal(f.effects.length, 1);
+  const oldExecutionId = (JSON.parse(exact) as HarnessRun).attempts[0].stages[0].executionId;
+  fs.writeFileSync(path.join(f.data, 'harness', 'runs', f.claim.runId + '.json'), exact);
+  const old = structuredClone(f.claim);
+  await f.reopen();
+  assert.equal(await f.service.recoverClaim(old, f.snapshot), 'running');
+  f.refreshClaim();
+  const done = await f.settled();
+  assert.equal(done.run?.status, 'passed');
+  assert.equal(done.safeToFinish, true);
+  const rows = done.run!.attempts[0].stages;
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].executionId, oldExecutionId);
+  assert.equal(rows[0].returned, true);
+  assert.notEqual(rows[1].executionId, oldExecutionId);
+  assert.equal(f.effects.length, 2);
+  const current = structuredClone(f.claim);
+  await f.reopen();
+  assert.equal(await f.service.recoverClaim(current, f.snapshot), 'passed');
+  f.refreshClaim();
+  assert.equal(f.effects.length, 2, 'a consumed return remains consumed after another recovery');
+});
+
+test('contradictory terminal owned outcomes quarantine reads and recovery without adopting', async (t) => {
+  const f = await fixture(t, false);
+  await f.service.beginClaim(f.claim, f.snapshot);
+  await f.settled();
+  const file = path.join(f.data, 'harness', 'runs', f.claim.runId + '.json');
+  const original = JSON.parse(fs.readFileSync(file, 'utf8')) as HarnessRun;
+  for (const change of [
+    (run: HarnessRun) => {
+      run.attempts[0].stages[0].exitCode = 7;
+    },
+    (run: HarnessRun) => {
+      run.attempts[0].stages[0].backgroundProgram!.commands[0].outcome!.timedOut = true;
+    },
+    (run: HarnessRun) => {
+      run.stop = 'blocked';
+    },
+  ]) {
+    const changed = structuredClone(original);
+    change(changed);
+    fs.writeFileSync(file, JSON.stringify(changed));
+    const before = fs.readFileSync(file);
+    assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, false);
+    assert.ok((await f.service.get(f.claim.runId))?.quarantineReason);
+    assert.equal(await f.service.recoverClaim(f.claim, f.snapshot), 'quarantined');
+    assert.deepEqual(f.journal.bindings.activeClaims()[0], f.claim);
+    assert.deepEqual(fs.readFileSync(file), before);
+  }
+});
