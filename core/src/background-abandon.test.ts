@@ -17,7 +17,7 @@ test('schema7 abandoned unfinished pass retains committed cursor and records thr
   let journal = new SqliteBackgroundJournal(dir);
   journal.close();
   const legacy = new DatabaseSync(path.join(dir, 'background.sqlite'));
-  legacy.exec('DROP TABLE graph_pass_abandonments; PRAGMA user_version=6');
+  legacy.exec('DROP TABLE graph_pass_abandonments; DROP TABLE background_stream_heads; PRAGMA user_version=6');
   legacy.close();
   journal = new SqliteBackgroundJournal(dir);
   const db = new DatabaseSync(path.join(dir, 'background.sqlite'));
@@ -32,7 +32,7 @@ test('schema7 abandoned unfinished pass retains committed cursor and records thr
     const snapshot: BackgroundSnapshot = { ...body, digest: backgroundDigest(body) };
     const schedule = { id: 'abandon-fixture', revision: 1, enabled: true, firstDue: 0, periodMs: 60000, timeZone: 'UTC' };
     journal.bindings.bind(schedule, null, snapshot);
-    const claim = journal.bindings.claimCurrent(schedule.id, 1, 0, 'manual')!;
+    let claim = journal.bindings.claimCurrent(schedule.id, 1, 0, 'manual')!;
     const stream = JSON.stringify([snapshot.project, 'source', 'account', 'stream']);
     const execution = 'issued-page-execution';
     const pass = journal.pages.openPass(claim, execution, stream);
@@ -41,6 +41,13 @@ test('schema7 abandoned unfinished pass retains committed cursor and records thr
       nextCursor: '1',
       done: false,
     });
+    journal.close();
+    db.exec('DROP TABLE graph_pass_abandonments; DROP TABLE background_stream_heads; PRAGMA user_version=6');
+    journal = new SqliteBackgroundJournal(dir);
+    assert.equal(db.prepare('SELECT pass_id FROM background_stream_heads WHERE stream=?').get(stream)?.pass_id, pass.passId);
+    assert.equal(db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor, '1');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM records').get()?.n, 1);
+    claim = journal.bindings.adoptAfterReview(claim);
     const owner = createLocalOwnerPort(dir, randomUUID(), {
       exe: process.execPath,
       sha256: createHash('sha256').update(fs.readFileSync(process.execPath)).digest('hex'),
@@ -56,6 +63,12 @@ test('schema7 abandoned unfinished pass retains committed cursor and records thr
     assert.throws(() => journal.pages.abandonPass(claim, 'other-execution', stream, pass.passId, stop), /does not match/);
     assert.throws(() => journal.pages.abandonPass(claim, execution, stream, 'other-pass', stop), /does not match/);
     assert.deepEqual(journal.pages.abandonPass(claim, execution, stream, pass.passId, stop), { outcome: 'abandoned', cursor: '1' });
+    const reordered = { ownerId: stop.ref.ownerId, attemptId: stop.ref.attemptId, profileId: stop.ref.profileId };
+    assert.deepEqual(journal.pages.abandonPass(claim, execution, stream, pass.passId, { ref: reordered, owner }), {
+      outcome: 'abandoned',
+      cursor: '1',
+    });
+
     assert.deepEqual(journal.pages.abandonPass(claim, execution, stream, pass.passId, stop), { outcome: 'abandoned', cursor: '1' });
     assert.equal(db.prepare('SELECT done FROM import_passes WHERE pass_id=?').get(pass.passId)?.done, 0);
     assert.equal(db.prepare('SELECT count(*) AS n FROM graph_page_receipts WHERE done=1').get()?.n, 0);
@@ -73,7 +86,17 @@ test('schema7 abandoned unfinished pass retains committed cursor and records thr
     assert.throws(() => journal.pages.abandonPass(claim, execution, stream, pass.passId, stop), /newer/);
     assert.equal(db.prepare('SELECT pass_id FROM current_imports WHERE stream=?').get(stream)?.pass_id, sameClaimNewPass.passId);
     journal.pages.abandonPass(claim, 'same-claim-new-execution', stream, sameClaimNewPass.passId, secondStop);
-    journal.finish(claim.runId, 'paused');
+    assert.throws(() => journal.pages.abandonPass(claim, execution, stream, pass.passId, stop), /newer/);
+    journal.close();
+    db.prepare('UPDATE streams SET cursor=? WHERE stream=?').run('wrong-cursor', stream);
+    const wrongCheckpoint = fs.readFileSync(path.join(dir, 'background.sqlite'));
+    assert.throws(() => new SqliteBackgroundJournal(dir), /Abandoned unfinished pass binding or cursor is corrupt/);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'background.sqlite')), wrongCheckpoint);
+    db.prepare('UPDATE streams SET cursor=? WHERE stream=?').run('1', stream);
+    journal = new SqliteBackgroundJournal(dir);
+    const adopted = journal.bindings.adoptAfterReview(claim);
+
+    journal.finish(adopted.runId, 'paused');
     journal.resumeSchedule(schedule.id, 1);
     const next = journal.bindings.claimCurrent(schedule.id, 1, 1, 'manual')!;
     const nextPass = journal.pages.openPass(next, 'new-execution', stream);
@@ -121,4 +144,41 @@ test('schema7 missing abandonment table fails closed without repairing or changi
   const before = fs.readFileSync(file);
   assert.throws(() => new SqliteBackgroundJournal(dir), /abandonment table is incomplete/);
   assert.deepEqual(fs.readFileSync(file), before);
+});
+
+test('schema7 current import requires its exact stream head, missing or foreign head stays corrupt', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'background-head-corrupt-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const j = new SqliteBackgroundJournal(dir);
+  const body = {
+    project: 'C:/synthetic/head-project',
+    request: 'Head integrity',
+    workflow: { version: 2 as const, name: 'Pages', stages: [], edges: [] },
+    baseSha: 'a'.repeat(40),
+  };
+  j.bindings.bind({ id: 'head-fixture', revision: 1, enabled: true, firstDue: 0, periodMs: 60000, timeZone: 'UTC' }, null, {
+    ...body,
+    digest: backgroundDigest(body),
+  });
+  const claim = j.bindings.claimCurrent('head-fixture', 1, 0, 'manual')!;
+  const one = JSON.stringify([body.project, 'source', 'account', 'one']),
+    two = JSON.stringify([body.project, 'source', 'account', 'two']);
+  const p1 = j.pages.openPass(claim, 'head-one', one),
+    p2 = j.pages.openPass(claim, 'head-two', two);
+  j.close();
+  const db = new DatabaseSync(path.join(dir, 'background.sqlite'));
+  try {
+    db.prepare('DELETE FROM background_stream_heads WHERE stream=?').run(one);
+    let before = fs.readFileSync(path.join(dir, 'background.sqlite'));
+    assert.throws(() => new SqliteBackgroundJournal(dir), /no matching stream head/);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'background.sqlite')), before);
+    db.exec('PRAGMA foreign_keys=OFF'); // Deliberate persisted corruption, never a production migration.
+    db.prepare('INSERT INTO background_stream_heads(stream,pass_id) VALUES(?,?)').run(one, p2.passId);
+    before = fs.readFileSync(path.join(dir, 'background.sqlite'));
+    assert.throws(() => new SqliteBackgroundJournal(dir), /stream head foreign key/);
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'background.sqlite')), before);
+    assert.notEqual(p1.passId, p2.passId);
+  } finally {
+    db.close();
+  }
 });

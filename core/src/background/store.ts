@@ -164,7 +164,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       ) {
         throw new Error('Schema 4 background import tables are incomplete; explicit repair is required');
       }
-      if (currentVersion === SCHEMA_VERSION && !this.hasTable('graph_pass_abandonments'))
+      if (currentVersion === SCHEMA_VERSION && (!this.hasTable('graph_pass_abandonments') || !this.hasTable('background_stream_heads')))
         throw new Error('Schema 7 background abandonment table is incomplete');
       if (this.hasTable('claim_import_passes')) this.assertNoDuplicateGraphExecutions();
       this.db.exec(`
@@ -274,6 +274,10 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           PRIMARY KEY(run_id,execution_id,page_no),
           FOREIGN KEY(stream,pass_id) REFERENCES import_passes(stream,pass_id)
         );
+        CREATE TABLE IF NOT EXISTS background_stream_heads (
+          stream TEXT PRIMARY KEY REFERENCES streams(stream), pass_id TEXT NOT NULL,
+          FOREIGN KEY(stream,pass_id) REFERENCES import_passes(stream,pass_id)
+        );
         CREATE TABLE IF NOT EXISTS graph_pass_abandonments (
           run_id TEXT NOT NULL, execution_id TEXT NOT NULL, stream TEXT NOT NULL, pass_id TEXT NOT NULL,
           generation TEXT NOT NULL, stop_ref_json TEXT NOT NULL, cursor TEXT,
@@ -295,8 +299,11 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           this.db.exec('ALTER TABLE import_passes ADD COLUMN owner_generation TEXT');
         }
       }
+      if (currentVersion < SCHEMA_VERSION)
+        this.db.exec('INSERT OR IGNORE INTO background_stream_heads(stream,pass_id) SELECT stream,pass_id FROM current_imports');
       this.assertGraphAbandonments();
       this.assertGraphImportBindings();
+      this.assertBackgroundStreamHeads();
       this.assertJobQueueBindings();
       this.assertUniqueIndex('one_graph_execution_per_import_pass', ['pass_id']);
       this.assertUniqueIndex('one_stream_per_graph_execution', ['run_id', 'execution_id']);
@@ -429,16 +436,83 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     }
   }
 
+  private assertBackgroundStreamHeads(): void {
+    if (this.db.prepare("PRAGMA foreign_key_check('background_stream_heads')").all().length)
+      throw new Error('Background stream head foreign key is corrupt');
+    if (
+      this.db
+        .prepare(
+          'SELECT 1 FROM current_imports c LEFT JOIN background_stream_heads h ON h.stream=c.stream WHERE h.pass_id IS NULL OR h.pass_id<>c.pass_id LIMIT 1',
+        )
+        .get()
+    )
+      throw new Error('Current import has no matching stream head');
+    const rows = this.db
+      .prepare(
+        `SELECT h.stream,h.pass_id,s.cursor,p.done,p.owner_run_id,p.owner_generation,c.pass_id AS current_pass,a.pass_id AS abandoned_pass
+      FROM background_stream_heads h JOIN streams s ON s.stream=h.stream
+      JOIN import_passes p ON p.stream=h.stream AND p.pass_id=h.pass_id
+      LEFT JOIN current_imports c ON c.stream=h.stream
+      LEFT JOIN graph_pass_abandonments a ON a.stream=h.stream AND a.pass_id=h.pass_id`,
+      )
+      .all() as Array<{
+      stream: string;
+      pass_id: string;
+      cursor: string | null;
+      done: number;
+      current_pass: string | null;
+      abandoned_pass: string | null;
+      owner_run_id: string | null;
+      owner_generation: string | null;
+    }>;
+    for (const row of rows) {
+      this.validateStream(row.stream);
+      if (
+        (row.done !== 0 && row.done !== 1) ||
+        (row.current_pass !== null && row.current_pass !== row.pass_id) ||
+        (row.current_pass === null && row.abandoned_pass !== row.pass_id) ||
+        (row.cursor !== null && (typeof row.cursor !== 'string' || Buffer.byteLength(row.cursor, 'utf8') > 16384))
+      )
+        throw new Error('Background stream head is not its current or abandoned pass');
+      // Legacy schema1 unresolved passes have no owner/checkpoint proof. Preserve read-only history;
+      // beginImport/page continue to reject adoption or writes from any fresh claim.
+      if (
+        row.done === 0 &&
+        row.owner_run_id === null &&
+        row.owner_generation === null &&
+        !this.db.prepare('SELECT 1 FROM claim_import_passes WHERE stream=? AND pass_id=?').get(row.stream, row.pass_id)
+      )
+        continue;
+      if (row.current_pass !== null) {
+        const last = this.db
+          .prepare(
+            'SELECT previous_cursor,next_cursor,done FROM graph_page_receipts WHERE stream=? AND pass_id=? ORDER BY page_no DESC LIMIT 1',
+          )
+          .get(row.stream, row.pass_id) as { previous_cursor: string | null; next_cursor: string | null; done: number } | undefined;
+        if (last) {
+          if (row.cursor !== (last.done === 1 ? (last.next_cursor ?? last.previous_cursor) : last.next_cursor))
+            throw new Error('Current stream cursor does not match its head receipt');
+        } else if (
+          !this.db
+            .prepare('SELECT 1 FROM cursor_history WHERE stream=? AND pass_id=? AND cursor_key=?')
+            .get(row.stream, row.pass_id, JSON.stringify(row.cursor))
+        )
+          throw new Error('Current stream cursor is not a recorded checkpoint of its head');
+      }
+    }
+  }
+
   private assertGraphAbandonments(): void {
     if (this.db.prepare("PRAGMA foreign_key_check('graph_pass_abandonments')").all().length)
       throw new Error('Abandoned pass foreign key is corrupt');
     const rows = this.db
       .prepare(
         `SELECT a.*,p.generation AS binding_generation,p.pass_id AS binding_pass,p.stream AS binding_stream,
-      i.done,i.owner_run_id,i.owner_generation,c.pass_id AS current_pass
+      i.done,i.owner_run_id,i.owner_generation,c.pass_id AS current_pass,h.pass_id AS head_pass,s.cursor AS stream_cursor
       FROM graph_pass_abandonments a LEFT JOIN claim_import_passes p ON p.run_id=a.run_id AND p.execution_id=a.execution_id
       LEFT JOIN import_passes i ON i.stream=a.stream AND i.pass_id=a.pass_id
-      LEFT JOIN current_imports c ON c.stream=a.stream`,
+      LEFT JOIN current_imports c ON c.stream=a.stream
+      LEFT JOIN background_stream_heads h ON h.stream=a.stream LEFT JOIN streams s ON s.stream=a.stream`,
       )
       .all() as Array<{
       run_id: string;
@@ -456,6 +530,8 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       owner_run_id: string;
       owner_generation: string;
       current_pass: string | null;
+      head_pass: string | null;
+      stream_cursor: string | null;
     }>;
     for (const row of rows) {
       let ref: Record<string, unknown>;
@@ -470,7 +546,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         Object.values(ref).some(
           (value) => typeof value !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value),
         ) ||
-        JSON.stringify(ref) !== row.stop_ref_json
+        JSON.stringify({ profileId: ref.profileId, attemptId: ref.attemptId, ownerId: ref.ownerId }) !== row.stop_ref_json
       )
         throw new Error('Abandoned stop reference is corrupt');
       const last = this.db
@@ -486,6 +562,8 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         row.owner_run_id !== row.run_id ||
         row.owner_generation !== row.generation ||
         row.current_pass === row.pass_id ||
+        !row.head_pass ||
+        (row.head_pass === row.pass_id && row.stream_cursor !== row.cursor) ||
         (row.cursor !== null && (typeof row.cursor !== 'string' || Buffer.byteLength(row.cursor, 'utf8') > 16384)) ||
         last?.done === 1 ||
         (last && last.next_cursor !== row.cursor) ||
@@ -1042,6 +1120,9 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           ON CONFLICT(stream) DO UPDATE SET pass_id=excluded.pass_id`,
       )
       .run(stream, passId);
+    this.db
+      .prepare('INSERT INTO background_stream_heads(stream,pass_id) VALUES(?,?) ON CONFLICT(stream) DO UPDATE SET pass_id=excluded.pass_id')
+      .run(stream, passId);
     this.db.prepare('INSERT INTO cursor_history(stream,pass_id,cursor_key) VALUES(?,?,?)').run(stream, passId, this.cursorKey(cursor));
     this.db.prepare('UPDATE streams SET done=0,generation=? WHERE stream=?').run(this.currentGeneration, stream);
     return { passId, cursor };
@@ -1073,6 +1154,9 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       .run(stream, passId, claim.runId, claim.generation);
     this.db
       .prepare('INSERT INTO current_imports(stream,pass_id) VALUES(?,?) ON CONFLICT(stream) DO UPDATE SET pass_id=excluded.pass_id')
+      .run(stream, passId);
+    this.db
+      .prepare('INSERT INTO background_stream_heads(stream,pass_id) VALUES(?,?) ON CONFLICT(stream) DO UPDATE SET pass_id=excluded.pass_id')
       .run(stream, passId);
     this.db.prepare('INSERT INTO cursor_history(stream,pass_id,cursor_key) VALUES(?,?,?)').run(stream, passId, this.cursorKey(cursor));
     this.db.prepare('UPDATE streams SET done=0,generation=? WHERE stream=?').run(this.currentGeneration, stream);

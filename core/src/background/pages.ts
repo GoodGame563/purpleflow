@@ -444,7 +444,10 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         const old = db
           .prepare('SELECT stop_ref_json,cursor,generation FROM graph_pass_abandonments WHERE run_id=? AND execution_id=?')
           .get(claim.runId, executionId) as { stop_ref_json: string; cursor: string | null; generation: string } | undefined;
-        const ref = JSON.stringify(stop.ref);
+        const ref = JSON.stringify({ profileId: stop.ref.profileId, attemptId: stop.ref.attemptId, ownerId: stop.ref.ownerId });
+        const head = db.prepare('SELECT pass_id FROM background_stream_heads WHERE stream=?').get(stream) as
+          { pass_id: string } | undefined;
+        if (!head || head.pass_id !== passId) throw new Error('Abandoned pass changed or a newer pass owns the stream');
         if (old) {
           if (
             old.stop_ref_json !== ref ||
