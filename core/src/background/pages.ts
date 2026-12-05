@@ -431,7 +431,35 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
           )
           .get(claim.runId, executionId, pageNo) as ReceiptRow | undefined;
         if (!existing) {
-          if (binding.done === 0) return null;
+          if (binding.done === 0) {
+            if (db.prepare('SELECT 1 FROM graph_pass_abandonments WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
+              throw new Error('Receipt lookup cannot revive an abandoned pass');
+            const checkpoint = db
+              .prepare(
+                `SELECT s.cursor,c.pass_id AS current_pass,h.pass_id AS head_pass FROM streams s
+              LEFT JOIN current_imports c ON c.stream=s.stream LEFT JOIN background_stream_heads h ON h.stream=s.stream WHERE s.stream=?`,
+              )
+              .get(stream) as { cursor: string | null; current_pass: string | null; head_pass: string | null } | undefined;
+            const last = db
+              .prepare(
+                'SELECT page_no,next_cursor,done FROM graph_page_receipts WHERE run_id=? AND execution_id=? ORDER BY page_no DESC LIMIT 1',
+              )
+              .get(claim.runId, executionId) as { page_no: number; next_cursor: string | null; done: number } | undefined;
+            if (
+              !checkpoint ||
+              checkpoint.current_pass !== passId ||
+              checkpoint.head_pass !== passId ||
+              checkpoint.cursor !== previous ||
+              pageNo !== (last ? last.page_no + 1 : 1) ||
+              last?.done === 1 ||
+              (last && last.next_cursor !== previous) ||
+              !db
+                .prepare('SELECT 1 FROM cursor_history WHERE stream=? AND pass_id=? AND cursor_key=?')
+                .get(stream, passId, JSON.stringify(previous))
+            )
+              throw new Error('Absent receipt coordinates do not match the next durable checkpoint');
+            return null;
+          }
           throw new Error('Completed pass is missing its exact final receipt');
         }
         if (

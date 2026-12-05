@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { createLocalOwnerPort } from './windows-receipts.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,6 +32,9 @@ test('current reviewed claim reads exact immutable completed final receipt acros
     const pass = j.pages.openPass(original, execution, stream);
     const wire: WirePage = { records: [{ id: 'one', version: '1', value: { n: 1 } }], nextCursor: '1', done: true };
     assert.equal(j.pages.readPageReceipt(original, execution, 1, stream, pass.passId, null, wire), null);
+    assert.throws(() => j.pages.readPageReceipt(original, execution, 99, stream, pass.passId, null, wire), /coordinates/);
+    assert.throws(() => j.pages.readPageReceipt(original, execution, 1, stream, pass.passId, 'wrong', wire), /coordinates/);
+
     const receipt = j.pages.commitPage(original, execution, 1, stream, pass.passId, null, wire);
     const oldBinding = db.prepare('SELECT * FROM claim_import_passes WHERE run_id=? AND execution_id=?').get(original.runId, execution);
     const oldPass = db.prepare('SELECT * FROM import_passes WHERE stream=? AND pass_id=?').get(stream, pass.passId);
@@ -73,6 +78,23 @@ test('current reviewed claim reads exact immutable completed final receipt acros
     );
     assert.equal(db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor, '2');
     assert.equal(db.prepare('SELECT count(*) AS n FROM records').get()?.n, 2);
+    const abandonedStream = JSON.stringify([body.project, 'source', 'account', 'abandoned']);
+    const abandoned = j.pages.openPass(current, 'abandoned-before-final', abandonedStream);
+    // Synthetic durable stop receipt only; no native helper or generated program is executed.
+    const owner = createLocalOwnerPort(dir, randomUUID(), {
+      exe: process.execPath,
+      sha256: createHash('sha256').update(fs.readFileSync(process.execPath)).digest('hex'),
+    });
+    const prepared = owner.prepare();
+    fs.writeFileSync(
+      path.join(prepared.target.root, prepared.target.ref.attemptId + '.json'),
+      JSON.stringify({ version: 1, ...prepared.target.ref, localStop: 'verified' }),
+    );
+    j.pages.abandonPass(current, 'abandoned-before-final', abandonedStream, abandoned.passId, { ref: prepared.target.ref, owner });
+    assert.throws(
+      () => j.pages.readPageReceipt(current, 'abandoned-before-final', 1, abandonedStream, abandoned.passId, null, wire),
+      /abandoned/,
+    );
     db.prepare('DELETE FROM graph_page_receipts WHERE run_id=? AND execution_id=?').run(current.runId, execution);
     assert.throws(
       () => j.pages.readPageReceipt(current, execution, 1, stream, pass.passId, null, wire),
