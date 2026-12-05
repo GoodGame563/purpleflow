@@ -71,7 +71,8 @@ test('background preview measures exact committed Python graph without running P
 
   assert.throws(() => authority.inspect(project, 'Preview only', { ...graph, memoryRoute: null }), /STRICT_UNAVAILABLE/);
   const shell = structuredClone(graph);
-  shell.stages[0] = { ...graph.stages[0], command: process.execPath };
+  if (shell.stages[0].kind !== 'program') throw new Error('program');
+  shell.stages[0].command = process.execPath;
   assert.throws(() => authority.inspect(project, 'Preview only', shell), /Python interpreter/);
   const inline = structuredClone(graph);
   if (inline.stages[0].kind !== 'program') throw new Error('program');
