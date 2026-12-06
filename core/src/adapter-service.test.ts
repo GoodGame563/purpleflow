@@ -648,7 +648,7 @@ test('uncertain write is persisted as unknown and cannot be retried as a duplica
   f.preview.manifest.operations[0]!.status = false;
   const reconciled = await f.service.reconcile(owner, row.key);
   assert.equal(reconciled.state, 'unknown');
-  assert.equal(reconciled.code, 'STATUS_UNAVAILABLE');
+  assert.equal(reconciled.code, 'LOCAL_STOP_UNVERIFIED');
   assert.equal(f.transportCalls(), before);
 });
 
