@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import type { AdapterCall, AdapterContext, AdapterOperationRow, AdapterOperationState } from '../model/adapters.js';
+import type { AdapterCall, AdapterContext, AdapterOperationRow, AdapterOperationState, AdapterEventKind } from '../model/adapters.js';
 import { canonical } from './schema.js';
 
 export type JournalErrorCode = 'SERVICE_UNAVAILABLE' | 'PROFILE_BUSY' | 'JOURNAL_CORRUPT' | 'OPERATION_NOT_FOUND';
@@ -400,5 +400,11 @@ export function projectRow(record: AdapterJournalRecord): AdapterOperationRow {
     const value = record.row[key];
     if (value !== undefined) (row as unknown as Record<string, unknown>)[key] = value;
   }
+  const events: { id: string; kind: AdapterEventKind; at: string; externalId?: string }[] = record.events.flatMap((event) => {
+    const kind = event.kind;
+    if (kind !== 'sent' && kind !== 'accepted' && kind !== 'started') return [];
+    return [{ id: event.id, kind, at: event.at, ...(event.externalId !== undefined ? { externalId: event.externalId } : {}) }];
+  });
+  Object.assign(row, { events });
   return row;
 }

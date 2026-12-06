@@ -870,9 +870,10 @@ export class AdapterService implements AdapterOperations {
       record.row.output = reply.output;
       return;
     }
-    if (reply.state === 'pending') record.row.state = 'pending';
-    else if (reply.state === 'rejected') record.row.state = 'rejected';
-    else if (reply.state === 'absent') {
+    if (reply.state === 'pending' || reply.state === 'rejected') {
+      record.row.state = reply.state;
+      delete record.row.code;
+    } else if (reply.state === 'absent') {
       record.row.state = 'unknown';
       record.row.code = 'OUTCOME_UNKNOWN';
     } else if (reply.state === 'unknown') record.row.state = 'unknown';
@@ -1252,7 +1253,9 @@ export class AdapterService implements AdapterOperations {
           throw new AdapterServiceError('ACCESS');
         if (!['pending', 'unknown', 'absent'].includes(record.row.state)) return projectRow(record);
         if (!record.retry.status) {
-          record.row.code = 'STATUS_UNAVAILABLE';
+          if (record.access === 'write' && ['pending', 'unknown'].includes(record.row.state) && mayHaveSent(record))
+            record.row.state = 'unknown';
+          if (!hasUnverifiedStop(record)) record.row.code = 'STATUS_UNAVAILABLE';
           this.journal.save(record);
           return projectRow(record);
         }
@@ -1274,6 +1277,8 @@ export class AdapterService implements AdapterOperations {
           ) {
             const lastCode = safeFailureCode(error);
             current.retryState!.status.lastCode = lastCode;
+            if (current.access === 'write' && ['pending', 'unknown'].includes(current.row.state) && mayHaveSent(current))
+              current.row.state = 'unknown';
             if (!hasUnverifiedStop(current)) current.row.code = `STATUS_${lastCode}`;
             this.journal.save(current);
             if (retryableFailureCodes.has(lastCode)) this.scheduleStatus(current);
@@ -1298,7 +1303,9 @@ export class AdapterService implements AdapterOperations {
           throw new AdapterServiceError('ACCESS');
         const op = connection.preview.manifest.operations.find((x) => x.id === current.row.call.operation)!;
         if (!op.status) {
-          current.row.code = 'STATUS_UNAVAILABLE';
+          if (current.access === 'write' && ['pending', 'unknown'].includes(current.row.state) && mayHaveSent(current))
+            current.row.state = 'unknown';
+          if (!hasUnverifiedStop(current)) current.row.code = 'STATUS_UNAVAILABLE';
           current.retryState!.status.lastCode = 'STATUS_UNAVAILABLE';
           this.journal.save(current);
           return projectRow(current);
@@ -1481,7 +1488,8 @@ export class AdapterService implements AdapterOperations {
         if (record.access === 'write') {
           if (!record.retry.status) {
             if (['unknown', 'pending', 'absent'].includes(record.row.state)) {
-              record.row.code = 'STATUS_UNAVAILABLE';
+              if (['pending', 'unknown'].includes(record.row.state) && mayHaveSent(record)) record.row.state = 'unknown';
+              if (!hasUnverifiedStop(record)) record.row.code = 'STATUS_UNAVAILABLE';
               this.journal.save(record);
             }
             continue;
