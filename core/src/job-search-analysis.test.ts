@@ -328,3 +328,135 @@ test('project revocation during generation prevents result attachment even if th
   allowed = true;
   assert.equal((await service.getJobSearchWorkspace('p')).analyses.length, 0);
 });
+
+test('schema 3 owner-edited model variants migrate on a copy without changing versions, lineage, history or confirmation', async (t) => {
+  const f = fixture(t, {
+    model: {
+      authorize: async () => {},
+      run: async () => ({
+        output: { ...answer, sections: [{ heading: 'Experience', text: 'Suggested wording', facts: [], confirmedByOwner: false }] },
+        measurement: unknownMeasurement,
+      }),
+    },
+  });
+  let service = f.open();
+  const profileRef = await saved(service, { kind: 'saveProfile', input: profile });
+  const otherProfile = await saved(service, { kind: 'saveProfile', input: { ...profile, name: 'Other profile' } });
+  const baseInput = {
+    title: 'Base',
+    kind: 'base-resume' as const,
+    source: 'owner' as const,
+    base: null,
+    profile: null,
+    vacancy: null,
+    platform: '',
+    sections: [{ heading: 'Summary', text: 'Known material', facts: [], confirmedByOwner: true }],
+  };
+  const base = await saved(service, { kind: 'saveDocument', input: baseInput });
+  const otherBase = await saved(service, { kind: 'saveDocument', input: { ...baseInput, title: 'Other base' } });
+  const analyzed = await apply(service, {
+    kind: 'adaptResume',
+    profile: profileRef,
+    vacancy: vacancy.reference,
+    resume: base,
+    facts: [],
+    includeNotes: false,
+  });
+  assert.ok(analyzed.ok && analyzed.analysis);
+  if (!analyzed.ok || !analyzed.analysis) return;
+  const doc = await saved(service, {
+    kind: 'saveDocument',
+    input: {
+      title: 'Model',
+      kind: 'resume-variant',
+      source: 'model',
+      analysisKey: analyzed.analysis.key,
+      base,
+      profile: profileRef,
+      vacancy: vacancy.reference,
+      platform: '',
+      sections: analyzed.analysis.output.sections,
+    },
+  });
+  service.close();
+  const file = path.join(f.dir, 'job-search.sqlite');
+  const legacy = new DatabaseSync(file);
+  const row = legacy.prepare('SELECT revision,payload FROM workspaces WHERE project=?').get('p') as { revision: number; payload: string };
+  const original = JSON.parse(row.payload);
+  const model = original.documents.find((item: { id: string }) => item.id === doc.id);
+  const changes = [
+    { vacancy: { ...vacancy.reference, id: 'owner-changed' } },
+    { base: otherBase },
+    { profile: otherProfile },
+    { kind: 'cover-letter' },
+  ];
+  changes.forEach((change, index) => {
+    original.documents.push({ ...structuredClone(model), ...change, version: index + 2 });
+    original.history.push({
+      id: `owner-edit-${index}`,
+      at: model.createdAt,
+      kind: 'saveDocument',
+      reference: { id: doc.id, version: index + 2 },
+    });
+  });
+  legacy
+    .prepare('UPDATE workspaces SET revision=?,payload=? WHERE project=?')
+    .run(row.revision + changes.length, JSON.stringify(original), 'p');
+  legacy.exec('PRAGMA user_version=3');
+  legacy.close();
+  service = f.open();
+  const view = await service.getJobSearchWorkspace('p');
+  const expected = structuredClone(original.documents);
+  for (const document of expected) if (document.id === doc.id && document.version > 1) document.source = 'owner';
+  assert.deepEqual(view.documents, expected);
+  assert.deepEqual(view.history, original.history);
+  assert.deepEqual(view.analyses[0].command, original.analyses[0].command);
+  assert.ok(view.documents.filter((item) => item.id === doc.id).every((item) => !item.sections[0].confirmedByOwner));
+  const backups = fs.readdirSync(f.dir).filter((file) => file.includes('.v3-') && file.endsWith('.backup'));
+  assert.equal(backups.length, 1);
+  const backup = new DatabaseSync(path.join(f.dir, backups[0]));
+  assert.equal((backup.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 3);
+  assert.deepEqual(
+    JSON.parse((backup.prepare('SELECT payload FROM workspaces WHERE project=?').get('p') as { payload: string }).payload),
+    original,
+  );
+  backup.close();
+  const wrongNewWrite = await apply(service, {
+    kind: 'saveDocument',
+    input: { ...model, id: doc.id, vacancy: { ...vacancy.reference, id: 'another-owner-change' } },
+  });
+  assert.equal(wrongNewWrite.ok, false);
+  service.close();
+  service = f.open();
+  assert.deepEqual((await service.getJobSearchWorkspace('p')).documents, expected);
+});
+
+test('schema 3 invalid analysis lineage still aborts migration and preserves original bytes', async (t) => {
+  const f = fixture(t);
+  const service = f.open();
+  await saved(service, { kind: 'saveProfile', input: profile });
+  service.close();
+  const file = path.join(f.dir, 'job-search.sqlite');
+  const db = new DatabaseSync(file);
+  const data = JSON.parse((db.prepare('SELECT payload FROM workspaces').get() as { payload: string }).payload);
+  data.documents.push({
+    id: 'unsupported',
+    version: 1,
+    createdAt: new Date().toISOString(),
+    title: 'No real CV analysis',
+    kind: 'resume-variant',
+    source: 'model',
+    analysisKey: 'f'.repeat(64),
+    base: null,
+    profile: null,
+    vacancy: null,
+    platform: '',
+    sections: [{ heading: 'Text', text: 'Unconfirmed', facts: [], confirmedByOwner: false }],
+  });
+  db.prepare('UPDATE workspaces SET payload=?').run(JSON.stringify(data));
+  db.exec('PRAGMA user_version=3');
+  db.close();
+  const before = fs.readFileSync(file);
+  assert.throws(f.open, /сохранённое предложение резюме/);
+  assert.deepEqual(fs.readFileSync(file), before);
+});
