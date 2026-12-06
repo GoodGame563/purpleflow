@@ -36,7 +36,7 @@ export function ref(value: unknown): { id: string; version: number } {
 }
 export function checkWorkspace(value: unknown): asserts value is JobWorkspaceData {
   const state = object(value);
-  for (const key of ['profiles', 'facts', 'documents', 'templates', 'history']) storedList(state[key]);
+  for (const key of ['profiles', 'facts', 'documents', 'templates', 'history', 'analyses']) storedList(state[key]);
   for (const key of ['profiles', 'facts', 'documents', 'templates']) {
     const seen = new Set<string>();
     for (const item of storedList(state[key])) {
@@ -65,7 +65,8 @@ export function checkWorkspace(value: unknown): asserts value is JobWorkspaceDat
         flag(row.confirmed);
       } else if (key === 'documents') {
         oneOf(row.kind, ['base-resume', 'resume-variant', 'cover-letter']);
-        oneOf(row.source, ['owner', 'import']);
+        oneOf(row.source, ['owner', 'import', 'model']);
+        if (row.analysisKey !== undefined) text(row.analysisKey, 'Анализ');
         text(row.title, 'Название');
         text(row.platform, 'Площадка', true);
         if (row.base !== null) ref(row.base);
@@ -121,5 +122,82 @@ export function checkWorkspace(value: unknown): asserts value is JobWorkspaceDat
       if (!source) throw new Error('Документ ссылается на отсутствующую основу');
       base = source.base;
     }
+  }
+  for (const value of storedList(state.analyses)) {
+    const row = object(value);
+    text(row.id, 'ID анализа');
+    const command = object(row.command);
+    const kind = oneOf(command.kind, ['evaluateVacancy', 'adaptResume', 'interpretProfile', 'proposeSource']);
+    if (kind === 'proposeSource') {
+      const url = new URL(text(command.url, 'Площадка'));
+      if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
+        throw new Error('Некорректный адрес сохранённой площадки');
+      storedList(command.operations).forEach((value) => oneOf(value, ['search', 'messages', 'apply', 'update-resume']));
+    } else {
+      if (!profileKeys.has(key(ref(command.profile)))) throw new Error('Анализ ссылается на отсутствующий профиль');
+      if (kind !== 'interpretProfile') {
+        flag(command.includeNotes);
+        const vacancy = object(command.vacancy);
+        for (const field of ['sourceId', 'accountId', 'id', 'version']) text(vacancy[field], field);
+      }
+      if (kind === 'adaptResume') {
+        if (!documents.has(key(ref(command.resume)))) throw new Error('Анализ ссылается на отсутствующее резюме');
+        storedList(command.facts)
+          .map(ref)
+          .forEach((reference) => {
+            if (!factKeys.has(key(reference))) throw new Error('Анализ ссылается на отсутствующий факт');
+          });
+      }
+    }
+    const result = object(row.result);
+    if (!/^[0-9a-f]{64}$/.test(text(result.key, 'Ключ анализа'))) throw new Error('Некорректный ключ анализа');
+    text(result.createdAt, 'Дата анализа');
+    flag(result.cacheHit);
+    oneOf(result.reason, ['saved-inputs', 'new-inputs']);
+    if (result.modelCalls !== null) integer(result.modelCalls);
+    if (integer(result.runnerCalls) > 1) throw new Error('Некорректное число вызовов исполнителя');
+    const output = object(result.output);
+    text(output.summary, 'Результат анализа');
+    if (
+      output.score !== null &&
+      (typeof output.score !== 'number' || !Number.isFinite(output.score) || output.score < 0 || output.score > 100)
+    )
+      throw new Error('Некорректная оценка');
+    storedList(output.sections).forEach((value) => {
+      const section = object(value);
+      text(section.heading, 'Раздел');
+      text(section.text, 'Текст');
+      if (section.confirmedByOwner !== false) throw new Error('Модельное предложение не может быть подтверждено автоматически');
+      storedList(section.facts)
+        .map(ref)
+        .forEach((reference) => {
+          if (
+            kind !== 'adaptResume' ||
+            !storedList(command.facts)
+              .map(ref)
+              .some((fact) => key(fact) === key(reference)) ||
+            !typed.facts.some((fact) => key(fact) === key(reference) && fact.confirmed)
+          )
+            throw new Error('Предложение ссылается на неподключённый подтверждённый факт');
+        });
+    });
+    storedList(output.proposedConstraints).forEach((value) => {
+      const rule = object(value);
+      oneOf(rule.field, ['title', 'company', 'location', 'employment']);
+      oneOf(rule.operator, ['contains', 'equals', 'excludes']);
+      text(rule.value, 'Предлагаемое условие');
+    });
+    storedList(output.unsupportedClaims).forEach((value) => text(value, 'Неподтверждённое утверждение'));
+    const measured = object(result.measurement);
+    for (const field of ['modelCalls', 'inputTokens', 'outputTokens']) if (measured[field] !== null) integer(measured[field]);
+    if (measured.costUsd !== null && (typeof measured.costUsd !== 'string' || !/^\d+(\.\d+)?$/.test(measured.costUsd)))
+      throw new Error('Некорректное измерение стоимости');
+  }
+  for (const document of typed.documents) {
+    if (
+      document.source === 'model' &&
+      (!document.analysisKey || !typed.analyses.some((entry) => entry.result.key === document.analysisKey))
+    )
+      throw new Error('Нет сохранённого источника модельного документа');
   }
 }

@@ -5,8 +5,15 @@ import { DatabaseSync } from 'node:sqlite';
 import type { JobWorkspaceData } from '../model/job-search.js';
 import { checkWorkspace } from './job-search-validation.js';
 
-const VERSION = 2;
-export const emptyJobWorkspace = (): JobWorkspaceData => ({ profiles: [], facts: [], documents: [], templates: [], history: [] });
+const VERSION = 3;
+export const emptyJobWorkspace = (): JobWorkspaceData => ({
+  profiles: [],
+  facts: [],
+  documents: [],
+  templates: [],
+  history: [],
+  analyses: [],
+});
 export class JobRevisionConflict extends Error {}
 
 /** One core host owns this store. Queue checkpoints and adapter journals stay in their existing stores. */
@@ -45,7 +52,7 @@ export class JobSearchStore {
       );
       return null;
     }
-    if (version !== 1 && version !== VERSION) {
+    if (version !== 1 && version !== 2 && version !== VERSION) {
       this.db.close();
       throw new Error('Версия данных поиска работы не поддерживается');
     }
@@ -60,7 +67,7 @@ export class JobSearchStore {
     }
     // VACUUM INTO includes committed WAL data. A failed trial never edits the live profile.
     const suffix = randomUUID();
-    const backup = `${this.file}.v1-${suffix}.backup`;
+    const backup = `${this.file}.v${version}-${suffix}.backup`;
     const trial = `${this.file}.${suffix}.migration`;
     let copy: DatabaseSync | undefined;
     try {
@@ -71,7 +78,7 @@ export class JobSearchStore {
       const rows = copy.prepare('SELECT project,payload FROM workspaces').all() as { project: string; payload: string }[];
       for (const row of rows) {
         const old = JSON.parse(row.payload) as Record<string, unknown>;
-        const migrated = { ...old, templates: old.templates ?? [] };
+        const migrated = { ...old, templates: old.templates ?? [], analyses: old.analyses ?? [] };
         checkWorkspace(migrated);
         copy.prepare('UPDATE workspaces SET payload=? WHERE project=?').run(JSON.stringify(migrated), row.project);
       }

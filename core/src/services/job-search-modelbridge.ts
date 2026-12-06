@@ -2,59 +2,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import type { JobConstraint, JobDocument, JobFact, JobProfile, JobVacancyRef, JobVersionRef } from '../model/job-search.js';
+import type { JobProfile } from '../model/job-search.js';
 import { flag, integer, list, object, oneOf, ref, text } from './job-search-validation.js';
 import { projectJobAnalysis } from './job-search-model-input.js';
 
-export interface JobAnalysisVacancy {
-  reference: JobVacancyRef;
-  title: string;
-  text: string;
-  company: string;
-  location: string;
-  employment: string;
-}
-export type JobAnalysisTask =
-  | { kind: 'vacancy-evaluation'; vacancy: JobAnalysisVacancy; profile: JobProfile }
-  | { kind: 'resume-adaptation'; vacancy: JobAnalysisVacancy; profile: JobProfile; facts: JobFact[]; resume: JobDocument }
-  | { kind: 'profile-interpretation'; profile: JobProfile }
-  | { kind: 'adapter-proposal'; url: string; operations: string[] };
-export interface JobAnalysisRequest {
-  projectId: string;
-  logicVersion: string;
-  task: JobAnalysisTask;
-}
-export interface JobAnalysisOutput {
-  summary: string;
-  score: number | null;
-  /** Suggestions only. Final wording is confirmed by the owner in the document editor. */
-  sections: { heading: string; text: string; facts: JobVersionRef[]; confirmedByOwner: false }[];
-  proposedConstraints: JobConstraint[];
-  unsupportedClaims: string[];
-}
-export interface JobModelMeasurement {
-  modelCalls: number | null;
-  inputTokens: number | null;
-  outputTokens: number | null;
-  costUsd: string | null;
-}
-export interface JobAnalysisResult {
-  key: string;
-  cacheHit: boolean;
-  modelCalls: number | null;
-  runnerCalls: 0 | 1;
-  reason: 'saved-inputs' | 'new-inputs';
-  output: JobAnalysisOutput;
-  /** Measurement of the original model call. Unknown values stay null. */
-  measurement: JobModelMeasurement;
-  createdAt: string;
-}
-export interface JobModelPort {
-  /** Revalidate selection and memory/project ACL even on cache hits. */
-  authorize(request: JobAnalysisRequest): Promise<void>;
-  /** Existing PurpleFlow runner. No runtime, credential discovery or OS process is created here. */
-  run(request: JobAnalysisRequest): Promise<{ output: unknown; measurement: JobModelMeasurement }>;
-}
+import type {
+  JobAnalysisRequest,
+  JobAnalysisTask,
+  JobAnalysisOutput,
+  JobAnalysisResult,
+  JobModelMeasurement,
+  JobModelPort,
+  JobAnalysisVacancy,
+} from '../model/job-search-analysis.js';
+export type { JobAnalysisRequest, JobModelPort } from '../model/job-search-analysis.js';
 
 function canonical(value: unknown): string {
   if (value === null || typeof value !== 'object') {
