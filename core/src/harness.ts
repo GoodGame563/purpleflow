@@ -1540,7 +1540,7 @@ export class HarnessService {
     this.stopRequests.add(id);
     await this.codex?.stop(id);
     for (const row of this.stages(snapshot))
-      if (row.adapterOperationKey) await this.adapters?.stop(snapshot.projectPath, row.adapterOperationKey);
+      if (row.status === 'running' && row.adapterOperationKey) await this.adapters?.stop(snapshot.projectPath, row.adapterOperationKey);
     await killGroup(`harness-${id}`);
     await this.active.get(id);
     return this.locked(id, async () => {
@@ -1550,6 +1550,8 @@ export class HarnessService {
       run.stop = 'interrupted';
       delete run.ownerPid;
       for (const row of this.stages(run)) {
+        // A later stop cannot invalidate a previously validated stage/receipt.
+        if (row.status === 'passed') continue;
         if (row.launchState === 'issued' && !row.agentExecution) {
           row.status = 'blocked';
           row.unknown = true;
