@@ -365,6 +365,13 @@ function OperationCard({
   onOpenRead?: (source: JobSourceRef, optionId: string) => void;
 }) {
   const selectedOption = item.options.find((option) => option.optionId === item.selectedOptionId && option.operation === item.operation);
+  const ownerStep = item.state === 'needs_owner' || Boolean(item.manualStep || selectedOption?.manualStep);
+  const availableRead = selectedOption?.state === 'available' && selectedOption.identity?.access === 'read' && !ownerStep;
+  const qualifiedRead =
+    item.state === 'qualified' &&
+    item.receipt?.identity.access === 'read' &&
+    selectedOption &&
+    sameIdentity(item.receipt.identity, selectedOption.identity);
   return (
     <article className="job-resume-section">
       <h3>{operationLabels[item.operation]}</h3>
@@ -439,22 +446,22 @@ function OperationCard({
         {(['search', 'read-recruiter-messages', 'read-mail'] as JobSourceOperation[]).includes(item.operation) && (
           <Button
             type="button"
-            disabled={
-              !onOpenRead ||
-              busy ||
-              item.state !== 'qualified' ||
-              item.receipt?.identity.access !== 'read' ||
-              !selectedOption ||
-              !sameIdentity(item.receipt.identity, selectedOption.identity)
+            disabled={!onOpenRead || busy || !availableRead}
+            onClick={() =>
+              !busy && availableRead && selectedOption && onOpenRead?.({ id: source.id, version: source.version }, selectedOption.optionId)
             }
-            onClick={() => selectedOption && onOpenRead?.({ id: source.id, version: source.version }, selectedOption.optionId)}
           >
-            Открыть разрешённое чтение
+            {qualifiedRead ? 'Открыть разрешённое чтение' : 'Открыть проверочное чтение'}
           </Button>
         )}
       </div>
+      {availableRead && !qualifiedRead && (
+        <p className="job-muted">
+          Откроется подготовка импорта. Запуск вы подтвердите отдельно. Подтверждение операции появится после успешной проверки результата.
+        </p>
+      )}
       {(['search', 'read-recruiter-messages', 'read-mail'] as JobSourceOperation[]).includes(item.operation) && !onOpenRead && (
-        <p className="job-alert">Открытие разрешённого чтения недоступно: экран импорта вакансий или сообщений не подключён.</p>
+        <p className="job-alert">Открытие чтения недоступно: экран импорта вакансий или сообщений не подключён.</p>
       )}
       {item.receipt && (
         <p className="job-muted">

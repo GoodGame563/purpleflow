@@ -27,6 +27,13 @@ import { JOB_SOURCE_OPERATIONS } from '../model/job-search-source-workspace.js';
 import { JobSourceWorkspaceError, validateJobSourceRecord } from './job-search-source-workspace.js';
 import type { JobSourceAuthority, JobSourceAuthorityRequest } from '../model/job-search-source-authority.js';
 import { jobSourceAuthority } from './job-search-source-authority.js';
+import type {
+  JobSourceTaskKey,
+  JobSourceTaskClaimRequest,
+  JobSourceTaskClaimRead,
+  JobSourceTaskClaimResult,
+} from '../model/job-search-source-task-claim.js';
+import { readJobSourceTaskClaim as readStoredTaskClaim, claimJobSourceTask as claimStoredTask } from './job-search-source-task-claim.js';
 
 function next<T extends JobVersionRef>(items: T[], input: Record<string, unknown>): JobVersionRef {
   if (input.id === undefined) return { id: randomUUID(), version: 1 };
@@ -141,6 +148,18 @@ export class JobSearchService implements JobSearchApi {
   readJobSourceAuthority(projectId: string, request: JobSourceAuthorityRequest): JobSourceAuthority {
     text(projectId, 'Проект');
     return jobSourceAuthority(projectId, this.store.read(projectId), request);
+  }
+
+  /** Private host discovery only. Authorization and RunStore identity checks belong to the caller. */
+  readJobSourceTaskClaim(projectId: string, key: JobSourceTaskKey): JobSourceTaskClaimRead {
+    text(projectId, 'Проект');
+    return readStoredTaskClaim(projectId, this.store.read(projectId).data, key);
+  }
+
+  /** Private one-shot CAS; only a 'claimed' winner may invoke engine.start with this assigned ID. */
+  claimJobSourceTask(projectId: string, request: JobSourceTaskClaimRequest): JobSourceTaskClaimResult {
+    text(projectId, 'Проект');
+    return claimStoredTask(this.store, projectId, request, () => this.now());
   }
 
   /** Trusted host DI only; not part of JobSearchApi/CoreApi/IPC. No full view or host port is invoked. */
