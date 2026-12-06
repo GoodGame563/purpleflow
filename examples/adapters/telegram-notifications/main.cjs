@@ -1,7 +1,10 @@
 'use strict';
+const https = require('node:https');
 const DESTINATIONS = ['https://api.telegram.org', 'https://api.telegram.org/'];
 const TEXT = 'Harness: требуется ваше участие. Откройте центр запросов.';
 const MAX_WIRE_BYTES = 1024 * 1024;
+const MAX_RESPONSE_BYTES = 64 * 1024;
+const HTTP_TIMEOUT_MS = 10000;
 const FORBIDDEN = ['__proto__', 'prototype', 'constructor'];
 class SafeError extends Error {
   constructor() {
@@ -118,7 +121,180 @@ function sealed(value, reply, diagnostic) {
   if (contains(reply)) return { reply: null, diagnostic: 'TELEGRAM_UNKNOWN' };
   return { reply, diagnostic };
 }
-async function handle(value) {
+/** Detect duplicate keys before JSON.parse loses them. Telegram JSON need not be canonical. */
+function responseJson(text) {
+  let at = 0;
+  const whitespace = () => {
+    while (/[\t\n\r ]/.test(text[at] ?? 'x')) at++;
+  };
+  function quoted() {
+    const first = at++;
+    while (at < text.length) {
+      if (text[at] === '\\') {
+        at += 2;
+        continue;
+      }
+      if (text[at++] === '"') return JSON.parse(text.slice(first, at));
+    }
+    return invalid();
+  }
+  function visit(depth) {
+    if (depth > 16) invalid();
+    whitespace();
+    if (text[at] === '{') {
+      at++;
+      whitespace();
+      const keys = new Set();
+      if (text[at] === '}') {
+        at++;
+        return;
+      }
+      while (at < text.length) {
+        if (text[at] !== '"') invalid();
+        const key = quoted();
+        if (keys.has(key) || FORBIDDEN.includes(key)) invalid();
+        keys.add(key);
+        whitespace();
+        if (text[at++] !== ':') invalid();
+        visit(depth + 1);
+        whitespace();
+        const delimiter = text[at++];
+        if (delimiter === '}') return;
+        if (delimiter !== ',') invalid();
+        whitespace();
+      }
+      invalid();
+    } else if (text[at] === '[') {
+      at++;
+      whitespace();
+      if (text[at] === ']') {
+        at++;
+        return;
+      }
+      while (at < text.length) {
+        visit(depth + 1);
+        whitespace();
+        const delimiter = text[at++];
+        if (delimiter === ']') return;
+        if (delimiter !== ',') invalid();
+      }
+      invalid();
+    } else if (text[at] === '"') quoted();
+    else {
+      const token = /^(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/.exec(text.slice(at));
+      if (!token) invalid();
+      at += token[0].length;
+    }
+  }
+  visit(0);
+  whitespace();
+  if (at !== text.length) invalid();
+  return JSON.parse(text);
+}
+function acknowledgement(outcome) {
+  try {
+    if (!outcome || outcome.complete !== true || !Number.isInteger(outcome.statusCode)) return { state: 'unknown' };
+    const bytes = typeof outcome.body === 'string' ? Buffer.from(outcome.body, 'utf8') : outcome.body;
+    if (!Buffer.isBuffer(bytes) || bytes.length > MAX_RESPONSE_BYTES) return { state: 'unknown' };
+    const value = responseJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    if (!value || Object.getPrototypeOf(value) !== Object.prototype) return { state: 'unknown' };
+    if (
+      outcome.statusCode >= 200 &&
+      outcome.statusCode < 300 &&
+      value.ok === true &&
+      !Object.hasOwn(value, 'error_code') &&
+      value.result &&
+      Object.getPrototypeOf(value.result) === Object.prototype &&
+      Number.isSafeInteger(value.result.message_id) &&
+      value.result.message_id > 0
+    )
+      return { state: 'succeeded', externalId: String(value.result.message_id) };
+    if (
+      [400, 401, 403, 404, 429].includes(outcome.statusCode) &&
+      value.ok === false &&
+      !Object.hasOwn(value, 'result') &&
+      value.error_code === outcome.statusCode
+    )
+      return { state: 'rejected' };
+    return { state: 'unknown' };
+  } catch {
+    return { state: 'unknown' };
+  }
+}
+/** Production always uses a single fixed-origin HTTPS POST. Ports below are code-only test seams. */
+function postTelegram(input, { requestFactory = https.request, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
+  return new Promise((resolve, reject) => {
+    let settled = false,
+      timer,
+      request,
+      response;
+    function finish(outcome) {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimer(timer);
+      if (outcome) resolve(outcome);
+      else {
+        reject(new Error('TELEGRAM_UNKNOWN'));
+        try {
+          response?.destroy();
+        } catch {
+          /* No raw transport error escapes. */
+        }
+        try {
+          request?.destroy();
+        } catch {
+          /* No raw transport error escapes. */
+        }
+      }
+    }
+    try {
+      const body = Buffer.from(JSON.stringify({ chat_id: input.chatId, text: TEXT }), 'utf8');
+      request = requestFactory(
+        {
+          protocol: 'https:',
+          hostname: 'api.telegram.org',
+          port: 443,
+          method: 'POST',
+          path: '/bot' + input.botToken + '/sendMessage',
+          rejectUnauthorized: true,
+          agent: false,
+          headers: { 'content-type': 'application/json', 'content-length': body.length },
+        },
+        (incoming) => {
+          response = incoming;
+          const chunks = [];
+          let size = 0;
+          incoming.on('error', () => finish());
+          incoming.on('aborted', () => finish());
+          incoming.on('data', (part) => {
+            if (settled) return;
+            const bytes = Buffer.isBuffer(part) ? part : Buffer.from(part, 'utf8');
+            size += bytes.length;
+            if (size > MAX_RESPONSE_BYTES) {
+              finish();
+              return;
+            }
+            chunks.push(bytes);
+          });
+          incoming.on('end', () =>
+            finish({ statusCode: incoming.statusCode, complete: incoming.complete === true, body: Buffer.concat(chunks) }),
+          );
+          incoming.on('close', () => {
+            if (!settled) finish();
+          });
+        },
+      );
+      request.on('error', () => finish());
+      if (!settled) {
+        timer = setTimer(() => finish(), HTTP_TIMEOUT_MS);
+        request.end(body);
+      }
+    } catch {
+      finish();
+    }
+  });
+}
+async function handle(value, post = postTelegram) {
   let request;
   try {
     request = parseRequest(value);
@@ -142,10 +318,18 @@ async function handle(value) {
       checked: ['runtime', 'config', 'connection'],
       facts: { destination: request.destination, capability: 'generic.notify' },
     });
-  // No status lookup or idempotency is advertised. Execute is completed in the next slice.
-  return sealed(request, { ...base, state: 'unknown' }, 'TELEGRAM_UNKNOWN');
+  if (request.method === 'status') return sealed(request, { ...base, state: 'unknown' }, 'TELEGRAM_UNKNOWN');
+  let result;
+  try {
+    result = acknowledgement(await post(Object.freeze({ botToken: request.secrets.botToken, chatId: request.secrets.chatId, text: TEXT })));
+  } catch {
+    result = { state: 'unknown' };
+  }
+  if (result.state === 'succeeded')
+    return sealed(request, { ...base, state: 'succeeded', output: { accepted: true }, artifacts: {}, externalId: result.externalId });
+  return sealed(request, { ...base, state: result.state }, result.state === 'rejected' ? 'TELEGRAM_REJECTED' : 'TELEGRAM_UNKNOWN');
 }
-async function run(stdin, stdout, stderr) {
+async function run(stdin, stdout, stderr, post = postTelegram) {
   try {
     const chunks = [];
     let size = 0;
@@ -155,7 +339,7 @@ async function run(stdin, stdout, stderr) {
       if (size > MAX_WIRE_BYTES) invalid();
       chunks.push(chunk);
     }
-    const result = await handle(parseWire(Buffer.concat(chunks)));
+    const result = await handle(parseWire(Buffer.concat(chunks)), post);
     if (result.diagnostic) stderr.write(result.diagnostic + '\n');
     if (result.reply) {
       stdout.write(canonical(result.reply));
@@ -167,7 +351,21 @@ async function run(stdin, stdout, stderr) {
     return 2;
   }
 }
-module.exports = { TEXT, DESTINATIONS, MAX_WIRE_BYTES, canonical, parseRequest, parseWire, isChatId, handle, run };
+module.exports = {
+  TEXT,
+  DESTINATIONS,
+  MAX_WIRE_BYTES,
+  MAX_RESPONSE_BYTES,
+  HTTP_TIMEOUT_MS,
+  canonical,
+  parseRequest,
+  parseWire,
+  isChatId,
+  acknowledgement,
+  postTelegram,
+  handle,
+  run,
+};
 if (require.main === module)
   void run(process.stdin, process.stdout, process.stderr).then(
     (code) => {
