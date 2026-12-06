@@ -21,6 +21,7 @@ export type HarnessObservation = {
   epoch: string;
   complete: boolean;
   trackedAt: string;
+  queuedAt?: string;
   lastObservedAt: string;
   lastActivityAt: string;
   current: { status: ObservedStatus; at: string };
@@ -28,6 +29,8 @@ export type HarnessObservation = {
   tools: HarnessToolCall[];
 };
 type ObservedRow = HarnessStageResult & { observation?: HarnessObservation };
+/** Host-created object identities and timestamps; never reconstruct this map from renderer/import data. */
+export type HarnessQueueCreationWitness = ReadonlyMap<HarnessStageResult, string>;
 type Interval = [number, number];
 const timestamp = (at?: string) => (at === undefined ? NaN : Date.parse(at));
 const terminal = (status: ObservedStatus) => !['pending', 'running', 'waiting'].includes(status);
@@ -59,7 +62,12 @@ export function observedTimes(active: Interval[], waiting: Interval[]): { active
 }
 
 /** Called by the existing run writer, never by a getter. This adds facts, not execution authority. */
-export function updateHarnessObservation(run: HarnessRun, at: string, processEpoch: string): void {
+export function updateHarnessObservation(
+  run: HarnessRun,
+  at: string,
+  processEpoch: string,
+  createdRows?: HarnessQueueCreationWitness,
+): void {
   const time = timestamp(at);
   if (!Number.isFinite(time) || !processEpoch) throw new Error('Invalid observation clock/epoch');
   for (const attempt of run.attempts) {
@@ -67,20 +75,25 @@ export function updateHarnessObservation(run: HarnessRun, at: string, processEpo
       const row = result as ObservedRow;
       let observation = row.observation;
       if (!observation) {
-        // Existing records do not gain a fabricated past. A fresh queued row is observed from here.
+        const queuedAt = createdRows?.get(result);
+        const created = queuedAt !== undefined && Number.isFinite(timestamp(queuedAt)) && timestamp(queuedAt) <= time;
+        const freshPending = created && row.status === 'pending' && row.startedAt === undefined;
+        // A pending status alone does not prove that this process created the row or observed its queue time.
         observation = row.observation = {
           version: 1,
           epoch: processEpoch,
-          complete: row.status === 'pending' && row.startedAt === undefined,
+          complete: freshPending,
           trackedAt: at,
+          ...(created ? { queuedAt } : {}),
           lastObservedAt: at,
           lastActivityAt: at,
-          current: { status: row.status, at },
+          current: { status: row.status, at: freshPending ? queuedAt : at },
           intervals: [],
           tools: [],
         };
       } else if (terminal(observation.current.status)) {
         // A terminal attempt is immutable even when another attempt is written after a restart.
+        for (const tool of observation.tools) if (tool.status === 'running') tool.status = 'unknown';
         continue;
       } else {
         const previousAt = timestamp(observation.lastObservedAt);
@@ -108,6 +121,7 @@ export function updateHarnessObservation(run: HarnessRun, at: string, processEpo
         }
         observation.lastObservedAt = at;
       }
+      if (terminal(row.status)) for (const tool of observation.tools) if (tool.status === 'running') tool.status = 'unknown';
       const latestEvent = row.events?.at(-1)?.at;
       if (latestEvent && timestamp(latestEvent) > timestamp(observation.lastActivityAt) && timestamp(latestEvent) <= time)
         observation.lastActivityAt = latestEvent;
@@ -127,6 +141,7 @@ export function recordHarnessToolObservation(result: HarnessStageResult, event: 
   }
   if (tool.operation !== event.operation) return;
   if (event.phase === 'started') {
+    if (terminal(result.status)) return;
     // A replay cannot reopen a finished call or replace its earliest observed start.
     tool.startedAt ??= at;
     if (!tool.finishedAt) tool.status = 'running';
@@ -163,7 +178,9 @@ export function projectHarnessRun(run: HarnessRun, now = Date.now()) {
       waiting.push(...wait, ...queued);
       if (stage?.kind === 'program') scripted.push(...work);
       const observed = observedTimes(work, wait);
-      const complete = row.observation?.complete === true;
+      const queuedAt = row.observation?.queuedAt;
+      const queueKnown = Number.isFinite(timestamp(queuedAt));
+      const complete = row.observation?.complete === true && queueKnown;
       const receipt = row.agentExecution?.backend === 'purpleflow-codex-v1' ? row.agentExecution : undefined;
       const usage = receipt?.usage;
       const knownUsage =
@@ -173,16 +190,17 @@ export function projectHarnessRun(run: HarnessRun, now = Date.now()) {
       const processMs = row.durationMs ?? receipt?.terminal.durationMs ?? null;
       const tools = (row.observation?.tools ?? []).map((tool): HarnessToolCall & { durationMs: number | null } => ({
         ...tool,
+        status: terminal(row.status) && tool.status === 'running' ? 'unknown' : tool.status,
         durationMs:
           tool.startedAt && tool.finishedAt && timestamp(tool.finishedAt) >= timestamp(tool.startedAt)
             ? timestamp(tool.finishedAt) - timestamp(tool.startedAt)
             : null,
       }));
       // Program duration is a real host receipt. It is not inferred from a permission list or raw log.
-      if (stage?.kind === 'program' && row.tools.length > 0 && row.durationMs !== undefined) {
+      if (stage?.kind === 'program' && !stage.adapterCall && row.tools.length > 0 && row.durationMs !== undefined) {
         tools.push({
           id: row.executionId ?? 'host-process',
-          operation: stage.adapterCall ? 'adapter' : 'program',
+          operation: 'program',
           source: 'host-process',
           // Stage timestamps may include instruction/preflight waits; they are not tool timestamps.
           status: row.unknown ? 'unknown' : row.status === 'passed' ? 'passed' : row.status === 'failed' ? 'failed' : 'unknown',
@@ -196,7 +214,8 @@ export function projectHarnessRun(run: HarnessRun, now = Date.now()) {
         executionId: row.executionId,
         kind: stage?.kind ?? 'external',
         status: row.status,
-        queuedAt: row.observation?.trackedAt,
+        queuedAt: queueKnown ? queuedAt : undefined,
+        trackedAt: row.observation?.trackedAt,
         startedAt: row.startedAt,
         lastActivityAt: row.observation?.lastActivityAt,
         finishedAt: row.finishedAt,
@@ -209,7 +228,8 @@ export function projectHarnessRun(run: HarnessRun, now = Date.now()) {
         waitOnlyMs: complete ? observed.waitOnlyMs : null,
         queuedMs: complete ? length(union(queued)) : null,
         observedActiveMs: observed.activeMs,
-        processMs,
+        processMs: stage?.kind === 'program' && stage.adapterCall ? null : processMs,
+        adapterServiceMs: stage?.kind === 'program' && stage.adapterCall ? (row.durationMs ?? null) : null,
         tools,
         internalToolsKnown: tools.length > 0,
         usage: knownUsage,

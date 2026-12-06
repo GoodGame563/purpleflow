@@ -89,7 +89,7 @@ test('parallel active intervals are unioned and waiting concurrent with active i
 test('queued/running/waiting/terminal transitions produce wall durations without double count', () => {
   const value = run(),
     [left, right] = value.attempts[0].stages;
-  updateHarnessObservation(value, at(0), 'epoch1');
+  updateHarnessObservation(value, at(0), 'epoch1', new Map(value.attempts[0].stages.map((row) => [row, at(0)])));
   left.status = 'running';
   left.startedAt = at(2);
   updateHarnessObservation(value, at(2), 'epoch1');
@@ -196,4 +196,69 @@ test('known usage/cost keep their CLI source while extra receipt fields never en
   assert.equal(view.cost, 0);
   assert.equal(view.costSource, 'Codex CLI · USD');
   assert.ok(!JSON.stringify(exportHarnessObservation(value, 10)).includes('SECRET-CONTROL'));
+});
+
+test('terminal stages cannot display unfinished tools as active or invent their completion time', () => {
+  const value = run(),
+    row = value.attempts[0].stages[0];
+  updateHarnessObservation(value, at(0), 'epoch');
+  row.status = 'running';
+  updateHarnessObservation(value, at(1), 'epoch');
+  recordHarnessToolObservation(row, { id: 'unfinished', operation: 'shell', phase: 'started' }, at(2));
+  row.status = 'failed';
+  value.status = 'failed';
+  value.updatedAt = at(10);
+  updateHarnessObservation(value, at(10), 'epoch');
+  const tool = projectHarnessRun(value, 10).rows[0].tools[0];
+  assert.equal(tool.status, 'unknown');
+  assert.equal(tool.finishedAt, undefined);
+  assert.equal(tool.durationMs, null);
+});
+
+test('imported history has an observation start but no invented queue timestamp', () => {
+  const value = run(),
+    row = value.attempts[0].stages[0];
+  row.status = 'passed';
+  row.startedAt = at(1);
+  row.finishedAt = at(20);
+  updateHarnessObservation(value, at(999), 'epoch');
+  const view = projectHarnessRun(value, 999).rows[0];
+  assert.equal(view.queuedAt, undefined);
+  assert.equal(view.trackedAt, at(999));
+  assert.equal(view.activeMs, null);
+});
+
+test('only an explicit host creation witness establishes queue time, including for a still-pending legacy row', () => {
+  const legacy = run();
+  updateHarnessObservation(legacy, at(999), 'new-process');
+  const unknown = projectHarnessRun(legacy, 1000).rows[0];
+  assert.equal(unknown.queuedAt, undefined);
+  assert.equal(unknown.queuedMs, null);
+  assert.equal(unknown.activeMs, null);
+  const fresh = run(),
+    row = fresh.attempts[0].stages[0];
+  updateHarnessObservation(fresh, at(999), 'new-process', new Map([[row, at(500)]]));
+  const known = projectHarnessRun(fresh, 1000).rows[0];
+  assert.equal(known.queuedAt, at(500));
+  assert.equal(known.trackedAt, at(999));
+  assert.equal(known.queuedMs, 500);
+  assert.equal(known.activeMs, 0);
+  assert.equal(projectHarnessRun(fresh, 1000).rows[1].queuedAt, undefined);
+});
+
+test('adapter reservation and service latency are not execution proof or tool duration', () => {
+  const value = run(),
+    stage = value.workflow.stages[0],
+    row = value.attempts[0].stages[0];
+  assert.equal(stage.kind, 'program');
+  if (stage.kind !== 'program') return;
+  stage.adapterCall = {} as NonNullable<typeof stage.adapterCall>;
+  row.status = 'blocked';
+  row.launchState = 'reserved';
+  row.tools = ['adapter:demo/read'];
+  row.durationMs = 25;
+  const view = projectHarnessRun(value, 30);
+  assert.equal(view.knownToolCalls, 0);
+  assert.equal(view.rows[0].processMs, null);
+  assert.equal(view.rows[0].adapterServiceMs, 25);
 });

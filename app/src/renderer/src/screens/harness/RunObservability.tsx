@@ -20,6 +20,10 @@ export function StageObservability({ row, executor }: { row: HarnessRunObservati
     <section aria-label="Наблюдаемые факты этапа">
       <dl className="harness-facts">
         <div>
+          <dt>Начало наблюдения</dt>
+          <dd>{date(row.trackedAt)}</dd>
+        </div>
+        <div>
           <dt>Постановка в очередь</dt>
           <dd>{date(row.queuedAt)}</dd>
         </div>
@@ -48,6 +52,12 @@ export function StageObservability({ row, executor }: { row: HarnessRunObservati
           <dd>{milliseconds(row.processMs)}</dd>
         </div>
       </dl>
+      {row.adapterServiceMs !== null && (
+        <p className="harness-meta">
+          Время обращения к сервису адаптера: {milliseconds(row.adapterServiceMs)}. Оно включает проверки и ожидание и не удостоверяет
+          execute или длительность внешней операции.
+        </p>
+      )}
       {!row.complete && (
         <p className="harness-note">
           История измерения неполная. Ненаблюдаемый интервал неизвестен; он не записан как ноль или работа процесса.
