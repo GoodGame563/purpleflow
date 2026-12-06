@@ -4,6 +4,7 @@ import { JobSearchService } from './services/job-search.js';
 import { jobSearchCodex } from './services/job-search-codex.js';
 import { JobSourceHost } from './services/job-source-host.js';
 import { captureJobSourceReadAuthority } from './services/job-source-read-authority.js';
+import { JobSourceTasks } from './services/job-source-tasks.js';
 import type { JobCommand } from './model/job-search.js';
 import type { JobVacancyReadPort } from './model/job-search-sources.js';
 import type { AdapterBinding, AdapterCall } from './model/adapters.js';
@@ -97,6 +98,7 @@ export class Orchestrator implements CoreApi {
   private jobSearch?: JobSearchService;
   private jobModel?: ReturnType<typeof jobSearchCodex>;
   private jobSourceBroker?: JobSourceHost;
+  private jobTasks?: JobSourceTasks;
   private readonly jobRequests = new Set<Promise<unknown>>();
   private jobClosing?: Promise<void>;
   private readonly jobVacancies?: JobVacancyReadPort;
@@ -111,6 +113,7 @@ export class Orchestrator implements CoreApi {
       const k = new Kernel(opts);
       k.engine = { drive: (run) => engine.drive(k, run), halt: (id) => engine.halt(k, id) };
       this.kernel = k;
+      k.sourcePackageAuthority = (run) => this.jobSourceTasks().assertCurrent(run);
       const jobSources = journal?.jobSourceAccess();
       this.jobVacancies = jobSources?.reader;
       let background: CoreBackgroundRuntime | undefined;
@@ -266,6 +269,8 @@ export class Orchestrator implements CoreApi {
       sources: {
         listSourceOptions: (...args) => this.jobSourceHost().listSourceOptions(...args),
         getQualifiedJobOperation: (...args) => this.jobSourceHost().getQualifiedJobOperation(...args),
+        prepareSourcePackage: (...args) => this.jobSourceTasks().prepareSourcePackage(...args),
+        lookupSourcePackageTask: (...args) => this.jobSourceTasks().lookupSourcePackageTask(...args),
       },
       ...(this.jobVacancies
         ? {
@@ -312,6 +317,14 @@ export class Orchestrator implements CoreApi {
         this.harness.readJobSourceEvidence(...args, this.adaptersService().readStagePageEvidence.bind(this.adaptersService())),
     });
     return this.jobSourceBroker;
+  }
+  private jobSourceTasks(): JobSourceTasks {
+    this.jobTasks ??= new JobSourceTasks({
+      kernel: this.kernel,
+      members: () => this.projectMembersService(),
+      workspace: () => this.jobSearchService(),
+    });
+    return this.jobTasks;
   }
   private jobRequest<T>(action: () => Promise<T>): Promise<T> {
     if (this.closingBackground) return Promise.reject(new Error('JOB_SEARCH_CLOSING'));

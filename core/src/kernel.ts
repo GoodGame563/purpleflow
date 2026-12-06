@@ -23,6 +23,7 @@ import { readChatTranscript } from './services/chat.js';
 import { setTraceFile } from './trace.js';
 import type { CoreEvent, FinishReason, PreviewState, ReviewItem, RunFile, StageAttempt, StageId } from './types.js';
 import { AGENT_KINDS, enabledAgents, type AgentKind } from './types.js';
+import { assertJobSourceRunAuthority } from './services/job-source-run.js';
 
 /** Операции движка, которые нужны стадиям и сервисам; связываются в Orchestrator, чтобы модули не зависели от движка. */
 export interface EngineHooks {
@@ -385,6 +386,7 @@ export class Kernel {
    */
   exec(run: RunFile, bin: string, args: string[], timeoutMin: number, env: NodeJS.ProcessEnv = {}, shell = false, cwd?: string) {
     this.checkStop(run);
+    assertJobSourceRunAuthority(run, this.sourcePackageAuthority);
     return runProc(bin, args, {
       cwd: cwd ?? run.root?.dir ?? run.worktreePath,
       env: { ...this.opts.env, CI: '1', FORCE_COLOR: '1', ...env },

@@ -33,22 +33,14 @@ import { traced } from './trace.js';
 import type { AgentKind, Efforts, GateId, ReviewTarget, Role, RunFile, StartRunInput } from './types.js';
 import { DEFAULT_AGENTS, effortFor, enabledAgent } from './types.js';
 import type { JobSourceRunStart } from './model/job-search-source-run.js';
-import { JobSourceRunError, parseJobSourceRunStart, parseJobSourceRunIdentity, sameJobSourceRun } from './services/job-source-run.js';
+import { JobSourceRunError, parseJobSourceRunStart, assertJobSourceRunAuthority, sameJobSourceRun } from './services/job-source-run.js';
 
 /** Synchronous final source/member admission; generic runs do not acquire a new dependency. */
 function assertSourcePackage(k: Kernel, run: RunFile): void {
-  if (!run.sourcePackage) return;
-  try {
-    parseJobSourceRunIdentity(run.sourcePackage);
-    if (run.mode !== 'task' || run.workspace !== 'worktree' || !k.sourcePackageAuthority) throw new Error('unavailable');
-    const result = k.sourcePackageAuthority(run) as unknown;
-    if (result !== undefined) {
-      if (result instanceof Promise) void result.catch(() => {});
-      throw new Error('asynchronous source admission is unavailable');
-    }
-  } catch {
-    throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
-  }
+  assertJobSourceRunAuthority(run, k.sourcePackageAuthority);
+}
+async function sourcePackageTools(k: Kernel, run: RunFile): Promise<void> {
+  if (run.sourcePackage) await k.tools(['git', 'openspec', run.agents.planner, run.agents.executor, run.agents.reviewer]);
 }
 
 /** После перезапуска приложения: прогоны, оборванные посреди стадии, помечаются остановленными. */
@@ -131,7 +123,7 @@ export async function start(k: Kernel, input: StartRunInput, source?: JobSourceR
   }
   const visualAgent = enabledAgent(s, s.agents?.visual ?? 'claude');
   if (visualAgent !== (s.agents?.visual ?? 'claude')) models.visual = '';
-  const tools = await k.tools(['git', 'openspec', ...new Set(Object.values(roles))]);
+  const tools = await k.tools(sourceStart ? ['git'] : ['git', 'openspec', ...new Set(Object.values(roles))]);
   const git = new Git(tools.git, k.opts.env);
   const mode = input.mode ?? 'task';
   // В ревью кода текст задачи — только на чём сосредоточиться, его можно не писать.
@@ -280,6 +272,7 @@ export async function start(k: Kernel, input: StartRunInput, source?: JobSourceR
   k.save(run);
   k.preparing.add(run.id);
   try {
+    await sourcePackageTools(k, run);
     await prepareWorkspace(k, run, () => assertSourcePackage(k, run));
     assertSourcePackage(k, run);
     if (k.stopping.delete(run.id)) {
@@ -291,7 +284,13 @@ export async function start(k: Kernel, input: StartRunInput, source?: JobSourceR
     // Рабочую копию создать не удалось (грязная копия, ветка уже есть…) — прогона нет, ошибка уходит в окно.
     if (sourceStart) {
       run.status = 'stopped';
-      run.message = 'SOURCE_TASK_UNAVAILABLE: подготовка рабочей копии не завершена. Сверьте исходную задачу.';
+      const message = e instanceof Error ? e.message : '';
+      run.message =
+        /^Не найдены: (?:git|openspec|codex|claude|opencode|agy)(?:, (?:git|openspec|codex|claude|opencode|agy))*\. Укажите пути в настройках\.$/.test(
+          message,
+        )
+          ? message
+          : 'SOURCE_TASK_UNAVAILABLE: подготовка рабочей копии не завершена. Сверьте исходную задачу.';
       k.save(run);
       throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
     }
@@ -383,6 +382,7 @@ export async function launchQueued(k: Kernel, run: RunFile) {
     run.status = 'running';
     run.message = undefined;
     k.save(run);
+    await sourcePackageTools(k, run);
     if (run.workspacePending) await prepareWorkspace(k, run, () => assertSourcePackage(k, run));
     // Продолжение после перезапуска приложения: в режиме «ветка» проект могли переключить на другую ветку.
     else await ensureOnBranch(k, run);

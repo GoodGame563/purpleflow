@@ -73,6 +73,7 @@ function fixture(t: { after(callback: () => void): void }) {
       source: { id: randomUUID(), version: 1 },
       requestKey: randomUUID(),
       requestHash: 'a'.repeat(64),
+      authorityHash: 'c'.repeat(64),
     },
   };
   return { root, repo, dataDir, k, input, source, models: () => models };

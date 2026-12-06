@@ -6,6 +6,8 @@ export interface JobSourceRunIdentity {
   source: JobSourceRef;
   requestKey: string;
   requestHash: string;
+  /** Existing physical membership/access snapshot at issuance, rechecked before queued or resumed effects. */
+  authorityHash: string;
 }
 export interface JobSourceRunStart {
   id: string;

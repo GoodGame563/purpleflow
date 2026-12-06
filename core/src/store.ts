@@ -147,7 +147,10 @@ export class RunStore {
 
   load(id: string): RunFile | null {
     const entry = this.readIndex().find((e) => e.id === id);
-    if (!entry) return null;
+    if (!entry) {
+      const read = this.readProfileRun(id);
+      return read.state === 'found' && read.run.sourcePackage ? read.run : null;
+    }
     return this.readOf(entry);
   }
   /** Existing index evidence prevents assigning an already known ID again when its profile copy is lost. */
