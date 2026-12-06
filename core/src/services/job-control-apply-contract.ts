@@ -6,14 +6,14 @@ import type { JobApplicationMaterial } from '../model/job-search-applications.js
 import { canonical } from '../adapters/schema.js';
 import { hashJobValue } from './job-search-documents.js';
 
-/** Independently reviewed local fixture 2c39a99; these are not live-provider claims. */
+/** Independently reviewed local fixture 163eea3 (protocol-1 wire fix); these are not live-provider claims. */
 export const CONTROL_APPLY = Object.freeze({
   packageId: 'harness-job-control-apply',
-  packageDigest: '3bcb616484f9bc7c22906ec3cf002f8e57a5e3d09535742a11e4800aae28be1a',
+  packageDigest: '60d00f23c798c1231cc1f98d7113ce1d450c522d4dbb80ddc4240190b3ae2b1f',
   runtimeHash: '247e9693d316da9857e44990e5e11709f596f18112251b8026ec6eed80bdf38a',
   runtimePath: 'C:\\Users\\radio\\.codex\\tools\\node-v22.23.5-win-x64\\node.exe',
   descriptorHash: '704e7127b0221398ab5218ae14d51b6fc4e09bd2695fbdb635b1fe8d3173e440',
-  mainHash: 'a0a53ba31687fac2477175bdd9c219d54630afe7a798b7b2618bb59e5192dda1',
+  mainHash: '6631251393210248fd4c504318795ea8b8ed2b1608a42cb35ab6533eb91b1109',
   providerId: 'harness-job-control',
   accountId: 'control-account',
   destination: 'https://control.jobs.harness.invalid/',
