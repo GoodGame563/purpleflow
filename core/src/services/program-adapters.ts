@@ -7,13 +7,13 @@ import { AdapterConnectionStore } from '../adapters/connections.js';
 import { inspect, install } from '../adapters/packages.js';
 import { canonical, validate } from '../adapters/schema.js';
 import { AdapterService, type AdapterServiceConnection } from '../adapters/service.js';
-import { invoke } from '../adapters/transport.js';
+import { invoke, type AdapterOwnedInvocation } from '../adapters/transport.js';
 import type { LocalOwnerPort } from '../windows-receipts.js';
 import type { ProjectMembersService } from './project-members.js';
 import { writeAtomic } from '../store.js';
 import { killGroup } from '../proc.js';
 import type { HarnessAdapterBinding } from '../model/harness.js';
-import type { HarnessAdapterExecution, HarnessAdapterPort } from './harness-adapters.js';
+import type { HarnessAdapterExecution, HarnessAdapterPort, HarnessOwnedAdapterResult } from './harness-adapters.js';
 import type { AdapterSecretInput, AdapterSecretPort, AdapterSecretScope, AdapterSecretView } from '../model/adapter-secrets.js';
 
 const hash = (value: Json) => createHash('sha256').update(canonical(value)).digest('hex');
@@ -38,7 +38,11 @@ export class ProgramAdapters {
   private readonly registrations: string;
   private readonly stageCalls = new Map<
     string,
-    { binding: HarnessAdapterBinding; admission: Parameters<HarnessAdapterPort['execute']>[4] }
+    {
+      binding: HarnessAdapterBinding;
+      admission: Parameters<HarnessAdapterPort['execute']>[4];
+      ownedInvocation?: AdapterOwnedInvocation;
+    }
   >();
 
   constructor(
@@ -53,8 +57,8 @@ export class ProgramAdapters {
   ) {
     this.connections = new AdapterConnectionStore(ports.dataDir);
     this.registrations = path.join(ports.dataDir, 'adapters', 'registrations');
-    const transport: typeof invoke = (preview, request, group, events, admission) =>
-      invoke(preview, request, group, events, admission, ports.owner);
+    const transport: typeof invoke = (preview, request, group, events, admission, _owner, ownedInvocation) =>
+      invoke(preview, request, group, events, admission, ports.owner, ownedInvocation);
     this.operations = new AdapterService(ports.dataDir, {
       authorizedHost: ports.authorizedHost,
       resolve: async (ctx, binding, purpose) => this.resolve(ctx, binding, purpose),
@@ -70,6 +74,10 @@ export class ProgramAdapters {
         }
       },
       invoke: transport,
+      ownedInvocation: (ctx, _binding, method) =>
+        ctx.source === 'stage' && method === 'execute'
+          ? this.stageCalls.get(`${ctx.runId}:${ctx.executionId}`)?.ownedInvocation
+          : undefined,
       cancel: (key) => killGroup(`adapter:${key}`),
       canResume: (ctx) => ctx.source === 'owner',
       ...(ports.owner ? { invokeVerified: transport } : {}),
@@ -337,24 +345,48 @@ export class ProgramAdapters {
     timeoutMs: number,
     execution: HarnessAdapterExecution,
     admission: Parameters<HarnessAdapterPort['execute']>[4],
+    owned?: { pageNo: number; invocation: AdapterOwnedInvocation },
   ) {
     const owner = this.context(projectPath);
     const ctx: AdapterContext = { ...owner, source: 'stage', principalId: 'harness', ...execution };
     if (this.assertStageBinding(ctx, binding).timeoutMs !== timeoutMs) fail('ADAPTER_STAGE_TIMEOUT_CHANGED');
     const key = `${ctx.runId}:${ctx.executionId}`;
     if (this.stageCalls.has(key)) fail('ADAPTER_STAGE_ALREADY_ACTIVE');
-    this.stageCalls.set(key, { binding: structuredClone(binding), admission });
+    if (owned && (!Number.isSafeInteger(owned.pageNo) || owned.pageNo < 1)) fail('ADAPTER_STAGE_PAGE_INVALID');
+    this.stageCalls.set(key, { binding: structuredClone(binding), admission, ownedInvocation: owned?.invocation });
     try {
       return await this.operations.submit(ctx, {
         connectionId: binding.connectionId,
         revision: binding.revision,
         operation: binding.operation,
         input: binding.input,
-        intent: `${execution.runId}:${execution.attempt}:${execution.executionId}`,
+        intent: `${execution.runId}:${execution.attempt}:${execution.executionId}${owned ? `:page:${owned.pageNo}` : ''}`,
       });
     } finally {
       this.stageCalls.delete(key);
     }
+  }
+
+  async executeOwnedStage(
+    projectPath: string,
+    binding: HarnessAdapterBinding,
+    timeoutMs: number,
+    execution: HarnessAdapterExecution,
+    pageNo: number,
+    admission: Parameters<HarnessAdapterPort['execute']>[4],
+    prepared: ReturnType<LocalOwnerPort['prepare']>,
+  ): Promise<HarnessOwnedAdapterResult> {
+    let proof: Pick<HarnessOwnedAdapterResult, 'outcome' | 'reply'> = {};
+    const operation = await this.executeStage(projectPath, binding, timeoutMs, execution, admission, {
+      pageNo,
+      invocation: {
+        prepared,
+        completed: (outcome, reply) => {
+          proof = { outcome, reply };
+        },
+      },
+    });
+    return { operation, ...proof };
   }
 
   async stopStage(projectPath: string, key: string) {

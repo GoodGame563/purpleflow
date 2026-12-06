@@ -7,6 +7,8 @@ import { test } from 'node:test';
 import { fixture, type FixtureMode } from './adapters/testing/fixture.js';
 import type { AdapterMethod } from './model/adapters.js';
 import { createLocalOwnerPort } from './windows-receipts.js';
+import type { RunResult } from './proc.js';
+import type { AdapterReply, AdapterRequest } from './model/adapters.js';
 
 function localOwner(preview: { dataDir: string }) {
   if (process.platform !== 'win32') return undefined;
@@ -16,6 +18,147 @@ function localOwner(preview: { dataDir: string }) {
     sha256: createHash('sha256').update(fs.readFileSync(exe)).digest('hex'),
   });
 }
+
+test(
+  'a registered read reuses the reserved owner target and exposes only sanitized proof plus validated reply',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t, 'node');
+    const { invoke } = await import('./adapters/transport.js');
+    const owner = localOwner(f.preview)!;
+    const prepared = owner.prepare();
+    const request: AdapterRequest = {
+      protocol: 1,
+      method: 'execute',
+      key: 'reserved-read',
+      operation: 'add',
+      connectionId: '4f44fbc2-f6c4-48b5-a605-bda2a89a4403',
+      destination: 'local-fixture',
+      config: {},
+      input: { x: 2, y: 3 },
+      secrets: { token: 'synthetic-reserved-token' },
+    };
+    let observed: { outcome: RunResult; reply?: AdapterReply } | undefined;
+    let admissions = 0;
+    let unexpectedPreparations = 0;
+    const reply = await invoke(
+      f.preview,
+      request,
+      'reserved-read',
+      () => {},
+      () => {
+        admissions++;
+      },
+      {
+        prepare() {
+          unexpectedPreparations++;
+          throw new Error('Second target is forbidden');
+        },
+        lookup: (ref) => owner.lookup(ref),
+      },
+      {
+        prepared,
+        completed(outcome, reply) {
+          observed = { outcome, reply };
+        },
+      },
+    );
+    assert.equal(reply.state, 'succeeded');
+    assert.equal(admissions, 1);
+    assert.equal(unexpectedPreparations, 0);
+    assert.equal(owner.lookup(prepared.target.ref), 'verified');
+    assert.equal(observed?.outcome.code, 0);
+    assert.equal(observed?.outcome.localStop, 'verified');
+    assert.equal(observed?.outcome.stdout, '');
+    assert.equal(observed?.outcome.stderr, '');
+    assert.deepEqual(observed?.reply, reply);
+    assert.equal(JSON.stringify(observed).includes(request.secrets.token), false);
+  },
+);
+
+for (const mode of ['wrong-key', 'secret-echo'] as const) {
+  test(`reserved read retains native proof without publishing ${mode} as a page`, { skip: process.platform !== 'win32' }, async (t) => {
+    const f = await fixture(t, 'node', mode);
+    const { invoke } = await import('./adapters/transport.js');
+    const owner = localOwner(f.preview)!;
+    const prepared = owner.prepare();
+    let observed: { outcome: RunResult; reply?: AdapterReply } | undefined;
+    const marker = 'synthetic-private-page-token';
+    await assert.rejects(
+      invoke(
+        f.preview,
+        {
+          protocol: 1,
+          method: 'execute',
+          key: 'invalid-page',
+          operation: 'add',
+          connectionId: '4f44fbc2-f6c4-48b5-a605-bda2a89a4403',
+          destination: 'local-fixture',
+          config: {},
+          input: { x: 2, y: 3 },
+          secrets: { token: marker },
+        },
+        'invalid-page',
+        () => {},
+        () => {},
+        owner,
+        {
+          prepared,
+          completed(outcome, reply) {
+            observed = { outcome, reply };
+          },
+        },
+      ),
+      (error: unknown) => (error as { code?: string }).code === (mode === 'secret-echo' ? 'SECRET_ECHO' : 'JSON'),
+    );
+    assert.equal(owner.lookup(prepared.target.ref), 'verified');
+    assert.equal(observed?.outcome.code, 0);
+    assert.equal(observed?.outcome.stdout, '');
+    assert.equal(observed?.outcome.stderr, '');
+    assert.equal(observed?.reply, undefined);
+    assert.equal(JSON.stringify(observed).includes(marker), false);
+  });
+}
+
+test('a reserved read target cannot be used for preflight or a write', { skip: process.platform !== 'win32' }, async (t) => {
+  const f = await fixture(t, 'node');
+  const { invoke } = await import('./adapters/transport.js');
+  const owner = localOwner(f.preview)!;
+  const prepared = owner.prepare();
+  const request: AdapterRequest = {
+    protocol: 1,
+    method: 'preflight',
+    key: 'reserved-target-denied',
+    operation: 'add',
+    connectionId: '4f44fbc2-f6c4-48b5-a605-bda2a89a4403',
+    destination: 'local-fixture',
+    config: {},
+    input: { x: 2, y: 3 },
+    secrets: { token: 'synthetic-only-token' },
+  };
+  let called = false;
+  const invocation = {
+    prepared,
+    completed() {
+      called = true;
+    },
+  };
+  const admission = () => {
+    called = true;
+  };
+  await assert.rejects(
+    invoke(f.preview, request, 'reserved-target-denied', () => {}, admission, owner, invocation),
+    (error: unknown) => (error as { code?: string }).code === 'ACCESS',
+  );
+  const writePreview = structuredClone(f.preview);
+  writePreview.manifest.operations[0].access = 'write';
+  await assert.rejects(
+    invoke(writePreview, { ...request, method: 'execute' }, 'reserved-target-denied', () => {}, admission, owner, invocation),
+    (error: unknown) => (error as { code?: string }).code === 'ACCESS',
+  );
+  assert.equal(called, false);
+  assert.equal(owner.lookup(prepared.target.ref), 'unverified');
+});
 
 test('undeclared status is denied before owner preparation or admission', async (t) => {
   const f = await fixture(t, 'node');

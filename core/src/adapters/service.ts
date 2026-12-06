@@ -19,7 +19,7 @@ import { writeArtifact } from './artifacts.js';
 import { AdapterPolicyStore, type TradeScenarioPolicy } from './policy.js';
 import { unavailableRepairTrust, type RepairTrust } from './repair-trust.js';
 import { canonical, validate } from './schema.js';
-import { invoke as invokeTransport } from './transport.js';
+import { invoke as invokeTransport, type AdapterOwnedInvocation } from './transport.js';
 import { parseAdapterCall } from './validation.js';
 
 export type AdapterServiceErrorCode =
@@ -77,6 +77,8 @@ export interface AdapterServicePorts {
   /** Accepted Windows owner executor. Writes remain blocked until one is injected. */
   invokeVerified?: typeof invokeTransport;
   invoke?: typeof invokeTransport;
+  /** Existing graph-owner reservation, never renderer input or package authority. */
+  ownedInvocation?(context: AdapterContext, binding: AdapterBinding, method: AdapterRequest['method']): AdapterOwnedInvocation | undefined;
   /** Existing transport cancellation; invalidation is persisted before awaiting it. */
   cancel?(key: string): Promise<void>;
   /** Unsupported coordinators must never resume behind their run authority. */
@@ -606,6 +608,8 @@ export class AdapterService implements AdapterOperations {
             currentAttempt.startedAt = new Date().toISOString();
             this.journal.save(current);
           },
+          undefined,
+          this.ports.ownedInvocation?.(record.row.context, record.row.call, method),
         );
       })
       .then(

@@ -143,7 +143,7 @@ let raw='';process.stdin.setEncoding('utf8');process.stdin.on('data',x=>raw+=x);
       modes,
     });
   };
-  return { root, dataDir, repo, service, open, packageDir, inspect, register, env, exe };
+  return { root, dataDir, repo, service, open, packageDir, inspect, register, env, exe, owner };
 }
 const binding = (record: { connectionId: string; revision: string }, operation = 'read'): AdapterBinding => ({
   connectionId: record.connectionId,
@@ -850,3 +850,52 @@ test('status reconciliation needs only status bindings after the execute binding
   assert.equal(reconciled.state, 'succeeded');
   assert.deepEqual(resolved, ['execute', 'status']);
 });
+
+test(
+  'owned adapter pages keep distinct stable intents and one native proof per existing owner reservation',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t);
+    const connection = await f.register(f.packageDir('owned-page-read'));
+    const stage = stageWorkflow(connection).stages[0];
+    assert.equal(stage.kind, 'program');
+    if (stage.kind !== 'program') assert.fail();
+    const execution = { runId: randomUUID(), stageId: stage.id, executionId: randomUUID(), attempt: 1 };
+    let dispatches = 0;
+    const admission = (_key: string, method: 'preflight' | 'execute' | 'status') => {
+      if (method === 'execute') dispatches++;
+    };
+    const firstTarget = f.owner!.prepare();
+    const first = await f.service.executeOwnedStage(f.repo, stage.adapterCall!, stage.timeoutMs, execution, 1, admission, firstTarget);
+    assert.equal(first.operation.state, 'succeeded');
+    assert.equal(first.outcome?.localStop, 'verified');
+    assert.equal(first.outcome?.stdout, '');
+    assert.equal(first.outcome?.stderr, '');
+    assert.equal(first.reply?.state, 'succeeded');
+    assert.equal(f.owner!.lookup(firstTarget.target.ref), 'verified');
+    const duplicateTarget = f.owner!.prepare();
+    const duplicate = await f.service.executeOwnedStage(
+      f.repo,
+      stage.adapterCall!,
+      stage.timeoutMs,
+      execution,
+      1,
+      admission,
+      duplicateTarget,
+    );
+    assert.equal(duplicate.operation.key, first.operation.key);
+    assert.equal(duplicate.outcome, undefined, 'An existing intent is not a new native execution proof');
+    assert.equal(f.owner!.lookup(duplicateTarget.target.ref), 'unverified');
+    const secondTarget = f.owner!.prepare();
+    const second = await f.service.executeOwnedStage(f.repo, stage.adapterCall!, stage.timeoutMs, execution, 2, admission, secondTarget);
+    assert.equal(second.operation.state, 'succeeded');
+    assert.notEqual(second.operation.key, first.operation.key);
+    assert.equal(f.owner!.lookup(secondTarget.target.ref), 'verified');
+    assert.equal(dispatches, 2);
+    const calls = fs
+      .readFileSync(path.join(f.dataDir, 'adapters', 'work', connection.record.connectionId, 'calls.txt'), 'utf8')
+      .trim()
+      .split('\n');
+    assert.equal(calls.filter((method) => method === 'execute').length, 2);
+  },
+);

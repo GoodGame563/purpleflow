@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { run } from '../proc.js';
+import { run, type RunResult } from '../proc.js';
 import type {
   AdapterEventKind,
   AdapterFacts,
@@ -15,6 +15,13 @@ import { parseUniqueJson } from './manifest.js';
 import { canonical, validate } from './schema.js';
 import { verifyInstalledPackage } from './packages.js';
 import type { LocalOwnerPort } from '../windows-receipts.js';
+
+/** Private capability supplied by the existing graph owner for one reserved read execution. */
+export interface AdapterOwnedInvocation {
+  prepared: ReturnType<LocalOwnerPort['prepare']>;
+  /** Native proof is separate from the validated reply; raw streams never cross this boundary. */
+  completed(outcome: RunResult, reply?: AdapterReply): void;
+}
 
 export const ADAPTER_LIMIT_BYTES = 1024 * 1024;
 const messages: Record<string, string> = {
@@ -304,6 +311,7 @@ export async function invoke(
   onEvent: (notice: AdapterNotice) => void,
   beforeSpawn: () => void,
   localOwner?: LocalOwnerPort,
+  ownedInvocation?: AdapterOwnedInvocation,
 ): Promise<AdapterReply> {
   if (
     !preview.installedPath ||
@@ -320,6 +328,7 @@ export async function invoke(
   const op = preview.manifest.operations.find((x) => x.id === request.operation);
   if (!op || !['preflight', 'execute', 'status'].includes(request.method)) fail('ACCESS');
   const operation = op!;
+  if (ownedInvocation && (process.platform !== 'win32' || request.method !== 'execute' || operation.access !== 'read')) fail('ACCESS');
   if (request.method === 'status' && !operation.status) fail('ACCESS');
   const secretNames = operation.secrets[request.method];
   if (
@@ -457,9 +466,9 @@ export async function invoke(
   };
   let prepared: ReturnType<LocalOwnerPort['prepare']> | undefined;
   if (process.platform === 'win32') {
-    if (!localOwner) fail('OWNER_UNAVAILABLE');
+    if (!localOwner && !ownedInvocation) fail('OWNER_UNAVAILABLE');
     try {
-      prepared = localOwner!.prepare();
+      prepared = ownedInvocation?.prepared ?? localOwner!.prepare();
     } catch {
       fail('OWNER_UNAVAILABLE');
     }
@@ -481,40 +490,58 @@ export async function invoke(
     group,
     onStderr: processStderr,
   });
-  if (result.spawnError === 'RECEIPT_FAILED') fail('RECEIPT_FAILED', 'unverified');
-  if (eventFailureCode) fail(eventFailureCode);
-  if (result.spawnError && SAFE_NATIVE_CODES.has(result.spawnError))
-    fail(result.spawnError, result.localStop === 'unverified' ? 'unverified' : undefined);
-  if (result.spawnError?.startsWith('OWNER_')) {
-    if (admissionFailureCode) fail(admissionFailureCode, result.localStop === 'unverified' ? 'unverified' : undefined);
-    if (result.spawnError === 'OWNER_CALLBACK_FAILED') fail('ACCESS', result.localStop === 'unverified' ? 'unverified' : undefined);
-    if (result.spawnError === 'OWNER_UNAVAILABLE' || result.spawnError === 'OWNER_BAD_OPTIONS') fail('OWNER_UNAVAILABLE');
-    fail('EXIT', result.localStop === 'unverified' ? 'unverified' : undefined);
-  }
-  if (result.limitExceeded) fail('LIMIT', result.localStop === 'verified' ? undefined : 'unverified');
-  if (result.encodingError) fail('JSON');
-  if (result.spawnError) fail(preview.manifest.runtime === 'native' ? 'SPAWN' : 'RUNTIME');
-  if (result.timedOut) fail('TIMEOUT', result.localStop === 'verified' ? undefined : 'unverified');
-  if (result.callbackError) fail('EVENT_CONFLICT');
-  if (stderrPending) {
-    let notice: AdapterNotice | null;
-    try {
-      notice = parseNotice(stderrPending.replace(/\r$/, ''), request, preview.manifest, seen, secrets);
-    } catch (error) {
-      fail((error as { code?: string }).code ?? 'JSON');
-    }
-    if (notice!) {
-      publishNotice(notice!);
-    }
-  }
-  if (containsSecret(result.stdout, secrets) || containsSecret(result.stderr, secrets)) fail('SECRET_ECHO');
-  if (result.code !== 0) fail('EXIT');
-  let parsed: unknown;
+  let reply: AdapterReply | undefined;
   try {
-    parsed = parseUniqueJson(result.stdout);
-  } catch {
-    fail('JSON');
+    if (result.spawnError === 'RECEIPT_FAILED') fail('RECEIPT_FAILED', 'unverified');
+    if (eventFailureCode) fail(eventFailureCode);
+    if (result.spawnError && SAFE_NATIVE_CODES.has(result.spawnError))
+      fail(result.spawnError, result.localStop === 'unverified' ? 'unverified' : undefined);
+    if (result.spawnError?.startsWith('OWNER_')) {
+      if (admissionFailureCode) fail(admissionFailureCode, result.localStop === 'unverified' ? 'unverified' : undefined);
+      if (result.spawnError === 'OWNER_CALLBACK_FAILED') fail('ACCESS', result.localStop === 'unverified' ? 'unverified' : undefined);
+      if (result.spawnError === 'OWNER_UNAVAILABLE' || result.spawnError === 'OWNER_BAD_OPTIONS') fail('OWNER_UNAVAILABLE');
+      fail('EXIT', result.localStop === 'unverified' ? 'unverified' : undefined);
+    }
+    if (result.limitExceeded) fail('LIMIT', result.localStop === 'verified' ? undefined : 'unverified');
+    if (result.encodingError) fail('JSON');
+    if (result.spawnError) fail(preview.manifest.runtime === 'native' ? 'SPAWN' : 'RUNTIME');
+    if (result.timedOut) fail('TIMEOUT', result.localStop === 'verified' ? undefined : 'unverified');
+    if (result.callbackError) fail('EVENT_CONFLICT');
+    if (stderrPending) {
+      let notice: AdapterNotice | null;
+      try {
+        notice = parseNotice(stderrPending.replace(/\r$/, ''), request, preview.manifest, seen, secrets);
+      } catch (error) {
+        fail((error as { code?: string }).code ?? 'JSON');
+      }
+      if (notice!) {
+        publishNotice(notice!);
+      }
+    }
+    if (containsSecret(result.stdout, secrets) || containsSecret(result.stderr, secrets)) fail('SECRET_ECHO');
+    if (result.code !== 0) fail('EXIT');
+    let parsed: unknown;
+    try {
+      parsed = parseUniqueJson(result.stdout);
+    } catch {
+      fail('JSON');
+    }
+    reply = validateReply(parsed, request, preview.manifest, secrets);
+    return reply;
+  } finally {
+    if (ownedInvocation) {
+      // Do not retain native stream bytes, including malformed output or an echoed secret.
+      const outcome: RunResult = { ...result, stdout: '', stderr: '' };
+      if (outcome.spawnError && !SAFE_NATIVE_CODES.has(outcome.spawnError)) outcome.spawnError = 'SPAWN';
+      try {
+        const callback = ownedInvocation.completed(outcome, reply) as unknown;
+        if (callback && typeof (callback as { then?: unknown }).then === 'function') {
+          void Promise.resolve(callback).catch(() => undefined);
+          fail('ACCESS');
+        }
+      } catch {
+        fail('ACCESS');
+      }
+    }
   }
-  const reply = validateReply(parsed, request, preview.manifest, secrets);
-  return reply;
 }
