@@ -248,6 +248,63 @@ function fixture(
   };
 }
 
+const jobCall = (intent: string, text = 'resume-v1') => ({ connectionId: id, revision: 'r1', operation: 'reply', input: { text }, intent });
+
+test('owner Stop rejects a stale or concurrently superseded sequence without a second cancellation', async (t) => {
+  const f = fixture(t, 'ask');
+  await f.service.close();
+  let cancellations = 0;
+  const service = f.createService({
+    cancel: async () => {
+      cancellations++;
+    },
+  });
+  t.after(() => service.close());
+  const row = await service.submit(owner, jobCall('stop-sequence-control'));
+  await assert.rejects(service.stop(owner, row.key, row.seq - 1), { code: 'SEQUENCE' });
+  assert.equal((await service.get(owner, row.key)).seq, row.seq);
+  assert.equal(cancellations, 0);
+  const first = service.stop(owner, row.key, row.seq);
+  const superseded = service.stop(owner, row.key, row.seq);
+  const stopped = await first;
+  await assert.rejects(superseded, { code: 'SEQUENCE' });
+  assert.equal(stopped.state, 'blocked');
+  assert.equal(stopped.code, 'STOPPED_BEFORE_SEND');
+  assert.equal(cancellations, 1);
+  await service.stop(owner, row.key);
+  assert.equal(cancellations, 2, 'The trusted internal stop-by-key path remains available');
+});
+
+test('exhausted status recovery rechecks local availability without secrets or a new external attempt', async (t) => {
+  for (const change of ['healthy', 'revoked', 'unsupported'] as const) {
+    const f = fixture(t, 'automatic');
+    await f.service.close();
+    f.preview.manifest.operations[0].retry.limit = 0;
+    const pending: NonNullable<AdapterServicePorts['invoke']> = async (preview, request, group, onEvent, beforeSpawn) => {
+      if (request.method === 'execute' || request.method === 'status') {
+        beforeSpawn();
+        return { protocol: 1, method: request.method, key: request.key, operation: request.operation, state: 'pending' };
+      }
+      return f.invoke(preview, request, group, onEvent, beforeSpawn);
+    };
+    const service = f.createService({ invoke: pending, invokeVerified: pending });
+    const row = await service.submit(owner, jobCall(`exhausted-status-${change}`));
+    await service.reconcile(owner, row.key);
+    const before = { secrets: f.secretCalls(), transport: f.transportCalls() };
+    await service.close();
+    if (change === 'revoked') f.connection.revoked = true;
+    if (change === 'unsupported') f.preview.manifest.operations[0].status = false;
+    const reopened = f.createService();
+    t.after(() => reopened.close());
+    await reopened.recover();
+    const result = await reopened.get(owner, row.key);
+    assert.equal(result.state, change === 'healthy' ? 'pending' : 'unknown');
+    assert.equal(result.code, change === 'healthy' ? undefined : change === 'revoked' ? 'STATUS_ACCESS' : 'STATUS_UNAVAILABLE');
+    assert.deepEqual({ secrets: f.secretCalls(), transport: f.transportCalls() }, before);
+    assert.equal((reopened as unknown as { journal: AdapterJournal }).journal.get(row.key).retryState?.status.count, 1);
+  }
+});
+
 test('service deduplicates owner intent and consumes one Ask before one effect', async (t) => {
   const f = fixture(t, 'ask');
   const call = { connectionId: id, revision: 'r1', operation: 'reply', input: { text: 'hello' }, intent: 'daily-reply' };
@@ -648,7 +705,7 @@ test('uncertain write is persisted as unknown and cannot be retried as a duplica
   f.preview.manifest.operations[0]!.status = false;
   const reconciled = await f.service.reconcile(owner, row.key);
   assert.equal(reconciled.state, 'unknown');
-  assert.equal(reconciled.code, 'STATUS_UNAVAILABLE');
+  assert.equal(reconciled.code, 'LOCAL_STOP_UNVERIFIED');
   assert.equal(f.transportCalls(), before);
 });
 
