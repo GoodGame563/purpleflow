@@ -34,6 +34,13 @@ import type {
   JobSourceTaskClaimResult,
 } from '../model/job-search-source-task-claim.js';
 import { readJobSourceTaskClaim as readStoredTaskClaim, claimJobSourceTask as claimStoredTask } from './job-search-source-task-claim.js';
+import type { JobSourceReadAuthorityFactory, JobSourceReadPort } from '../model/job-search-source-read.js';
+import {
+  prepareJobSourceRead,
+  captureJobSourceReadAuthority,
+  assertJobSourceReadAccess,
+  JobSourceReadAccessChanged,
+} from './job-search-source-read.js';
 
 function next<T extends JobVersionRef>(items: T[], input: Record<string, unknown>): JobVersionRef {
   if (input.id === undefined) return { id: randomUUID(), version: 1 };
@@ -55,6 +62,8 @@ export interface JobSearchDependencies {
   listVacancies?: (projectId: string) => Promise<JobAnalysisVacancy[]>;
   applications?: JobApplicationPort;
   sources?: Partial<Omit<JobSourceWorkspaceDependencies, 'assertProject' | 'getSourceProposal'>>;
+  sourceRead?: JobSourceReadPort;
+  sourceReadAuthority?: JobSourceReadAuthorityFactory;
 }
 
 /** Owner GUI service. Agent access requires a separate ACL-filtered projection, never this API. */
@@ -248,6 +257,22 @@ export class JobSearchService implements JobSearchApi {
     try {
       const row = object(command);
       const expectedRevision = integer(row.expectedRevision);
+      if (row.kind === 'prepareSourceRead') {
+        const authority = captureJobSourceReadAuthority(this.deps.sourceReadAuthority, projectId);
+        const result = await prepareJobSourceRead(
+          this.store,
+          this.deps.sourceRead,
+          authority,
+          (id) => this.deps.assertProject(id),
+          projectId,
+          expectedRevision,
+          row,
+        );
+        assertJobSourceReadAccess(authority);
+        if (this.store.read(projectId).revision !== expectedRevision)
+          throw new JobRevisionConflict('Состояние проекта изменилось. Обновите форму чтения.');
+        return result;
+      }
       if (
         ['saveSource', 'selectSourceConnection', 'qualifySource', 'linkSourceProposal', 'prepareSourcePackage'].includes(String(row.kind))
       ) {
@@ -297,6 +322,8 @@ export class JobSearchService implements JobSearchApi {
       });
       return { ok: true, revision, ...result };
     } catch (error) {
+      if (error instanceof JobSourceReadAccessChanged)
+        return { ok: false, revision: 0, code: 'forbidden', message: error.message, refreshRequired: true };
       try {
         await this.deps.assertProject(projectId);
       } catch {
