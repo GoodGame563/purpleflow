@@ -96,6 +96,7 @@ export function jobSearchCodex(
     fs.mkdirSync(base, { recursive: true, mode: 0o700 });
     if (fs.lstatSync(base).isSymbolicLink() || fs.realpathSync.native(base) !== base) throw new Error('JOB_MODEL_WORKSPACE_UNAVAILABLE');
     const cwd = fs.mkdtempSync(path.join(base, 'analysis-'));
+    const workspaceIdentity = fs.statSync(cwd, { bigint: true });
     let terminal: CodexTerminalObservation | undefined;
     let session: string | null = null;
     let reportedModel: string | null = null;
@@ -147,6 +148,7 @@ export function jobSearchCodex(
         !session ||
         !terminal ||
         terminal.code !== 0 ||
+        terminal.signal !== null ||
         !terminal.turnCompleted ||
         terminal.turnFailed ||
         terminal.killed ||
@@ -195,8 +197,11 @@ export function jobSearchCodex(
       return { output, measurement };
     } finally {
       // Only remove this exact fresh, non-link child. A replaced path remains for diagnosis.
-      if (path.dirname(cwd) === base && fs.existsSync(cwd) && !fs.lstatSync(cwd).isSymbolicLink() && fs.realpathSync.native(cwd) === cwd)
-        fs.rmSync(cwd, { recursive: true });
+      if (path.dirname(cwd) === base && fs.existsSync(cwd) && !fs.lstatSync(cwd).isSymbolicLink() && fs.realpathSync.native(cwd) === cwd) {
+        const current = fs.statSync(cwd, { bigint: true });
+        if (current.isDirectory() && current.dev === workspaceIdentity.dev && current.ino === workspaceIdentity.ino)
+          fs.rmSync(cwd, { recursive: true });
+      }
     }
   };
   const port: JobModelPort = {

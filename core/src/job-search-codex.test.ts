@@ -158,3 +158,38 @@ test('close seals admissions during an awaited runner and waits for it before th
   await refused;
   await assert.rejects(f.host.port.authorize(request), /JOB_MODEL_CLOSING/);
 });
+
+test('model cleanup preserves a substituted ordinary directory at the scratch path', async (t) => {
+  let scratch = '';
+  let retained = '';
+  const f = fixture(t, async (options) => {
+    scratch = options.cwd;
+    retained = `${scratch}-original`;
+    fs.renameSync(scratch, retained);
+    fs.mkdirSync(scratch);
+    fs.writeFileSync(path.join(scratch, 'replacement-marker.txt'), 'retain this replacement');
+    return complete(options);
+  });
+  await f.host.port.run(request);
+  assert.equal(fs.readFileSync(path.join(scratch, 'replacement-marker.txt'), 'utf8'), 'retain this replacement');
+  assert.ok(fs.statSync(retained).isDirectory());
+});
+
+test('code zero accompanied by a terminal signal is never a successful model completion', async (t) => {
+  const f = fixture(t, async (options) => {
+    const result = complete(options);
+    options.onTerminal?.({
+      startedAt: '2026-12-06T00:00:00.000Z',
+      finishedAt: '2026-12-06T00:00:01.000Z',
+      code: 0,
+      signal: 'SIGTERM',
+      durationMs: 1000,
+      killed: false,
+      timedOut: false,
+      turnCompleted: true,
+      turnFailed: false,
+    });
+    return result;
+  });
+  await assert.rejects(f.host.port.run(request), /JOB_MODEL_COMPLETION_UNAVAILABLE/);
+});
