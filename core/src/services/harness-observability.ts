@@ -22,6 +22,8 @@ export type HarnessObservation = {
   complete: boolean;
   trackedAt: string;
   queuedAt?: string;
+  /** Observed terminal write of this attempt, immutable across later retries. */
+  attemptEndedAt?: string;
   lastObservedAt: string;
   lastActivityAt: string;
   current: { status: ObservedStatus; at: string };
@@ -71,9 +73,14 @@ export function updateHarnessObservation(
   const time = timestamp(at);
   if (!Number.isFinite(time) || !processEpoch) throw new Error('Invalid observation clock/epoch');
   for (const attempt of run.attempts) {
+    if (attempt.cycle !== run.cycle) continue;
+    const closing =
+      !['running', 'waiting'].includes(run.status) &&
+      attempt.stages.some((row) => (row as ObservedRow).observation !== undefined || createdRows?.has(row));
     for (const result of attempt.stages) {
       const row = result as ObservedRow;
       let observation = row.observation;
+      if (observation?.attemptEndedAt !== undefined) continue;
       if (!observation) {
         const queuedAt = createdRows?.get(result);
         const created = queuedAt !== undefined && Number.isFinite(timestamp(queuedAt)) && timestamp(queuedAt) <= time;
@@ -94,6 +101,7 @@ export function updateHarnessObservation(
       } else if (terminal(observation.current.status)) {
         // A terminal attempt is immutable even when another attempt is written after a restart.
         for (const tool of observation.tools) if (tool.status === 'running') tool.status = 'unknown';
+        if (closing) observation.attemptEndedAt = at;
         continue;
       } else {
         const previousAt = timestamp(observation.lastObservedAt);
@@ -125,6 +133,7 @@ export function updateHarnessObservation(
       const latestEvent = row.events?.at(-1)?.at;
       if (latestEvent && timestamp(latestEvent) > timestamp(observation.lastActivityAt) && timestamp(latestEvent) <= time)
         observation.lastActivityAt = latestEvent;
+      if (closing) observation.attemptEndedAt = at;
     }
   }
 }
@@ -152,13 +161,13 @@ export function recordHarnessToolObservation(result: HarnessStageResult, event: 
   observation.lastActivityAt = at;
 }
 
-function intervals(row: ObservedRow, status: ObservedStatus, end: number): Interval[] {
+function intervals(row: ObservedRow, status: ObservedStatus, end: number | null): Interval[] {
   const observation = row.observation;
   if (!observation) return [];
   const result = observation.intervals
     .filter((entry) => entry.status === status)
-    .map((entry): Interval => [timestamp(entry.from), Math.min(timestamp(entry.to), end)]);
-  if (observation.current.status === status && !terminal(status)) result.push([timestamp(observation.current.at), end]);
+    .map((entry): Interval => [timestamp(entry.from), end === null ? timestamp(entry.to) : Math.min(timestamp(entry.to), end)]);
+  if (end !== null && observation.current.status === status && !terminal(status)) result.push([timestamp(observation.current.at), end]);
   return result;
 }
 
@@ -171,16 +180,20 @@ export function projectHarnessRun(run: HarnessRun, now = Date.now()) {
     attempt.stages.map((result, index) => {
       const row = result as ObservedRow;
       const stage = run.workflow.stages.find((stage) => stage.id === row.stageId);
-      const work = intervals(row, 'running', end);
-      const wait = intervals(row, 'waiting', end);
-      const queued = intervals(row, 'pending', end);
+      const sealed = timestamp(row.observation?.attemptEndedAt);
+      const rowEnd = Number.isFinite(sealed) ? Math.min(end, sealed) : attempt.cycle === run.cycle ? end : null;
+      const work = intervals(row, 'running', rowEnd);
+      const wait = intervals(row, 'waiting', rowEnd);
+      const queued = intervals(row, 'pending', rowEnd);
       active.push(...work);
       waiting.push(...wait, ...queued);
       if (stage?.kind === 'program') scripted.push(...work);
       const observed = observedTimes(work, wait);
       const queuedAt = row.observation?.queuedAt;
       const queueKnown = Number.isFinite(timestamp(queuedAt));
-      const complete = row.observation?.complete === true && queueKnown;
+      const complete = row.observation?.complete === true && queueKnown && rowEnd !== null;
+      const finished = timestamp(row.finishedAt);
+      const elapsedEnd = Number.isFinite(finished) ? Math.min(finished, rowEnd ?? finished) : rowEnd;
       const receipt = row.agentExecution?.backend === 'purpleflow-codex-v1' ? row.agentExecution : undefined;
       const usage = receipt?.usage;
       const knownUsage =
@@ -221,8 +234,8 @@ export function projectHarnessRun(run: HarnessRun, now = Date.now()) {
         finishedAt: row.finishedAt,
         complete,
         elapsedMs:
-          row.startedAt && Number.isFinite(timestamp(row.startedAt))
-            ? Math.max(0, (timestamp(row.finishedAt) || end) - timestamp(row.startedAt))
+          row.startedAt && Number.isFinite(timestamp(row.startedAt)) && elapsedEnd !== null && elapsedEnd >= timestamp(row.startedAt)
+            ? elapsedEnd - timestamp(row.startedAt)
             : null,
         activeMs: complete ? observed.activeMs : null,
         waitOnlyMs: complete ? observed.waitOnlyMs : null,
