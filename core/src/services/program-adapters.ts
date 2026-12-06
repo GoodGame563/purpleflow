@@ -374,7 +374,7 @@ export class ProgramAdapters {
     const ctx = this.context(projectPath);
     return this.connections
       .list()
-      .filter((record) => record.project === ctx.project)
+      .filter((record) => record.project === ctx.project && record.trusted && !record.revoked)
       .map((record) => record.connectionId);
   }
   jobSourceConnection(projectPath: string, connectionId: string) {
@@ -411,6 +411,7 @@ export class ProgramAdapters {
       proof.row.state !== 'succeeded' ||
       canonical(proof.row.context as unknown as Json) !== canonical(ctx as unknown as Json) ||
       !proof.executedAt ||
+      !proof.executedRef ||
       !Number.isFinite(Date.parse(proof.executedAt)) ||
       proof.row.call.intent !== intent ||
       canonical(proof.row.call.input) !== canonical(binding.input) ||
@@ -422,7 +423,7 @@ export class ProgramAdapters {
       hash(proof.config as Json) !== binding.configHash
     )
       return null;
-    return { key: proof.row.key, output: proof.row.output, checkedAt: proof.executedAt };
+    return { key: proof.row.key, output: proof.row.output, checkedAt: proof.executedAt, ref: proof.executedRef };
   }
   assertBackgroundRead(projectPath: string, binding: HarnessAdapterBinding) {
     const ctx = this.context(projectPath);

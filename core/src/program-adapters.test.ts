@@ -16,6 +16,7 @@ import type { AdapterMode } from './model/adapters.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { AdapterJournal } from './adapters/journal.js';
+import type { AdapterJournalRecord } from './adapters/journal.js';
 import type { AdapterSecretPort } from './model/adapter-secrets.js';
 import { BackgroundAuthority } from './background/authority.js';
 import { validateHarnessWorkflow } from './harness.js';
@@ -1496,6 +1497,8 @@ test(
       config: { prefix: 'hello ', enabled: false },
       modes: { read: 'automatic', write: 'forbidden' },
     });
+    const retired = await f.register(f.packageDir('retired-generic-package'));
+    await f.service.revoke(f.repo, retired.record.connectionId, retired.record.epoch);
     await f.service.close();
     let host = coreFor(f);
     const projectId = (await host.core.listProjectMembers())[0].projectId;
@@ -1512,7 +1515,7 @@ test(
         input: {
           address: 'https://control.jobs.harness.invalid/',
           desiredOperations: ['search'],
-          existingConnectionId: connection.record.connectionId,
+          existingConnectionId: null,
         },
       });
       assert.equal(saved.ok, true, JSON.stringify(saved));
@@ -1622,6 +1625,32 @@ test(
           expectedRevision: view.revision,
         });
         assert.equal(changedContext.ok, false, 'The same intent must not conceal a different complete execution context');
+      }
+      fs.writeFileSync(pathToOperation, originalOperation);
+      const actualRecord = JSON.parse(originalOperation) as AdapterJournalRecord;
+      const actualExecute = actualRecord.attempts.find((attempt) => attempt.method === 'execute' && attempt.result === 'succeeded')!;
+      assert.equal(actualExecute.mayHaveSent, true);
+      assert.ok(actualExecute.ownedRef);
+      const privateRun = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'harness', 'runs', `${runId}.json`), 'utf8')) as HarnessRun;
+      const commands = privateRun.attempts[0].stages[0].backgroundProgram!.commands;
+      assert.deepEqual(actualExecute.ownedRef, commands[0].ref);
+      assert.notDeepEqual(commands[0].ref, commands[1].ref, 'Both real Native executions have distinct valid targets');
+      for (const change of ['missing-issued', 'false-issued', 'missing-ref', 'different-valid-ref'] as const) {
+        const record = JSON.parse(originalOperation) as AdapterJournalRecord;
+        const execute = record.attempts.find((attempt) => attempt.method === 'execute' && attempt.result === 'succeeded')!;
+        if (change === 'missing-issued') delete execute.mayHaveSent;
+        if (change === 'false-issued') execute.mayHaveSent = false;
+        if (change === 'missing-ref') delete execute.ownedRef;
+        if (change === 'different-valid-ref') execute.ownedRef = commands[1].ref;
+        fs.writeFileSync(pathToOperation, JSON.stringify(record));
+        const result = await host.core.applyJobSearchCommand(projectId, {
+          kind: 'qualifySource',
+          source: reference!,
+          optionId,
+          operation: 'search',
+          expectedRevision: view.revision,
+        });
+        assert.equal(result.ok, false, `Qualification refuses ${change} on the exact successful attempt`);
       }
       fs.writeFileSync(pathToOperation, originalOperation);
       const pathToRun = path.join(f.dataDir, 'harness', 'runs', `${runId}.json`);

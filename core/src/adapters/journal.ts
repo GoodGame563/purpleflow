@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { AdapterCall, AdapterContext, AdapterOperationRow, AdapterOperationState } from '../model/adapters.js';
 import { canonical } from './schema.js';
+import type { StopRef } from '../windows-receipts.js';
 
 export type JournalErrorCode = 'SERVICE_UNAVAILABLE' | 'PROFILE_BUSY' | 'JOURNAL_CORRUPT' | 'OPERATION_NOT_FOUND';
 export class AdapterJournalError extends Error {
@@ -18,6 +19,8 @@ export interface AdapterAttempt {
   startedAt: string;
   /** Immutable once set. Older execute attempts without proof are treated as possible sends. */
   mayHaveSent?: boolean;
+  /** Exact trusted prepared target for a graph-owned execute, fixed before transport begins. */
+  ownedRef?: StopRef;
   sendOrdinal?: number;
   endedAt?: string;
   code?: string;
@@ -176,6 +179,13 @@ function parseRecord(value: unknown, key: string): AdapterJournalRecord {
         !['preflight', 'execute', 'status'].includes(attempt.method) ||
         typeof attempt.startedAt !== 'string' ||
         (attempt.mayHaveSent !== undefined && typeof attempt.mayHaveSent !== 'boolean') ||
+        (attempt.ownedRef !== undefined &&
+          (attempt.method !== 'execute' ||
+            !attempt.ownedRef ||
+            typeof attempt.ownedRef !== 'object' ||
+            Array.isArray(attempt.ownedRef) ||
+            Object.keys(attempt.ownedRef).sort().join(',') !== 'attemptId,ownerId,profileId' ||
+            Object.values(attempt.ownedRef).some((value) => typeof value !== 'string' || !uuid.test(value)))) ||
         (attempt.sendOrdinal !== undefined && (!Number.isSafeInteger(attempt.sendOrdinal) || attempt.sendOrdinal < 1)),
     )
   )
@@ -332,6 +342,17 @@ export class AdapterJournal {
     this.assertOpen();
     const previous = this.get(record.row.key);
     if (previous.domainTargetKey !== record.domainTargetKey) throw new AdapterJournalError('JOURNAL_CORRUPT');
+    for (let index = 0; index < previous.attempts.length; index++) {
+      const old = previous.attempts[index],
+        next = record.attempts[index];
+      // Older attempts without a ref cannot be retroactively attributed to a prepared native target.
+      if (
+        !next ||
+        ((old.ownedRef || next.ownedRef) && old.id !== next.id) ||
+        canonical((old.ownedRef ?? null) as never) !== canonical((next.ownedRef ?? null) as never)
+      )
+        throw new AdapterJournalError('JOURNAL_CORRUPT');
+    }
     const contents = JSON.stringify(record);
     parseRecord(JSON.parse(contents), record.row.key);
     this.writeRecord(this.recordPath(record.row.key), contents);

@@ -794,7 +794,7 @@ export class HarnessService {
                 { runId: run.id, stageId: stage.id, executionId: row.executionId, attempt: attempt.cycle },
                 command.pageNo,
               );
-              if (!operation) continue;
+              if (!operation || !sameStopRef(operation.ref, command.ref)) continue;
               const contentDigest = jobSourcePageDigest(command.jobPage);
               if (
                 jobSourcePageDigest(normalizeAdapterJobPage(operation.output)) !== contentDigest ||

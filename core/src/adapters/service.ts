@@ -477,11 +477,14 @@ export class AdapterService implements AdapterOperations {
       delete bucket.lastCode;
     }
     const attemptId = randomUUID();
+    // Capture once: the exact same private capability is journaled and passed to transport.
+    const ownedInvocation = this.ports.ownedInvocation?.(record.row.context, record.row.call, method);
     const attempt = {
       id: attemptId,
       method,
       startedAt: new Date(now).toISOString(),
       ...(method === 'execute' ? { mayHaveSent: false } : {}),
+      ...(ownedInvocation ? { ownedRef: structuredClone(ownedInvocation.prepared.target.ref) } : {}),
     } as AdapterJournalRecord['attempts'][number];
     const next: AdapterJournalRecord = {
       ...record,
@@ -535,6 +538,11 @@ export class AdapterService implements AdapterOperations {
               )
                 throw new AdapterServiceError('STALE');
               if (connection.repairStatusOnly && method !== 'status') throw new AdapterServiceError('ACCESS');
+              if (
+                ownedInvocation &&
+                canonical(currentAttempt.ownedRef as unknown as Json) !== canonical(ownedInvocation.prepared.target.ref as unknown as Json)
+              )
+                throw new AdapterServiceError('STALE');
               if (connection.repairPending && !connection.repairStatusOnly) throw new AdapterServiceError('ACCESS');
               if (
                 connection.revoked ||
@@ -640,7 +648,7 @@ export class AdapterService implements AdapterOperations {
               this.journal.save(current);
             },
             undefined,
-            this.ports.ownedInvocation?.(record.row.context, record.row.call, method),
+            ownedInvocation,
           );
         return this.ports.withInvocation ? this.ports.withInvocation(record.row.context, record.row.call, method, dispatch) : dispatch();
       })
@@ -1214,6 +1222,9 @@ export class AdapterService implements AdapterOperations {
     this.assertOpen();
     const record = this.journal.get(key);
     if (!sameContext(record.row.context, ctx) || record.access !== 'read') throw new AdapterServiceError('ACCESS');
+    const successfulExecute = [...record.attempts]
+      .reverse()
+      .find((attempt) => attempt.method === 'execute' && attempt.result === 'succeeded' && attempt.mayHaveSent === true);
     return {
       row: projectRow(record),
       digest: record.digest,
@@ -1222,8 +1233,8 @@ export class AdapterService implements AdapterOperations {
       unissued: !record.attempts.some((attempt) => attempt.method === 'execute'),
       quiet: !record.activeAttemptId && record.attempts.every((attempt) => Boolean(attempt.endedAt) && attempt.localStop !== 'unverified'),
       /** Original successful execute timestamp, never a status/GUI refresh timestamp. */
-      executedAt:
-        [...record.attempts].reverse().find((attempt) => attempt.method === 'execute' && attempt.result === 'succeeded')?.endedAt ?? null,
+      executedAt: successfulExecute?.endedAt ?? null,
+      executedRef: successfulExecute?.ownedRef ? structuredClone(successfulExecute.ownedRef) : null,
     };
   }
   readIntentQuiescence(ctx: AdapterContext, intent: string) {

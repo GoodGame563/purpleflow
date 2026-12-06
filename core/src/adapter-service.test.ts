@@ -1770,3 +1770,65 @@ test('job resolver exceptions are safe unavailable before journal create and aft
     false,
   );
 });
+
+test('prepared graph target refs are closed immutable attempt facts and cannot be added to legacy history', async (t) => {
+  const f = fixture(t, 'automatic');
+  const row = await f.service.submit(owner, jobCall('owner-ref-schema-control'));
+  const journal = (f.service as unknown as { journal: AdapterJournal }).journal;
+  const original = journal.get(row.key);
+  const ref = { profileId: randomUUID(), attemptId: randomUUID(), ownerId: randomUUID() };
+  const late = structuredClone(original);
+  late.attempts.at(-1)!.ownedRef = ref;
+  assert.throws(
+    () => journal.save(late),
+    (error) => error instanceof AdapterJournalError && error.code === 'JOURNAL_CORRUPT',
+    'A legacy attempt is not retroactively bound',
+  );
+  const { version: _version, ...record } = structuredClone(original);
+  const key = randomUUID();
+  const candidate = {
+    ...record,
+    row: { ...record.row, key, call: { ...record.row.call, intent: 'trusted-graph-ref' } },
+    attempts: [
+      {
+        id: randomUUID(),
+        method: 'execute' as const,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        result: 'succeeded',
+        mayHaveSent: true,
+        ownedRef: ref,
+      },
+    ],
+  };
+  journal.create(candidate);
+  assert.deepEqual(journal.get(key).attempts[0].ownedRef, ref);
+  const changed = journal.get(key);
+  changed.attempts[0].ownedRef = { ...ref, ownerId: randomUUID() };
+  assert.throws(
+    () => journal.save(changed),
+    (error) => error instanceof AdapterJournalError && error.code === 'JOURNAL_CORRUPT',
+  );
+  const removed = journal.get(key);
+  delete removed.attempts[0].ownedRef;
+  assert.throws(
+    () => journal.save(removed),
+    (error) => error instanceof AdapterJournalError && error.code === 'JOURNAL_CORRUPT',
+  );
+  for (const ownedRef of [
+    { ...ref, profileId: 'not-a-ref' },
+    { ...ref, extra: 'not-authority' },
+  ]) {
+    const id = randomUUID();
+    assert.throws(
+      () =>
+        journal.create({
+          ...candidate,
+          row: { ...candidate.row, key: id, call: { ...candidate.row.call, intent: id } },
+          attempts: [{ ...candidate.attempts[0], ownedRef }],
+        }),
+      (error) => error instanceof AdapterJournalError && error.code === 'JOURNAL_CORRUPT',
+    );
+  }
+  assert.equal(journal.list().length, 2, 'Invalid refs do not create rows');
+});
