@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { HarnessGraph, Json, ProjectMembers } from '@purpleflow/core';
 import type { JobSourceRef } from '../../../../../core/src/model/job-search-source-workspace.js';
 import { Briefcase } from 'lucide-react';
@@ -62,30 +62,29 @@ function SourceTask({ projectId, target, onBack }: { projectId: string; target: 
 }
 
 /** Keep explicitly opened editors mounted, including their unsaved public filters. */
-function ProjectWorkspace({ projectId }: { projectId: string }) {
+function ProjectWorkspace({ projectId, active = true }: { projectId: string; active?: boolean }) {
   const [reads, setReads] = useState<ReadSelection[]>([]);
   const [selectedRead, setSelectedRead] = useState('');
-  const [tasks, setTasks] = useState<TaskSelection[]>([]);
-  const [selectedTask, setSelectedTask] = useState('');
+  const [task, setTask] = useState<TaskSelection | null>(null);
+  const taskOpenSequence = useRef(0);
   const openRead = useCallback((source: JobSourceRef, optionId: string) => {
     const key = JSON.stringify([source.id, source.version, optionId]);
     setReads((current) => (current.some((item) => item.key === key) ? current : [...current, { source, optionId, key }]));
     setSelectedRead(key);
-    setSelectedTask('');
+    setTask(null);
   }, []);
   const openTask = useCallback((target: JobSourceTaskTarget) => {
-    const key = JSON.stringify([target.kind, target.id]);
-    setTasks((current) => (current.some((item) => item.key === key) ? current : [...current, { ...target, key }]));
-    setSelectedTask(key);
+    const key = JSON.stringify([target.kind, target.id, ++taskOpenSequence.current]);
+    setTask({ ...target, key });
     setSelectedRead('');
   }, []);
   const back = useCallback(() => {
     setSelectedRead('');
-    setSelectedTask('');
+    setTask(null);
   }, []);
   return (
     <>
-      <div hidden={!!selectedRead || !!selectedTask}>
+      <div hidden={!!selectedRead || !!task}>
         <JobSearchScreen projectId={projectId} api={bridge.core} onOpenSourceRead={openRead} onOpenSourceTask={openTask} />
       </div>
       {reads.map((selection) => (
@@ -93,11 +92,7 @@ function ProjectWorkspace({ projectId }: { projectId: string }) {
           <SourceRead projectId={projectId} selection={selection} onBack={back} />
         </div>
       ))}
-      {tasks.map((target) => (
-        <div key={target.key} hidden={target.key !== selectedTask}>
-          <SourceTask projectId={projectId} target={target} onBack={back} />
-        </div>
-      ))}
+      {active && task && <SourceTask key={task.key} projectId={projectId} target={task} onBack={back} />}
     </>
   );
 }
@@ -161,7 +156,7 @@ export function JobSearchWorkspaceScreen({ initialProjectId = '' }: { initialPro
         .filter((id) => projects.some((project) => project.projectId === id))
         .map((id) => (
           <div key={id} hidden={id !== projectId}>
-            <ProjectWorkspace projectId={id} />
+            <ProjectWorkspace projectId={id} active={id === projectId} />
           </div>
         ))}
       {!selected && (
