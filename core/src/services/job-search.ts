@@ -21,10 +21,10 @@ import type { JobApplicationPort } from '../model/job-search-applications.js';
 import { JobApplications, JobApplicationUnavailable } from './job-search-applications.js';
 import { JobRevisionConflict, JobSearchStore } from './job-search-store.js';
 import { assertModelDocumentOrigin, flag, integer, list, object, oneOf, ref, text } from './job-search-validation.js';
-import type { JobSourceWorkspaceDependencies } from '../model/job-search-source-workspace.js';
+import type { JobSourceRecord, JobSourceRef, JobSourceWorkspaceDependencies } from '../model/job-search-source-workspace.js';
 import { JobSourceCommands } from './job-search-source-commands.js';
 import { JOB_SOURCE_OPERATIONS } from '../model/job-search-source-workspace.js';
-import { JobSourceWorkspaceError } from './job-search-source-workspace.js';
+import { JobSourceWorkspaceError, validateJobSourceRecord } from './job-search-source-workspace.js';
 
 function next<T extends JobVersionRef>(items: T[], input: Record<string, unknown>): JobVersionRef {
   if (input.id === undefined) return { id: randomUUID(), version: 1 };
@@ -132,6 +132,42 @@ export class JobSearchService implements JobSearchApi {
   }
   private now(): string {
     return this.deps.now?.() ?? new Date().toISOString();
+  }
+
+  /** Trusted host DI only; not part of JobSearchApi/CoreApi/IPC. No full view or host port is invoked. */
+  async listCurrentJobSources(projectId: string): Promise<readonly JobSourceRecord[]> {
+    text(projectId, 'Проект');
+    await this.deps.assertProject(projectId);
+    const snapshot = () => {
+      const records = new Map<string, JobSourceRecord>();
+      for (const source of this.store.read(projectId).data.sourceWorkspace.sources) {
+        if (!records.has(source.id) || records.get(source.id)!.version < source.version) records.set(source.id, source);
+      }
+      return Object.freeze([...records.values()].map(validateJobSourceRecord));
+    };
+    const result = snapshot();
+    await this.deps.assertProject(projectId);
+    if (JSON.stringify(result) !== JSON.stringify(snapshot()))
+      throw new JobSourceWorkspaceError('stale', 'Источники изменились во время проверки доступа. Повторите чтение.');
+    return result;
+  }
+
+  /** Exact historical lookup for a host resolver. New operations must additionally match listCurrentJobSources. */
+  async getJobSourceRecord(projectId: string, reference: JobSourceRef): Promise<JobSourceRecord | null> {
+    text(projectId, 'Проект');
+    await this.deps.assertProject(projectId);
+    const requested = ref(reference);
+    const source = this.store
+      .read(projectId)
+      .data.sourceWorkspace.sources.find((item) => item.id === requested.id && item.version === requested.version);
+    const result = source ? validateJobSourceRecord(source) : null;
+    await this.deps.assertProject(projectId);
+    const current = this.store
+      .read(projectId)
+      .data.sourceWorkspace.sources.find((item) => item.id === requested.id && item.version === requested.version);
+    if (JSON.stringify(result) !== JSON.stringify(current ? validateJobSourceRecord(current) : null))
+      throw new JobSourceWorkspaceError('stale', 'Версия источника изменилась во время проверки доступа. Повторите чтение.');
+    return result;
   }
 
   async getJobSearchWorkspace(projectId: string): Promise<JobWorkspaceView> {
