@@ -32,7 +32,7 @@ test('owner job API binds stable projects, persists versions through Core reopen
       dataDir,
       env,
       promptsDir: path.resolve('prompts'),
-      getSettings: () => ({ toolPaths: { git: 'git' } }) as CoreSettings,
+      getSettings: () => ({ toolPaths: { git: 'git' }, enabledAgents: ['claude'] }) as CoreSettings,
       runners: {
         codex: async () => {
           runners++;
@@ -73,4 +73,103 @@ test('owner job API binds stable projects, persists versions through Core reopen
   fs.renameSync(path.join(firstRoot, '.git-replaced'), path.join(firstRoot, '.git'));
   assert.equal((await core.getJobSearchWorkspace(first.projectId)).profiles[0].id, reopened.profiles[0].id);
   assert.equal(runners, 0);
+});
+
+test('owner job command reaches the existing injected Codex runner once and reuses its analysis without exposing other projects', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'job-core-model-'));
+  const repo = path.join(dir, 'project');
+  fs.mkdirSync(repo);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, windowsHide: true });
+  git('init', '-q');
+  fs.writeFileSync(path.join(repo, 'README.md'), 'Local model broker fixture');
+  git('add', '.');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Fixture');
+  let calls = 0;
+  let prompt: unknown;
+  const core = new Orchestrator({
+    dataDir: path.join(dir, 'profile'),
+    env: process.env,
+    promptsDir: path.resolve('prompts'),
+    getSettings: () => ({ toolPaths: { git: 'git' }, enabledAgents: ['codex'], models: {}, agentTimeoutMin: 1 }) as CoreSettings,
+    runners: {
+      codex: async (options) => {
+        calls++;
+        prompt = JSON.parse(options.prompt);
+        options.onSession?.('session-core');
+        options.onTerminal?.({
+          startedAt: '2026-12-06T00:00:00.000Z',
+          finishedAt: '2026-12-06T00:00:01.000Z',
+          code: 0,
+          signal: null,
+          durationMs: 1000,
+          killed: false,
+          timedOut: false,
+          turnCompleted: true,
+          turnFailed: false,
+        });
+        return {
+          ok: true,
+          text: JSON.stringify({
+            summary: 'Synthetic interpretation',
+            score: null,
+            sections: [],
+            proposedConstraints: [],
+            unsupportedClaims: [],
+          }),
+          usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0 },
+        };
+      },
+    },
+  });
+  t.after(async () => {
+    await core.closeBackground();
+    core.kernel.closeMemoryServices();
+    const target = path.resolve(dir);
+    assert.equal(path.dirname(target), path.resolve(os.tmpdir()));
+    fs.rmSync(target, { recursive: true, force: true });
+  });
+  const realTools = core.kernel.tools.bind(core.kernel);
+  core.kernel.hasTool = async () => true;
+  core.kernel.tools = async (need) =>
+    need.includes('codex') ? ({ codex: process.execPath } as Awaited<ReturnType<typeof realTools>>) : realTools(need);
+  const project = await core.attachProject(repo);
+  const created = await core.applyJobSearchCommand(project.projectId, {
+    kind: 'saveProfile',
+    expectedRevision: 0,
+    input: { name: 'Owner GUI profile', directions: ['Engineering'], constraints: [], preferences: [], notes: 'Owner-selected note' },
+  });
+  assert.ok(created.ok, JSON.stringify(created));
+  assert.ok(created.reference);
+  let view = await core.getJobSearchWorkspace(project.projectId);
+  assert.equal(view.model.state, 'available');
+  assert.match(view.model.reason, /не гарантируется/);
+  const first = await core.applyJobSearchCommand(project.projectId, {
+    kind: 'interpretProfile',
+    profile: created.reference,
+    expectedRevision: view.revision,
+  });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(first.analysis?.runnerCalls, 1);
+  assert.equal(first.analysis?.modelCalls, null);
+  assert.equal(first.analysis?.measurement.inputTokens, 50);
+  assert.deepEqual(Object.keys(prompt as object).sort(), ['logicVersion', 'projectId', 'task']);
+  view = await core.getJobSearchWorkspace(project.projectId);
+  const cached = await core.applyJobSearchCommand(project.projectId, {
+    kind: 'interpretProfile',
+    profile: created.reference,
+    expectedRevision: view.revision,
+  });
+  assert.equal(cached.ok, true);
+  assert.equal(cached.analysis?.runnerCalls, 0);
+  assert.equal(calls, 1);
+  fs.renameSync(path.join(repo, '.git'), path.join(repo, '.git-replaced'));
+  await assert.rejects(
+    core.applyJobSearchCommand(project.projectId, {
+      kind: 'interpretProfile',
+      profile: created.reference,
+      expectedRevision: cached.revision,
+    }),
+  );
+  fs.renameSync(path.join(repo, '.git-replaced'), path.join(repo, '.git'));
+  assert.equal(calls, 1);
 });

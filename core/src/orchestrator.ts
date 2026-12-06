@@ -1,6 +1,7 @@
 import { HarnessInstructions, type HarnessDocumentInput } from './services/harness-instructions.js';
 import { ProgramAdapters } from './services/program-adapters.js';
 import { JobSearchService } from './services/job-search.js';
+import { jobSearchCodex } from './services/job-search-codex.js';
 import type { JobCommand } from './model/job-search.js';
 import type { JobVacancyReadPort } from './model/job-search-sources.js';
 import type { AdapterBinding, AdapterCall } from './model/adapters.js';
@@ -92,6 +93,9 @@ export class Orchestrator implements CoreApi {
   private programAdapters?: ProgramAdapters;
   private closingBackground = false;
   private jobSearch?: JobSearchService;
+  private jobModel?: ReturnType<typeof jobSearchCodex>;
+  private readonly jobRequests = new Set<Promise<unknown>>();
+  private jobClosing?: Promise<void>;
   private readonly jobVacancies?: JobVacancyReadPort;
 
   constructor(opts: CoreOptions) {
@@ -212,22 +216,42 @@ export class Orchestrator implements CoreApi {
   async closeBackground(): Promise<void> {
     this.closingBackground = true;
     this.programAdapters?.stopAccepting();
+    const modelClosing = this.jobModel?.close();
+    void modelClosing?.catch(() => {});
     // Keep cancellation and status available until all existing scheduled claims stop.
     await this.backgroundRuntime?.close();
     await this.programAdapters?.close();
-    this.jobSearch?.close();
-    this.jobSearch = undefined;
+    this.jobClosing ??= (async () => {
+      await modelClosing;
+      await Promise.allSettled([...this.jobRequests]);
+      this.jobSearch?.close();
+      this.jobSearch = undefined;
+    })();
+    await this.jobClosing;
+  }
+
+  private assertJobProject(projectId: string) {
+    const members = this.projectMembersService();
+    const project = members.getMembers(projectId);
+    if (!project.members.length) throw new Error('JOB_SEARCH_PROJECT_UNAVAILABLE');
+    for (const member of project.members) members.verifyMember(member);
   }
 
   private jobSearchService() {
     if (this.closingBackground) throw new Error('JOB_SEARCH_CLOSING');
+    this.jobModel ??= jobSearchCodex(this.kernel, {
+      authorize: (projectId) => this.assertJobProject(projectId),
+      dispatch: (projectId, start) =>
+        this.projectMembersService().withProjectAuthority(projectId, ({ project }) => {
+          if (this.closingBackground) throw new Error('JOB_SEARCH_CLOSING');
+          if (!project.members.length) throw new Error('JOB_SEARCH_PROJECT_UNAVAILABLE');
+          for (const member of project.members) this.projectMembersService().verifyMember(member);
+          return start();
+        }),
+    });
     this.jobSearch ??= new JobSearchService(this.kernel.opts.dataDir, {
-      assertProject: (projectId) => {
-        const members = this.projectMembersService();
-        const project = members.getMembers(projectId);
-        if (!project.members.length) throw new Error('JOB_SEARCH_PROJECT_UNAVAILABLE');
-        for (const member of project.members) members.verifyMember(member);
-      },
+      assertProject: (projectId) => this.assertJobProject(projectId),
+      model: this.jobModel.port,
       ...(this.jobVacancies
         ? {
             listVacancies: async (projectId: string) => {
@@ -264,11 +288,34 @@ export class Orchestrator implements CoreApi {
     });
     return this.jobSearch;
   }
+  private jobRequest<T>(action: () => Promise<T>): Promise<T> {
+    if (this.closingBackground) return Promise.reject(new Error('JOB_SEARCH_CLOSING'));
+    const work = Promise.resolve().then(() => {
+      if (this.closingBackground) throw new Error('JOB_SEARCH_CLOSING');
+      return action();
+    });
+    this.jobRequests.add(work);
+    void work.finally(() => this.jobRequests.delete(work)).catch(() => {});
+    return work;
+  }
   getJobSearchWorkspace(projectId: string) {
-    return this.jobSearchService().getJobSearchWorkspace(projectId);
+    return this.jobRequest(async () => {
+      const view = await this.jobSearchService().getJobSearchWorkspace(projectId);
+      const available = await this.kernel.hasTool('codex');
+      this.assertJobProject(projectId);
+      return {
+        ...view,
+        model: {
+          state: available ? ('available' as const) : ('unavailable' as const),
+          reason: available
+            ? 'Анализ через Codex: только выбранные материалы в запросе. Обычный read-only; строгий запрет чтения других папок и инструментов не гарантируется. Предложения требуют проверки.'
+            : 'Codex выключен или недоступен. Настройте CLI в параметрах; редакторы работают без анализа.',
+        },
+      };
+    });
   }
   applyJobSearchCommand(projectId: string, command: JobCommand) {
-    return this.jobSearchService().applyJobSearchCommand(projectId, command);
+    return this.jobRequest(() => this.jobSearchService().applyJobSearchCommand(projectId, command));
   }
 
   private adaptersService() {
