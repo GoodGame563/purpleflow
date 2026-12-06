@@ -9,6 +9,7 @@ import { JobSearchScreen } from './job-search/JobSearchScreen';
 export function JobSearchWorkspaceScreen({ initialProjectId = '' }: { initialProjectId?: string }) {
   const [projects, setProjects] = useState<ProjectMembers[]>([]);
   const [projectId, setProjectId] = useState(initialProjectId);
+  const [openedProjects, setOpenedProjects] = useState<string[]>(initialProjectId ? [initialProjectId] : []);
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
   useEffect(() => {
@@ -19,7 +20,7 @@ export function JobSearchWorkspaceScreen({ initialProjectId = '' }: { initialPro
       .then((items) => {
         if (!active) return;
         setProjects(items);
-        setProjectId((current) => (items.some((item) => item.projectId === current) ? current : (items[0]?.projectId ?? '')));
+        setProjectId((current) => (items.some((item) => item.projectId === current) ? current : ''));
       })
       .catch((error) => {
         if (active) setError(cleanErr(error));
@@ -37,9 +38,13 @@ export function JobSearchWorkspaceScreen({ initialProjectId = '' }: { initialPro
           <select
             aria-label="Проект поиска работы"
             value={selected ? projectId : ''}
-            onChange={(event) => setProjectId(event.target.value)}
+            onChange={(event) => {
+              const next = event.target.value;
+              setOpenedProjects((opened) => (next && !opened.includes(next) ? [...opened, next] : opened));
+              setProjectId(next);
+            }}
           >
-            {!projects.length && <option value="">Нет подключённых проектов</option>}
+            <option value="">{projects.length ? 'Выберите проект' : 'Нет подключённых проектов'}</option>
             {projects.map((project) => (
               <option key={project.projectId} value={project.projectId}>
                 {project.members[0]?.root ?? project.projectId}
@@ -54,9 +59,14 @@ export function JobSearchWorkspaceScreen({ initialProjectId = '' }: { initialPro
           {error}
         </p>
       )}
-      {selected ? (
-        <JobSearchScreen projectId={projectId} api={bridge.core} />
-      ) : (
+      {openedProjects
+        .filter((id) => projects.some((project) => project.projectId === id))
+        .map((id) => (
+          <div key={id} hidden={id !== projectId}>
+            <JobSearchScreen projectId={id} api={bridge.core} />
+          </div>
+        ))}
+      {!selected && (
         <Empty icon={<Briefcase size={32} />} title="Подключите проект">
           Добавьте рабочую папку через раздел проектов, затем выберите её здесь.
         </Empty>
