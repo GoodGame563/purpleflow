@@ -327,7 +327,7 @@ export class HarnessInstructions implements HarnessInstructionPort {
       // The pure evaluation also detects consume and a forged/stale question ID
       // without creating the question that would match a different action key.
       const gate = store.peekFormal?.(action);
-      return gate?.state === 'waiting' && gate.question.id === question.id;
+      return gate?.state === 'waiting' && JSON.stringify(gate.question) === JSON.stringify(question);
     } catch {
       return false;
     }

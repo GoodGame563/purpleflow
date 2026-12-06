@@ -278,7 +278,7 @@ test('pending lock recovery rejects ambiguous headers, issued or unknown state, 
   assert.ok((await f.open().getHarnessRun(f.run.id))?.quarantineReason);
   assert.deepEqual(fs.readFileSync(f.lock), header);
   fs.unlinkSync(f.file + '.dirty');
-  for (const status of ['allowed-once', 'follow-rule', 'forged-id', 'consumed'] as const)
+  for (const status of ['allowed-once', 'follow-rule', 'forged-id', 'consumed', 'empty-conflicts', 'quote', 'reason'] as const)
     await t.test(status, async () => {
       const core = f.open();
       core.kernel.closeMemoryServices();
@@ -304,7 +304,10 @@ test('pending lock recovery rejects ambiguous headers, issued or unknown state, 
         const canonical = JSON.stringify(Object.fromEntries(Object.entries(fields).sort(([a], [b]) => a.localeCompare(b))));
         const { createHash } = await import('node:crypto');
         state.consumed.push(createHash('sha256').update(canonical).digest('hex'));
-      } else state.questions[0].status = status;
+      } else if (status === 'empty-conflicts') state.questions[0].conflicts = [];
+      else if (status === 'quote') state.questions[0].conflicts[0].quote = 'Use';
+      else if (status === 'reason') state.questions[0].conflicts[0].reason = 'A different persisted explanation.';
+      else state.questions[0].status = status;
       fs.writeFileSync(f.registry, JSON.stringify(state));
       fs.writeFileSync(f.lock, header);
       const before = fs.readFileSync(f.registry),

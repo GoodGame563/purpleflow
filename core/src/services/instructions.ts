@@ -178,7 +178,7 @@ export interface InstructionService {
   gate(action: InstructionAction): InstructionGate;
   /** Deterministic known-operation path; never invokes the semantic checker. */
   gateFormal(action: InstructionAction): InstructionGate;
-  /** Read-only formal evaluation; never persists a question or consumes an action. */
+  /** Recompute frozen formal evidence without prior question/approval shortcuts; never writes. */
   peekFormal?(action: InstructionAction): InstructionGate;
   guardedFormal(action: InstructionAction, finalize: () => boolean): InstructionGate;
   /** Checks only owner-annotated transmission facts, not arbitrary document semantics. */
@@ -699,7 +699,11 @@ export function createInstructionService(options: InstructionServiceOptions): In
     canonical(action.effect);
     return snapshot;
   };
-  const evaluate = (inputAction: InstructionAction, mode: 'semantic' | 'formal' | 'disclosure' = 'semantic'): InstructionEvaluation => {
+  const evaluate = (
+    inputAction: InstructionAction,
+    mode: 'semantic' | 'formal' | 'disclosure' = 'semantic',
+    recomputeFormal = false,
+  ): InstructionEvaluation => {
     const revision = state.rev;
     const callerFingerprint = canonical(inputAction);
     const action = clone(inputAction);
@@ -720,7 +724,7 @@ export function createInstructionService(options: InstructionServiceOptions): In
       ...(pendingQuestion ? { pendingQuestion } : {}),
     });
     if (state.consumed.includes(effectKey)) return result({ state: 'denied', reason: 'action-already-consumed' });
-    const prior = state.questions.find((question) => question.id === key);
+    const prior = recomputeFormal ? undefined : state.questions.find((question) => question.id === key);
     if (prior?.status === 'pending') return result({ state: 'waiting', question: clone(prior) });
     if (prior?.status === 'follow-rule') return result({ state: 'denied', reason: 'owner-followed-rule' });
     if (prior?.status === 'allowed-once') return result({ state: 'ready' });
@@ -969,7 +973,7 @@ export function createInstructionService(options: InstructionServiceOptions): In
     },
     peekFormal(action) {
       try {
-        return evaluate(action, 'formal').gate;
+        return evaluate(action, 'formal', true).gate;
       } catch (error) {
         return { state: 'unavailable', reason: `instruction-formal-gate-failed: ${(error as Error).message}` };
       }

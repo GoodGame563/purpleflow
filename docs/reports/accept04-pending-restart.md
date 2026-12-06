@@ -31,3 +31,9 @@ Independent R1 REQUEST_CHANGES remains recorded: `D:/codex-evidence/accept04-pen
 The shared mutation lock recovery now requires a positive safe-integer PID before its canonical-header and dead-owner checks. A negative PID cannot recover through an owner answer even if signal-0 reports ESRCH. The narrow program proof also explicitly excludes `adapterCall` stages and `adapterOperationKey` rows, preserving the agreed boundary when the independently developed 05 broker is merged.
 
 Targeted actual-child tests in `D:/CodexTemp/accept04-pending-restart-r2-full.log` confirm get + owner mutation reject the negative-PID lock with unchanged run/registry/header and zero effects. Both adapter-field negatives pass. GUI/native/model/full build/check were not run.
+
+## R2 correction: recomputed formal evidence
+
+The pure formal peek now recomputes conflicts from the frozen stage and actual action facts instead of returning a prior pending question. Consumption still rejects the action. Pending proof compares the complete newly derived question, including source/version/hash, exact quotes/reasons and affected actions, against the saved record. The original gate/answer/consume methods retain their prior decision semantics and do not use this recomputation mode.
+
+The expanded negative group passes for an empty conflict list, an otherwise valid document substring substituted as a quote, a changed reason, a forged question ID and consumed authorization. Exact registry bytes and revision remain unchanged. Affected existing same-level/formal-authority/unresolved-prose/mode-bound tests plus the owner instruction API pass 5/5: `D:/CodexTemp/accept04-pending-restart-r2-regression.log`.
