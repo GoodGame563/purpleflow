@@ -34,6 +34,22 @@ test('import preview distinguishes unconfirmed text from an owner-confirmed sect
   assert.match(ownerTextProvenance({ confirmedByOwner: false }), /не подтверждён/);
   assert.match(ownerTextProvenance({ confirmedByOwner: true }), /^Текст подтверждён/);
 });
+
+test('uncertain application handoff refreshes journal state even when the command receipt failed', async () => {
+  let reads = 0;
+  const api: JobSearchApi = {
+    applyJobSearchCommand: async () => ({ ok: false, code: 'unavailable', revision: 3, message: 'Unknown result', refreshRequired: true }),
+    getJobSearchWorkspace: async () => {
+      reads++;
+      throw new Error('Journal temporarily unavailable');
+    },
+  };
+  const outcome = await executeJobCommand(api, 'p', 2, { kind: 'submitApplication', applicationId: 'original-intent' });
+  assert.equal(reads, 1);
+  assert.equal(outcome.refreshFailed, true);
+  assert.equal(outcome.view, null);
+  assert.equal(outcome.result.ok, false);
+});
 test('utility buttons in all workspace forms explicitly avoid native form submission', () => {
   const view = { profiles: [], facts: [], documents: [], templates: [], history: [], previews: [] } as unknown as JobWorkspaceView;
   for (const component of [ProfileEditor, ExperienceEditor, DocumentEditor, TemplateEditor]) {

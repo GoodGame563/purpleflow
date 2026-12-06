@@ -68,7 +68,7 @@ export function ApplicationPanel({
   const resumePreview = previewFor(resume);
   const letterPreview = previewFor(letter);
   const canPrepare = Boolean(
-    option && vacancy && resume && resumePreview?.ready && (!letter || letterPreview?.ready) && (!templateRef || template),
+    option && vacancy && resume && resumePreview?.ready && (!letterRef || (letter && letterPreview?.ready)) && (!templateRef || template),
   );
   const staleSelection =
     (optionId && !option) || (vacancyRef && !vacancy) || (resumeRef && !resume) || (letterRef && !letter) || (templateRef && !template);
@@ -76,8 +76,8 @@ export function ApplicationPanel({
     setBusy(true);
     setNotice('');
     try {
-      await onCommand(command);
-      setNotice('Команда передана Harness. Проверьте состояние операции ниже.');
+      const result = await onCommand(command);
+      if (result) setNotice('Команда обработана Harness. Проверьте состояние операции ниже.');
     } catch (error) {
       setNotice(`Не удалось выполнить команду: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
@@ -103,7 +103,7 @@ export function ApplicationPanel({
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          if (busy || !canPrepare || !option || !vacancy || !resume) return;
+          if (busy || workspace.state !== 'available' || !canPrepare || !option || !vacancy || !resume) return;
           void send({
             kind: 'prepareApplication',
             source: option.source,

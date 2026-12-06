@@ -6,16 +6,18 @@ import { DocumentEditor } from './DocumentEditor';
 import { TemplateEditor } from './TemplateEditor';
 import { executeJobCommand } from './operations';
 import { AnalysisPanel } from './AnalysisPanel';
+import { ApplicationPanel } from './Applications';
 import './job-search.css';
 
 export type JobApply = (command: JobCommandInput) => Promise<JobVersionRef | null>;
-type Tab = 'profile' | 'experience' | 'documents' | 'platforms' | 'analysis' | 'history';
+type Tab = 'profile' | 'experience' | 'documents' | 'platforms' | 'analysis' | 'applications' | 'history';
 const tabs: { id: Tab; label: string }[] = [
   { id: 'profile', label: 'Поиск' },
   { id: 'experience', label: 'Мой опыт' },
   { id: 'documents', label: 'Резюме и письма' },
   { id: 'platforms', label: 'Площадки' },
   { id: 'analysis', label: 'Помощь модели' },
+  { id: 'applications', label: 'Отклики' },
   { id: 'history', label: 'История' },
 ];
 const actions: Record<string, string> = {
@@ -29,6 +31,10 @@ const actions: Record<string, string> = {
   interpretProfile: 'Структура заметок',
   proposeSource: 'Предложение подключения',
   'reuse-analysis': 'Повторное использование анализа',
+  prepareApplication: 'Подготовка отклика',
+  'submitApplication.requested': 'Запрос передачи отклика',
+  'decideApplication.requested': 'Решение по запросу разрешения',
+  'reconcileApplication.requested': 'Запрос сверки отклика',
 };
 
 /** A new project resets every editor; an old pending read cannot populate the next project. */
@@ -94,7 +100,8 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
         }
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         setNotice('Файл подготовлен. Сохранённая версия документа осталась в истории.');
-      } else setNotice('Изменение сохранено. Предыдущие версии доступны в истории.');
+      } else if (result.application) setNotice('Состояние отклика обновлено. Итог отправки показан в его карточке.');
+      else setNotice('Изменение сохранено. Предыдущие версии доступны в истории.');
       return result.reference;
     } catch {
       setError('Не удалось выполнить действие. Проверьте данные и повторите.');
@@ -179,6 +186,16 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
                     setPendingProposal((old) => ({ id: entry.id, request: (old?.request ?? 0) + 1 }));
                     setTab(entry.command.kind === 'interpretProfile' ? 'profile' : 'documents');
                   }}
+                />
+              </div>
+              <div hidden={tab !== 'applications'}>
+                <ApplicationPanel
+                  workspace={view.applications}
+                  vacancies={view.vacancies}
+                  documents={view.documents}
+                  templates={view.templates}
+                  previews={view.previews}
+                  onCommand={apply}
                 />
               </div>
               {tab === 'history' && (
