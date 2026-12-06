@@ -3,6 +3,7 @@ import { ProgramAdapters } from './services/program-adapters.js';
 import { JobSearchService } from './services/job-search.js';
 import { jobSearchCodex } from './services/job-search-codex.js';
 import { JobSourceHost } from './services/job-source-host.js';
+import { JobControlApplyHost } from './services/job-control-apply-host.js';
 import { captureJobSourceReadAuthority } from './services/job-source-read-authority.js';
 import { JobSourceTasks } from './services/job-source-tasks.js';
 import type { JobCommand } from './model/job-search.js';
@@ -98,6 +99,7 @@ export class Orchestrator implements CoreApi {
   private jobSearch?: JobSearchService;
   private jobModel?: ReturnType<typeof jobSearchCodex>;
   private jobSourceBroker?: JobSourceHost;
+  private jobApplicationsHost?: JobControlApplyHost;
   private jobTasks?: JobSourceTasks;
   private readonly jobRequests = new Set<Promise<unknown>>();
   private jobClosing?: Promise<void>;
@@ -266,9 +268,15 @@ export class Orchestrator implements CoreApi {
           this.jobSourceHost().prepareRead(projectId, source, optionId, input),
       },
       model: this.jobModel.port,
+      applications: this.jobControlApplyHost().applications,
       sources: {
         listSourceOptions: (...args) => this.jobSourceHost().listSourceOptions(...args),
         getQualifiedJobOperation: (...args) => this.jobSourceHost().getQualifiedJobOperation(...args),
+        qualifyJobOperation: (...args) => this.jobSourceHost().qualifyJobOperation(...args),
+        captureQualificationAuthority: (projectId) =>
+          captureJobSourceReadAuthority(this.projectMembersService(), projectId, () => {
+            if (this.closingBackground) throw new Error('JOB_SEARCH_CLOSING');
+          }),
         prepareSourcePackage: (...args) => this.jobSourceTasks().prepareSourcePackage(...args),
         lookupSourcePackageTask: (...args) => this.jobSourceTasks().lookupSourcePackageTask(...args),
       },
@@ -286,23 +294,7 @@ export class Orchestrator implements CoreApi {
               }
               return values;
             },
-            getVacancy: async (projectId: string, reference: Parameters<JobVacancyReadPort['getVacancy']>[1]) => {
-              const project = this.projectMembersService().getMembers(projectId);
-              const results = await Promise.allSettled(
-                project.members.map((member) => this.jobVacancies!.getVacancy(member.root, reference)),
-              );
-              const found: Awaited<ReturnType<JobVacancyReadPort['getVacancy']>>[] = [];
-              for (const result of results) {
-                if (result.status === 'fulfilled') found.push(result.value);
-                else if (
-                  !(result.reason instanceof Error) ||
-                  result.reason.message !== 'Exact admitted vacancy version is unavailable in this project'
-                )
-                  throw result.reason;
-              }
-              if (found.length !== 1) throw new Error('JOB_SOURCE_REFERENCE_UNAVAILABLE_OR_AMBIGUOUS');
-              return found[0];
-            },
+            getVacancy: (projectId, reference) => this.readJobVacancy(projectId, reference),
           }
         : {}),
     });
@@ -315,8 +307,38 @@ export class Orchestrator implements CoreApi {
       authority: (projectId, request) => this.jobSearchService().readJobSourceAuthority(projectId, request),
       evidence: (...args) =>
         this.harness.readJobSourceEvidence(...args, this.adaptersService().readStagePageEvidence.bind(this.adaptersService())),
+      applyProof: (...args) => this.jobControlApplyHost().lookup(...args),
+      qualifyApply: (...args) => this.jobControlApplyHost().qualify(...args),
     });
     return this.jobSourceBroker;
+  }
+  private async readJobVacancy(projectId: string, reference: Parameters<JobVacancyReadPort['getVacancy']>[1]) {
+    if (!this.jobVacancies) throw new Error('JOB_SOURCE_REFERENCE_UNAVAILABLE_OR_AMBIGUOUS');
+    const project = this.projectMembersService().getMembers(projectId);
+    const results = await Promise.allSettled(project.members.map((member) => this.jobVacancies!.getVacancy(member.root, reference)));
+    const found: Awaited<ReturnType<JobVacancyReadPort['getVacancy']>>[] = [];
+    for (const result of results) {
+      if (result.status === 'fulfilled') found.push(result.value);
+      else if (
+        !(result.reason instanceof Error) ||
+        result.reason.message !== 'Exact admitted vacancy version is unavailable in this project'
+      )
+        throw result.reason;
+    }
+    if (found.length !== 1) throw new Error('JOB_SOURCE_REFERENCE_UNAVAILABLE_OR_AMBIGUOUS');
+    return found[0];
+  }
+  private jobControlApplyHost(): JobControlApplyHost {
+    this.jobApplicationsHost ??= new JobControlApplyHost({
+      members: () => this.projectMembersService(),
+      adapters: () => this.adaptersService(),
+      sources: () => this.jobSourceHost(),
+      records: (projectId) => this.jobSearchService().listCurrentJobSources(projectId),
+      authority: (projectId, request) => this.jobSearchService().readJobSourceAuthority(projectId, request),
+      prepared: (projectId, request) => this.jobSearchService().readPreparedJobApplication(projectId, request),
+      vacancy: (projectId, reference) => this.readJobVacancy(projectId, reference),
+    });
+    return this.jobApplicationsHost;
   }
   private jobSourceTasks(): JobSourceTasks {
     this.jobTasks ??= new JobSourceTasks({
@@ -368,6 +390,7 @@ export class Orchestrator implements CoreApi {
       gitHead: (root) => new Git(opts.getSettings().toolPaths.git || which('git', opts.env) || 'git', opts.env).head(root),
       secrets: opts.adapterSecrets,
       assertJobRead: (...args) => this.jobSourceHost().assertRead(...args),
+      jobTargets: this.jobControlApplyHost().targets,
     });
     if (this.closingBackground) this.programAdapters.stopAccepting();
     return this.programAdapters;
