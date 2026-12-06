@@ -316,21 +316,6 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
               </details>
             )}
             <Button
-              disabled={revision === undefined}
-              onClick={() => {
-                if (refreshPending.current) return;
-                const current = documents.find((doc) => doc.id === editing);
-                const nextDraft = current ? asInput(current) : fresh();
-                updateDraft(nextDraft);
-                updateBaseDraft(nextDraft);
-                updateDraftRevision(revision);
-                setConflict(false);
-                setError('');
-              }}
-            >
-              Загрузить актуальный документ и отбросить мой черновик
-            </Button>
-            <Button
               onClick={() => {
                 if (refreshPending.current) return;
                 updateDraftRevision(revision);
@@ -342,6 +327,23 @@ export function InstructionDocuments({ project, stageId, onSaved }: { project: s
               Я сравнил версии; разрешить сохранить мой черновик поверх актуальной
             </Button>
           </div>
+        )}
+        {(draftDirty || conflict) && (
+          <Button
+            disabled={revision === undefined || busy || refreshing}
+            onClick={() => {
+              if (refreshPending.current || busy || revision === undefined) return;
+              const current = documents.find((doc) => doc.id === editing);
+              const nextDraft = current ? asInput(current) : fresh();
+              updateDraft(nextDraft);
+              updateBaseDraft(nextDraft);
+              updateDraftRevision(revision);
+              setConflict(false);
+              setError('');
+            }}
+          >
+            Загрузить актуальный документ и отбросить мой черновик
+          </Button>
         )}
         <label className="field">
           <span>
