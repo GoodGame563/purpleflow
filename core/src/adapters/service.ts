@@ -64,7 +64,12 @@ export interface AdapterServicePorts {
   authorizedHost: boolean;
   resolve(ctx: AdapterContext, binding: AdapterBinding): Promise<AdapterServiceConnection>;
   /** Synchronous host-side final authority check, invoked immediately before transport spawn. */
-  authorizeSpawn(ctx: AdapterContext, binding: AdapterBinding, snapshot: AdapterServiceConnection): void;
+  authorizeSpawn(
+    ctx: AdapterContext,
+    binding: AdapterBinding,
+    snapshot: AdapterServiceConnection,
+    dispatch?: { key: string; method: AdapterRequest['method'] },
+  ): void;
   repairTrust?: RepairTrust;
   /** Production registry defaults empty. A package manifest alone never authorizes uncertain-write retry. */
   trustedRetry?: AdapterTrustedRetryContract;
@@ -511,7 +516,6 @@ export class AdapterService implements AdapterOperations {
               connection.revision !== current.row.call.revision
             )
               throw new AdapterServiceError('STALE');
-            this.ports.authorizeSpawn(record.row.context, record.row.call, connection);
             if (method === 'execute') {
               if (record.access === 'write') {
                 const decision = this.decision(
@@ -572,6 +576,7 @@ export class AdapterService implements AdapterOperations {
                   )
                     throw new AdapterServiceError('STALE_DECISION');
                 }
+                this.ports.authorizeSpawn(record.row.context, record.row.call, connection, { key: record.row.key, method });
                 current.row.state = 'dispatching';
                 currentAttempt.mayHaveSent = true;
                 currentAttempt.sendOrdinal = ordinal;
@@ -584,9 +589,10 @@ export class AdapterService implements AdapterOperations {
                   current.row.call.operation,
                   current.row.call.input,
                 );
+                this.ports.authorizeSpawn(record.row.context, record.row.call, connection, { key: record.row.key, method });
                 currentAttempt.mayHaveSent = true;
               }
-            }
+            } else this.ports.authorizeSpawn(record.row.context, record.row.call, connection, { key: record.row.key, method });
             currentAttempt.startedAt = new Date().toISOString();
             this.journal.save(current);
           },

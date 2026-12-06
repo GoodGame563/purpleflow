@@ -25,6 +25,7 @@ export interface StageDraft {
   skills: string;
   tools: string;
   pageImport?: PageImport;
+  adapterCall?: Extract<HarnessStage, { kind: 'program' }>['adapterCall'];
   instructionChoice?: HarnessStage['instructionChoice'];
   runtime?: Extract<HarnessStage, { kind: 'agent' }>['runtime'];
 }
@@ -52,6 +53,7 @@ export function stageDraft(stage: HarnessStage): StageDraft {
     skills: stage.kind === 'program' ? '' : stage.profile.skills.join('\n'),
     tools: stage.kind === 'program' ? '' : stage.profile.tools.join('\n'),
     ...(stage.kind === 'program' && stage.pageImport ? { pageImport: { ...stage.pageImport } } : {}),
+    ...(stage.kind === 'program' && stage.adapterCall ? { adapterCall: structuredClone(stage.adapterCall) } : {}),
     ...(stage.kind === 'agent' && stage.runtime ? { runtime: { ...stage.runtime } } : {}),
   };
 }
@@ -111,6 +113,7 @@ export function buildWorkflow(draft: WorkflowDraft): HarnessWorkflow {
         args: stringArray(stage.args, `${label}, аргументы`),
         isolation: stage.isolation === 'trusted-host' ? 'trusted-host' : 'project-only',
         ...(stage.pageImport ? { pageImport: { ...stage.pageImport } } : {}),
+        ...(stage.adapterCall ? { adapterCall: structuredClone(stage.adapterCall) } : {}),
       };
     }
     if (stage.pageImport) throw new Error(`${label}: постраничный импорт доступен только для программы`);
@@ -164,7 +167,11 @@ export function canConvertLinearChecks(draft: WorkflowDraft): boolean {
     draft.edges === undefined &&
     draft.stages.length > 0 &&
     draft.stages.every(
-      (stage) => stage.role === 'checks' && stage.kind !== 'agent' && (stage.kind !== 'program' || stage.isolation === 'trusted-host'),
+      (stage) =>
+        stage.role === 'checks' &&
+        stage.kind !== 'agent' &&
+        !stage.adapterCall &&
+        (stage.kind !== 'program' || stage.isolation === 'trusted-host'),
     )
   );
 }

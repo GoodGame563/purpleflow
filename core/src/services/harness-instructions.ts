@@ -1,6 +1,8 @@
 import type { HarnessInstructionAnalysis, HarnessInstructionAnalysisContext } from './harness-instruction-analysis.js';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { canonical } from '../adapters/schema.js';
 import type { HarnessRun, HarnessStage, HarnessStageResult, HarnessWorkflow } from '../model/harness.js';
 import type { ProjectMembersService } from './project-members.js';
 import type {
@@ -136,6 +138,19 @@ export class HarnessInstructions implements HarnessInstructionPort {
               isolation: stage.isolation,
               timeoutMs: String(stage.timeoutMs),
               request: run.request,
+              ...(stage.adapterCall
+                ? {
+                    connectionId: stage.adapterCall.connectionId,
+                    revision: stage.adapterCall.revision,
+                    digest: stage.adapterCall.digest,
+                    configHash: stage.adapterCall.configHash,
+                    inputHash: createHash('sha256').update(canonical(stage.adapterCall.input)).digest('hex'),
+                    operation: stage.adapterCall.operation,
+                    accountId: stage.adapterCall.accountId,
+                    destination: stage.adapterCall.destination,
+                    epoch: stage.adapterCall.epoch,
+                  }
+                : {}),
               ...(run.joint && run.joint.phase !== 'preparing'
                 ? {
                     jointKey: run.joint.key,

@@ -122,6 +122,10 @@ export class Orchestrator implements CoreApi {
             }
           : undefined,
         this.harnessInstructions(),
+        {
+          execute: (...args) => this.adaptersService().executeStage(...args),
+          stop: (...args) => this.adaptersService().stopStage(...args),
+        },
       );
       if (journal && owner)
         background = new CoreBackgroundRuntime({

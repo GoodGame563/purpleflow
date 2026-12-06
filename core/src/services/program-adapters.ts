@@ -11,6 +11,9 @@ import { invoke } from '../adapters/transport.js';
 import type { LocalOwnerPort } from '../windows-receipts.js';
 import type { ProjectMembersService } from './project-members.js';
 import { writeAtomic } from '../store.js';
+import { killGroup } from '../proc.js';
+import type { HarnessAdapterBinding } from '../model/harness.js';
+import type { HarnessAdapterExecution, HarnessAdapterPort } from './harness-adapters.js';
 
 const hash = (value: Json) => createHash('sha256').update(canonical(value)).digest('hex');
 const samePath = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
@@ -26,6 +29,10 @@ export class ProgramAdapters {
   private readonly connections: AdapterConnectionStore;
   private readonly operations: AdapterService;
   private readonly registrations: string;
+  private readonly stageCalls = new Map<
+    string,
+    { binding: HarnessAdapterBinding; admission: Parameters<HarnessAdapterPort['execute']>[4] }
+  >();
 
   constructor(
     private readonly ports: {
@@ -43,10 +50,16 @@ export class ProgramAdapters {
     this.operations = new AdapterService(ports.dataDir, {
       authorizedHost: ports.authorizedHost,
       resolve: async (ctx, binding) => this.resolve(ctx, binding),
-      authorizeSpawn: (ctx, binding, snapshot) => {
+      authorizeSpawn: (ctx, binding, snapshot, dispatch) => {
         const fresh = this.resolve(ctx, binding);
         if (fresh.epoch !== snapshot.epoch || fresh.digest !== snapshot.digest || canonical(fresh.config) !== canonical(snapshot.config))
           fail('ADAPTER_CONNECTION_CHANGED');
+        if (ctx.source === 'stage') {
+          const call = this.stageCalls.get(`${ctx.runId}:${ctx.executionId}`);
+          if (!call || !dispatch) fail('ADAPTER_STAGE_DISPATCH_UNAVAILABLE');
+          this.assertStageBinding(ctx, call!.binding);
+          call!.admission(dispatch!.key, dispatch!.method);
+        }
       },
       invoke: transport,
       ...(ports.owner ? { invokeVerified: transport } : {}),
@@ -94,6 +107,8 @@ export class ProgramAdapters {
   }
 
   private resolve(ctx: AdapterContext, binding: AdapterBinding): AdapterServiceConnection {
+    if (ctx.source === 'stage' && !this.stageCalls.has(`${ctx.runId}:${ctx.executionId}`))
+      return fail('ADAPTER_STAGE_DISPATCH_UNAVAILABLE');
     const project = this.ports.members().getMembers(ctx.project);
     for (const member of project.members) this.ports.members().verifyMember(member);
     const record = this.connections.read(binding.connectionId);
@@ -127,6 +142,57 @@ export class ProgramAdapters {
         return {};
       },
     };
+  }
+
+  private assertStageBinding(ctx: AdapterContext, binding: HarnessAdapterBinding) {
+    const record = this.connections.read(binding.connectionId);
+    if (
+      record.project !== ctx.project ||
+      record.revision !== binding.revision ||
+      record.digest !== binding.digest ||
+      record.configHash !== binding.configHash ||
+      record.accountId !== binding.accountId ||
+      record.destination !== binding.destination ||
+      record.epoch !== binding.epoch ||
+      record.revoked ||
+      !record.trusted
+    )
+      fail('ADAPTER_STAGE_BINDING_CHANGED');
+    const preview = this.metadata(record);
+    const operation = preview.manifest.operations.find((operation) => operation.id === binding.operation);
+    if (!operation || operation.access !== 'read') return fail('ADAPTER_STAGE_WRITE_UNAVAILABLE');
+    return operation;
+  }
+
+  async executeStage(
+    projectPath: string,
+    binding: HarnessAdapterBinding,
+    timeoutMs: number,
+    execution: HarnessAdapterExecution,
+    admission: Parameters<HarnessAdapterPort['execute']>[4],
+  ) {
+    const owner = this.context(projectPath);
+    const ctx: AdapterContext = { ...owner, source: 'stage', principalId: 'harness', ...execution };
+    if (this.assertStageBinding(ctx, binding).timeoutMs !== timeoutMs) fail('ADAPTER_STAGE_TIMEOUT_CHANGED');
+    const key = `${ctx.runId}:${ctx.executionId}`;
+    if (this.stageCalls.has(key)) fail('ADAPTER_STAGE_ALREADY_ACTIVE');
+    this.stageCalls.set(key, { binding: structuredClone(binding), admission });
+    try {
+      return await this.operations.submit(ctx, {
+        connectionId: binding.connectionId,
+        revision: binding.revision,
+        operation: binding.operation,
+        input: binding.input,
+        intent: `${execution.runId}:${execution.attempt}:${execution.executionId}`,
+      });
+    } finally {
+      this.stageCalls.delete(key);
+    }
+  }
+
+  async stopStage(projectPath: string, key: string) {
+    await this.operations.stop(this.context(projectPath), key);
+    await killGroup(`adapter:${key}`);
   }
 
   async inspect(projectPath: string, directory: string, runtimePath: string | null) {
@@ -231,11 +297,16 @@ export class ProgramAdapters {
   async action(projectPath: string, key: string, seq: number, action: 'approve' | 'deny' | 'reconcile' | 'retry' | 'stop') {
     const ctx = this.context(projectPath);
     // Always check project ownership even for actions that do not send anything.
-    await this.operations.get(ctx, key);
+    const row = await this.operations.get(ctx, key);
+    if (row.context.source === 'stage' && action !== 'stop') fail('ADAPTER_STAGE_ACTION_UNAVAILABLE');
     if (action === 'approve' || action === 'deny') return this.operations.decide(ctx, key, seq, action === 'approve');
     if (action === 'reconcile') return this.operations.reconcile(ctx, key);
     if (action === 'retry') return this.operations.retry(ctx, key, seq);
-    if (action === 'stop') return this.operations.stop(ctx, key);
+    if (action === 'stop') {
+      const stopped = await this.operations.stop(ctx, key);
+      await killGroup(`adapter:${key}`);
+      return stopped;
+    }
     return fail('ADAPTER_ACTION');
   }
   recover() {

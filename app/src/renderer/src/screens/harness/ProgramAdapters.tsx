@@ -7,6 +7,7 @@ import type {
   Json,
   ProgramAdapterConnection,
   ProgramAdaptersApi,
+  HarnessStage,
 } from '@purpleflow/core';
 import { Button, Field, Input } from '../../components/ui';
 import { Select } from '../../components/Dropdown';
@@ -55,7 +56,15 @@ const stateTitles: Record<AdapterOperationRow['state'], string> = {
 };
 
 /** Remounted for each project, so late replies cannot update another project's form or history. */
-export function ProgramAdapters({ projectPath, api }: { projectPath: string; api: ProgramAdaptersApi }) {
+export function ProgramAdapters({
+  projectPath,
+  api,
+  onCreateStage,
+}: {
+  projectPath: string;
+  api: ProgramAdaptersApi;
+  onCreateStage?: (stage: HarnessStage) => void;
+}) {
   const [connections, setConnections] = useState<ProgramAdapterConnection[]>([]);
   const [history, setHistory] = useState<AdapterOperationRow[]>([]);
   const [selectedId, setSelectedId] = useState('');
@@ -414,7 +423,41 @@ export function ProgramAdapters({ projectPath, api }: { projectPath: string; api
                   >
                     Выполнить операцию
                   </Button>
+                  {onCreateStage && (
+                    <Button
+                      disabled={!binding || selected.record.revoked || operation.access !== 'read'}
+                      onClick={() => {
+                        if (!binding) return;
+                        onCreateStage({
+                          id: crypto.randomUUID(),
+                          title: operation.title,
+                          role: 'checks',
+                          kind: 'program',
+                          command: '@harness/adapter-operation',
+                          args: [],
+                          isolation: 'trusted-host',
+                          timeoutMs: operation.timeoutMs,
+                          adapterCall: {
+                            ...binding,
+                            digest: selected.record.digest,
+                            configHash: selected.record.configHash,
+                            accountId: selected.record.accountId,
+                            destination: selected.record.destination,
+                            epoch: selected.record.epoch,
+                          },
+                        });
+                      }}
+                    >
+                      Создать сценарий из операции
+                    </Button>
+                  )}
                 </div>
+                {operation.access === 'write' && onCreateStage && (
+                  <p className="harness-note">
+                    Вызов записи из этапа ещё недоступен. Его согласие и восстановление должны быть связаны с инструкциями прогона; право
+                    чтения этого не разрешает.
+                  </p>
+                )}
                 {preflight && (
                   <p role="status" className="harness-note">
                     {preflight.state === 'ready'

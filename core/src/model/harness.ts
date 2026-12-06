@@ -3,6 +3,16 @@ import type { BackgroundClaim } from './background.js';
 import type { BackgroundProgramExecution } from '../background/graph-port.js';
 import type { AgentExecutionRecord } from '../services/harness-codex.js';
 import type { Grants, Pins } from './snapshot.js';
+import type { AdapterBinding, AdapterOperationRow } from './adapters.js';
+
+/** Pinned public facts, independently resolved by the host before each adapter dispatch. */
+export type HarnessAdapterBinding = AdapterBinding & {
+  digest: string;
+  configHash: string;
+  accountId: string;
+  destination: string;
+  epoch: number;
+};
 
 export type HarnessRole = 'planner' | 'executor' | 'checks' | 'reviewer' | 'visual' | 'auditor';
 
@@ -37,6 +47,7 @@ export type HarnessStage = {
       args: string[];
       isolation: 'trusted-host' | 'project-only';
       pageImport?: PageImport;
+      adapterCall?: HarnessAdapterBinding;
     }
   | {
       kind: 'agent';
@@ -81,6 +92,9 @@ export interface HarnessEvidence {
 }
 
 export interface HarnessStageResult {
+  /** Secret-free operation receipt; retained in the stage history. */
+  adapterOperation?: AdapterOperationRow;
+  adapterOperationKey?: string;
   /** Public state only; citations and instruction text stay in the private owner API. */
   instructionGate?: { state: 'waiting' | 'unavailable' | 'denied' | 'consumed'; question?: string; reason?: string };
   /** Private durable command proof. Public history removes this capability-bearing field. */
