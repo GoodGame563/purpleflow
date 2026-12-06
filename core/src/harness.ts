@@ -874,7 +874,10 @@ export class HarnessService {
     if (run.joint && run.status === 'waiting') {
       try {
         await this.withProducers(run, async () => {
-          await this.checkJoint(run);
+          if (run.joint?.phase === 'prepared' && this.stages(run)[0].instructionGate?.state === 'waiting') {
+            const current = await this.jointCandidate(run);
+            if (!this.sameCandidate(run.joint, current)) throw new Error('Joint producers changed while waiting for an instruction answer');
+          } else await this.checkJoint(run);
         });
       } catch (error) {
         return { ...run, quarantineReason: `Joint candidate stale: ${(error as Error).message}` };
@@ -2451,8 +2454,25 @@ export class HarnessService {
         }
       }
     }
+    const [jointCheck, jointReport] = this.stages(run);
+    const instructionWait = Boolean(
+      this.instructions &&
+      joint.phase === 'prepared' &&
+      run.status === 'waiting' &&
+      jointCheck.status === 'waiting' &&
+      jointCheck.instructionGate?.state === 'waiting' &&
+      jointCheck.instructionGate.question &&
+      jointCheck.executionId === joint.checkExecutionId &&
+      !jointCheck.launchState &&
+      !jointCheck.unknown &&
+      jointReport.status === 'pending' &&
+      run.candidateSha === undefined &&
+      !Object.hasOwn(joint, 'receipt') &&
+      this.stages(run).every((row) => !Object.hasOwn(row, 'jointCheck') && !Object.hasOwn(row, 'evidence')),
+    );
     if (
       joint.phase !== 'passed' &&
+      !instructionWait &&
       (run.status === 'passed' ||
         run.status === 'waiting' ||
         run.candidateSha !== undefined ||
@@ -2678,6 +2698,11 @@ export class HarnessService {
         run.joint = { ...candidate, phase: 'prepared' };
         check.executionId = candidate.checkExecutionId;
         this.save(run);
+        this.checkProgramTrust(run.projectPath, run.workflow);
+        if (this.instructions) {
+          const gate = await this.instructions.check(run, program, check);
+          if (!this.instructionDecision(run, check, gate)) return run;
+        }
         const leases = await this.assignments.allocateJoint(run.id, candidate);
         await this.checkJoint(run);
         const primary = leases.find((lease) => lease.repoId === candidate.primaryRepoId);
@@ -2690,36 +2715,53 @@ export class HarnessService {
           throw new Error('Incomplete joint read leases');
         this.checkProgramTrust(run.projectPath, run.workflow);
         this.assertJointCurrent(run);
-        check.status = 'running';
-        check.startedAt = now();
-        check.sha = candidate.pins[candidate.primaryRepoId];
-        check.tools = [program.command];
-        check.events = [];
-        run.joint = { ...candidate, phase: 'issued' };
-        this.save(run); // Durable issue precedes the only actual program dispatch.
         const emit = (entry: NonNullable<HarnessStageResult['events']>[number]) => {
           check.events!.push(entry);
           if (check.events!.length > 500) check.events!.shift();
           this.save(run);
         };
-        const output = await this.executeProgram(
-          program,
-          primary.path,
-          run.id,
-          emit,
-          {
-            ...this.env,
-            HARNESS_CHECK_MEMBERS: JSON.stringify({
-              version: 1,
-              executionId: candidate.checkExecutionId,
-              key: candidate.key,
-              members: [...leases]
-                .sort((a, b) => a.repoId.localeCompare(b.repoId))
-                .map((lease) => ({ repoId: lease.repoId, oid: candidate.pins[lease.repoId], path: lease.path })),
-            }),
-          },
-          true,
-        );
+        const launched = await this.assignments.withJointAuthority(candidate, () => {
+          this.assertJointCurrent(run);
+          this.checkProgramTrust(run.projectPath, run.workflow);
+          if (this.instructions) {
+            const gate = this.instructions.guard(run, program, check, () => {
+              this.assertJointCurrent(run);
+              this.checkProgramTrust(run.projectPath, run.workflow);
+              return true;
+            });
+            if (!this.instructionDecision(run, check, gate)) return null;
+            check.instructionGate = { state: 'consumed' };
+          }
+          check.status = 'running';
+          check.startedAt = now();
+          check.sha = candidate.pins[candidate.primaryRepoId];
+          check.tools = [program.command];
+          check.events = [];
+          run.joint = { ...candidate, phase: 'issued' };
+          this.save(run); // Durable issue precedes the only actual program dispatch.
+          return {
+            promise: this.executeProgram(
+              program,
+              primary.path,
+              run.id,
+              emit,
+              {
+                ...this.env,
+                HARNESS_CHECK_MEMBERS: JSON.stringify({
+                  version: 1,
+                  executionId: candidate.checkExecutionId,
+                  key: candidate.key,
+                  members: [...leases]
+                    .sort((a, b) => a.repoId.localeCompare(b.repoId))
+                    .map((lease) => ({ repoId: lease.repoId, oid: candidate.pins[lease.repoId], path: lease.path })),
+                }),
+              },
+              true,
+            ),
+          };
+        });
+        if (!launched) return run;
+        const output = await launched.promise;
         check.durationMs = output.durationMs;
         check.exitCode = output.code;
         check.stdout = output.stdout;
@@ -3083,6 +3125,12 @@ export class HarnessService {
         : 'Владелец выбрал соблюсти правило. Спорное действие не выполнялось.';
       delete row.ownerPid;
       delete row.launchState;
+      if (allowOnce && run.joint?.phase === 'prepared') {
+        // No joint command was issued while waiting. Recompute the same sealed
+        // candidate under the existing producer/authority checks before issue.
+        run.joint = { phase: 'preparing', cycle: run.cycle, checkExecutionId: run.joint.checkExecutionId };
+        delete row.executionId;
+      }
     };
     if (snapshot.workflow.version === 2) {
       const resumed = await this.graphStep(id, change);

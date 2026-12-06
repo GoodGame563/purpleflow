@@ -136,6 +136,12 @@ export class HarnessInstructions implements HarnessInstructionPort {
               isolation: stage.isolation,
               timeoutMs: String(stage.timeoutMs),
               request: run.request,
+              ...(run.joint && run.joint.phase !== 'preparing'
+                ? {
+                    jointKey: run.joint.key,
+                    jointPins: JSON.stringify(Object.entries(run.joint.pins).sort(([a], [b]) => a.localeCompare(b))),
+                  }
+                : {}),
               ...(page !== undefined ? { page, cursor } : {}),
             }
           : {

@@ -1,3 +1,4 @@
+import { createInstructionService } from './services/instructions.js';
 import { harnessInstructionAnalysis } from './services/harness-instruction-analysis.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -715,7 +716,7 @@ test('B1 SHA normal begin matches the physical selected member rather than membe
 
 // SYNTHETIC producer provenance only: no CLI/native issuer is exercised here.
 // The snapshots and trusted Node program below are real; actual B2 pair acceptance is separate.
-async function jointFixture(t: TestContext, sameMember = false) {
+async function jointFixture(t: TestContext, sameMember = false, withInstructions = false) {
   const f = await fixture(t);
   const ids = f.project.members.map((member) => member.repoId);
   const access = f.members.getProjectAccess(f.project.projectId);
@@ -816,7 +817,24 @@ async function jointFixture(t: TestContext, sameMember = false) {
       { ...external, id: 'joint-report', title: 'Joint receipt' },
     ],
   };
-  const open = () => new HarnessService(f.data, f.env, f.reopen(), backend);
+  const instructionStore = withInstructions ? createInstructionService({ dataDir: f.data }) : undefined;
+  if (instructionStore) {
+    f.cleanup.push(() => instructionStore.close());
+    instructionStore.saveDocument(0, {
+      id: 'joint-command',
+      level: 'global',
+      owner: 'global',
+      text: 'Use Python for joint checks.',
+      rules: [{ key: 'command', scope: 'check-both', value: 'python', quote: 'Use Python for joint checks.' }],
+    });
+  }
+  const instructionPort = instructionStore
+    ? new HarnessInstructions(
+        () => f.members,
+        () => instructionStore,
+      )
+    : undefined;
+  const open = () => new HarnessService(f.data, f.env, f.reopen(), backend, undefined, instructionPort);
   const service = open();
   await service.saveWorkflow(f.one, jointWorkflow);
   const start = () => service.start(f.one, 'Check both actual leases', jointWorkflow, selection);
@@ -835,7 +853,7 @@ async function jointFixture(t: TestContext, sameMember = false) {
       joint: { checkExecutionId: run.joint.checkExecutionId, pins: run.joint.pins },
     };
   };
-  return { ...f, ids, originals, selection, backend, marker, jointWorkflow, open, service, start, evidence };
+  return { ...f, ids, originals, selection, backend, marker, jointWorkflow, open, service, start, evidence, instructionPort };
 }
 
 test('D joint actual Node reads BOTH committed read leases; synthetic producer receipts survive fresh service without replay', async (t) => {
@@ -1342,4 +1360,44 @@ test('D13 joint known failures retry through cycle seven and reopen without repl
   assert.equal((await f.open().get(run.id))?.status, 'interrupted');
   await assert.rejects(f.open().retry(run.id), /Unknown joint/);
   assert.equal(fs.readFileSync(f.marker, 'utf8'), count);
+});
+
+test('joint program waits on an instruction, then checks the exact candidate once after the scoped owner answer', async (t) => {
+  const f = await jointFixture(t, false, true);
+  const run = await f.start();
+  assert.equal(run.status, 'waiting');
+  assert.equal(run.joint?.phase, 'prepared');
+  assert.equal(fs.existsSync(f.marker), false);
+  assert.equal((await f.open().get(run.id))!.status, 'waiting');
+  const questions = await f.instructionPort!.questions(f.one, run, 1);
+  const question = questions.questions[0]!;
+  const checkId = run.attempts[0]!.stages[0]!.executionId!;
+  const candidate = structuredClone(run.joint!);
+  await f.open().answerInstruction(f.one, run.id, 1, checkId, question.id, questions.revision, true);
+  const completed = await terminal({ getHarnessRun: (id) => f.open().get(id) }, run.id);
+  assert.equal(completed.status, 'waiting', JSON.stringify(completed.attempts));
+  assert.equal(completed.joint?.phase, 'passed');
+  assert.equal(completed.joint?.checkExecutionId, checkId);
+  if (completed.joint?.phase !== 'passed') throw new Error('Expected sealed candidates');
+  assert.deepEqual(completed.joint.pins, candidate.pins);
+  assert.equal(completed.joint.key, candidate.key);
+  assert.equal(fs.readFileSync(f.marker, 'utf8'), 'checked\n');
+  await assert.rejects(f.open().answerInstruction(f.one, run.id, 1, checkId, question.id, questions.revision, true), /waiting/);
+  assert.equal(fs.readFileSync(f.marker, 'utf8'), 'checked\n');
+  assert.equal((await f.open().evidence(run.id, 'joint-report', f.evidence(completed))).status, 'passed');
+  const denied = await f.start();
+  const deniedQuestions = await f.instructionPort!.questions(f.one, denied, 1);
+  const refused = await f
+    .open()
+    .answerInstruction(
+      f.one,
+      denied.id,
+      1,
+      denied.attempts[0]!.stages[0]!.executionId!,
+      deniedQuestions.questions[0]!.id,
+      deniedQuestions.revision,
+      false,
+    );
+  assert.equal(refused.status, 'blocked');
+  assert.equal(fs.readFileSync(f.marker, 'utf8'), 'checked\n');
 });
