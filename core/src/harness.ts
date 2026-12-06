@@ -2928,7 +2928,7 @@ export class HarnessService {
                 cycle: run.cycle,
                 projectPath: run.projectPath,
                 stage,
-                ...(stageInstructions ? { instructionText: stageInstructions.effectiveText } : {}),
+                ...(stageInstructions ? { instructionText: this.instructions!.executionText(run, stage, result) } : {}),
                 request: run.request,
                 scope: result.assignment,
                 leases,

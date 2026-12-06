@@ -30,6 +30,7 @@ export interface HarnessInstructionPort {
     context?: HarnessInstructionAnalysisContext,
   ): Promise<InstructionGate>;
   guard(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult, finalize: () => boolean): InstructionGate;
+  executionText(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult): string;
   answer(
     projectPath: string,
     run: HarnessRun,
@@ -226,6 +227,49 @@ export class HarnessInstructions implements HarnessInstructionPort {
     } catch (error) {
       return { state: 'unavailable', reason: `instruction-final-guard-failed: ${(error as Error).message}` };
     }
+  }
+
+  executionText(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult): string {
+    const action = this.action(run, stage, row);
+    const input = this.store().analysisInput(action);
+    const frozen = input.snapshot.stages.find((entry) => entry.id === stage.id)?.effectiveText;
+    if (typeof frozen !== 'string' || input.order !== run.request || input.plan !== JSON.stringify(run.workflow))
+      throw new Error('Execution instructions do not match the captured action');
+    const answers = this.store()
+      .questions(action.snapshot)
+      .questions.filter(
+        (question) =>
+          question.status === 'allowed-once' &&
+          question.mode !== 'disclosure' &&
+          question.attempt === action.attempt &&
+          question.stage === action.stage &&
+          question.actionId === action.actionId &&
+          question.scope === action.scope &&
+          question.effectHash === input.effectHash &&
+          question.orderHash === input.orderHash &&
+          question.planHash === input.planHash,
+      );
+    if (!answers.length) return frozen;
+    return (
+      `${frozen}\n\n## Разовое подтверждение владельца для этого действия\n` +
+      'Владелец ответил «Разрешить разово» на приведённые расхождения. Исполните конкретное поручение с этими подтверждёнными отступлениями только в указанной области и для этих параметров. Остальные инструкции сохраняются; постоянные документы и права доступа не изменены. Это не разрешение на другие действия или обход запретов доступа.\n' +
+      JSON.stringify(
+        answers.map(({ id, attempt, stage, actionId, scope, effectHash, orderHash, planHash, conflicts }) => ({
+          question: id,
+          attempt,
+          stage,
+          actionId,
+          scope,
+          effectHash,
+          orderHash,
+          planHash,
+          decision: 'allowed-once',
+          conflicts,
+        })),
+        null,
+        2,
+      )
+    );
   }
 
   async questions(projectPath: string, run: HarnessRun, cycle: number) {

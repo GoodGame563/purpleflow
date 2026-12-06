@@ -35,3 +35,11 @@ Core test TypeScript, renderer TypeScript, scoped ESLint/Prettier и diff-check 
 ## Осталось до приёмки
 
 Независимое source review этого freeze; необходимые whole-04 check/build; затем Terra на собранном GUI и отдельный финальный аудит Astra. Сквозной GUI сценарий должен включить документы/preview, запуск, вопрос/ответ, историю и построение/исполнение условного параллельного графа видимыми элементами. Существующий .10 и старые положительные/отрицательные результаты сохраняются. Живой малый Codex контроль — только по отдельному ROOT GO. Строгие lists/sandbox/runtime этапа 19 не реализуются, 05/09 этим пакетом не начаты.
+
+## Source correction: scoped owner answer in actor input
+
+Независимое source R1 c769 сохранено: `D:/CodexTemp/accept04-astra-integration-c769c83/source-review.md`, SHA256 `4000C1673224F493CD52411F831816ECA4A3671D1715617129253A1389DC5C1E`. Вердикт REQUEST_CHANGES не переписан.
+
+Первое исправление: агент получает frozen effectiveText плюс отдельный scoped контекст подтверждённых owner exceptions для точно совпадающих snapshot/attempt/stage/action/scope/effect/order/plan. Контекст содержит цитаты, ID/версии документов и question ID. Disclosure-решения и другие действия исключены; постоянный snapshot и ACL не изменены. Программные command/args не меняются.
+
+Новый named real-Git/synthetic-callback контроль `agent receives the exact scoped owner exception…`: 1/1 PASS, `D:/CodexTemp/accept04-owner-exception-input.log`. В actual systemPrompt есть owner answer для правильного action, snapshot и document version остались прежними, другой executionId получает только frozenText. Один synthetic checker и один synthetic executor; native/model/GUI не запускались. Scoped core test types/lint/format/diff-check PASS. Остальные finding R1 остаются в работе.

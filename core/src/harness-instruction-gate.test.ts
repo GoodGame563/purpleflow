@@ -432,3 +432,114 @@ test('checker dispatch independently rejects a grant revoked after an upstream a
   assert.match(gate.reason, /Assignment changed before checker dispatch/);
   assert.equal(models, 0);
 });
+
+test('agent receives the exact scoped owner exception while permanent instructions and other executions keep the frozen text', async (t) => {
+  let inputText = '',
+    checks = 0,
+    executions = 0;
+  const f = await fixture(t, async (options) => {
+    const semantic = options.systemPrompt?.startsWith('Проверь только соответствие');
+    options.onSession?.(semantic ? 'synthetic-owner-check' : 'synthetic-owner-execution');
+    options.onTerminal?.({
+      startedAt: new Date().toISOString(),
+      finishedAt: new Date().toISOString(),
+      durationMs: 1,
+      code: 0,
+      signal: null,
+      timedOut: false,
+      killed: false,
+      turnCompleted: true,
+      turnFailed: false,
+    });
+    if (semantic) {
+      checks++;
+      const dto = JSON.parse(options.prompt) as {
+        action: { actionId: string };
+        documents: { id: string; version: number; hash: string; text: string }[];
+      };
+      const doc = dto.documents.find((doc) => doc.id === 'write-rule')!;
+      return {
+        ok: true,
+        usage: emptyUsage(),
+        text: JSON.stringify({
+          status: 'checked',
+          conflicts: [
+            {
+              document: { id: doc.id, version: doc.version, hash: doc.hash },
+              quote: doc.text,
+              reason: 'The task requests a file change.',
+              affectedActions: [dto.action.actionId],
+            },
+          ],
+        }),
+      };
+    }
+    executions++;
+    inputText = options.systemPrompt ?? '';
+    fs.writeFileSync(path.join(options.cwd, 'owner-approved.txt'), 'synthetic permitted change');
+    return { ok: true, usage: emptyUsage(), text: 'Synthetic scoped owner task completed.' };
+  });
+  const project = await f.core.attachProject(f.project);
+  const member = project.members[0]!;
+  await f.core.saveProjectAccess(project.projectId, project.version, 1, { executor: { [member.repoId]: 'write' } });
+  const invocation = path.join(f.dir, 'SYNTHETIC-only.cmd');
+  fs.writeFileSync(invocation, 'Synthetic fixture; never executed.');
+  f.core.kernel.tools = async () => ({ codex: invocation, git: 'git', claude: '', opencode: '', agy: '', openspec: '' });
+  await f.core.saveHarnessInstructionDocument(f.project, 0, { id: 'write-rule', level: 'global', text: 'Do not write files.', rules: [] });
+  const workflow: HarnessWorkflow = {
+    version: 1,
+    name: 'Owner exception input capture',
+    stages: [
+      {
+        id: 'executor',
+        title: 'Executor',
+        role: 'executor',
+        kind: 'agent',
+        adapter: 'codex',
+        isolation: 'project-only',
+        timeoutMs: 10000,
+        profile: { model: 'gpt-6.1-sol', effort: 'high', instructions: '', skills: [], tools: [] },
+        runtime: {
+          kind: 'purpleflow',
+          model: 'gpt-6.1-sol',
+          effort: 'high',
+          instructions: 'Preserve existing tests.',
+          access: 'builtin-workspace-write',
+        },
+      },
+    ],
+  };
+  await f.core.saveHarnessWorkflow(f.project, workflow);
+  const run = await f.core.harness.start(f.project, 'Write owner-approved.txt', workflow);
+  assert.equal(run.status, 'waiting');
+  assert.equal(executions, 0);
+  const frozen = await f.core.getHarnessRunInstructions(f.project, run.id, 1);
+  const questions = await f.core.getHarnessInstructionQuestions(f.project, run.id, 1);
+  const question = questions.questions.find((question) => question.status === 'pending')!;
+  const execution = run.attempts[0]!.stages[0]!.executionId!;
+  await f.core.answerHarnessInstructionQuestion(f.project, run.id, 1, execution, question.id, questions.revision, true);
+  const done = await settled(f.core, run.id);
+  assert.equal(done.status, 'passed');
+  assert.equal(checks, 1);
+  assert.equal(executions, 1);
+  assert.ok(inputText.startsWith(frozen!.stages[0]!.effectiveText!));
+  assert.match(inputText, /Разовое подтверждение владельца/);
+  assert.ok(inputText.includes(question.id));
+  assert.ok(inputText.includes(execution));
+  assert.ok(inputText.includes(question.effectHash));
+  assert.ok(inputText.includes('Do not write files.'));
+  assert.ok(inputText.includes('"version": 1'));
+  assert.ok(inputText.includes('"scope": "executor"'));
+  assert.deepEqual(await f.core.getHarnessRunInstructions(f.project, run.id, 1), frozen);
+  assert.equal((await f.core.getHarnessInstructionDocuments(f.project)).documents.find((doc) => doc.id === 'write-rule')!.version, 1);
+  const port = Reflect.get(f.core, 'harnessInstructions').call(f.core) as HarnessInstructions;
+  assert.equal(
+    port.executionText(done, done.workflow.stages[0]!, { ...done.attempts[0]!.stages[0]!, executionId: 'another-execution' }),
+    frozen!.stages[0]!.effectiveText,
+  );
+  assert.equal(
+    fs.existsSync(path.join(f.project, 'owner-approved.txt')),
+    false,
+    'the ordinary runner keeps the change in its assigned lease',
+  );
+});
