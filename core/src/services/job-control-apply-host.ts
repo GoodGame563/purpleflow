@@ -1,4 +1,4 @@
-import type { AdapterCall, AdapterContext, Json } from '../model/adapters.js';
+import type { AdapterCall, AdapterContext, AdapterOperationRow, Json } from '../model/adapters.js';
 import type { AdapterControlProbe } from '../adapters/control-probe.js';
 import type { AdapterServicePorts } from '../adapters/service.js';
 import type {
@@ -70,6 +70,26 @@ export class JobControlApplyHost {
     if (project.members.length !== 1) return unavailable();
     this.ports.members().verifyMember(project.members[0]);
     return project.members[0].root;
+  }
+  /** Existing journal rows belong to the stable project/owner context, not its current member count. */
+  private historyRoot(projectId: string): string {
+    try {
+      const members = this.ports.members();
+      const project = members.getMembers(projectId);
+      if (!project.members.length) return unavailable();
+      for (const member of project.members) members.verifyMember(member);
+      return project.members[0].root;
+    } catch {
+      return unavailable();
+    }
+  }
+  private ownerOperation(projectId: string, row: AdapterOperationRow): boolean {
+    return (
+      row.context.project === projectId &&
+      row.context.source === 'owner' &&
+      row.context.principalId === 'owner' &&
+      Object.keys(row.context).sort().join(',') === 'principalId,project,source'
+    );
   }
   private probe(candidate: Candidate) {
     const identity = candidate.option.identity!;
@@ -265,15 +285,16 @@ export class JobControlApplyHost {
       return this.ports.adapters().submit(current.choice.candidate.root, call);
     },
     listOperations: async (projectId, intents) => {
-      const rows = await this.ports.adapters().history(this.root(projectId));
-      this.root(projectId);
-      return rows.filter((row) => intents.includes(row.call.intent));
+      const rows = await this.ports.adapters().history(this.historyRoot(projectId));
+      this.historyRoot(projectId);
+      return rows.filter((row) => this.ownerOperation(projectId, row) && intents.includes(row.call.intent));
     },
     act: async (projectId, key, seq, action) => {
-      const root = this.root(projectId);
-      const rows = await this.ports.adapters().history(root);
-      this.root(projectId);
-      const row = rows.find((row) => row.key === key);
+      const initialRoot = action === 'approve' ? this.root(projectId) : this.historyRoot(projectId);
+      const rows = await this.ports.adapters().history(initialRoot);
+      const root = action === 'approve' ? this.root(projectId) : this.historyRoot(projectId);
+      const matches = rows.filter((row) => row.key === key && this.ownerOperation(projectId, row));
+      const row = matches.length === 1 ? matches[0] : null;
       if (
         !row ||
         !this.ports.prepared?.(projectId, {

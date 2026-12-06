@@ -81,11 +81,17 @@ export function controlApplySnapshot(
   });
 }
 
+/** Match the control parser's Unicode/NUL contract before preparing a binding. */
+function materialText(value: unknown, maxBytes: number): value is string {
+  return (
+    typeof value === 'string' && !value.includes('\0') && !/[\ud800-\udfff]/u.test(value) && Buffer.byteLength(value, 'utf8') <= maxBytes
+  );
+}
 /** Selected stored representation only; document titles and hidden template fields never enter input. */
 export function controlApplyMaterial(material: JobApplicationMaterial): { format: 'markdown' | 'fields'; content: string } {
   const representation = material.representation;
   if (representation.format === 'markdown') {
-    if (typeof representation.text !== 'string' || Buffer.byteLength(representation.text, 'utf8') > 128 * 1024) return fail();
+    if (!materialText(representation.text, 128 * 1024)) return fail();
     return { format: 'markdown', content: representation.text };
   }
   if (representation.format !== 'fields') return fail();
@@ -102,10 +108,9 @@ export function controlApplyMaterial(material: JobApplicationMaterial): { format
     if (
       !key ||
       [...key].length > 128 ||
-      key.includes('\0') ||
+      !materialText(key, 512) ||
       ['__proto__', 'prototype', 'constructor'].includes(key) ||
-      typeof value !== 'string' ||
-      Buffer.byteLength(value, 'utf8') > 16 * 1024
+      !materialText(value, 16 * 1024)
     )
       return fail();
   }
