@@ -60,8 +60,14 @@ test('schema7 abandoned unfinished pass retains committed cursor and records thr
       path.join(prepared.target.root, prepared.target.ref.attemptId + '.json'),
       JSON.stringify({ version: 1, ...prepared.target.ref, localStop: 'verified' }),
     );
-    assert.throws(() => journal.pages.abandonPass(claim, 'other-execution', stream, pass.passId, stop), /does not match/);
-    assert.throws(() => journal.pages.abandonPass(claim, execution, stream, 'other-pass', stop), /does not match/);
+    assert.throws(
+      () => journal.pages.abandonPass(claim, 'other-execution', stream, pass.passId, stop),
+      /Abandonment does not match current claim and unfinished pass/,
+    );
+    assert.throws(
+      () => journal.pages.abandonPass(claim, execution, stream, 'other-pass', stop),
+      /Abandoned pass changed or a newer pass owns the stream/,
+    );
     assert.deepEqual(journal.pages.abandonPass(claim, execution, stream, pass.passId, stop), { outcome: 'abandoned', cursor: '1' });
     const reordered = { ownerId: stop.ref.ownerId, attemptId: stop.ref.attemptId, profileId: stop.ref.profileId };
     assert.deepEqual(journal.pages.abandonPass(claim, execution, stream, pass.passId, { ref: reordered, owner }), {
