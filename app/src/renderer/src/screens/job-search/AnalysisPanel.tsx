@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { JobWorkspaceView } from '../../../../../../core/src/model/job-search.js';
 import type { JobAnalysisHistory } from '../../../../../../core/src/model/job-search-analysis.js';
 import { Button, Field, Input } from '../../components/ui';
 import { latest, refKey } from './draft';
 import type { JobApply } from './JobSearchScreen';
+import { analysisInputLabel } from './analysis-labels';
 const taskLabels = {
   evaluateVacancy: 'Оценка вакансии',
   adaptResume: 'Вариант резюме',
@@ -21,14 +22,42 @@ export function AnalysisPanel({ view, apply, onUse }: { view: JobWorkspaceView; 
   const [notes, setNotes] = useState(false);
   const [url, setUrl] = useState('');
   const [operations, setOperations] = useState<string[]>(['search']);
-  const profile = view.profiles.find((item) => refKey(item) === profileKey);
+  const [selectionNotice, setSelectionNotice] = useState('');
+  const profiles = latest(view.profiles);
+  const selectableFacts = latest(view.facts).filter((fact) => fact.confirmed);
+  const profile = profiles.find((item) => refKey(item) === profileKey);
   const resume = view.documents.find((item) => refKey(item) === resumeKey);
   const vacancy = view.vacancies.find((item) => JSON.stringify(item.reference) === vacancyKey);
   const enabled = view.model.state === 'available';
+  const staleFacts = facts.some((key) => !selectableFacts.some((fact) => refKey(fact) === key));
+  useEffect(() => {
+    let cleared = false;
+    if (profileKey && !latest(view.profiles).some((item) => refKey(item) === profileKey)) {
+      setProfile('');
+      setNotes(false);
+      cleared = true;
+    }
+    const confirmed = latest(view.facts).filter((item) => item.confirmed);
+    const retained = facts.filter((key) => confirmed.some((fact) => refKey(fact) === key));
+    if (retained.length !== facts.length) {
+      setFacts(retained);
+      cleared = true;
+    }
+    if (vacancyKey && !view.vacancies.some((item) => JSON.stringify(item.reference) === vacancyKey)) {
+      setVacancy('');
+      cleared = true;
+    }
+    if (cleared) setSelectionNotice('Выбранные сведения изменились. Устаревший выбор снят; проверьте версии перед новым запросом.');
+  }, [profileKey, facts, vacancyKey, view.profiles, view.facts, view.vacancies]);
   return (
     <div>
       <section className="job-panel">
         <h2>Содержательная помощь</h2>
+        {selectionNotice && (
+          <p role="status" className="job-alert">
+            {selectionNotice}
+          </p>
+        )}
         <p>{view.model.reason}</p>
         <p className="job-muted">
           В задание передаются выбранные ниже материалы. Неизменные входы используют сохранённый результат. Предложения не меняют опыт,
@@ -36,7 +65,14 @@ export function AnalysisPanel({ view, apply, onUse }: { view: JobWorkspaceView; 
         </p>
         <div className="job-two-fields">
           <Field label="Версия профиля">
-            <select value={profileKey} onChange={(e) => setProfile(e.target.value)}>
+            <select
+              value={profileKey}
+              onChange={(e) => {
+                setProfile(e.target.value);
+                setNotes(false);
+                setSelectionNotice('');
+              }}
+            >
               <option value="">Выберите профиль</option>
               {latest(view.profiles).map((value) => (
                 <option value={refKey(value)} key={refKey(value)}>
@@ -126,15 +162,15 @@ export function AnalysisPanel({ view, apply, onUse }: { view: JobWorkspaceView; 
         </details>
         <Button
           type="button"
-          disabled={!enabled || !profile || !vacancy || !resume}
+          disabled={!enabled || !profile || !vacancy || !resume || staleFacts}
           onClick={() => {
-            if (profile && vacancy && resume)
+            if (profile && vacancy && resume && !staleFacts)
               void apply({
                 kind: 'adaptResume',
                 profile: { id: profile.id, version: profile.version },
                 vacancy: vacancy.reference,
                 resume: { id: resume.id, version: resume.version },
-                facts: view.facts.filter((fact) => facts.includes(refKey(fact))).map(({ id, version }) => ({ id, version })),
+                facts: selectableFacts.filter((fact) => facts.includes(refKey(fact))).map(({ id, version }) => ({ id, version })),
                 includeNotes: notes,
               });
           }}
@@ -183,11 +219,18 @@ export function AnalysisPanel({ view, apply, onUse }: { view: JobWorkspaceView; 
         {[...view.analyses].reverse().map((entry) => (
           <article className="job-resume-section" key={entry.id}>
             <h3>{entry.result.output.summary}</h3>
+            <p className="job-muted">{analysisInputLabel(entry, view)}</p>
             <p className="job-muted">
               {taskLabels[entry.command.kind]} · {entry.result.cacheHit ? 'сохранённые входы' : 'новые входы'} · модельных вызовов:{' '}
               {entry.result.modelCalls ?? 'неизвестно'} · стоимость исходного анализа:{' '}
               {entry.result.measurement.costUsd === null ? 'неизвестна' : `$${entry.result.measurement.costUsd}`}
             </p>
+            {entry.lastRetrieval && (
+              <p className="job-muted">
+                Последнее получение: {entry.lastRetrieval.cacheHit ? 'из сохранённого результата' : 'новая генерация'} · новых модельных
+                вызовов: {entry.lastRetrieval.modelCalls ?? 'неизвестно'}
+              </p>
+            )}
             {entry.result.output.score !== null && <p>Оценка: {entry.result.output.score}/100</p>}
             {entry.result.output.proposedConstraints.length > 0 && (
               <>

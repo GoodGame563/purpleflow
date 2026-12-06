@@ -2,18 +2,48 @@ import type { JobConstraint, JobFactInput, JobProfileInput, JobWorkspaceView } f
 import { Button, Field, Input, TextArea } from '../../components/ui';
 import { latest } from './draft';
 import type { JobApply } from './JobSearchScreen';
-import { editableJobRecord, JobDraftConflicts, useJobDraft } from './useJobDraft';
+import type { JobAnalysisHistory } from '../../../../../../core/src/model/job-search-analysis.js';
+import { editableJobRecord, JobDraftConflicts, useJobDraft, useJobProposal } from './useJobDraft';
+import { analysisInputLabel } from './analysis-labels';
 
 const blankProfile = (): JobProfileInput => ({ name: '', directions: [], constraints: [], preferences: [], notes: '' });
 const lines = (value: string): string[] => value.split('\n');
 const fieldLabels = { title: 'Вакансия', company: 'Компания', location: 'Место работы', employment: 'Занятость' };
 const operators = { contains: 'содержит', equals: 'совпадает', excludes: 'не содержит' };
-export function ProfileEditor({ view, apply }: { view: JobWorkspaceView; apply: JobApply }) {
+export function ProfileEditor({
+  view,
+  apply,
+  pendingProposalId,
+  pendingProposalRequest,
+  onProposalLoaded,
+}: {
+  view: JobWorkspaceView;
+  apply: JobApply;
+  pendingProposalId?: string;
+  pendingProposalRequest?: number;
+  onProposalLoaded?(): void;
+}) {
   const state = useJobDraft<JobProfileInput>(blankProfile);
   const { draft, setDraft, chooseDraft } = state;
   const patch = (change: Partial<JobProfileInput>) => setDraft((old) => ({ ...old, ...change }));
   const updateRule = (index: number, patch: Partial<JobConstraint>) =>
     setDraft((old) => ({ ...old, constraints: old.constraints.map((row, i) => (i === index ? { ...row, ...patch } : row)) }));
+  const pending = view.analyses?.find((entry) => entry.id === pendingProposalId && entry.command.kind === 'interpretProfile');
+  const openProposal = (entry: JobAnalysisHistory) => {
+    const command = entry.command;
+    if (command.kind !== 'interpretProfile') return;
+    const profile = latest(view.profiles).find((profile) => profile.id === command.profile.id);
+    if (!profile) return;
+    const basis = editableJobRecord(profile);
+    const constraints = [...basis.constraints];
+    for (const proposed of entry.result.output.proposedConstraints)
+      if (!constraints.some((rule) => JSON.stringify(rule) === JSON.stringify(proposed))) constraints.push(proposed);
+    if (chooseDraft({ ...basis, constraints }, true, basis)) onProposalLoaded?.();
+  };
+  useJobProposal(pendingProposalId, pendingProposalRequest, (id) => {
+    const entry = view.analyses?.find((entry) => entry.id === id);
+    if (entry?.command.kind === 'interpretProfile') openProposal(entry);
+  });
   return (
     <div className="job-columns">
       <aside className="job-panel job-list">
@@ -29,21 +59,7 @@ export function ProfileEditor({ view, apply }: { view: JobWorkspaceView; apply: 
             {view.analyses
               .filter((entry) => entry.command.kind === 'interpretProfile' && entry.result.output.proposedConstraints.length > 0)
               .map((entry) => (
-                <Button
-                  type="button"
-                  key={entry.id}
-                  onClick={() => {
-                    const command = entry.command;
-                    if (command.kind !== 'interpretProfile') return;
-                    const profile = latest(view.profiles).find((profile) => profile.id === command.profile.id);
-                    if (!profile) return;
-                    const basis = editableJobRecord(profile);
-                    const constraints = [...basis.constraints];
-                    for (const proposed of entry.result.output.proposedConstraints)
-                      if (!constraints.some((rule) => JSON.stringify(rule) === JSON.stringify(proposed))) constraints.push(proposed);
-                    chooseDraft({ ...basis, constraints }, true, basis);
-                  }}
-                >
+                <Button type="button" key={entry.id} onClick={() => openProposal(entry)}>
                   {entry.result.output.summary}
                 </Button>
               ))}
@@ -84,6 +100,16 @@ export function ProfileEditor({ view, apply }: { view: JobWorkspaceView; apply: 
         }}
       >
         <h2>{draft.id ? 'Изменить профиль' : 'Первый шаг — ваше направление'}</h2>
+        {pending && (
+          <section className="job-alert">
+            <h3>Выбрано предложение: {pending.result.output.summary}</h3>
+            <p>{analysisInputLabel(pending, view)}</p>
+            <p>Загрузите его в форму, проверьте условия и сохраните профиль.</p>
+            <Button type="button" onClick={() => openProposal(pending)}>
+              Загрузить выбранное предложение
+            </Button>
+          </section>
+        )}
         <JobDraftConflicts state={state} />
         <Field label="Название профиля">
           <Input required value={draft.name} onChange={(e) => patch({ name: e.target.value })} />

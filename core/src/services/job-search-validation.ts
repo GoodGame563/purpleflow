@@ -1,4 +1,5 @@
-import type { JobWorkspaceData } from '../model/job-search.js';
+import type { JobDocumentInput, JobWorkspaceData } from '../model/job-search.js';
+import type { JobAnalysisHistory } from '../model/job-search-analysis.js';
 
 export function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Ожидался объект');
@@ -33,6 +34,24 @@ export function ref(value: unknown): { id: string; version: number } {
   const version = integer(row.version);
   if (version < 1) throw new Error('Некорректная версия');
   return { id: text(row.id, 'ID'), version };
+}
+export function assertModelDocumentOrigin(document: JobDocumentInput, analyses: JobAnalysisHistory[]): void {
+  if (document.source !== 'model' && document.analysisKey === undefined) return;
+  const origin = analyses.find((entry) => entry.result.key === document.analysisKey);
+  if (!origin || origin.command.kind !== 'adaptResume' || origin.result.output.sections.length === 0)
+    throw new Error('Для модельного варианта выберите сохранённое предложение резюме');
+  if (document.source !== 'model') return; // An explicit owner edit retains the original task lineage, not a claim of fresh model generation.
+  if (document.kind !== 'resume-variant') throw new Error('Модельное предложение относится к варианту резюме');
+  const command = origin.command;
+  if (
+    document.base?.id !== command.resume.id ||
+    document.base.version !== command.resume.version ||
+    document.profile?.id !== command.profile.id ||
+    document.profile.version !== command.profile.version ||
+    !document.vacancy ||
+    (['sourceId', 'accountId', 'id', 'version'] as const).some((field) => document.vacancy![field] !== command.vacancy[field])
+  )
+    throw new Error('Источник модельного варианта не соответствует основе, профилю или версии вакансии');
 }
 export function checkWorkspace(value: unknown): asserts value is JobWorkspaceData {
   const state = object(value);
@@ -192,12 +211,15 @@ export function checkWorkspace(value: unknown): asserts value is JobWorkspaceDat
     for (const field of ['modelCalls', 'inputTokens', 'outputTokens']) if (measured[field] !== null) integer(measured[field]);
     if (measured.costUsd !== null && (typeof measured.costUsd !== 'string' || !/^\d+(\.\d+)?$/.test(measured.costUsd)))
       throw new Error('Некорректное измерение стоимости');
+    if (row.lastRetrieval !== undefined) {
+      const retrieval = object(row.lastRetrieval);
+      text(retrieval.at, 'Дата получения');
+      flag(retrieval.cacheHit);
+      if (retrieval.modelCalls !== null) integer(retrieval.modelCalls);
+      if (integer(retrieval.runnerCalls) > 1) throw new Error('Некорректный счётчик получения результата');
+    }
   }
   for (const document of typed.documents) {
-    if (
-      document.source === 'model' &&
-      (!document.analysisKey || !typed.analyses.some((entry) => entry.result.key === document.analysisKey))
-    )
-      throw new Error('Нет сохранённого источника модельного документа');
+    assertModelDocumentOrigin(document, typed.analyses);
   }
 }

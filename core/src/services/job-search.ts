@@ -16,10 +16,10 @@ import type {
   JobWorkspaceView,
 } from '../model/job-search.js';
 import type { JobAnalysisVacancy, JobModelPort } from '../model/job-search-analysis.js';
-import { analyzeJobCommand, JobFeatureUnavailable } from './job-search-analysis-service.js';
+import { analyzeJobCommand, JobFeatureUnavailable, originalJobExecution } from './job-search-analysis-service.js';
 import { JobSearchModelBridge } from './job-search-modelbridge.js';
 import { JobRevisionConflict, JobSearchStore } from './job-search-store.js';
-import { flag, integer, list, object, oneOf, ref, text } from './job-search-validation.js';
+import { assertModelDocumentOrigin, flag, integer, list, object, oneOf, ref, text } from './job-search-validation.js';
 
 function resolve<T extends JobVersionRef>(items: T[], reference: JobVersionRef): T {
   const found = items.find((item) => item.id === reference.id && item.version === reference.version);
@@ -112,7 +112,17 @@ export class JobSearchService implements JobSearchApi {
   ) {
     this.store = new JobSearchStore(dataDir);
     try {
-      if (deps.model) this.model = new JobSearchModelBridge(dataDir, deps.model);
+      if (deps.model) {
+        const model = deps.model;
+        this.model = new JobSearchModelBridge(dataDir, {
+          run: (request) => model.run(request),
+          authorize: async (request) => {
+            await deps.assertProject(request.projectId);
+            await model.authorize(request);
+            await deps.assertProject(request.projectId);
+          },
+        });
+      }
     } catch (error) {
       this.store.close();
       throw error;
@@ -142,8 +152,10 @@ export class JobSearchService implements JobSearchApi {
         connections = { state: 'unavailable', reason: 'Источник временно недоступен. Сохранённые профиль, опыт и документы доступны.' };
       }
     }
+    await this.deps.assertProject(projectId);
     return {
       ...data,
+      analyses: data.analyses.map((entry) => ({ ...entry, result: originalJobExecution(entry.result) })),
       projectId,
       revision,
       previews: data.documents.map((doc) => preview(data, doc)),
@@ -165,7 +177,9 @@ export class JobSearchService implements JobSearchApi {
       const row = object(command);
       const expectedRevision = integer(row.expectedRevision);
       if (['evaluateVacancy', 'adaptResume', 'interpretProfile', 'proposeSource'].includes(String(row.kind))) {
-        return await analyzeJobCommand(this.store, this.model, this.deps.getVacancy, projectId, expectedRevision, row);
+        return await analyzeJobCommand(this.store, this.model, this.deps.getVacancy, projectId, expectedRevision, row, () =>
+          this.deps.assertProject(projectId),
+        );
       }
       const { revision, result } = this.store.update(projectId, expectedRevision, (data) => {
         const kind = oneOf(row.kind, ['saveProfile', 'saveFact', 'saveDocument', 'saveExportTemplate', 'exportDocument']);
@@ -192,6 +206,11 @@ export class JobSearchService implements JobSearchApi {
       });
       return { ok: true, revision, ...result };
     } catch (error) {
+      try {
+        await this.deps.assertProject(projectId);
+      } catch {
+        return { ok: false, revision: 0, code: 'forbidden', message: 'Доступ к проекту отозван. Результат не прикреплён.' };
+      }
       return {
         ok: false,
         revision: this.store.read(projectId).revision,
@@ -270,7 +289,7 @@ export class JobSearchService implements JobSearchApi {
     const analysisKey = input.analysisKey === undefined ? undefined : text(input.analysisKey, 'Анализ');
     if (source === 'model' && (!analysisKey || !data.analyses.some((entry) => entry.result.key === analysisKey)))
       throw new Error('Выберите сохранённый результат анализа');
-    data.documents.push({
+    const document: JobDocument = {
       ...identity,
       createdAt: this.now(),
       title: text(input.title, 'Название'),
@@ -282,7 +301,9 @@ export class JobSearchService implements JobSearchApi {
       vacancy,
       platform: text(input.platform, 'Площадка', true),
       sections,
-    });
+    };
+    assertModelDocumentOrigin(document, data.analyses);
+    data.documents.push(document);
     return identity;
   }
 

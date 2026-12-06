@@ -123,7 +123,7 @@ export class JobSearchModelBridge {
     if (saved) {
       const cached = object(JSON.parse(saved.result));
       if (cached.key !== key) throw new Error('Повреждён ключ сохранённого анализа');
-      return {
+      const completed: JobAnalysisResult = {
         key,
         output: output(cached.output, frozen.task),
         measurement: measurement(cached.measurement as JobModelMeasurement),
@@ -133,13 +133,21 @@ export class JobSearchModelBridge {
         runnerCalls: 0,
         reason: 'saved-inputs',
       };
+      await this.assertAuthorized(frozen);
+      return completed;
     }
     const active = this.running.get(key);
-    if (active) return { ...(await active), cacheHit: true, modelCalls: 0, runnerCalls: 0, reason: 'saved-inputs' };
+    if (active) {
+      const completed = await active;
+      await this.assertAuthorized(frozen);
+      return { ...completed, cacheHit: true, modelCalls: 0, runnerCalls: 0, reason: 'saved-inputs' };
+    }
     const work = this.generate(frozen, key);
     this.running.set(key, work);
     try {
-      return await work;
+      const completed = await work;
+      await this.assertAuthorized(frozen);
+      return completed;
     } finally {
       this.running.delete(key);
     }
@@ -147,6 +155,7 @@ export class JobSearchModelBridge {
 
   private async generate(request: JobAnalysisRequest, key: string): Promise<JobAnalysisResult> {
     const generated = await this.model.run(structuredClone(request));
+    await this.assertAuthorized(request);
     const measured = measurement(generated.measurement);
     const result: JobAnalysisResult = {
       key,
@@ -160,6 +169,9 @@ export class JobSearchModelBridge {
     };
     this.db.prepare('INSERT INTO analyses(key,project,result) VALUES(?,?,?)').run(key, request.projectId, JSON.stringify(result));
     return result;
+  }
+  async assertAuthorized(request: JobAnalysisRequest): Promise<void> {
+    await this.model.authorize(projectJobAnalysis(request));
   }
   close(): void {
     if (this.running.size) throw new Error('Дождитесь завершения анализа перед закрытием');

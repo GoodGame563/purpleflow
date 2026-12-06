@@ -60,4 +60,5 @@ export interface JobAnalysisHistory {
   id: string;
   command: JobAnalyzeCommand;
   result: JobAnalysisResult;
+  lastRetrieval?: { at: string; cacheHit: boolean; modelCalls: number | null; runnerCalls: 0 | 1 };
 }

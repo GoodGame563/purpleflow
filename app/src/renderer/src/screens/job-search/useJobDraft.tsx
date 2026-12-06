@@ -1,4 +1,4 @@
-import { useState, type SetStateAction } from 'react';
+import { useEffect, useRef, useState, type SetStateAction } from 'react';
 import { Button } from '../../components/ui';
 
 export interface DraftConflict {
@@ -41,6 +41,14 @@ export function isJobDraftDirty<T extends object>(draft: T, basis: T): boolean {
 export function editableJobRecord<T extends { version: number; createdAt: string }>(record: T): Omit<T, 'version' | 'createdAt'> {
   const { version: _version, createdAt: _createdAt, ...input } = record;
   return input;
+}
+/** Load the exact proposal once per explicit handoff, through the current editor's dirty guard. */
+export function useJobProposal(id: string | undefined, request: number | undefined, open: (id: string) => void): void {
+  const latest = useRef(open);
+  latest.current = open;
+  useEffect(() => {
+    if (id) latest.current(id);
+  }, [id, request]);
 }
 /** A tab stays mounted. Selecting another record explicitly asks before replacing dirty fields. */
 export function useJobDraft<T extends object>(initial: () => T) {

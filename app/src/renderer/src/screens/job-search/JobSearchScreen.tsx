@@ -38,6 +38,7 @@ export function JobSearchScreen(props: { projectId: string; api: JobSearchApi })
 function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi }) {
   const [view, setView] = useState<JobWorkspaceView | null>(null);
   const [tab, setTab] = useState<Tab>('profile');
+  const [pendingProposal, setPendingProposal] = useState<{ id: string; request: number }>();
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
@@ -140,13 +141,25 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
           ) : (
             <fieldset disabled={busy || refreshRequired} className="job-fieldset">
               <div hidden={tab !== 'profile'}>
-                <ProfileEditor view={view} apply={apply} />
+                <ProfileEditor
+                  view={view}
+                  apply={apply}
+                  pendingProposalId={pendingProposal?.id}
+                  pendingProposalRequest={pendingProposal?.request}
+                  onProposalLoaded={() => setPendingProposal(undefined)}
+                />
               </div>
               <div hidden={tab !== 'experience'}>
                 <ExperienceEditor view={view} apply={apply} />
               </div>
               <div hidden={tab !== 'documents'}>
-                <DocumentEditor view={view} apply={apply} />
+                <DocumentEditor
+                  view={view}
+                  apply={apply}
+                  pendingProposalId={pendingProposal?.id}
+                  pendingProposalRequest={pendingProposal?.request}
+                  onProposalLoaded={() => setPendingProposal(undefined)}
+                />
               </div>
               <div hidden={tab !== 'platforms'}>
                 <section className="job-panel">
@@ -162,7 +175,10 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
                 <AnalysisPanel
                   view={view}
                   apply={apply}
-                  onUse={(entry) => setTab(entry.command.kind === 'interpretProfile' ? 'profile' : 'documents')}
+                  onUse={(entry) => {
+                    setPendingProposal((old) => ({ id: entry.id, request: (old?.request ?? 0) + 1 }));
+                    setTab(entry.command.kind === 'interpretProfile' ? 'profile' : 'documents');
+                  }}
                 />
               </div>
               {tab === 'history' && (
