@@ -225,10 +225,38 @@ export function AnalysisPanel({ view, apply, onUse }: { view: JobWorkspaceView; 
               {entry.result.modelCalls ?? 'неизвестно'} · стоимость исходного анализа:{' '}
               {entry.result.measurement.costUsd === null ? 'неизвестна' : `$${entry.result.measurement.costUsd}`}
             </p>
+            <p className="job-muted">Вызовов исполнителя исходного анализа: {entry.result.runnerCalls}</p>
+            {entry.result.measurement.execution && (
+              <details>
+                <summary>Сведения исходного запуска</summary>
+                <p>
+                  Начало: {entry.result.measurement.execution.startedAt ?? 'неизвестно'} · окончание:{' '}
+                  {entry.result.measurement.execution.finishedAt ?? 'неизвестно'}
+                </p>
+                <p>
+                  Модель: {entry.result.measurement.execution.model ?? 'неизвестна'} · сессия:{' '}
+                  {entry.result.measurement.execution.sessionId ?? 'неизвестна'}
+                </p>
+                <p>
+                  Сообщённые исполнителем токены: вход {entry.result.measurement.execution.reportedUsage?.input ?? 'неизвестно'} · выход{' '}
+                  {entry.result.measurement.execution.reportedUsage?.output ?? 'неизвестно'} · чтение кэша{' '}
+                  {entry.result.measurement.execution.reportedUsage?.cacheRead ?? 'неизвестно'} · запись кэша{' '}
+                  {entry.result.measurement.execution.reportedUsage?.cacheWrite ?? 'неизвестно'}
+                </p>
+                <p>
+                  Инструменты:{' '}
+                  {entry.result.measurement.execution.tools === null
+                    ? 'сведения недоступны'
+                    : entry.result.measurement.execution.tools.length
+                      ? entry.result.measurement.execution.tools.map((tool) => `${tool.name}: ${tool.calls}`).join('; ')
+                      : 'вызовы не сообщены'}
+                </p>
+              </details>
+            )}
             {entry.lastRetrieval && (
               <p className="job-muted">
                 Последнее получение: {entry.lastRetrieval.cacheHit ? 'из сохранённого результата' : 'новая генерация'} · новых модельных
-                вызовов: {entry.lastRetrieval.modelCalls ?? 'неизвестно'}
+                вызовов: {entry.lastRetrieval.modelCalls ?? 'неизвестно'} · вызовов исполнителя: {entry.lastRetrieval.runnerCalls}
               </p>
             )}
             {entry.result.output.score !== null && <p>Оценка: {entry.result.output.score}/100</p>}

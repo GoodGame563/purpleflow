@@ -9,6 +9,7 @@ import { ProfileEditor, ExperienceEditor } from './ProfileEditors';
 import { DocumentEditor } from './DocumentEditor';
 import { TemplateEditor } from './TemplateEditor';
 import { mergeJobDraft } from './useJobDraft';
+import { ApplicationPanel } from './Applications';
 
 test('successful create retains its identity when refresh fails so editors continue the saved record', async () => {
   let writes = 0;
@@ -33,6 +34,80 @@ test('successful create retains its identity when refresh fails so editors conti
 test('import preview distinguishes unconfirmed text from an owner-confirmed section', () => {
   assert.match(ownerTextProvenance({ confirmedByOwner: false }), /не подтверждён/);
   assert.match(ownerTextProvenance({ confirmedByOwner: true }), /^Текст подтверждён/);
+});
+
+test('uncertain application handoff refreshes journal state even when the command receipt failed', async () => {
+  let reads = 0;
+  const api: JobSearchApi = {
+    applyJobSearchCommand: async () => ({ ok: false, code: 'unavailable', revision: 3, message: 'Unknown result', refreshRequired: true }),
+    getJobSearchWorkspace: async () => {
+      reads++;
+      throw new Error('Journal temporarily unavailable');
+    },
+  };
+  const outcome = await executeJobCommand(api, 'p', 2, { kind: 'submitApplication', applicationId: 'original-intent' });
+  assert.equal(reads, 1);
+  assert.equal(outcome.refreshFailed, true);
+  assert.equal(outcome.view, null);
+  assert.equal(outcome.result.ok, false);
+});
+
+test('lost renderer IPC response after a possible send refreshes the same intent and locks stale data on read failure', async () => {
+  let reads = 0;
+  const commands: unknown[] = [];
+  const api: JobSearchApi = {
+    applyJobSearchCommand: async (_project, command) => {
+      commands.push(command);
+      throw new Error('private IPC diagnostic');
+    },
+    getJobSearchWorkspace: async () => {
+      reads++;
+      throw new Error('read outage');
+    },
+  };
+  const result = await executeJobCommand(api, 'p', 9, { kind: 'submitApplication', applicationId: 'original-intent' });
+  assert.equal(reads, 1);
+  assert.equal(commands.length, 1);
+  assert.equal(result.refreshFailed, true);
+  assert.ok(!result.result.ok && result.result.refreshRequired);
+  assert.ok(!JSON.stringify(result.result).includes('private IPC'));
+});
+
+test('prepared card renders exact vacancy identity and safe sole receipt link', () => {
+  const workspace = {
+    state: 'available',
+    reason: '',
+    options: [],
+    items: [
+      {
+        prepared: {
+          id: 'a',
+          createdAt: 'now',
+          option: { id: 'o', title: 'Fixture', accountId: 'account', destination: 'fixture', mode: 'automatic' },
+          vacancy: {
+            title: 'Role',
+            company: 'Company',
+            reference: { sourceId: 'source', accountId: 'owner', id: 'exact-post-id', version: 'v9' },
+          },
+          resume: { reference: { id: 'cv', version: 1 }, documentHash: 'hash' },
+          letter: null,
+          resumeTemplate: null,
+          binding: { input: {} },
+        },
+        receiptState: 'known',
+        operation: { state: 'succeeded', seq: 1, url: 'https://synthetic.example/receipt/a' },
+        staleOption: false,
+        issue: null,
+      },
+    ],
+  } as unknown as Parameters<typeof ApplicationPanel>[0]['workspace'];
+  const props = { workspace, documents: [], templates: [], vacancies: [], previews: [], onCommand: async () => null };
+  const html = renderToStaticMarkup(createElement(ApplicationPanel, props));
+  assert.match(html, /exact-post-id/);
+  assert.match(html, /v9/);
+  assert.match(html, /https:\/\/synthetic.example\/receipt\/a/);
+  workspace.items[0].operation!.url = 'javascript:alert(1)';
+  assert.ok(!renderToStaticMarkup(createElement(ApplicationPanel, props)).includes('javascript:'));
 });
 test('utility buttons in all workspace forms explicitly avoid native form submission', () => {
   const view = { profiles: [], facts: [], documents: [], templates: [], history: [], previews: [] } as unknown as JobWorkspaceView;

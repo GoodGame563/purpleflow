@@ -1,5 +1,11 @@
 import type { JobAnalyzeCommand, JobAnalysisHistory, JobAnalysisResult, JobAnalysisVacancy } from './job-search-analysis.js';
 import type { JobVacancyRef } from './job-search-vacancy.js';
+import type {
+  JobApplicationCommand,
+  JobApplicationView,
+  JobApplicationWorkspace,
+  JobPreparedApplication,
+} from './job-search-applications.js';
 export type { JobVacancyRef } from './job-search-vacancy.js';
 /** Owner-facing JSON DTOs. This view must not be forwarded wholesale to agents. */
 export interface JobVersionRef {
@@ -84,6 +90,7 @@ export interface JobWorkspaceData {
   templates: JobExportTemplate[];
   history: JobHistoryEntry[];
   analyses: JobAnalysisHistory[];
+  preparedApplications: JobPreparedApplication[];
 }
 export interface JobWorkspaceView extends JobWorkspaceData {
   projectId: string;
@@ -93,9 +100,11 @@ export interface JobWorkspaceView extends JobWorkspaceData {
   connections: { state: 'available' | 'unavailable'; reason: string };
   vacancies: JobAnalysisVacancy[];
   model: { state: 'available' | 'unavailable'; reason: string };
+  applications: JobApplicationWorkspace;
 }
 export type JobCommandInput =
   | JobAnalyzeCommand
+  | JobApplicationCommand
   | { kind: 'saveProfile'; input: JobProfileInput }
   | { kind: 'saveFact'; input: JobFactInput }
   | { kind: 'saveDocument'; input: JobDocumentInput }
@@ -108,8 +117,15 @@ export interface JobExport {
   text: string;
 }
 export type JobCommandResult =
-  | { ok: true; revision: number; reference: JobVersionRef | null; exported?: JobExport; analysis?: JobAnalysisResult }
-  | { ok: false; revision: number; code: 'conflict' | 'invalid' | 'forbidden' | 'unavailable'; message: string };
+  | {
+      ok: true;
+      revision: number;
+      reference: JobVersionRef | null;
+      exported?: JobExport;
+      analysis?: JobAnalysisResult;
+      application?: JobApplicationView;
+    }
+  | { ok: false; revision: number; code: 'conflict' | 'invalid' | 'forbidden' | 'unavailable'; message: string; refreshRequired?: boolean };
 export interface JobSearchApi {
   getJobSearchWorkspace(projectId: string): Promise<JobWorkspaceView>;
   applyJobSearchCommand(projectId: string, command: JobCommand): Promise<JobCommandResult>;

@@ -1,12 +1,11 @@
+import { resolveJobVersion, previewJobDocument, exportJobDocument } from './job-search-documents.js';
 import { randomUUID } from 'node:crypto';
 import type {
   JobCommand,
   JobCommandResult,
   JobDocument,
   JobDocumentInput,
-  JobDocumentPreview,
   JobExport,
-  JobExportTemplate,
   JobFact,
   JobProfile,
   JobSearchApi,
@@ -18,14 +17,11 @@ import type {
 import type { JobAnalysisVacancy, JobModelPort } from '../model/job-search-analysis.js';
 import { analyzeJobCommand, JobFeatureUnavailable, originalJobExecution } from './job-search-analysis-service.js';
 import { JobSearchModelBridge } from './job-search-modelbridge.js';
+import type { JobApplicationPort } from '../model/job-search-applications.js';
+import { JobApplications, JobApplicationUnavailable } from './job-search-applications.js';
 import { JobRevisionConflict, JobSearchStore } from './job-search-store.js';
 import { assertModelDocumentOrigin, flag, integer, list, object, oneOf, ref, text } from './job-search-validation.js';
 
-function resolve<T extends JobVersionRef>(items: T[], reference: JobVersionRef): T {
-  const found = items.find((item) => item.id === reference.id && item.version === reference.version);
-  if (!found) throw new Error('Сохранённая версия не найдена в этом проекте');
-  return found;
-}
 function next<T extends JobVersionRef>(items: T[], input: Record<string, unknown>): JobVersionRef {
   if (input.id === undefined) return { id: randomUUID(), version: 1 };
   const id = text(input.id, 'ID');
@@ -36,62 +32,6 @@ function next<T extends JobVersionRef>(items: T[], input: Record<string, unknown
 function optionalRef(value: unknown): JobVersionRef | null {
   return value === null ? null : ref(value);
 }
-function preview(data: JobWorkspaceData, document: JobDocument): JobDocumentPreview {
-  const issues: string[] = [];
-  const outdatedFacts: JobVersionRef[] = [];
-  document.sections.forEach((section) => {
-    // A cited fact supports provenance, not arbitrary new claims. The owner confirms the final wording.
-    if (!section.confirmedByOwner) issues.push(`Подтвердите текст раздела «${section.heading}»`);
-    for (const reference of section.facts) {
-      const fact = resolve(data.facts, reference);
-      if (!fact.confirmed) issues.push(`Подтвердите факт «${fact.title}» версии ${fact.version}`);
-      if (data.facts.some((item) => item.id === fact.id && item.version > fact.version)) outdatedFacts.push(reference);
-    }
-  });
-  const base = document.base ? resolve(data.documents, document.base) : null;
-  const originals = base?.sections ?? [];
-  const originalText = originals.map((section) => JSON.stringify(section));
-  const currentText = document.sections.map((section) => JSON.stringify(section));
-  const byContent = new Map<string, number[]>();
-  const byHeading = new Map<string, number[]>();
-  originals.forEach((section, index) => {
-    const sameContent = byContent.get(originalText[index]);
-    if (sameContent) sameContent.push(index);
-    else byContent.set(originalText[index], [index]);
-    const sameHeading = byHeading.get(section.heading);
-    if (sameHeading) sameHeading.push(index);
-    else byHeading.set(section.heading, [index]);
-  });
-  const matched = new Set<number>();
-  const associations = new Map<number, number>();
-  // Match unchanged duplicates first, before an ordinal/heading fallback can consume their identity.
-  document.sections.forEach((_, index) => {
-    const candidates = byContent.get(currentText[index]);
-    const found = originalText[index] === currentText[index] && !matched.has(index) ? index : candidates?.find((i) => !matched.has(i));
-    if (found !== undefined) {
-      matched.add(found);
-      associations.set(index, found);
-    }
-  });
-  document.sections.forEach((section, index) => {
-    if (associations.has(index)) return;
-    const found =
-      originals[index]?.heading === section.heading && !matched.has(index)
-        ? index
-        : byHeading.get(section.heading)?.find((i) => !matched.has(i));
-    if (found !== undefined) {
-      matched.add(found);
-      associations.set(index, found);
-    }
-  });
-  const changedSections = document.sections.flatMap((_, index) => {
-    const from = associations.get(index);
-    return from === index && originalText[from] === currentText[index] ? [] : [index];
-  });
-  const removedSections = originals.flatMap((section, index) => (matched.has(index) ? [] : [{ index, section }]));
-  return { document, ready: issues.length === 0 && document.sections.length > 0, issues, outdatedFacts, changedSections, removedSections };
-}
-
 export interface JobSearchDependencies {
   /** Must resolve canonical project identity and reject access before reading owner data. */
   assertProject(projectId: string): void | Promise<void>;
@@ -100,17 +40,25 @@ export interface JobSearchDependencies {
   getVacancy?: (projectId: string, reference: JobVacancyRef) => Promise<JobAnalysisVacancy>;
   /** Read retained normalized records only. Opening the editor does not initiate a network import. */
   listVacancies?: (projectId: string) => Promise<JobAnalysisVacancy[]>;
+  applications?: JobApplicationPort;
 }
 
 /** Owner GUI service. Agent access requires a separate ACL-filtered projection, never this API. */
 export class JobSearchService implements JobSearchApi {
   private store: JobSearchStore;
   private model: JobSearchModelBridge | undefined;
+  private applications: JobApplications;
   constructor(
     dataDir: string,
     private deps: JobSearchDependencies,
   ) {
     this.store = new JobSearchStore(dataDir);
+    this.applications = new JobApplications(this.store, {
+      port: deps.applications,
+      getVacancy: deps.getVacancy,
+      authorize: deps.assertProject,
+      now: deps.now,
+    });
     try {
       if (deps.model) {
         const model = deps.model;
@@ -152,15 +100,17 @@ export class JobSearchService implements JobSearchApi {
         connections = { state: 'unavailable', reason: 'Источник временно недоступен. Сохранённые профиль, опыт и документы доступны.' };
       }
     }
+    const applications = await this.applications.view(projectId, data);
     await this.deps.assertProject(projectId);
     return {
       ...data,
       analyses: data.analyses.map((entry) => ({ ...entry, result: originalJobExecution(entry.result) })),
       projectId,
       revision,
-      previews: data.documents.map((doc) => preview(data, doc)),
+      previews: data.documents.map((doc) => previewJobDocument(data, doc)),
       connections,
       vacancies,
+      applications,
       model: {
         state: this.model ? 'available' : 'unavailable',
         reason: this.model
@@ -181,15 +131,17 @@ export class JobSearchService implements JobSearchApi {
           this.deps.assertProject(projectId),
         );
       }
+      if (['prepareApplication', 'submitApplication', 'decideApplication', 'reconcileApplication'].includes(String(row.kind)))
+        return await this.applications.command(projectId, expectedRevision, row);
       const { revision, result } = this.store.update(projectId, expectedRevision, (data) => {
         const kind = oneOf(row.kind, ['saveProfile', 'saveFact', 'saveDocument', 'saveExportTemplate', 'exportDocument']);
         let reference: JobVersionRef | null;
         let exported: JobExport | undefined;
         if (kind === 'exportDocument') {
           reference = ref(row.reference);
-          const document = resolve(data.documents, reference);
-          const template = row.template === null ? null : resolve(data.templates, ref(row.template));
-          exported = this.exportDocument(data, document, oneOf(row.format, ['markdown', 'json']), template);
+          const document = resolveJobVersion(data.documents, reference);
+          const template = row.template === null ? null : resolveJobVersion(data.templates, ref(row.template));
+          exported = exportJobDocument(data, document, oneOf(row.format, ['markdown', 'json']), template);
         } else {
           const input = object(row.input);
           reference =
@@ -209,13 +161,25 @@ export class JobSearchService implements JobSearchApi {
       try {
         await this.deps.assertProject(projectId);
       } catch {
-        return { ok: false, revision: 0, code: 'forbidden', message: 'Доступ к проекту отозван. Результат не прикреплён.' };
+        return {
+          ok: false,
+          revision: 0,
+          code: 'forbidden',
+          message: 'Доступ к проекту отозван. Обновите состояние проекта.',
+          refreshRequired: true,
+        };
       }
       return {
         ok: false,
         revision: this.store.read(projectId).revision,
-        code: error instanceof JobRevisionConflict ? 'conflict' : error instanceof JobFeatureUnavailable ? 'unavailable' : 'invalid',
+        code:
+          error instanceof JobRevisionConflict
+            ? 'conflict'
+            : error instanceof JobFeatureUnavailable || error instanceof JobApplicationUnavailable
+              ? 'unavailable'
+              : 'invalid',
         message: error instanceof Error ? error.message : 'Не удалось сохранить изменение',
+        ...(error instanceof JobApplicationUnavailable && error.refreshRequired ? { refreshRequired: true } : {}),
       };
     }
   }
@@ -261,12 +225,12 @@ export class JobSearchService implements JobSearchApi {
     const identity = next(data.documents, input);
     const base = optionalRef(input.base);
     const profile = optionalRef(input.profile);
-    if (base) resolve(data.documents, base);
-    if (profile) resolve(data.profiles, profile);
+    if (base) resolveJobVersion(data.documents, base);
+    if (profile) resolveJobVersion(data.profiles, profile);
     const sections = list(input.sections).map((value) => {
       const section = object(value);
       const facts = list(section.facts).map(ref);
-      facts.forEach((reference) => resolve(data.facts, reference));
+      facts.forEach((reference) => resolveJobVersion(data.facts, reference));
       return {
         heading: text(section.heading, 'Раздел'),
         text: text(section.text, 'Текст'),
@@ -321,38 +285,6 @@ export class JobSearchService implements JobSearchApi {
     if (!fields.length) throw new Error('Добавьте поля площадки');
     data.templates.push({ ...identity, createdAt: this.now(), name: text(input.name, 'Название'), fields });
     return identity;
-  }
-
-  private exportDocument(
-    data: JobWorkspaceData,
-    document: JobDocument,
-    format: 'markdown' | 'json',
-    template: JobExportTemplate | null,
-  ): JobExport {
-    const checked = preview(data, document);
-    if (!checked.ready) throw new Error(checked.issues[0] ?? 'Документ не готов');
-    let mapped: Record<string, string> | null = null;
-    if (template) {
-      mapped = Object.create(null) as Record<string, string>;
-      for (const field of template.fields) {
-        const value = document.sections
-          .filter((section) => section.heading === field.heading)
-          .map((section) => section.text)
-          .join('\n\n');
-        if (field.required && !value) throw new Error(`Площадка требует поле «${field.label}»: добавьте раздел «${field.heading}»`);
-        mapped[field.key] = value;
-      }
-    }
-    const body = mapped
-      ? Object.entries(mapped)
-          .map(([key, value]) => `## ${key}\n\n${value}`)
-          .join('\n\n')
-      : document.sections.map((section) => `## ${section.heading}\n\n${section.text}`).join('\n\n');
-    return {
-      filename: `resume-${document.id}-v${document.version}.${format === 'json' ? 'json' : 'md'}`,
-      mime: format === 'json' ? 'application/json' : 'text/markdown',
-      text: format === 'json' ? JSON.stringify(mapped ? { fields: mapped } : { document }, null, 2) : `# ${document.title}\n\n${body}\n`,
-    };
   }
 
   close(): void {
