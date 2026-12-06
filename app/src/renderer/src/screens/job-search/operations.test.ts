@@ -8,6 +8,7 @@ import { ownerTextProvenance } from './draft';
 import { ProfileEditor, ExperienceEditor } from './ProfileEditors';
 import { DocumentEditor } from './DocumentEditor';
 import { TemplateEditor } from './TemplateEditor';
+import { mergeJobDraft } from './useJobDraft';
 
 test('successful create retains its identity when refresh fails so editors continue the saved record', async () => {
   let writes = 0;
@@ -42,4 +43,18 @@ test('utility buttons in all workspace forms explicitly avoid native form submis
     assert.equal(buttons.filter((button) => /type="submit"/.test(button)).length, 1);
     assert.ok(buttons.every((button) => /type="(button|submit)"/.test(button)));
   }
+});
+
+test('stale title edit is merged with the other editor notes while overlapping edits require explicit resolution', () => {
+  const base = { name: 'Профиль', notes: 'Старая заметка', constraints: [] };
+  const mine = { ...base, name: 'Моё название' };
+  const current = { ...base, notes: 'Новая заметка второго редактора' };
+  const nonoverlap = mergeJobDraft(base, mine, current);
+  assert.deepEqual(nonoverlap.conflicts, []);
+  assert.deepEqual(nonoverlap.merged, { ...current, name: mine.name });
+  const overlap = mergeJobDraft(base, { ...mine, notes: 'Мои заметки' }, current);
+  assert.equal(overlap.conflicts.length, 1);
+  assert.equal(overlap.conflicts[0].field, 'notes');
+  assert.equal(overlap.conflicts[0].current, current.notes);
+  assert.equal(overlap.conflicts[0].mine, 'Мои заметки');
 });

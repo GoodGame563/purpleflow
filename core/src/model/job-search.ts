@@ -70,6 +70,7 @@ export interface JobDocumentPreview {
   ready: boolean;
   issues: string[];
   changedSections: number[];
+  removedSections: { index: number; section: JobDocumentSection }[];
   outdatedFacts: JobVersionRef[];
 }
 export interface JobHistoryEntry {

@@ -117,21 +117,25 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
             <p>{error ? 'Данные не открыты.' : 'Открываем ваше рабочее пространство…'}</p>
           ) : (
             <fieldset disabled={busy} className="job-fieldset">
-              {tab === 'profile' && <ProfileEditor view={view} apply={apply} />}
-              {tab === 'experience' && <ExperienceEditor view={view} apply={apply} />}
-              {tab === 'documents' && <DocumentEditor view={view} apply={apply} />}
-              {tab === 'platforms' && (
-                <>
-                  <section className="job-panel">
-                    <h2>Подключения</h2>
-                    <p>{view.connections.reason}</p>
-                    <p className="job-muted">
-                      Адрес площадки сам по себе не даёт доступ. Поиск, сообщения и отправка проверяются отдельно. Пароли здесь не вводятся.
-                    </p>
-                  </section>
-                  <TemplateEditor view={view} apply={apply} />
-                </>
-              )}
+              <div hidden={tab !== 'profile'}>
+                <ProfileEditor view={view} apply={apply} />
+              </div>
+              <div hidden={tab !== 'experience'}>
+                <ExperienceEditor view={view} apply={apply} />
+              </div>
+              <div hidden={tab !== 'documents'}>
+                <DocumentEditor view={view} apply={apply} />
+              </div>
+              <div hidden={tab !== 'platforms'}>
+                <section className="job-panel">
+                  <h2>Подключения</h2>
+                  <p>{view.connections.reason}</p>
+                  <p className="job-muted">
+                    Адрес площадки сам по себе не даёт доступ. Поиск, сообщения и отправка проверяются отдельно. Пароли здесь не вводятся.
+                  </p>
+                </section>
+                <TemplateEditor view={view} apply={apply} />
+              </div>
               {tab === 'history' && (
                 <section className="job-panel">
                   <h2>История изменений</h2>

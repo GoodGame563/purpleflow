@@ -172,6 +172,13 @@
   margin: 12px 0;
   overflow-wrap: anywhere;
 }
+.job-alert pre {
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-12);
+}
 .job-notice,
 .job-ready {
   color: var(--ok);
@@ -184,6 +191,10 @@
 }
 .job-preview article.job-changed {
   border-left-color: var(--accent);
+}
+.job-preview article.job-removed {
+  border-left-color: var(--wait);
+  opacity: 0.8;
 }
 .job-preview article p {
   white-space: pre-wrap;

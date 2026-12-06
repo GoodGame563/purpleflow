@@ -45,10 +45,17 @@ function preview(data: JobWorkspaceData, document: JobDocument): JobDocumentPrev
     }
   });
   const base = document.base ? resolve(data.documents, document.base) : null;
-  const changedSections = document.sections.flatMap((section, index) =>
-    JSON.stringify(section) === JSON.stringify(base?.sections[index]) ? [] : [index],
-  );
-  return { document, ready: issues.length === 0 && document.sections.length > 0, issues, outdatedFacts, changedSections };
+  const remaining = new Map<string, number[]>();
+  base?.sections.forEach((section, index) => remaining.set(section.heading, [...(remaining.get(section.heading) ?? []), index]));
+  const matched = new Set<number>();
+  const changedSections = document.sections.flatMap((section, index) => {
+    const baseIndex = remaining.get(section.heading)?.shift();
+    if (baseIndex === undefined) return [index];
+    matched.add(baseIndex);
+    return baseIndex === index && JSON.stringify(section) === JSON.stringify(base?.sections[baseIndex]) ? [] : [index];
+  });
+  const removedSections = base?.sections.flatMap((section, index) => (matched.has(index) ? [] : [{ index, section }])) ?? [];
+  return { document, ready: issues.length === 0 && document.sections.length > 0, issues, outdatedFacts, changedSections, removedSections };
 }
 
 export interface JobSearchDependencies {

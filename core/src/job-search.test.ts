@@ -315,3 +315,15 @@ test('durable history can grow past the command input bound without blocking lat
   await apply(restarted, { kind: 'saveProfile', input: { ...profile, id: profileRef.id } });
   assert.equal((await restarted.getJobSearchWorkspace('p')).history.length, 10_001);
 });
+
+test('resume preview reports a removed base section while retaining unchanged surviving sections', async (t) => {
+  const { open } = fixture(t);
+  const service = open();
+  const first = { heading: 'A', text: 'Остаётся', facts: [], confirmedByOwner: true };
+  const second = { heading: 'B', text: 'Удаляется', facts: [], confirmedByOwner: true };
+  const base = await apply(service, { kind: 'saveDocument', input: document([], { sections: [first, second] }) });
+  const variant = await apply(service, { kind: 'saveDocument', input: document([], { kind: 'resume-variant', base, sections: [first] }) });
+  const checked = (await service.getJobSearchWorkspace('p')).previews.find((p) => p.document.id === variant.id)!;
+  assert.deepEqual(checked.changedSections, []);
+  assert.deepEqual(checked.removedSections, [{ index: 1, section: second }]);
+});

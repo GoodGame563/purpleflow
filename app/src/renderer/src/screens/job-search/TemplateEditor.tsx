@@ -1,17 +1,18 @@
-import { useState } from 'react';
 import type { JobExportTemplateInput, JobWorkspaceView } from '../../../../../../core/src/model/job-search.js';
 import { Button, Field, Input } from '../../components/ui';
 import { latest } from './draft';
 import type { JobApply } from './JobSearchScreen';
+import { editableJobRecord, JobDraftConflicts, useJobDraft } from './useJobDraft';
 
 const blank = (): JobExportTemplateInput => ({ name: '', fields: [{ key: 'experience', label: 'Опыт', heading: 'Опыт', required: true }] });
 export function TemplateEditor({ view, apply }: { view: JobWorkspaceView; apply: JobApply }) {
-  const [draft, setDraft] = useState<JobExportTemplateInput>(blank);
+  const state = useJobDraft<JobExportTemplateInput>(blank);
+  const { draft, setDraft, chooseDraft } = state;
   return (
     <div className="job-columns">
       <aside className="job-panel job-list">
         <h2>Форматы документов</h2>
-        <Button type="button" onClick={() => setDraft(blank())}>
+        <Button type="button" onClick={() => chooseDraft(blank())}>
           Новый формат площадки
         </Button>
         {latest(view.templates).map((template) => (
@@ -19,7 +20,7 @@ export function TemplateEditor({ view, apply }: { view: JobWorkspaceView; apply:
             key={template.id}
             type="button"
             aria-pressed={draft.id === template.id}
-            onClick={() => setDraft(structuredClone(template))}
+            onClick={() => chooseDraft(editableJobRecord(template))}
           >
             <strong>{template.name}</strong>
             <small>Версия {template.version}</small>
@@ -30,12 +31,16 @@ export function TemplateEditor({ view, apply }: { view: JobWorkspaceView; apply:
         className="job-panel"
         onSubmit={(e) => {
           e.preventDefault();
-          void apply({ kind: 'saveExportTemplate', input: draft }).then((reference) => {
-            if (reference) setDraft({ ...draft, id: reference.id });
+          const current = latest(view.templates).find((template) => template.id === draft.id);
+          const prepared = state.prepare(current ? editableJobRecord(current) : state.basis);
+          if (!prepared) return;
+          void apply({ kind: 'saveExportTemplate', input: prepared }).then((reference) => {
+            if (reference) state.markSaved({ ...prepared, id: reference.id });
           });
         }}
       >
         <h2>Отображение полей</h2>
+        <JobDraftConflicts state={state} />
         <p className="job-muted">
           Свяжите разделы резюме с полями площадки. Это формат экспорта, а не проверка её API. Отсутствие обязательного раздела остановит
           экспорт.

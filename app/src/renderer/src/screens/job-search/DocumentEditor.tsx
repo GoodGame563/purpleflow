@@ -3,10 +3,12 @@ import type { JobDocumentInput, JobDocumentSection, JobWorkspaceView } from '../
 import { Button, Field, Input, TextArea } from '../../components/ui';
 import { blankDocument, importDocument, latest, ownerTextProvenance, refKey, sameRef } from './draft';
 import type { JobApply } from './JobSearchScreen';
+import { editableJobRecord, JobDraftConflicts, useJobDraft } from './useJobDraft';
 
 const labels = { 'base-resume': 'Базовое резюме', 'resume-variant': 'Вариант резюме', 'cover-letter': 'Сопроводительное письмо' };
 export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply: JobApply }) {
-  const [draft, setDraft] = useState<JobDocumentInput>(blankDocument);
+  const state = useJobDraft<JobDocumentInput>(blankDocument);
+  const { draft, setDraft, chooseDraft } = state;
   const [selected, setSelected] = useState('');
   const [template, setTemplate] = useState('');
   const [importError, setImportError] = useState('');
@@ -16,7 +18,7 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
   const saved = view.documents.find((doc) => refKey(doc) === selected);
   const checked = view.previews.find((p) => refKey(p.document) === selected);
   const newDocument = () => {
-    setDraft(blankDocument());
+    if (!chooseDraft(blankDocument())) return;
     setSelected('');
     setImportError('');
   };
@@ -36,8 +38,7 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
             key={refKey(doc)}
             aria-pressed={selected === refKey(doc)}
             onClick={() => {
-              setSelected(refKey(doc));
-              setDraft(structuredClone(doc));
+              if (chooseDraft(structuredClone(editableJobRecord(doc)))) setSelected(refKey(doc));
             }}
           >
             <strong>{doc.title}</strong>
@@ -53,9 +54,12 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
           className="job-panel"
           onSubmit={(e) => {
             e.preventDefault();
-            void apply({ kind: 'saveDocument', input: draft }).then((reference) => {
+            const current = latest(view.documents).find((document) => document.id === draft.id);
+            const prepared = state.prepare(current ? editableJobRecord(current) : state.basis);
+            if (!prepared) return;
+            void apply({ kind: 'saveDocument', input: prepared }).then((reference) => {
               if (reference) {
-                patch({ id: reference.id });
+                state.markSaved({ ...prepared, id: reference.id });
                 setSelected(refKey(reference));
               }
             });
@@ -78,7 +82,7 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
                   void file
                     .text()
                     .then((text) => {
-                      setDraft(importDocument(text, file.name.replace(/\.(txt|md)$/i, '')));
+                      if (!chooseDraft(importDocument(text, file.name.replace(/\.(txt|md)$/i, '')))) return;
                       setSelected('');
                       setImportError('');
                     })
@@ -88,6 +92,7 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
               />
             </label>
           </div>
+          <JobDraftConflicts state={state} />
           {importError && (
             <p role="alert" className="job-alert">
               {importError}
@@ -236,13 +241,16 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
               <Button
                 type="button"
                 onClick={() => {
-                  setDraft({
-                    ...structuredClone(saved),
-                    id: undefined,
-                    kind: saved.kind === 'cover-letter' ? 'cover-letter' : 'resume-variant',
-                    base: { id: saved.id, version: saved.version },
-                    title: `${saved.title} — вариант`,
-                  });
+                  if (
+                    !chooseDraft({
+                      ...structuredClone(editableJobRecord(saved)),
+                      id: undefined,
+                      kind: saved.kind === 'cover-letter' ? 'cover-letter' : 'resume-variant',
+                      base: { id: saved.id, version: saved.version },
+                      title: `${saved.title} — вариант`,
+                    })
+                  )
+                    return;
                   setSelected('');
                 }}
               >
@@ -280,6 +288,12 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
                         .join('; ')
                     : ownerTextProvenance(item)}
                 </small>
+              </article>
+            ))}
+            {checked.removedSections.map(({ index, section }) => (
+              <article key={`removed-${index}`} className="job-removed">
+                <h4>{section.heading} · удалено относительно основы</h4>
+                <p>{section.text}</p>
               </article>
             ))}
             <Field label="Поля площадки для экспорта">
