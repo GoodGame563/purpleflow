@@ -1,6 +1,6 @@
 # ACCEPT-09: программный сбор и чтение сохранённых вакансий
 
-**Актуально R2:** кандидат R1 `5969252` получил `REQUEST_CHANGES` по трём замечаниям. Исправления и обновлённый контракт ниже в разделе R2; исходные результаты R1 сохранены. Независимый повтор R2 ещё требуется, продуктовые статусы не меняются.
+**Актуально R3:** R1 `5969252` получил `REQUEST_CHANGES` по трём замечаниям; R2 `4bce7a8` закрыл их, но получил дополнительное замечание о commit-time proof. Исправления ниже в разделах R2/R3; прежние результаты сохранены. Независимый повтор R3 ещё требуется, продуктовые статусы не меняются.
 
 ## План реализации
 
@@ -80,3 +80,22 @@
 | Вложенная метка в proof/target/scope                  | Для обоих confirmed/candidates все шесть расширений отклоняются с прежними counts и cursor; корректный candidate проходит без добавленной метки.                                                                      |
 
 Проверки R2: 18 PASS / 0 FAIL / 0 SKIP (прежние 13 и пять новых scoped probes), scoped TypeScript с импортируемым графом, ESLint, Prettier и diff-check — exit 0. Свидетельства `D:/codex-evidence/accept09-sources-r2/`: `tests.log`, `typecheck.log`, `eslint.log`, `prettier.log`, `freeze.json`. Неизменённый personal boundary guard 2/2 переиспользуется из R1. Предварительные R2-прогоны 13/13 и 18/18 сохраняют контроль добавленных сценариев; новых ошибок реализации или типов в них не было. Проверки GUI, native, модели, сети, live, scheduler и full build/check не запускались. Нужен повтор независимого Astra review точной новой ревизии; Terra и финальный аудит всего этапа остаются впереди.
+
+## R3: доказанный результат непосредственно перед первой публикацией
+
+Основание — `D:/codex-evidence/accept09-sources-review-4bce7a8/source-review.md`, SHA256 `94D23D48F15935C7CF8A102023441CC2B52D6ACE7D65AE9C465AE8E14BEEEDBB`. Независимый повтор R2 подтвердил 18/18 и закрыл три прежних finding, но воспроизвёл первый commit без чистого результата и публикацию pending read после перехода owner outcome в unknown. R2 не принят.
+
+`commitPage` теперь закрывает схему, копирует и замораживает нормализованный batch, затем читает авторитетное состояние existing journal. Перед **первой** публикацией обязательный `assertCompletedPage(context,handle,pageDigest)` проверяет сохранённый результат конкретной команды 02, его clean outcome/owned stop и exact claim/execution/pass/page/previous/content. Это отдельное обязательство от `assertReadable` и `assertIssuedPage`. Проверка применяется одинаково после `collectPage` await и при прямом commit сохранённого результата; прямо перед writer повторно проверяется актуальное право чтения. Unknown или отозванный доступ не дают records/admissions/receipt/cursor. Для уже имеющейся положительной paired receipt новый completed/issued proof не требуется: writer по-прежнему проверяет точный digest и возвращает replay либо конфликт содержимого.
+
+В `core/src/job-search-sources/page.ts` добавлены два согласованных с 05 экспорта: `jobSourcePageDigest(page)` — SHA256 canonical `{items,next,coverage}`; `jobSourcePageToWire(page)` — ровно тот же records/nextCursor/done формат, который использует SitePageWriter. Значения kind, id/revision, defaults confirmed/candidates и watermark сохраняют семантику writer. Оригинальный JobSourcePage с coverage сохраняется в **существующей** команде 02; native stdout не считается другим wire. 05 подтвердил имя hook и единый production commit-only путь. Trusted mapping физического root 02 и stable UUID workspace 09 делает broker, без изменения SQL/cursor schema.
+
+Четыре новых scoped теста с настоящим SQLite дополняют прежние 18:
+
+- Прямой первый commit без команды, с лишь issued, unverified stop, ошибкой exit/callback, другим content/page/execution/scope отвергается без публикации. Exact чистый сохранённый результат принимается; replay не вызывает completed hook и не читает источник; изменение старого payload отвергается writer.
+- Пока read ожидается, переход owner в unknown и отзыв подключения каждый оставляют ноль records/admissions/receipts и прежний cursor. Положительный сохранённый clean result после ожидания публикуется ровно один раз.
+- Чистый результат, сохранённый до crash, после reviewed adoption даёт первую receipt без новой выдачи и чтения; последующий exact replay не требует уже завершённого issued состояния или файла тестового proof.
+- Общие helpers совпадают с writer representation; перестановка JSON ключей сохраняет digest, изменение revision/cursor/coverage меняет его, терминальная страница сохраняет принятый контракт.
+
+Owner proofs в этих тестах явно синтетические и используют существующий `cleanOwnedOutcome`; один fixture-файл представляет сохранённый результат 02, а не новый product ledger. Это не квалификация реального native outcome или production graph hook. Первые 18 сценариев сохраняют локальные уже доказанные fixtures, новый набор проверяет строгий completed/content control отдельно. Полная проводка `assertCompletedPage` к существующему владельцу 02 выполняется 05 и требует совместного прогона.
+
+Финальные scoped проверки R3: 22 PASS / 0 FAIL / 0 SKIP, TypeScript затронутого импортируемого графа, ESLint, Prettier, diff-check — exit 0. Свидетельства `D:/codex-evidence/accept09-sources-r3/`: `tests.log`, `typecheck.log`, `eslint.log`, `prettier.log`, `freeze.json`. Полный build/check, native, модель, сеть, live, GUI не запускались. Новый coordination-документ сохранён **отдельным docs-only коммитом** `b447caf` в [accept09-source-onboarding-contract.md](accept09-source-onboarding-contract.md); он не менял проверяемый код R2. Требуется независимое ревью новой R3 ревизии, приёмка всего 09 не заявляется.

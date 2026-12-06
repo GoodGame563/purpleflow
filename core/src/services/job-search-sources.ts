@@ -1,5 +1,6 @@
 import { canonicalStreamKey } from '../background/import.js';
-import { MAX_WIRE_CURSOR_BYTES, validateWirePage } from '../background/pages.js';
+import { MAX_WIRE_CURSOR_BYTES } from '../background/pages.js';
+import { jobSourcePageDigest, jobSourcePageToWire } from '../job-search-sources/page.js';
 import { projectJobQueue, type Event } from '../jobs/matching.js';
 import type {
   JobSourceContext,
@@ -113,7 +114,7 @@ function normalizePage(response: unknown, context: JobSourceContext, prepared: P
   });
   // Reuse the journal wire and queue validators before asking the trusted source to
   // verify a proof. Provider references are data, never permission to join arbitrary rows.
-  validateWirePage({ records: events.map(({ record }) => record), nextCursor: page.next ?? 'terminal-validation', done: false });
+  jobSourcePageToWire(page);
   projectJobQueue({ projectId: context.job.projectId, events, ruleVersion: context.job.ruleVersion, rules: context.job.rules, manual: [] });
   for (const event of events) {
     for (const proof of event.record.value.confirmed) {
@@ -200,7 +201,12 @@ export class JobSearchSourcesService implements JobVacancyReadPort {
   commitPage(prepared: PreparedJobSourcePage, response: unknown): JobReceipt {
     const context = this.context(prepared);
     this.ports.assertReadable(context);
-    const batch = normalizePage(response, context, prepared, this.ports);
+    // Seal the content checked by the owner so the exact digest reaches the writer unchanged.
+    const batch = freeze(structuredClone(normalizePage(response, context, prepared, this.ports)));
+    const state = this.ports.readState(context, prepared);
+    if (state === 'next') this.ports.assertCompletedPage(context, prepared, jobSourcePageDigest(batch));
+    else if (state !== 'committed') throw new Error('Job page publication authority is unavailable');
+    this.ports.assertReadable(context);
     return this.writer.commitJobPage(context.claim, context.executionId, prepared.pageNo, prepared.passId, prepared.previous, batch);
   }
 

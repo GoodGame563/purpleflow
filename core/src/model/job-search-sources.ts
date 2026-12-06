@@ -29,6 +29,9 @@ export interface JobSourcePorts {
   readState(context: JobSourceContext, page: JobSourcePageHandle): 'next' | 'committed';
   /** Existing 02 graph owner must verify the exact persisted issued command, stop and unknown state. */
   assertIssuedPage(context: JobSourceContext, page: JobSourcePageHandle): void;
+  /** Existing 02 owner verifies its saved clean outcome and exact normalized content before first publication.
+   * Never an issued-state check or renderer-supplied receipt. Not called for an existing exact job receipt. */
+  assertCompletedPage(context: JobSourceContext, page: JobSourcePageHandle, pageDigest: string): void;
   readPage(context: JobSourceContext, request: JobSourcePageRequest): Promise<unknown>;
   verifyReference(context: JobSourceContext, source: JobSourceRecordRef, proof: Proof): boolean;
 }
