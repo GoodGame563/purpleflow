@@ -702,6 +702,19 @@ export class HarnessService {
     return run;
   }
 
+  /** Host-only readback for participation recovery. No inspection, persistence or dispatch. */
+  visitSavedRuns(visitor: (run: HarnessRun) => void): void {
+    for (const file of fs.readdirSync(this.dir).filter((file) => file.endsWith('.json'))) {
+      const run = this.load(file.slice(0, -5));
+      if (run) visitor(run);
+    }
+  }
+
+  /** Exact durable owner navigation snapshot; never triggers execution recovery. */
+  savedRun(id: string): HarnessRun | null {
+    return this.load(id);
+  }
+
   private async locked<T>(id: string, fn: () => Promise<T>, graphExpected = false): Promise<T> {
     const lock = `${this.file(id)}.lock`;
     const recovery = `${lock}.recovery`;

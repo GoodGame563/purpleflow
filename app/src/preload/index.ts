@@ -154,6 +154,13 @@ const bridge: PurpleFlowBridge = {
     ipcRenderer.on('app:go', h);
     return () => ipcRenderer.removeListener('app:go', h);
   },
+  onHarnessGo(fn) {
+    const h = (_: unknown, target: Parameters<typeof fn>[0]) => fn(target);
+    ipcRenderer.on('harness:go', h);
+    return () => ipcRenderer.removeListener('harness:go', h);
+  },
+  revealHarnessArtifact: (runId, cycle, executionId, artifactIndex) =>
+    ipcRenderer.invoke('harness:artifact', runId, cycle, executionId, artifactIndex),
   testNotification: () => ipcRenderer.invoke('notify:test'),
   setupStep: () => {},
   update: {

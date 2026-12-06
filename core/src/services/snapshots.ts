@@ -158,6 +158,31 @@ export class SnapshotsService {
     if (!lease.identity) throw new Error(`Физическая идентичность аренды не подтверждена: ${lease.path}`);
     if (!exact(this.leaseIdentity(lease.path), lease.identity)) throw new Error(`Физическая идентичность аренды изменилась: ${lease.path}`);
   }
+  /** Read-only owner artifact seam; opening a file cannot allocate or repair a lease. */
+  artifactRoots(projectId: string, runId: string, executionId: string): readonly string[] {
+    const matches = this.read().entries.filter((entry) => entry.binding.executionId === executionId);
+    if (!matches.length) return [];
+    if (matches.length !== 1) throw new Error('HARNESS_ARTIFACT_UNAVAILABLE');
+    const entry = matches[0],
+      binding = entry.binding;
+    const project = this.members.getMembers(projectId),
+      access = this.members.getProjectAccess(projectId);
+    if (
+      binding.projectId !== projectId ||
+      binding.runId !== runId ||
+      binding.memberVersion !== project.version ||
+      binding.accessVersion !== access.accessVersion ||
+      entry.state === 'preparing'
+    )
+      throw new Error('HARNESS_ARTIFACT_UNAVAILABLE');
+    for (const member of project.members) this.members.verifyMember(member);
+    const rights = access.stages[binding.stageId] ?? {};
+    for (const [repoId, mode] of Object.entries(binding.grants))
+      if (!rights[repoId] || (mode === 'write' && rights[repoId] !== 'write')) throw new Error('HARNESS_ARTIFACT_UNAVAILABLE');
+    for (const lease of entry.leases) this.verifyLeaseIdentity(lease);
+    return entry.leases.map((lease) => lease.path);
+  }
+
   /** Trusted coordinator/test fixture only; caller supplied grants are checked against saved owner ACL. */
   async bind(input: ExecutionBinding): Promise<void> {
     const binding = normalizedBinding(input);

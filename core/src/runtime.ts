@@ -6,6 +6,7 @@ import type { runOpencode } from './agents/opencode.js';
 import type { runAgy } from './agents/agy.js';
 import type { CheckResult, CoreEvent, CoreSettings } from './types.js';
 import type { AdapterSecretPort } from './model/adapter-secrets.js';
+import type { HarnessWindowsNotifications } from './model/harness-owner.js';
 
 /** Trusted desktop bootstrap only; absent for ordinary library/CLI clients. */
 export type BackgroundRuntimeOptions = { profileId: string; ownerBinary: { exe: string; sha256: string }; onChange?: () => void };
@@ -13,6 +14,8 @@ export type BackgroundRuntimeOptions = { profileId: string; ownerBinary: { exe: 
 export interface CoreOptions {
   /** Main/utility-only secret resolver; never provided by a renderer or agent. */
   adapterSecrets?: AdapterSecretPort;
+  /** Private desktop notification port; renderer calls cannot provide text or authority. */
+  windowsNotifications?: HarnessWindowsNotifications;
   background?: BackgroundRuntimeOptions;
   dataDir: string;
   promptsDir: string;

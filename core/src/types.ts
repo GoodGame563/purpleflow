@@ -11,6 +11,7 @@ export * from './model/harness.js';
 export * from './model/adapters.js';
 export * from './model/program-adapters.js';
 export type * from './model/adapter-secrets.js';
+export type * from './model/harness-owner.js';
 
 export type {
   BackgroundApi,

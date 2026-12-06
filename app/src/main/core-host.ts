@@ -1,8 +1,8 @@
 // Ядро оркестратора в отдельном utilityProcess: окно не подвисает ни от агентов, ни от git.
 import { Orchestrator, killAll, setChatWebBridge, setDesignBridge, loadLoginShellEnv, type CoreSettings } from '@purpleflow/core';
 import { coreMethodNames, type CoreApi, type HostMessage, type HostRequest } from '../shared/ipc';
-import type { AdapterSecretHostRequest } from '../shared/ipc';
-import type { AdapterSecretResolve } from '@purpleflow/core';
+import type { AdapterSecretHostRequest, HarnessOwnerHostRequest, HarnessWindowsHostMessage } from '../shared/ipc';
+import type { AdapterSecretResolve, HarnessWindowsEnvelope } from '@purpleflow/core';
 import { ignoreClosedOutput } from './stdio';
 import { createBackgroundTimer } from './background-timer';
 
@@ -52,9 +52,64 @@ function api(c: Orchestrator): CoreApi {
 let methods: CoreApi | null = null;
 let backgroundTimer: ReturnType<typeof createBackgroundTimer> | null = null;
 let shuttingDown = false;
+let windowsSequence = 0;
+const windowsPending = new Map<
+  number,
+  { resolve(value: boolean | 'delivered' | 'failed' | 'unknown'): void; timer: ReturnType<typeof setTimeout> }
+>();
+function closeWindowsRequests() {
+  for (const pending of windowsPending.values()) {
+    clearTimeout(pending.timer);
+    pending.resolve('unknown');
+  }
+  windowsPending.clear();
+}
+function windowsRequest(
+  action: 'available' | 'send',
+  input?: HarnessWindowsEnvelope,
+): Promise<boolean | 'delivered' | 'failed' | 'unknown'> {
+  if (shuttingDown) return Promise.resolve(action === 'available' ? false : 'unknown');
+  const id = ++windowsSequence;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      windowsPending.delete(id);
+      resolve(action === 'available' ? false : 'unknown');
+    }, 10000);
+    windowsPending.set(id, { resolve, timer });
+    try {
+      port.postMessage(
+        action === 'available'
+          ? ({ kind: 'harness-windows', id, action } satisfies HarnessWindowsHostMessage)
+          : ({ kind: 'harness-windows', id, action, input: input! } satisfies HarnessWindowsHostMessage),
+      );
+    } catch {
+      clearTimeout(timer);
+      windowsPending.delete(id);
+      resolve(action === 'available' ? false : 'unknown');
+    }
+  });
+}
 
-port.on('message', async (e: { data: HostRequest | AdapterSecretHostRequest }) => {
+port.on('message', async (e: { data: HostRequest | AdapterSecretHostRequest | HarnessOwnerHostRequest }) => {
   const msg = e.data;
+  if (msg.kind === 'harness-windows-reply') {
+    const pending = windowsPending.get(msg.id);
+    if (!pending) return;
+    windowsPending.delete(msg.id);
+    clearTimeout(pending.timer);
+    pending.resolve([true, false, 'delivered', 'failed', 'unknown'].includes(msg.result) ? msg.result : 'unknown');
+    return;
+  }
+  if (msg.kind === 'harness-owner') {
+    try {
+      if (shuttingDown || !core) throw new Error('HARNESS_OWNER_UNAVAILABLE');
+      const result = core.harnessOwner(msg.command);
+      send({ kind: 'reply', id: msg.id, ok: true, result });
+    } catch {
+      send({ kind: 'reply', id: msg.id, ok: false, error: 'HARNESS_OWNER_UNAVAILABLE' });
+    }
+    return;
+  }
   if (msg.kind === 'adapter-secret-reply') {
     const pending = secretPending.get(msg.id);
     if (!pending) return;
@@ -88,6 +143,15 @@ port.on('message', async (e: { data: HostRequest | AdapterSecretHostRequest }) =
         getSettings: () => settings,
         background: msg.background ? { ...msg.background, onChange: () => backgroundTimer?.changed() } : undefined,
         adapterSecrets: msg.background ? { profileId: msg.background.profileId, resolve: resolveSecrets } : undefined,
+        windowsNotifications: msg.background
+          ? {
+              available: async () => (await windowsRequest('available')) === true,
+              send: async (input) => {
+                const result = await windowsRequest('send', input);
+                return typeof result === 'string' ? result : 'unknown';
+              },
+            }
+          : undefined,
       });
       if (msg.background)
         backgroundTimer = createBackgroundTimer(
@@ -137,6 +201,7 @@ port.on('message', async (e: { data: HostRequest | AdapterSecretHostRequest }) =
   if (msg.kind === 'shutdown') {
     shuttingDown = true;
     closeSecretRequests();
+    closeWindowsRequests();
     try {
       await backgroundTimer?.close();
       await killAll();
@@ -161,6 +226,7 @@ port.on('message', async (e: { data: HostRequest | AdapterSecretHostRequest }) =
   }
 });
 process.once('exit', closeSecretRequests);
+process.once('exit', closeWindowsRequests);
 
 process.on('uncaughtException', (err) => {
   // Ядро не должно падать от одной ошибки в стадии.

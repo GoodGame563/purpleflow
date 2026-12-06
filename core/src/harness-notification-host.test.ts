@@ -1,0 +1,214 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { HarnessService } from './harness.js';
+import { Orchestrator } from './orchestrator.js';
+import { ProjectMembersService } from './services/project-members.js';
+import type { HarnessNotificationStore } from './background/notification-delivery.js';
+import type { CoreSettings, HarnessRun, HarnessWindowsEnvelope, HarnessArtifactProof } from './types.js';
+
+async function fixture(t: test.TestContext) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'notification-host-'));
+  const project = path.join(root, 'project'),
+    dataDir = path.join(root, 'profile');
+  fs.mkdirSync(project);
+  const env = { ...process.env };
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: project, env, windowsHide: true, stdio: 'ignore' });
+  git('init', '-q');
+  fs.writeFileSync(path.join(project, 'README.md'), 'Notification host fixture');
+  git('add', '.');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Initial');
+  const members = new ProjectMembersService(dataDir, 'git', env);
+  const registration = await members.attachProject(project);
+  const service = new HarnessService(dataDir, env);
+  const started = await service.start(project, 'Synthetic owner report', {
+    version: 1,
+    name: 'Notification host',
+    stages: [
+      {
+        id: 'review',
+        title: 'Review',
+        role: 'reviewer',
+        kind: 'external',
+        timeoutMs: 1000,
+        profile: { model: 'gpt-6.2-astra', effort: 'low', instructions: 'Synthetic fixture', skills: [], tools: [] },
+      },
+    ],
+  });
+  let saved: HarnessRun | null = null;
+  for (let n = 0; n < 100; n++) {
+    saved = await service.get(started.id);
+    if (saved?.status === 'waiting') break;
+    await new Promise((r) => setImmediate(r));
+  }
+  assert.equal(saved?.status, 'waiting');
+  const exe = fileURLToPath(new URL('../../app/native-bin/win32-x64/ProcessOwner.exe', import.meta.url));
+  const sent: HarnessWindowsEnvelope[] = [];
+  let models = 0;
+  const opened: Orchestrator[] = [];
+  const open = (send?: (input: HarnessWindowsEnvelope) => Promise<'delivered' | 'failed' | 'unknown'>) => {
+    const core = new Orchestrator({
+      dataDir,
+      promptsDir: path.resolve('prompts'),
+      env,
+      getSettings: () => ({ toolPaths: { git: 'git' }, enabledAgents: ['codex'], agentTimeoutMin: 1 }) as CoreSettings,
+      background: {
+        profileId: randomUUID(),
+        ownerBinary: { exe, sha256: createHash('sha256').update(fs.readFileSync(exe)).digest('hex') },
+      },
+      windowsNotifications: {
+        available: async () => true,
+        send: async (input) => {
+          sent.push(input);
+          return send ? send(input) : 'delivered';
+        },
+      },
+      runners: {
+        codex: async () => {
+          models++;
+          throw new Error('No model is permitted in notification control');
+        },
+      },
+    });
+    opened.push(core);
+    return core;
+  };
+  t.after(async () => {
+    for (const core of opened) {
+      await core.closeBackground();
+      core.kernel.closeMemoryServices();
+    }
+    assert.equal(path.dirname(root), path.resolve(os.tmpdir()));
+    assert.ok(path.basename(root).startsWith('notification-host-'));
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  return { root, project, dataDir, members, registration, saved: saved!, open, sent, models: () => models };
+}
+
+test('real Core recovers saved owner wait, navigates exact row, dispatches once and preserves delivered after restart', async (t) => {
+  const f = await fixture(t);
+  let core = f.open();
+  assert.equal((await core.getHarnessNotifications(f.project)).requests.length, 0);
+  await core.recoverBackground();
+  const view = await core.getHarnessNotifications(f.project);
+  assert.equal(view.requests.length, 1);
+  const request = view.requests[0];
+  assert.deepEqual(await core.openHarnessNotification(f.project, request.ref), {
+    projectPath: f.project,
+    runId: f.saved.id,
+    cycle: 1,
+    executionId: request.blocker.link!.executionId,
+  });
+  assert.equal(f.sent.length, 0);
+  await core.configureHarnessNotifications(f.project, 0, {
+    center: true,
+    windows: true,
+    telegramEnabled: false,
+    telegramConnectionId: null,
+  });
+  assert.equal(f.sent.length, 0);
+  await core.tickBackground();
+  await core.tickBackground();
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(Object.keys(f.sent[0]).sort(), ['requestId', 'requestVersion', 'text']);
+  assert.equal(f.sent[0].text, 'Harness: требуется ваше участие. Откройте центр запросов.');
+  assert.equal((await core.getHarnessNotifications(f.project)).deliveries.find((row) => row.channel === 'windows')?.state, 'delivered');
+  await core.closeBackground();
+  core.kernel.closeMemoryServices();
+  core = f.open();
+  await core.recoverBackground();
+  await core.tickBackground();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.models(), 0);
+  await assert.rejects(core.openHarnessNotification(f.project, { ...request.ref, version: request.ref.version + 1 }));
+});
+
+test('private Core artifact navigation uses exact persisted attempt/current project and never allocates a lease', async (t) => {
+  const f = await fixture(t),
+    core = f.open();
+  await core.recoverBackground();
+  const request = (await core.getHarnessNotifications(f.project)).requests[0];
+  const file = path.join(f.dataDir, 'harness', 'runs', f.saved.id + '.json');
+  const run = JSON.parse(fs.readFileSync(file, 'utf8')) as HarnessRun;
+  fs.writeFileSync(path.join(f.project, 'report.txt'), 'synthetic artifact');
+  run.attempts[0].stages[0].artifacts = ['report.txt'];
+  fs.writeFileSync(file, JSON.stringify(run));
+  const command = {
+    action: 'artifact' as const,
+    runId: run.id,
+    cycle: 1,
+    executionId: request.blocker.link!.executionId,
+    artifactIndex: 0,
+  };
+  const proof = core.harnessOwner(command) as HarnessArtifactProof;
+  assert.equal(proof.path, fs.realpathSync.native(path.join(f.project, 'report.txt')));
+  assert.equal(proof.ino, String(fs.lstatSync(proof.path, { bigint: true }).ino));
+  assert.equal(fs.existsSync(path.join(f.dataDir, 'project-leases.json')), false);
+  assert.throws(() => core.harnessOwner({ ...command, cycle: 2 }), /HARNESS_ARTIFACT_UNAVAILABLE/);
+  fs.writeFileSync(path.join(f.root, 'outside.txt'), 'outside');
+  run.attempts[0].stages[0].artifacts = ['../outside.txt'];
+  fs.writeFileSync(file, JSON.stringify(run));
+  assert.throws(() => core.harnessOwner(command), /HARNESS_ARTIFACT_UNAVAILABLE/);
+  const access = f.members.getProjectAccess(f.registration.projectId);
+  await f.members.saveProjectAccess(f.registration.projectId, access.memberVersion, access.accessVersion, {});
+  const lease = (core as unknown as { notificationAuthority(project: string): { assertCurrent(): void } }).notificationAuthority(f.project);
+  await f.members.saveProjectAccess(f.registration.projectId, access.memberVersion, access.accessVersion + 1, {});
+  assert.throws(() => lease.assertCurrent(), /NOTIFICATION_PROJECT_CHANGED/);
+  assert.equal(f.models(), 0);
+  assert.equal(f.sent.length, 0);
+});
+
+test('projection failure is visible without erasing a saved question, and the existing internal tick retries only projection', async (t) => {
+  const f = await fixture(t),
+    core = f.open();
+  const notifications = (core as unknown as { notificationJournal: { notifications: HarnessNotificationStore } }).notificationJournal
+    .notifications;
+  const original = notifications.projectionSequence;
+  notifications.projectionSequence = () => {
+    throw new Error('Synthetic SQLite projection failure');
+  };
+  await core.recoverBackground();
+  await assert.rejects(core.getHarnessNotifications(f.project), /PARTICIPATION_PROJECTION_UNAVAILABLE/);
+  assert.notEqual(core.nextBackgroundDue(), null);
+  assert.equal(core.harness.savedRun(f.saved.id)?.status, 'waiting');
+  assert.equal(f.sent.length, 0);
+  notifications.projectionSequence = original;
+  await core.tickBackground();
+  assert.equal((await core.getHarnessNotifications(f.project)).requests.length, 1);
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.models(), 0);
+});
+
+test('Core shutdown drains an already issued notification acknowledgement before closing the shared journal', async (t) => {
+  const f = await fixture(t);
+  let release!: () => void;
+  const acknowledged = new Promise<'delivered'>((resolve) => {
+    release = () => resolve('delivered');
+  });
+  let core = f.open(() => acknowledged);
+  await core.recoverBackground();
+  await core.configureHarnessNotifications(f.project, 0, {
+    center: true,
+    windows: true,
+    telegramEnabled: false,
+    telegramConnectionId: null,
+  });
+  const tick = core.tickBackground();
+  for (let n = 0; n < 100 && f.sent.length === 0; n++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.sent.length, 1);
+  const closing = core.closeBackground();
+  release();
+  await Promise.all([tick, closing]);
+  core.kernel.closeMemoryServices();
+  core = f.open();
+  await core.recoverBackground();
+  assert.equal((await core.getHarnessNotifications(f.project)).deliveries.find((row) => row.channel === 'windows')?.state, 'delivered');
+  await core.tickBackground();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.models(), 0);
+});

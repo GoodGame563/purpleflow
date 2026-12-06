@@ -1,8 +1,15 @@
 import { HarnessInstructions, type HarnessDocumentInput } from './services/harness-instructions.js';
 import { ProgramAdapters } from './services/program-adapters.js';
-import type { AdapterBinding, AdapterCall } from './model/adapters.js';
+import type { AdapterBinding, AdapterCall, Json } from './model/adapters.js';
+import { canonical } from './adapters/schema.js';
 import type { ProgramAdapterRegistration } from './model/program-adapters.js';
 import type { AdapterSecretOwnerCommand } from './model/adapter-secrets.js';
+import type { HarnessArtifactProof, HarnessNotificationTarget, HarnessOwnerCommand } from './model/harness-owner.js';
+import type { HarnessNotificationConfig } from './background/notification-delivery.js';
+import type { ParticipationChannel, ParticipationRequestRef, NeedsParticipation, ParticipationBlocker } from './model/background.js';
+import { HarnessNotificationCoordinator } from './services/harness-notification-coordinator.js';
+import { synchronizeHarnessParticipation } from './services/harness-participation-projection.js';
+import { resolveHarnessArtifact } from './services/harness-artifacts.js';
 // Фасад ядра: публичный API (CoreApi) поверх движка, стадий и сервисов.
 // Логики здесь нет — только сборка ядра и разводка команд по модулям.
 import { chatBrowserAvailable, controlChatBrowser, type ChatBrowserAction } from './services/chatbrowser.js';
@@ -26,7 +33,7 @@ import { harnessAssignments } from './services/harness-assignments.js';
 import { harnessPurpleFlowCodex } from './services/harness-purpleflow-codex.js';
 import { harnessInstructionAnalysis } from './services/harness-instruction-analysis.js';
 import { compileGraph } from './harness-graph.js';
-import type { HarnessEvidence, HarnessProducerSelection, HarnessWorkflow } from './model/harness.js';
+import type { HarnessEvidence, HarnessProducerSelection, HarnessWorkflow, HarnessRun } from './model/harness.js';
 import type { CoreOptions, Listener } from './runtime.js';
 import { getAttachment } from './services/attachments.js';
 import * as chat from './services/chat.js';
@@ -87,10 +94,15 @@ export class Orchestrator implements CoreApi {
   readonly harness: HarnessService;
   private readonly backgroundRuntime?: CoreBackgroundRuntime;
   private programAdapters?: ProgramAdapters;
+  private readonly notificationJournal?: SqliteBackgroundJournal;
+  private notificationCoordinator?: HarnessNotificationCoordinator;
+  private readonly notificationProjectionFaults = new Map<string, string>();
+  private notificationClosing = false;
 
   constructor(opts: CoreOptions) {
     // Acquire the existing exclusive profile writer before Kernel changes trackers/trace.
     const journal = opts.background ? new SqliteBackgroundJournal(opts.dataDir) : undefined;
+    this.notificationJournal = journal;
     try {
       const owner = opts.background
         ? createLocalOwnerPort(opts.dataDir, opts.background.profileId, opts.background.ownerBinary)
@@ -127,6 +139,7 @@ export class Orchestrator implements CoreApi {
           execute: (...args) => this.adaptersService().executeStage(...args),
           stop: (...args) => this.adaptersService().stopStage(...args),
         },
+        (run) => this.projectParticipation(run),
       );
       if (journal && owner)
         background = new CoreBackgroundRuntime({
@@ -187,17 +200,221 @@ export class Orchestrator implements CoreApi {
     return this.backgroundService().stopBackgroundScheduleRun(project, id, runId);
   }
   /** Trusted host lifecycle only: none of these methods enters the renderer allowlist. */
-  recoverBackground(): Promise<void> {
-    return this.backgroundRuntime?.recover() ?? Promise.resolve();
+  async recoverBackground(): Promise<void> {
+    await this.backgroundRuntime?.recover();
+    this.recoverParticipation();
   }
-  tickBackground(now = Date.now()): Promise<void> {
-    return this.backgroundRuntime?.tick(now) ?? Promise.resolve();
+  async tickBackground(now = Date.now()): Promise<void> {
+    await this.backgroundRuntime?.tick(now);
+    if (this.notificationProjectionFaults.size) this.recoverParticipation();
+    if (this.notificationJournal && !this.notificationClosing) await this.notifications().tick();
   }
   nextBackgroundDue(): number | null {
-    return this.backgroundRuntime?.nextDue() ?? null;
+    const due = [
+      this.backgroundRuntime?.nextDue(),
+      this.notificationCoordinator?.nextDue(),
+      this.notificationProjectionFaults.size ? Date.now() + 1000 : null,
+    ].filter((value): value is number => typeof value === 'number');
+    return due.length ? Math.min(...due) : null;
   }
-  closeBackground(): Promise<void> {
-    return Promise.all([this.backgroundRuntime?.close(), this.programAdapters?.close()]).then(() => undefined);
+  async closeBackground(): Promise<void> {
+    this.notificationClosing = true;
+    await this.notificationCoordinator?.close();
+    // Keep adapter stop/status available until the background owner has stopped all claims and closed its journal.
+    await this.backgroundRuntime?.close();
+    await this.programAdapters?.close();
+  }
+
+  private notificationAuthority(projectPath: string, forProjection = false) {
+    if (this.notificationClosing) throw new Error('NOTIFICATION_PROJECT_UNAVAILABLE');
+    const members = this.projectMembersService();
+    const current = () => {
+      if (
+        (!forProjection && [...this.notificationProjectionFaults.values()].includes(projectPath)) ||
+        !path.isAbsolute(projectPath) ||
+        fs.realpathSync.native(projectPath).toLowerCase() !== path.resolve(projectPath).toLowerCase()
+      )
+        throw new Error('NOTIFICATION_PROJECT_UNAVAILABLE');
+      const matches = members.listProjectMembers().filter((project) => project.members.some((member) => member.root === projectPath));
+      if (matches.length !== 1) throw new Error('NOTIFICATION_PROJECT_UNAVAILABLE');
+      const project = matches[0];
+      for (const member of project.members) members.verifyMember(member);
+      return { project, access: members.getProjectAccess(project.projectId) };
+    };
+    const first = current(),
+      fingerprint = JSON.stringify(first);
+    return {
+      project: first.project,
+      assertCurrent: () => {
+        if (JSON.stringify(current()) !== fingerprint) throw new Error('NOTIFICATION_PROJECT_CHANGED');
+      },
+    };
+  }
+
+  private projectParticipation(run: HarnessRun): void {
+    const journal = this.notificationJournal;
+    if (!journal || this.notificationClosing) return;
+    try {
+      const lease = this.notificationAuthority(run.projectPath, true);
+      lease.assertCurrent();
+      synchronizeHarnessParticipation(run, journal.participation, journal.notifications, Date.now());
+      this.notificationProjectionFaults.delete(run.id);
+    } catch {
+      this.notificationProjectionFaults.set(run.id, run.projectPath);
+    }
+    this.kernel.opts.background?.onChange?.();
+  }
+
+  private recoverParticipation(): void {
+    if (!this.notificationJournal || this.notificationClosing) return;
+    const roots = new Set(
+      this.projectMembersService()
+        .listProjectMembers()
+        .flatMap((project) => project.members.map((member) => member.root)),
+    );
+    this.harness.visitSavedRuns((run) => {
+      if (roots.has(run.projectPath)) this.projectParticipation(run);
+    });
+    for (const [id, project] of this.notificationProjectionFaults) if (!roots.has(project)) this.notificationProjectionFaults.delete(id);
+    this.notifications();
+  }
+
+  private notifications() {
+    if (this.notificationClosing || !this.notificationJournal) throw new Error('NOTIFICATION_HOST_UNAVAILABLE');
+    const journal = this.notificationJournal;
+    return (this.notificationCoordinator ??= new HarnessNotificationCoordinator({
+      requests: journal.participation,
+      store: journal.notifications,
+      authority: (project) => this.notificationAuthority(project),
+      projects: () =>
+        this.projectMembersService()
+          .listProjectMembers()
+          .flatMap((project) => project.members.map((member) => member.root))
+          .filter((project) => ![...this.notificationProjectionFaults.values()].includes(project)),
+      transport: (project) => ({
+        available: async (channel, connectionId) =>
+          channel === 'windows'
+            ? ((await this.kernel.opts.windowsNotifications?.available()) ?? false)
+            : Boolean(connectionId && this.adaptersService().notificationReady(project, connectionId)),
+        send: async (envelope) => {
+          const input = { requestId: envelope.requestId, requestVersion: envelope.requestVersion, text: envelope.text };
+          if (envelope.channel === 'windows') return (await this.kernel.opts.windowsNotifications?.send(input)) ?? 'failed';
+          if (!envelope.connectionId) return 'failed';
+          const row = journal.notifications.list(project).find((row) => row.requestId === envelope.requestId && row.channel === 'telegram');
+          if (!row || row.state !== 'sending' || row.requestVersion !== envelope.requestVersion)
+            throw new Error('NOTIFICATION_LEASE_CHANGED');
+          const authority = this.notificationAuthority(project);
+          const admit = () => {
+            if (this.notificationClosing) throw new Error('NOTIFICATION_LEASE_CHANGED');
+            authority.assertCurrent();
+            const config = journal.notifications.settings(project);
+            const current = journal.notifications
+              .list(project)
+              .find((item) => item.requestId === row.requestId && item.channel === 'telegram');
+            const request = journal.participation
+              .list(project, Date.now())
+              .find((item) => item.ref.id === row.requestId && item.ref.version === row.requestVersion);
+            if (
+              !request ||
+              request.state !== 'open' ||
+              !current ||
+              current.state !== 'sending' ||
+              current.attempt !== row.attempt ||
+              current.requestVersion !== row.requestVersion ||
+              current.configRevision !== row.configRevision ||
+              config.revision !== row.configRevision ||
+              !config.telegramEnabled ||
+              config.telegramConnectionId !== envelope.connectionId
+            )
+              throw new Error('NOTIFICATION_LEASE_CHANGED');
+          };
+          return this.adaptersService().sendNotification(
+            project,
+            envelope.connectionId,
+            input,
+            `notification:${envelope.requestId}:${envelope.requestVersion}:${row.attempt}`,
+            admit,
+          );
+        },
+      }),
+    }));
+  }
+
+  async getHarnessNotifications(project: string) {
+    if ([...this.notificationProjectionFaults.values()].includes(project)) throw new Error('PARTICIPATION_PROJECTION_UNAVAILABLE');
+    return this.notifications().view(project);
+  }
+  async configureHarnessNotifications(project: string, revision: number, config: Omit<HarnessNotificationConfig, 'revision'>) {
+    const result = this.notifications().configure(project, revision, config);
+    this.kernel.opts.background?.onChange?.();
+    return result;
+  }
+  async retryHarnessNotification(project: string, ref: ParticipationRequestRef, channel: ParticipationChannel) {
+    await this.notifications().retry(project, ref, channel);
+    this.kernel.opts.background?.onChange?.();
+  }
+
+  private notificationTarget(request: NeedsParticipation): HarnessNotificationTarget {
+    const lease = this.notificationAuthority(request.ref.project),
+      link = request.blocker.link;
+    if (request.state !== 'open' || request.source.kind !== 'graph' || !link) throw new Error('NOTIFICATION_TARGET_UNAVAILABLE');
+    const run = this.harness.savedRun(link.runId);
+    if (!run || run.projectPath !== request.ref.project) throw new Error('NOTIFICATION_TARGET_UNAVAILABLE');
+    let expected: ParticipationBlocker | null = null;
+    synchronizeHarnessParticipation(
+      run,
+      { observe: () => null },
+      {
+        projectionSequence: (source, blocker) => {
+          if (source.id === request.source.id) expected = blocker;
+          return null;
+        },
+      },
+      Date.now(),
+    );
+    if (!expected || canonical(expected as unknown as Json) !== canonical(request.blocker as unknown as Json))
+      throw new Error('NOTIFICATION_TARGET_CHANGED');
+    lease.assertCurrent();
+    return { projectPath: request.ref.project, runId: link.runId, cycle: link.cycle, executionId: link.executionId };
+  }
+  async openHarnessNotification(project: string, ref: ParticipationRequestRef) {
+    if (project !== ref?.project) throw new Error('NOTIFICATION_TARGET_UNAVAILABLE');
+    return this.notificationTarget(this.notifications().open(project, ref));
+  }
+
+  /** Private main-only owner navigation. No path is accepted from a renderer. */
+  harnessOwner(command: HarnessOwnerCommand): HarnessArtifactProof | HarnessNotificationTarget {
+    try {
+      if (!command || typeof command !== 'object' || Array.isArray(command)) throw new Error();
+      if (command.action === 'notification') {
+        if (Object.keys(command).sort().join(',') !== 'action,requestId,requestVersion') throw new Error();
+        if (!this.notificationJournal || this.notificationClosing) throw new Error();
+        const found = this.projectMembersService()
+          .listProjectMembers()
+          .flatMap((project) =>
+            project.members.flatMap((member) =>
+              this.notificationJournal!.participation.list(member.root, Date.now()).filter(
+                (request) => request.ref.id === command.requestId && request.ref.version === command.requestVersion,
+              ),
+            ),
+          );
+        if (found.length !== 1) throw new Error();
+        return this.notificationTarget(found[0]);
+      }
+      if (command.action !== 'artifact' || Object.keys(command).sort().join(',') !== 'action,artifactIndex,cycle,executionId,runId')
+        throw new Error();
+      const run = this.harness.savedRun(command.runId);
+      if (!run) throw new Error();
+      const lease = this.notificationAuthority(run.projectPath);
+      const roots = [run.projectPath, ...this.snapshotsService().artifactRoots(lease.project.projectId, run.id, command.executionId)];
+      const target = resolveHarnessArtifact(run, command.cycle, command.executionId, command.artifactIndex, roots);
+      const stat = fs.lstatSync(target, { bigint: true });
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) throw new Error();
+      lease.assertCurrent();
+      return { path: target, dev: String(stat.dev), ino: String(stat.ino) };
+    } catch {
+      throw new Error(command?.action === 'artifact' ? 'HARNESS_ARTIFACT_UNAVAILABLE' : 'NOTIFICATION_TARGET_UNAVAILABLE');
+    }
   }
 
   private adaptersService() {
