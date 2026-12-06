@@ -2,7 +2,7 @@ import type { JobWorkspaceData } from '../model/job-search.js';
 import type { JobPreparedApplicationAuthority, JobPreparedApplicationRequest } from '../model/job-search-prepared-application.js';
 import { applicationBinding, applicationFingerprint, applicationOption, jobHash } from './job-search-applications-validation.js';
 import { hashJobValue } from './job-search-documents.js';
-import { object, text } from './job-search-values.js';
+import { integer, object, text } from './job-search-values.js';
 
 function freeze<T>(value: T): Readonly<T> {
   if (value && typeof value === 'object') {
@@ -17,6 +17,7 @@ export function storedPreparedJobApplication(
   request: JobPreparedApplicationRequest,
 ): JobPreparedApplicationAuthority | null {
   try {
+    const workspaceRevision = integer(snapshot.revision);
     const row = object(request);
     if (Object.keys(row).sort().join(',') !== 'bindingHash,intent') return null;
     const intent = text(row.intent, 'Намерение');
@@ -42,7 +43,7 @@ export function storedPreparedJobApplication(
     const vacancy = prepared.vacancy.reference;
     return freeze(
       structuredClone({
-        workspaceRevision: snapshot.revision,
+        workspaceRevision,
         intent,
         fingerprint: prepared.fingerprint,
         bindingHash,

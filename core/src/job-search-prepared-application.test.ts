@@ -258,3 +258,28 @@ test('corrupt binding, fingerprint or duplicate identity cannot yield a partial 
   );
   assert.deepEqual(f.row(), before);
 });
+
+test('invalid stored revisions cannot publish pins and restoring the original revision preserves the snapshot', async (t) => {
+  const f = fixture(t);
+  const prepared = await f.prepare();
+  const request = { intent: prepared.intent, bindingHash: prepared.bindingHash };
+  const before = f.row(),
+    calls = f.counts();
+  f.forbid();
+  const initial = f.service.readPreparedJobApplication('p', request);
+  assert.ok(initial);
+  for (const revision of [-1, 1.5, 'not-a-revision']) {
+    f.db.prepare('UPDATE workspaces SET revision=? WHERE project=?').run(revision, 'p');
+    const corrupt = f.row();
+    assert.equal(f.service.readPreparedJobApplication('p', request), null);
+    assert.deepEqual(f.row(), corrupt);
+  }
+  for (const revision of [0, Number.MAX_SAFE_INTEGER]) {
+    f.db.prepare('UPDATE workspaces SET revision=? WHERE project=?').run(revision, 'p');
+    assert.equal(f.service.readPreparedJobApplication('p', request)?.workspaceRevision, revision);
+  }
+  f.db.prepare('UPDATE workspaces SET revision=? WHERE project=?').run(before.revision, 'p');
+  assert.deepEqual(f.service.readPreparedJobApplication('p', request), initial);
+  assert.deepEqual(f.row(), before);
+  assert.deepEqual(f.counts(), calls);
+});
