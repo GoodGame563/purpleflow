@@ -89,13 +89,24 @@ function dummyRun(f: ReturnType<typeof fixture>): RunFile {
     projectPath: f.repo,
     worktreePath: path.join(f.dataDir, 'occupied'),
     title: 'Occupied',
+    task: 'Fixture task',
+    branch: 'fixture',
+    baseCommit: 'a'.repeat(40),
+    models: { planner: '', executor: '', reviewer: '' },
+    agents: { planner: 'codex', executor: 'codex', reviewer: 'codex' },
+    planRetries: 0,
+    implAttemptsLimit: 3,
+    tests: [],
+    reviews: [],
+    gates: [],
+    updatedAt: new Date().toISOString(),
     testCommand: '',
     attempts: [],
     mode: 'task',
     next: 'plan',
     implAttemptsUsed: 0,
     totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  } as RunFile;
+  };
 }
 
 test('assigned source run is saved once before workspace creation and duplicate/concurrent starts only discover the same ID', async (t) => {

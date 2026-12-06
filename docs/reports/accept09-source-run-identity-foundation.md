@@ -11,3 +11,5 @@ Five scoped source-run tests and three existing store tests PASS: two concurrent
 This is not yet a delivered package-preparation route: Orchestrator prepare/lookup, the current-member/claim callback implementation and the success package/commit proof remain following composition. No read-only chat is counted as a prepared executable package, and no coding agent was launched by these checks.
 
 Accidentally asynchronous private authority callbacks are rejected rather than awaited, before first save/worktree preparation. Log D:/CodexTemp/accept09-source-run-foundation-r2.log contains 8/8 scoped PASS.
+
+Test-only correction after the first foundation commit: the occupied-run fixture used an incomplete RunFile cast. It now supplies the full typed fields and model-role map; final core test TypeScript and the 8/8 scoped suite pass. No production behavior was changed by this correction. Final test log: D:/CodexTemp/accept09-source-run-foundation-r3.log.
