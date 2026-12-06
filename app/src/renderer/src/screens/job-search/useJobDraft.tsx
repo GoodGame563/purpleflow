@@ -1,4 +1,4 @@
-import { useState, type SetStateAction } from 'react';
+import { useEffect, useRef, useState, type SetStateAction } from 'react';
 import { Button } from '../../components/ui';
 
 export interface DraftConflict {
@@ -42,6 +42,14 @@ export function editableJobRecord<T extends { version: number; createdAt: string
   const { version: _version, createdAt: _createdAt, ...input } = record;
   return input;
 }
+/** Load the exact proposal once per explicit handoff, through the current editor's dirty guard. */
+export function useJobProposal(id: string | undefined, request: number | undefined, open: (id: string) => void): void {
+  const latest = useRef(open);
+  latest.current = open;
+  useEffect(() => {
+    if (id) latest.current(id);
+  }, [id, request]);
+}
 /** A tab stays mounted. Selecting another record explicitly asks before replacing dirty fields. */
 export function useJobDraft<T extends object>(initial: () => T) {
   const [draft, setValue] = useState(initial);
@@ -56,7 +64,7 @@ export function useJobDraft<T extends object>(initial: () => T) {
     setBasis(value);
     setConflict(null);
   };
-  const chooseDraft = (value: T, unsaved = false) => {
+  const chooseDraft = (value: T, unsaved = false, existingBasis?: T) => {
     if (
       isJobDraftDirty(draft, basis) &&
       !window.confirm('В этом редакторе есть несохранённые изменения. Отбросить их и открыть выбранную запись?')
@@ -64,7 +72,7 @@ export function useJobDraft<T extends object>(initial: () => T) {
       return false;
     if (unsaved) {
       setValue(value);
-      setBasis(initial());
+      setBasis(existingBasis ?? initial());
       setConflict(null);
     } else markSaved(value);
     return true;

@@ -11,11 +11,15 @@ import type {
   JobProfile,
   JobSearchApi,
   JobVersionRef,
+  JobVacancyRef,
   JobWorkspaceData,
   JobWorkspaceView,
 } from '../model/job-search.js';
+import type { JobAnalysisVacancy, JobModelPort } from '../model/job-search-analysis.js';
+import { analyzeJobCommand, JobFeatureUnavailable, originalJobExecution } from './job-search-analysis-service.js';
+import { JobSearchModelBridge } from './job-search-modelbridge.js';
 import { JobRevisionConflict, JobSearchStore } from './job-search-store.js';
-import { flag, integer, list, object, oneOf, ref, text } from './job-search-validation.js';
+import { assertModelDocumentOrigin, flag, integer, list, object, oneOf, ref, text } from './job-search-validation.js';
 
 function resolve<T extends JobVersionRef>(items: T[], reference: JobVersionRef): T {
   const found = items.find((item) => item.id === reference.id && item.version === reference.version);
@@ -92,16 +96,37 @@ export interface JobSearchDependencies {
   /** Must resolve canonical project identity and reject access before reading owner data. */
   assertProject(projectId: string): void | Promise<void>;
   now?: () => string;
+  model?: JobModelPort;
+  getVacancy?: (projectId: string, reference: JobVacancyRef) => Promise<JobAnalysisVacancy>;
+  /** Read retained normalized records only. Opening the editor does not initiate a network import. */
+  listVacancies?: (projectId: string) => Promise<JobAnalysisVacancy[]>;
 }
 
 /** Owner GUI service. Agent access requires a separate ACL-filtered projection, never this API. */
 export class JobSearchService implements JobSearchApi {
   private store: JobSearchStore;
+  private model: JobSearchModelBridge | undefined;
   constructor(
     dataDir: string,
     private deps: JobSearchDependencies,
   ) {
     this.store = new JobSearchStore(dataDir);
+    try {
+      if (deps.model) {
+        const model = deps.model;
+        this.model = new JobSearchModelBridge(dataDir, {
+          run: (request) => model.run(request),
+          authorize: async (request) => {
+            await deps.assertProject(request.projectId);
+            await model.authorize(request);
+            await deps.assertProject(request.projectId);
+          },
+        });
+      }
+    } catch (error) {
+      this.store.close();
+      throw error;
+    }
   }
   private now(): string {
     return this.deps.now?.() ?? new Date().toISOString();
@@ -111,14 +136,36 @@ export class JobSearchService implements JobSearchApi {
     text(projectId, 'Проект');
     await this.deps.assertProject(projectId);
     const { revision, data } = this.store.read(projectId);
+    let vacancies: JobAnalysisVacancy[] = [];
+    let connections: JobWorkspaceView['connections'] = {
+      state: 'unavailable',
+      reason: 'Выберите проверенное подключение площадки или почты. Живой доступ ещё не подтверждён.',
+    };
+    if (this.deps.listVacancies && this.deps.getVacancy) {
+      try {
+        vacancies = await this.deps.listVacancies(projectId);
+        connections = {
+          state: 'available',
+          reason: 'Показаны сохранённые вакансии разрешённых источников. Поиск, сообщения и отправка имеют отдельные права.',
+        };
+      } catch {
+        connections = { state: 'unavailable', reason: 'Источник временно недоступен. Сохранённые профиль, опыт и документы доступны.' };
+      }
+    }
+    await this.deps.assertProject(projectId);
     return {
       ...data,
+      analyses: data.analyses.map((entry) => ({ ...entry, result: originalJobExecution(entry.result) })),
       projectId,
       revision,
       previews: data.documents.map((doc) => preview(data, doc)),
-      connections: {
-        state: 'unavailable',
-        reason: 'Выберите проверенное подключение площадки или почты. Живой доступ ещё не подтверждён.',
+      connections,
+      vacancies,
+      model: {
+        state: this.model ? 'available' : 'unavailable',
+        reason: this.model
+          ? 'Передаётся только выбранный профиль и материалы. Предложения требуют проверки.'
+          : 'Модель анализа ещё не подключена. Редакторы работают без неё.',
       },
     };
   }
@@ -129,6 +176,11 @@ export class JobSearchService implements JobSearchApi {
     try {
       const row = object(command);
       const expectedRevision = integer(row.expectedRevision);
+      if (['evaluateVacancy', 'adaptResume', 'interpretProfile', 'proposeSource'].includes(String(row.kind))) {
+        return await analyzeJobCommand(this.store, this.model, this.deps.getVacancy, projectId, expectedRevision, row, () =>
+          this.deps.assertProject(projectId),
+        );
+      }
       const { revision, result } = this.store.update(projectId, expectedRevision, (data) => {
         const kind = oneOf(row.kind, ['saveProfile', 'saveFact', 'saveDocument', 'saveExportTemplate', 'exportDocument']);
         let reference: JobVersionRef | null;
@@ -154,10 +206,15 @@ export class JobSearchService implements JobSearchApi {
       });
       return { ok: true, revision, ...result };
     } catch (error) {
+      try {
+        await this.deps.assertProject(projectId);
+      } catch {
+        return { ok: false, revision: 0, code: 'forbidden', message: 'Доступ к проекту отозван. Результат не прикреплён.' };
+      }
       return {
         ok: false,
         revision: this.store.read(projectId).revision,
-        code: error instanceof JobRevisionConflict ? 'conflict' : 'invalid',
+        code: error instanceof JobRevisionConflict ? 'conflict' : error instanceof JobFeatureUnavailable ? 'unavailable' : 'invalid',
         message: error instanceof Error ? error.message : 'Не удалось сохранить изменение',
       };
     }
@@ -228,18 +285,25 @@ export class JobSearchService implements JobSearchApi {
         version: text(value.version, 'Версия вакансии'),
       };
     }
-    data.documents.push({
+    const source = oneOf(input.source, ['owner', 'import', 'model']);
+    const analysisKey = input.analysisKey === undefined ? undefined : text(input.analysisKey, 'Анализ');
+    if (source === 'model' && (!analysisKey || !data.analyses.some((entry) => entry.result.key === analysisKey)))
+      throw new Error('Выберите сохранённый результат анализа');
+    const document: JobDocument = {
       ...identity,
       createdAt: this.now(),
       title: text(input.title, 'Название'),
       kind: oneOf(input.kind, ['base-resume', 'resume-variant', 'cover-letter']),
-      source: oneOf(input.source, ['owner', 'import']),
+      source,
+      ...(analysisKey ? { analysisKey } : {}),
       base,
       profile,
       vacancy,
       platform: text(input.platform, 'Площадка', true),
       sections,
-    });
+    };
+    assertModelDocumentOrigin(document, data.analyses);
+    data.documents.push(document);
     return identity;
   }
 
@@ -292,6 +356,7 @@ export class JobSearchService implements JobSearchApi {
   }
 
   close(): void {
+    this.model?.close();
     this.store.close();
   }
 }

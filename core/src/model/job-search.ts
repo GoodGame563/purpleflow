@@ -1,3 +1,6 @@
+import type { JobAnalyzeCommand, JobAnalysisHistory, JobAnalysisResult, JobAnalysisVacancy } from './job-search-analysis.js';
+import type { JobVacancyRef } from './job-search-vacancy.js';
+export type { JobVacancyRef } from './job-search-vacancy.js';
 /** Owner-facing JSON DTOs. This view must not be forwarded wholesale to agents. */
 export interface JobVersionRef {
   id: string;
@@ -37,17 +40,12 @@ export interface JobDocumentSection {
   /** Explicit confirmation in the owner GUI; never inferred from imported/model text. */
   confirmedByOwner: boolean;
 }
-export interface JobVacancyRef {
-  sourceId: string;
-  accountId: string;
-  id: string;
-  version: string;
-}
 export interface JobDocumentInput {
   id?: string;
   kind: 'base-resume' | 'resume-variant' | 'cover-letter';
   title: string;
-  source: 'owner' | 'import';
+  source: 'owner' | 'import' | 'model';
+  analysisKey?: string;
   base: JobVersionRef | null;
   profile: JobVersionRef | null;
   vacancy: JobVacancyRef | null;
@@ -85,15 +83,19 @@ export interface JobWorkspaceData {
   documents: JobDocument[];
   templates: JobExportTemplate[];
   history: JobHistoryEntry[];
+  analyses: JobAnalysisHistory[];
 }
 export interface JobWorkspaceView extends JobWorkspaceData {
   projectId: string;
   revision: number;
   previews: JobDocumentPreview[];
   /** An unavailable connection is not an empty or successful import. */
-  connections: { state: 'unavailable'; reason: string };
+  connections: { state: 'available' | 'unavailable'; reason: string };
+  vacancies: JobAnalysisVacancy[];
+  model: { state: 'available' | 'unavailable'; reason: string };
 }
 export type JobCommandInput =
+  | JobAnalyzeCommand
   | { kind: 'saveProfile'; input: JobProfileInput }
   | { kind: 'saveFact'; input: JobFactInput }
   | { kind: 'saveDocument'; input: JobDocumentInput }
@@ -106,7 +108,7 @@ export interface JobExport {
   text: string;
 }
 export type JobCommandResult =
-  | { ok: true; revision: number; reference: JobVersionRef | null; exported?: JobExport }
+  | { ok: true; revision: number; reference: JobVersionRef | null; exported?: JobExport; analysis?: JobAnalysisResult }
   | { ok: false; revision: number; code: 'conflict' | 'invalid' | 'forbidden' | 'unavailable'; message: string };
 export interface JobSearchApi {
   getJobSearchWorkspace(projectId: string): Promise<JobWorkspaceView>;

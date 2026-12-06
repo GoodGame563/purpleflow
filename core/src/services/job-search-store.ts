@@ -2,12 +2,48 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import type { JobWorkspaceData } from '../model/job-search.js';
-import { checkWorkspace } from './job-search-validation.js';
+import type { JobDocumentInput, JobWorkspaceData } from '../model/job-search.js';
+import type { JobAnalysisHistory } from '../model/job-search-analysis.js';
+import { assertModelDocumentOrigin, checkWorkspace, object } from './job-search-validation.js';
 
-const VERSION = 2;
-export const emptyJobWorkspace = (): JobWorkspaceData => ({ profiles: [], facts: [], documents: [], templates: [], history: [] });
+const VERSION = 4;
+export const emptyJobWorkspace = (): JobWorkspaceData => ({
+  profiles: [],
+  facts: [],
+  documents: [],
+  templates: [],
+  history: [],
+  analyses: [],
+});
 export class JobRevisionConflict extends Error {}
+
+/** Schema 3's editor retained source=model after explicit owner edits to the task anchors.
+ * Reclassify only records with real CV lineage; never invent lineage or confirm their contents. */
+function migrateWorkspace(value: unknown, fromVersion: number): JobWorkspaceData {
+  const old = object(value);
+  const migrated: Record<string, unknown> = { ...old, templates: old.templates ?? [], analyses: old.analyses ?? [] };
+  if (fromVersion === 3 && Array.isArray(migrated.documents) && Array.isArray(migrated.analyses)) {
+    const analyses = migrated.analyses as JobAnalysisHistory[];
+    for (const raw of migrated.documents) {
+      const document = object(raw);
+      if (document.source !== 'model') continue;
+      const origin = analyses.find((entry) => entry?.result?.key === document.analysisKey);
+      if (
+        origin?.command?.kind !== 'adaptResume' ||
+        !Array.isArray(origin.result.output?.sections) ||
+        !origin.result.output.sections.length
+      )
+        continue;
+      try {
+        assertModelDocumentOrigin(document as unknown as JobDocumentInput, analyses);
+      } catch {
+        document.source = 'owner';
+      }
+    }
+  }
+  checkWorkspace(migrated);
+  return migrated;
+}
 
 /** One core host owns this store. Queue checkpoints and adapter journals stay in their existing stores. */
 export class JobSearchStore {
@@ -45,7 +81,7 @@ export class JobSearchStore {
       );
       return null;
     }
-    if (version !== 1 && version !== VERSION) {
+    if (version !== 1 && version !== 2 && version !== 3 && version !== VERSION) {
       this.db.close();
       throw new Error('Версия данных поиска работы не поддерживается');
     }
@@ -60,7 +96,7 @@ export class JobSearchStore {
     }
     // VACUUM INTO includes committed WAL data. A failed trial never edits the live profile.
     const suffix = randomUUID();
-    const backup = `${this.file}.v1-${suffix}.backup`;
+    const backup = `${this.file}.v${version}-${suffix}.backup`;
     const trial = `${this.file}.${suffix}.migration`;
     let copy: DatabaseSync | undefined;
     try {
@@ -70,9 +106,7 @@ export class JobSearchStore {
       copy.exec('BEGIN IMMEDIATE');
       const rows = copy.prepare('SELECT project,payload FROM workspaces').all() as { project: string; payload: string }[];
       for (const row of rows) {
-        const old = JSON.parse(row.payload) as Record<string, unknown>;
-        const migrated = { ...old, templates: old.templates ?? [] };
-        checkWorkspace(migrated);
+        const migrated = migrateWorkspace(JSON.parse(row.payload), version);
         copy.prepare('UPDATE workspaces SET payload=? WHERE project=?').run(JSON.stringify(migrated), row.project);
       }
       copy.exec(`PRAGMA user_version=${VERSION}; COMMIT;`);

@@ -73,7 +73,7 @@ test('unchanged and parallel inputs call the runner once, restart reuses the sav
   assert.equal(calls, 1);
   assert.equal(repeated.modelCalls, 0);
   assert.equal(repeated.cacheHit, true);
-  assert.equal(access, 3);
+  assert.equal(access, 7);
 });
 test('only changed vacancy/profile/material/logic keys are recomputed while prior history remains reusable', async (t) => {
   let calls = 0;
@@ -179,4 +179,31 @@ test('unlisted profile/task/request data never reaches authorization, runner or 
   assert.equal(second.key, first.key);
   assert.equal(second.cacheHit, true);
   assert.equal(calls, 1);
+});
+
+test('revocation while the runner is pending prevents publication and the denied generation is not cached', async (t) => {
+  let allowed = true;
+  let calls = 0;
+  let finish: (() => void) | undefined;
+  const bridge = fixture(t, {
+    authorize: async () => {
+      if (!allowed) throw new Error('Access revoked');
+    },
+    run: async () => {
+      calls++;
+      if (calls === 1)
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+      return { output: generated, measurement: { modelCalls: 1, inputTokens: null, outputTokens: null, costUsd: null } };
+    },
+  })();
+  const pending = bridge.analyze(request());
+  while (!finish) await new Promise((resolve) => setImmediate(resolve));
+  allowed = false;
+  finish();
+  await assert.rejects(pending, /Access revoked/);
+  allowed = true;
+  await bridge.analyze(request());
+  assert.equal(calls, 2);
 });

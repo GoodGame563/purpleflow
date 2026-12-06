@@ -1,4 +1,4 @@
-import type { JobAnalysisRequest, JobAnalysisTask, JobAnalysisVacancy } from './job-search-modelbridge.js';
+import type { JobAnalysisRequest, JobAnalysisTask, JobAnalysisVacancy } from '../model/job-search-analysis.js';
 import type { JobDocument, JobProfile } from '../model/job-search.js';
 import { flag, list, object, oneOf, ref, text } from './job-search-validation.js';
 
@@ -50,7 +50,8 @@ export function projectJobAnalysis(value: unknown): JobAnalysisRequest {
       createdAt: text(row.createdAt, 'Дата'),
       title: text(row.title, 'Название'),
       kind: oneOf(row.kind, ['base-resume', 'resume-variant', 'cover-letter']),
-      source: oneOf(row.source, ['owner', 'import']),
+      source: oneOf(row.source, ['owner', 'import', 'model']),
+      ...(row.analysisKey === undefined ? {} : { analysisKey: text(row.analysisKey, 'Анализ') }),
       base: row.base === null ? null : ref(row.base),
       profile: row.profile === null ? null : ref(row.profile),
       vacancy:
