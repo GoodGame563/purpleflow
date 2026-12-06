@@ -15,14 +15,16 @@ export async function executeJobCommand(
   try {
     result = await api.applyJobSearchCommand(projectId, { ...command, expectedRevision: revision });
   } catch (error) {
-    if (!['submitApplication', 'decideApplication', 'reconcileApplication'].includes(command.kind)) throw error;
+    if (!['submitApplication', 'decideApplication', 'reconcileApplication', 'prepareSourcePackage'].includes(command.kind)) throw error;
     result = {
       ok: false,
       code: 'unavailable',
       revision,
       refreshRequired: true,
       message:
-        'Ответ на действие с откликом не получен. Исход неизвестен; обновите и сверьте исходную операцию. Повторная передача из старого снимка заблокирована.',
+        command.kind === 'prepareSourcePackage'
+          ? 'Ответ на подготовку пакета не получен. Исход неизвестен; обновите и сверьте тот же запрос подготовки. Новый запрос не создаётся.'
+          : 'Ответ на действие с откликом не получен. Исход неизвестен; обновите и сверьте исходную операцию. Повторная передача из старого снимка заблокирована.',
     };
   }
   if (!result.ok && result.code !== 'conflict' && !result.refreshRequired) return { result, view: null, refreshFailed: false };

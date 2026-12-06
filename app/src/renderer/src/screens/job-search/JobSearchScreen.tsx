@@ -1,5 +1,13 @@
 import { useEffect, useState } from 'react';
-import type { JobCommandInput, JobSearchApi, JobVersionRef, JobWorkspaceView } from '../../../../../../core/src/model/job-search.js';
+import type {
+  JobCommandInput,
+  JobCommandResult,
+  JobSearchApi,
+  JobVersionRef,
+  JobWorkspaceView,
+} from '../../../../../../core/src/model/job-search.js';
+import type { JobSourceRef } from '../../../../../../core/src/model/job-search-source-workspace.js';
+import { JOB_SOURCE_OPERATIONS } from '../../../../../../core/src/model/job-search-source-workspace.js';
 import { Button, Topbar } from '../../components/ui';
 import { ProfileEditor, ExperienceEditor } from './ProfileEditors';
 import { DocumentEditor } from './DocumentEditor';
@@ -7,6 +15,7 @@ import { TemplateEditor } from './TemplateEditor';
 import { executeJobCommand } from './operations';
 import { AnalysisPanel } from './AnalysisPanel';
 import { ApplicationPanel } from './Applications';
+import { SourceOnboarding, SourceHistory } from './SourceOnboarding';
 import './job-search.css';
 
 export type JobApply = (command: JobCommandInput) => Promise<JobVersionRef | null>;
@@ -38,10 +47,16 @@ const actions: Record<string, string> = {
 };
 
 /** A new project resets every editor; an old pending read cannot populate the next project. */
-export function JobSearchScreen(props: { projectId: string; api: JobSearchApi }) {
+type WorkspaceProps = {
+  projectId: string;
+  api: JobSearchApi;
+  onOpenConnections?: (connectionId: string | null) => void;
+  onOpenSourceRead?: (source: JobSourceRef, optionId: string) => void;
+};
+export function JobSearchScreen(props: WorkspaceProps) {
   return <Workspace key={props.projectId} {...props} />;
 }
-function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi }) {
+function Workspace({ projectId, api, onOpenConnections, onOpenSourceRead }: WorkspaceProps) {
   const [view, setView] = useState<JobWorkspaceView | null>(null);
   const [tab, setTab] = useState<Tab>('profile');
   const [pendingProposal, setPendingProposal] = useState<{ id: string; request: number }>();
@@ -71,13 +86,20 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
       active = false;
     };
   }, [api, projectId, reload]);
-  const apply: JobApply = async (command) => {
+  const run = async (
+    command: JobCommandInput,
+    expectedRevision?: number,
+  ): Promise<{ result: JobCommandResult; view: JobWorkspaceView | null } | null> => {
     if (!view || busy || refreshRequired) return null;
     setBusy(true);
     setError('');
     setNotice('');
     try {
-      const { result, view: refreshed, refreshFailed } = await executeJobCommand(api, projectId, view.revision, command);
+      const {
+        result,
+        view: refreshed,
+        refreshFailed,
+      } = await executeJobCommand(api, projectId, expectedRevision ?? view.revision, command);
       if (refreshed) {
         setView(refreshed);
         setRefreshRequired(false);
@@ -102,7 +124,7 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
         setNotice('Файл подготовлен. Сохранённая версия документа осталась в истории.');
       } else if (result.application) setNotice('Состояние отклика обновлено. Итог отправки показан в его карточке.');
       else setNotice('Изменение сохранено. Предыдущие версии доступны в истории.');
-      return result.reference;
+      return { result, view: refreshed };
     } catch {
       if (['submitApplication', 'decideApplication', 'reconcileApplication'].includes(command.kind)) {
         setRefreshRequired(true);
@@ -112,6 +134,21 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
     } finally {
       setBusy(false);
     }
+  };
+  const apply: JobApply = async (command) => {
+    const outcome = await run(command);
+    return outcome?.result.ok ? outcome.result.reference : null;
+  };
+  const proposeSource = async (source: JobSourceRef) => {
+    const records = view?.sourceWorkspace.sources.filter((item) => item.id === source.id) ?? [];
+    const selected = records.find((item) => item.version === source.version);
+    if (!selected || records.some((item) => item.version > source.version)) {
+      setError('Версия источника изменилась. Выберите источник заново.');
+      return;
+    }
+    const outcome = await run({ kind: 'proposeSource', url: selected.address, operations: [...selected.desiredOperations] });
+    if (outcome?.result.ok && outcome.result.analysis && outcome.view)
+      await run({ kind: 'linkSourceProposal', source, analysisKey: outcome.result.analysis.key }, outcome.view.revision);
   };
   return (
     <div className="screen job-search-screen">
@@ -172,6 +209,27 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
                 />
               </div>
               <div hidden={tab !== 'platforms'}>
+                <SourceOnboarding
+                  workspace={view.sourceWorkspaceView}
+                  proposals={view.analyses.flatMap((entry) =>
+                    entry.command.kind === 'proposeSource' &&
+                    entry.command.operations.every((op) => JOB_SOURCE_OPERATIONS.some((value) => value === op))
+                      ? [
+                          {
+                            key: entry.result.key,
+                            label: entry.result.output.summary,
+                            address: entry.command.url,
+                            operations: entry.command.operations as (typeof JOB_SOURCE_OPERATIONS)[number][],
+                          },
+                        ]
+                      : [],
+                  )}
+                  canPropose={view.model.state === 'available'}
+                  onCommand={apply}
+                  onPropose={proposeSource}
+                  onOpenConnections={onOpenConnections}
+                  onOpenRead={onOpenSourceRead}
+                />
                 <section className="job-panel">
                   <h2>Подключения</h2>
                   <p>{view.connections.reason}</p>
@@ -180,6 +238,7 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
                   </p>
                 </section>
                 <TemplateEditor view={view} apply={apply} />
+                <SourceHistory data={view.sourceWorkspace} />
               </div>
               <div hidden={tab !== 'analysis'}>
                 <AnalysisPanel

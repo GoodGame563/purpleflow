@@ -5,6 +5,7 @@ import type {
   JobSourceOperationView,
   JobSourceRef,
   JobSourceWorkspaceCommand,
+  JobSourceWorkspaceData,
   JobSourceWorkspaceView,
 } from '../../../../../../core/src/model/job-search-source-workspace.js';
 import type { JobVersionRef } from '../../../../../../core/src/model/job-search.js';
@@ -45,7 +46,16 @@ const canonical = (operations: readonly JobSourceOperation[]) =>
   JOB_SOURCE_OPERATIONS.filter((operation) => operations.includes(operation));
 const sameOperations = (left: readonly JobSourceOperation[], right: readonly JobSourceOperation[]) =>
   JSON.stringify(canonical(left)) === JSON.stringify(canonical(right));
-const sameIdentity = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+function identityJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(identityJson).join(',')}]`;
+  if (value && typeof value === 'object')
+    return `{${Object.entries(value)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, item]) => `${JSON.stringify(key)}:${identityJson(item)}`)
+      .join(',')}}`;
+  return JSON.stringify(value);
+}
+const sameIdentity = (left: unknown, right: unknown) => identityJson(left) === identityJson(right);
 
 export function SourceOnboarding({
   workspace,
@@ -75,6 +85,15 @@ export function SourceOnboarding({
     : undefined;
   const selectedLatest = selectedRef ? sources.find((item) => item.source.id === selectedRef.id) : undefined;
   const staleSource = Boolean(selectedRef && (!selected || selectedLatest?.source.version !== selectedRef.version));
+  const connections = new Map(
+    selected?.operations
+      .flatMap((item) => item.options)
+      .flatMap((option) =>
+        option.identity
+          ? [[option.identity.connectionId, `${option.identity.destination} · ${option.identity.account.accountId}`] as const]
+          : [],
+      ) ?? [],
+  );
   const matchingProposals = selected
     ? proposals.filter(
         (proposal) =>
@@ -113,13 +132,13 @@ export function SourceOnboarding({
     const input: JobSourceInput = {
       ...prepared,
       desiredOperations: canonical(prepared.desiredOperations),
-      existingConnectionId: selected?.source.existingConnectionId ?? null,
+      existingConnectionId: prepared.existingConnectionId,
     };
     const result = await command({ kind: 'saveSource', input });
     if (!result) return;
     state.markSaved({ ...input, id: result.id });
     setSelectedRef({ id: result.id, version: result.version });
-    setNotice('Настройки площадки сохранены. Сохранение не проверяет адрес и не обращается к сети.');
+    setNotice('Настройки площадки сохранены. Доступность площадки проверяется отдельно.');
   };
 
   const runSourceCommand = async (value: JobSourceWorkspaceCommand) => {
@@ -208,17 +227,31 @@ export function SourceOnboarding({
               </label>
             ))}
           </fieldset>
-          {draft.existingConnectionId && (
-            <p className="job-muted">
-              Для площадки сохранена привязка подключения Harness. Выберите конкретное подключение в параметрах нужной операции.
-            </p>
-          )}
+          <Field
+            label="Предпочтительное подключение"
+            hint="Необязательно. После сохранения адреса доступны подходящие зарегистрированные варианты."
+          >
+            <select
+              value={draft.existingConnectionId ?? ''}
+              onChange={(event) => patch({ existingConnectionId: event.target.value || null })}
+            >
+              <option value="">Выбирать отдельно для каждой операции</option>
+              {draft.existingConnectionId && !connections.has(draft.existingConnectionId) && (
+                <option value={draft.existingConnectionId} disabled>
+                  Сохранённое подключение временно недоступно
+                </option>
+              )}
+              {[...connections].map(([id, label]) => (
+                <option key={id} value={id}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </Field>
           <Button type="submit" tone="primary" disabled={busy || staleSource || !draft.address.trim() || !draft.desiredOperations.length}>
             Сохранить настройки площадки
           </Button>
-          <p className="job-muted">
-            При редактировании сохраняется привязка подключения. Для новой площадки она остаётся пустой до выбора подключения.
-          </p>
+          <p className="job-muted">Изменение подключения создаёт новую версию настроек. Свидетельства прежней версии остаются в истории.</p>
         </form>
 
         {notice && (
@@ -271,7 +304,11 @@ export function SourceOnboarding({
                     setBusy(true);
                     setNotice('');
                     void onPropose(sourceRef(selected.source))
-                      .then(() => setNotice('Предложение запрошено. Оно не является готовым или проверенным пакетом.'))
+                      .then(() =>
+                        setNotice(
+                          'Проверьте результат запроса и сохранённые предложения. Текст не является готовым или проверенным пакетом.',
+                        ),
+                      )
                       .catch((error) =>
                         setNotice(`Не удалось запросить предложение: ${error instanceof Error ? error.message : String(error)}`),
                       )
@@ -281,7 +318,12 @@ export function SourceOnboarding({
                   Запросить текстовое предложение
                 </Button>
               )}
-              <PackageAction item={selected} busy={busy || staleSource} command={runSourceCommand} />
+              <PackageAction
+                key={`${selected.source.id}@${selected.source.version}`}
+                item={selected}
+                busy={busy || staleSource}
+                command={runSourceCommand}
+              />
               <Button
                 type="button"
                 disabled={!onOpenConnections || busy}
@@ -433,6 +475,7 @@ function PackageAction({
   command(value: JobSourceWorkspaceCommand): Promise<void>;
 }) {
   const task = item.taskRef;
+  const preparation = item.taskPreparation;
   const [reason, setReason] = useState('Новая площадка');
   const taskLabel = task
     ? `${task.kind === 'chat' ? 'Чат' : 'Задача Harness'} ${task.id} · ${task.state === 'running' ? 'выполняется' : task.state === 'ready' ? 'результат готов, нужна проверка' : task.state === 'unknown' ? 'исход неизвестен' : 'завершилась с ошибкой'}${task.resultSha ? ` · ${task.resultSha}` : ''}`
@@ -447,20 +490,87 @@ function PackageAction({
           {taskLabel}. Используется та же подготовка; готовый текст или пакет сами по себе не дают квалификацию.
         </p>
       )}
+      {preparation && (
+        <p className={preparation.state === 'unknown' ? 'job-alert' : 'job-muted'}>
+          Запрос {preparation.requestKey} ·{' '}
+          {preparation.state === 'unknown'
+            ? 'исход неизвестен'
+            : preparation.state === 'requested'
+              ? 'подготовка запрошена'
+              : 'задача связана'}{' '}
+          · {preparation.reason}
+        </p>
+      )}
       <Button
         type="button"
-        disabled={
-          busy ||
-          !item.source.desiredOperations.length ||
-          !reason.trim() ||
-          Boolean(task && ['running', 'unknown', 'ready'].includes(task.state))
+        disabled={busy || !item.source.desiredOperations.length || (!preparation && !reason.trim())}
+        onClick={() =>
+          void command({
+            kind: 'prepareSourcePackage',
+            source: sourceRef(item.source),
+            reason: reason.trim() || 'Сверка существующей подготовки',
+          })
         }
-        onClick={() => void command({ kind: 'prepareSourcePackage', source: sourceRef(item.source), reason: reason.trim() })}
       >
-        {task && ['running', 'unknown', 'ready'].includes(task.state)
-          ? 'Ожидать обновления существующей подготовки'
-          : 'Подготовить пакет через Harness'}
+        {preparation ? 'Сверить существующую подготовку' : 'Подготовить пакет через Harness'}
       </Button>
     </div>
+  );
+}
+
+/** Historical snapshots remain inspectable without becoming current permissions. */
+export function SourceHistory({ data }: { data: JobSourceWorkspaceData }) {
+  return (
+    <details className="job-panel">
+      <summary>История версий и подтверждений площадок</summary>
+      <p className="job-muted">Это прежние настройки и свидетельства. Действующие возможности показаны в карточке текущей версии.</p>
+      <h3>Версии настроек</h3>
+      {!data.sources.length && <p>Площадок пока нет.</p>}
+      <ol className="job-history">
+        {data.sources.slice(-100).map((source) => (
+          <li key={`${source.id}@${source.version}`}>
+            <span>
+              {source.address} · версия {source.version}
+            </span>
+            <small>{source.desiredOperations.map((operation) => operationLabels[operation]).join(', ')}</small>
+          </li>
+        ))}
+      </ol>
+      <h3>Выбор, свидетельства и подготовка</h3>
+      {!data.links.length && <p>Действий с подключениями пока нет.</p>}
+      <ol className="job-history">
+        {data.links.slice(-100).map((link, index) => (
+          <li key={`${link.kind}-${link.source.id}-${link.source.version}-${index}`}>
+            <span>
+              Источник {link.source.id} · версия {link.source.version}
+            </span>
+            {link.kind === 'selection' && (
+              <small>
+                Выбор: {operationLabels[link.operation]} · {link.identity.destination} · {link.identity.account.accountId}
+              </small>
+            )}
+            {link.kind === 'qualification' && (
+              <small>
+                Историческое подтверждение: {operationLabels[link.operation]} ·{' '}
+                {link.receipt.contour === 'control' ? 'контрольный контур' : 'живой контур'} · {link.receipt.checkedAt} ·{' '}
+                {link.receipt.evidenceRefs.join(', ')}
+              </small>
+            )}
+            {link.kind === 'proposal' && <small>Сохранённое предложение: {link.proposalKey}. Оно не является установленным пакетом.</small>}
+            {link.kind === 'task' && (
+              <small>
+                Подготовка {link.requestKey} ·{' '}
+                {link.state === 'requested' ? 'запрошена' : link.state === 'unknown' ? 'исход неизвестен' : 'задача связана'} ·{' '}
+                {link.task ? `${link.task.kind === 'chat' ? 'чат' : 'задача'} ${link.task.id}` : 'ссылка на задачу ещё не получена'}
+                {link.task?.resultSha ? ` · ${link.task.resultSha}` : ''}
+              </small>
+            )}
+          </li>
+        ))}
+      </ol>
+      {(data.sources.length > 100 || data.links.length > 100) && (
+        <p className="job-muted">Здесь показаны последние 100 записей каждого списка. Полная история сохранена в данных проекта.</p>
+      )}
+    </details>
   );
 }

@@ -188,18 +188,22 @@ export function AnalysisPanel({ view, apply, onUse }: { view: JobWorkspaceView; 
           <Input type="url" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://…" />
         </Field>
         <div className="job-actions">
-          {Object.entries({ search: 'Поиск', messages: 'Сообщения', apply: 'Отклик', 'update-resume': 'Обновление резюме' }).map(
-            ([key, label]) => (
-              <label className="job-check" key={key}>
-                <input
-                  type="checkbox"
-                  checked={operations.includes(key)}
-                  onChange={(e) => setOperations(e.target.checked ? [...operations, key] : operations.filter((op) => op !== key))}
-                />
-                {label}
-              </label>
-            ),
-          )}
+          {Object.entries({
+            search: 'Поиск',
+            'read-recruiter-messages': 'Сообщения рекрутера',
+            'read-mail': 'Почта',
+            apply: 'Отклик',
+            'update-resume': 'Обновление резюме',
+          }).map(([key, label]) => (
+            <label className="job-check" key={key}>
+              <input
+                type="checkbox"
+                checked={operations.includes(key)}
+                onChange={(e) => setOperations(e.target.checked ? [...operations, key] : operations.filter((op) => op !== key))}
+              />
+              {label}
+            </label>
+          ))}
         </div>
         <Button
           type="button"
