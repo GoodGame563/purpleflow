@@ -323,6 +323,35 @@ test('a generic row cannot be retrofitted with a probe and a probe cannot exist 
   assert.equal((await service.list(owner)).length, 1);
 });
 
+test('rejected async job entry fails closed without an unhandled rejection, journal create or spent consent', async (t) => {
+  const f = fixture(t, 'ask');
+  await f.service.close();
+  let rejectAsync = true;
+  const service = f.createService({
+    jobTargets: {
+      entry: () => (rejectAsync ? Promise.reject(new Error('PRIVATE_HOST_PATH')) : undefined),
+      resolve: () => 'a'.repeat(64),
+      legacy: () => null,
+    },
+  });
+  t.after(() => service.close());
+  await assert.rejects(service.submit(owner, jobCall('async-entry-before-create')), { code: 'JOB_TARGET_UNAVAILABLE' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await service.list(owner)).length, 0);
+  assert.equal(f.transportCalls(), 0);
+  assert.equal(f.secretCalls(), 0);
+  rejectAsync = false;
+  const row = await service.submit(owner, jobCall('async-entry-before-consent'));
+  assert.equal(row.state, 'ask');
+  rejectAsync = true;
+  const result = await service.decide(owner, row.key, row.seq, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(result.code, 'JOB_TARGET_UNAVAILABLE');
+  assert.equal(JSON.stringify(result).includes('PRIVATE_'), false);
+  assert.equal((service as unknown as { journal: AdapterJournal }).journal.get(row.key).consent?.consumed, false);
+  assert.equal(f.effects(), 0);
+});
+
 test('owner Stop rejects a stale or concurrently superseded sequence without a second cancellation', async (t) => {
   const f = fixture(t, 'ask');
   await f.service.close();

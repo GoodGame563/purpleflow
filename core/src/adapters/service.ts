@@ -990,8 +990,16 @@ export class AdapterService implements AdapterOperations {
   private assertJobEntry(context: AdapterContext, call: AdapterCall, probe?: AdapterControlProbe): void {
     try {
       if (probe && (!this.ports.jobTargets?.entry || context.source !== 'owner')) throw new Error('UNAVAILABLE');
-      const result = this.ports.jobTargets?.entry?.(context, call, probe);
-      if ((result as unknown) !== undefined) throw new Error('UNAVAILABLE');
+      const result = this.ports.jobTargets?.entry?.(context, call, probe) as unknown;
+      if (result !== undefined) {
+        if (
+          result &&
+          (typeof result === 'object' || typeof result === 'function') &&
+          typeof (result as PromiseLike<unknown>).then === 'function'
+        )
+          void Promise.resolve(result).catch(() => undefined);
+        throw new Error('UNAVAILABLE');
+      }
     } catch {
       throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
     }

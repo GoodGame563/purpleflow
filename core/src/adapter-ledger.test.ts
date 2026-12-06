@@ -88,6 +88,68 @@ test('native WRITE ref can be attached only to a currently active explicitly uni
   }
 });
 
+test('native WRITE ref cannot enter through create or an appended attempt but correctly attached history reopens', (t) => {
+  const dir = temp(t);
+  let journal = new AdapterJournal(dir, true);
+  const ref = { profileId: randomUUID(), attemptId: randomUUID(), ownerId: randomUUID() };
+  for (const issued of [false, true]) {
+    const record = pendingRecord(randomUUID());
+    record.row.call.intent = record.row.key;
+    record.attempts = [
+      {
+        id: randomUUID(),
+        method: 'execute',
+        startedAt: new Date().toISOString(),
+        mayHaveSent: issued,
+        nativeWriteRef: ref,
+        ...(issued ? { endedAt: new Date().toISOString(), result: 'succeeded' } : {}),
+      },
+    ];
+    record.activeAttemptId = issued ? undefined : record.attempts[0].id;
+    assert.throws(() => journal.create(record), { code: 'JOURNAL_CORRUPT' });
+  }
+  assert.equal(journal.list().length, 0);
+  const record = pendingRecord(randomUUID());
+  record.row.call.intent = record.row.key;
+  record.attempts = [];
+  journal.create(record);
+  const current = journal.get(record.row.key);
+  current.attempts.push({
+    id: randomUUID(),
+    method: 'execute',
+    startedAt: new Date().toISOString(),
+    mayHaveSent: false,
+    nativeWriteRef: ref,
+  });
+  current.activeAttemptId = current.attempts[0].id;
+  assert.throws(() => journal.save(current), { code: 'JOURNAL_CORRUPT' });
+  assert.equal(journal.get(record.row.key).attempts.length, 0);
+  const completedAppend = structuredClone(current);
+  completedAppend.attempts[0].mayHaveSent = true;
+  completedAppend.attempts[0].endedAt = new Date().toISOString();
+  completedAppend.attempts[0].result = 'succeeded';
+  delete completedAppend.activeAttemptId;
+  assert.throws(() => journal.save(completedAppend), { code: 'JOURNAL_CORRUPT' });
+  assert.equal(journal.get(record.row.key).attempts.length, 0);
+  delete current.attempts[0].nativeWriteRef;
+  journal.save(current);
+  const prepared = journal.get(record.row.key);
+  prepared.attempts[0].nativeWriteRef = ref;
+  journal.save(prepared);
+  const completed = journal.get(record.row.key);
+  completed.attempts[0].mayHaveSent = true;
+  completed.attempts[0].endedAt = new Date().toISOString();
+  completed.attempts[0].result = 'succeeded';
+  delete completed.activeAttemptId;
+  completed.row.state = 'succeeded';
+  journal.save(completed);
+  journal.close();
+  journal = new AdapterJournal(dir, true);
+  t.after(() => journal.close());
+  assert.deepEqual(journal.get(record.row.key).attempts[0].nativeWriteRef, ref);
+  assert.equal(journal.get(record.row.key).row.state, 'succeeded');
+});
+
 test('adapter journal requires the authorized host and serializes profile writers', (t) => {
   const dir = temp(t);
   assert.throws(

@@ -357,7 +357,10 @@ export class AdapterJournal {
     const full: AdapterJournalRecord = { version: 1, ...record };
     const file = this.recordPath(full.row.key);
     const contents = JSON.stringify(full);
-    parseRecord(JSON.parse(contents), full.row.key);
+    const checked = parseRecord(JSON.parse(contents), full.row.key);
+    // The ref must be observed only after an active unissued attempt was durably reserved.
+    // Startup parsing intentionally still accepts correctly attached historical refs.
+    if (checked.attempts.some((attempt) => attempt.nativeWriteRef !== undefined)) throw new AdapterJournalError('JOURNAL_CORRUPT');
     if (fs.existsSync(file)) throw new AdapterJournalError('JOURNAL_CORRUPT');
     const intent = intentIndexKey(full.row.context, full.row.call.intent);
     if ([...this.scan().values()].some((record) => intentIndexKey(record.row.context, record.row.call.intent) === intent))
@@ -369,6 +372,8 @@ export class AdapterJournal {
   save(record: AdapterJournalRecord): void {
     this.assertOpen();
     const previous = this.get(record.row.key);
+    if (record.attempts.slice(previous.attempts.length).some((attempt) => attempt.nativeWriteRef !== undefined))
+      throw new AdapterJournalError('JOURNAL_CORRUPT');
     if (previous.domainTargetKey !== record.domainTargetKey) throw new AdapterJournalError('JOURNAL_CORRUPT');
     if (canonical((previous.controlProbe ?? null) as never) !== canonical((record.controlProbe ?? null) as never))
       throw new AdapterJournalError('JOURNAL_CORRUPT');
