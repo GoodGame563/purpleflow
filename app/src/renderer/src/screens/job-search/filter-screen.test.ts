@@ -193,6 +193,28 @@ test('real screen filters retained versions independently of drafts, with no mod
     assert.match(panel().textContent!, /«backend»/);
     assert.equal(mutations, 0);
 
+    // Hide only the selected rejection, without suggesting its retained version disappeared.
+    // Repeated visibility changes preserve pass/unknown selection and the real dirty editor.
+    await event(rows()[1], 'onClick');
+    assert.match(detail()!, /Текст b\/v1\/owner/);
+    await event(field(panel(), 'Показать отсеянные', 'input'), 'onChange', { checked: false });
+    assert.equal(rows().length, 2);
+    assert.match(detail()!, /Выберите вакансию/);
+    assert.doesNotMatch(detail()!, /Текст b\/v1\/owner|больше не доступна/);
+    await event(field(panel(), 'Показать отсеянные', 'input'), 'onChange', { checked: true });
+    assert.doesNotMatch(detail()!, /Текст b\/v1\/owner/);
+    await event(rows()[0], 'onClick');
+    await event(field(panel(), 'Показать отсеянные', 'input'), 'onChange', { checked: false });
+    assert.match(detail()!, /Подходит по правилам.*Текст a\/v1\/owner/);
+    await event(field(panel(), 'Показать отсеянные', 'input'), 'onChange', { checked: true });
+    await event(rows()[2], 'onClick');
+    await event(field(panel(), 'Показать отсеянные', 'input'), 'onChange', { checked: false });
+    assert.match(detail()!, /Неизвестно.*Текст c\/v1\/owner/);
+    assert.equal(props(labelled(dom.doc, 'Значение ограничения 1')).value, 'Accountant');
+    assert.equal(props(field(dom.doc, 'Мысли и заметки', 'textarea')).value, 'Только бухгалтер');
+    assert.equal(props(field(dom.doc, 'Предпочтения, каждое с новой строки', 'textarea')).value, 'Исключить Backend');
+    await event(field(panel(), 'Показать отсеянные', 'input'), 'onChange', { checked: true });
+
     // A separately saved v2 becomes selectable; old saved v1 remains selected, never silently replaced.
     view.profiles.push({
       ...structuredClone(savedProfile),

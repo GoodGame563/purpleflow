@@ -83,7 +83,14 @@ export function FilterPanel({
             Подходят: {counts.pass} · Отсеяны: {counts.reject} · Неизвестно: {counts.unknown}
           </p>
           <label className="job-check">
-            <input type="checkbox" checked={showRejected} onChange={(event) => setShowRejected(event.target.checked)} />
+            <input
+              type="checkbox"
+              checked={showRejected}
+              onChange={(event) => {
+                setShowRejected(event.target.checked);
+                if (!event.target.checked && selected?.result.state === 'reject') setVacancy('');
+              }}
+            />
             Показать отсеянные ({counts.reject})
           </label>
           {!vacancies.length && <p>Сохранённых вакансий пока нет. Открытие отбора не запускает сбор.</p>}
