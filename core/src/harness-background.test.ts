@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { HarnessService } from './harness.js';
@@ -967,4 +968,71 @@ test('first imported instruction refusal releases only the exact unissued pass a
   assert.equal(await f.service.recoverClaim(old, f.snapshot), 'paused');
   assert.equal(f.effects.length, 0);
   assert.equal(f.analysisCalls, 0);
+});
+
+async function instructionWaitingImport(t: TestContext) {
+  const f = await fixture(t);
+  f.instructions.saveDocument(f.instructions.revision, {
+    id: 'command-rule',
+    level: 'global',
+    owner: 'global',
+    text: 'Use only another command.',
+    rules: [{ key: 'command', scope: 'python', value: 'another-command', quote: 'Use only another command.' }],
+  });
+  await f.service.beginClaim(f.claim, f.snapshot);
+  const run = (await f.settled()).run!;
+  assert.equal(run.status, 'waiting');
+  const row = run.attempts[0]!.stages[0]!;
+  assert.equal(row.backgroundProgram!.commands.length, 0);
+  const history = await f.questions(run);
+  const question = history.questions.find((entry) => entry.status === 'pending')!;
+  return { f, run, row, history, question, file: path.join(f.data, 'harness', 'runs', run.id + '.json') };
+}
+
+test('unissued refusal restores its exact historical release after graph-checkpoint loss and generation adoption', async (t) => {
+  const { f, run, row, history, question, file } = await instructionWaitingImport(t);
+  const waiting = fs.readFileSync(file);
+  await f.service.answerInstruction(f.project, run.id, 1, row.executionId!, question.id, history.revision, false);
+  const db = new DatabaseSync(path.join(f.data, 'background.sqlite'));
+  try {
+    const released = db.prepare('SELECT * FROM graph_pass_abandonments WHERE run_id=?').get(run.id);
+    const cursor = db.prepare('SELECT cursor FROM streams').all();
+    const old = structuredClone(f.claim);
+    fs.writeFileSync(file, waiting); // decision + SQL committed; graph checkpoint was interrupted.
+    await f.reopen();
+    assert.equal(await f.service.recoverClaim(old, f.snapshot), 'waiting');
+    f.refreshClaim();
+    assert.notEqual(f.claim.generation, old.generation);
+    const current = (await f.service.inspectClaim(f.claim)).run!;
+    const recoveredHistory = await f.questions(current);
+    assert.equal(recoveredHistory.questions.find((entry) => entry.id === question.id)!.status, 'follow-rule');
+    assert.throws(
+      () =>
+        f.journal.pages.abandonUnissuedPass(
+          old,
+          row.executionId!,
+          row.backgroundProgram!.stream!,
+          row.backgroundProgram!.passId!,
+          () => true,
+        ),
+      /Stale background claim/,
+    );
+    await f.service.answerInstruction(f.project, run.id, 1, row.executionId!, question.id, recoveredHistory.revision, false);
+    assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, true);
+    assert.deepEqual(db.prepare('SELECT * FROM graph_pass_abandonments WHERE run_id=?').get(run.id), released);
+    assert.deepEqual(db.prepare('SELECT cursor FROM streams').all(), cursor);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM current_imports').get()?.n, 0);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM records').get()?.n, 0);
+    await assert.rejects(() =>
+      f.service.answerInstruction(f.project, run.id, 1, row.executionId!, question.id, f.instructions.revision, false),
+    );
+    const adopted = structuredClone(f.claim);
+    await f.reopen();
+    assert.equal(await f.service.recoverClaim(adopted, f.snapshot), 'paused');
+    assert.deepEqual(db.prepare('SELECT * FROM graph_pass_abandonments WHERE run_id=?').get(run.id), released);
+    assert.equal(f.effects.length, 0);
+    assert.equal(f.analysisCalls, 0);
+  } finally {
+    db.close();
+  }
 });

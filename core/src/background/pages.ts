@@ -439,16 +439,6 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
             current_pass: string | null;
           }
         | undefined;
-      if (
-        !binding ||
-        binding.generation !== claim.generation ||
-        binding.stream !== stream ||
-        binding.pass_id !== passId ||
-        binding.done !== 0 ||
-        binding.owner_run_id !== claim.runId ||
-        binding.owner_generation !== claim.generation
-      )
-        throw new Error('Abandonment does not match current claim and unfinished pass');
       const old = db
         .prepare('SELECT stop_ref_json,cursor,generation FROM graph_pass_abandonments WHERE run_id=? AND execution_id=?')
         .get(claim.runId, executionId) as { stop_ref_json: string; cursor: string | null; generation: string } | undefined;
@@ -470,6 +460,34 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       };
       const head = db.prepare('SELECT pass_id FROM background_stream_heads WHERE stream=?').get(stream) as { pass_id: string } | undefined;
       if (!head || head.pass_id !== passId) throw new Error('Abandoned pass changed or a newer pass owns the stream');
+      // A completed unissued release is historical proof, not another release.
+      // Adoption does not rewrite a closed pass's original generation.
+      if (
+        'unissued' in proof &&
+        old?.stop_ref_json === ref &&
+        binding &&
+        binding.stream === stream &&
+        binding.pass_id === passId &&
+        binding.done === 0 &&
+        binding.owner_run_id === claim.runId &&
+        binding.generation === old.generation &&
+        binding.owner_generation === old.generation &&
+        binding.current_pass === null &&
+        binding.cursor === old.cursor
+      ) {
+        verify();
+        return { outcome: 'abandoned' as const, cursor: old.cursor };
+      }
+      if (
+        !binding ||
+        binding.generation !== claim.generation ||
+        binding.stream !== stream ||
+        binding.pass_id !== passId ||
+        binding.done !== 0 ||
+        binding.owner_run_id !== claim.runId ||
+        binding.owner_generation !== claim.generation
+      )
+        throw new Error('Abandonment does not match current claim and unfinished pass');
       if (old) {
         if (
           old.stop_ref_json !== ref ||
