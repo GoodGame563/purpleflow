@@ -97,6 +97,7 @@ test('real Core recovers saved owner wait, navigates exact row, dispatches once 
   await core.recoverBackground();
   const view = await core.getHarnessNotifications(f.project);
   assert.equal(view.requests.length, 1);
+  assert.deepEqual((await core.getHarnessNotifications(f.project.replaceAll('\\', '/'))).requests, view.requests);
   const request = view.requests[0];
   assert.deepEqual(await core.openHarnessNotification(f.project, request.ref), {
     projectPath: f.project,
@@ -118,6 +119,16 @@ test('real Core recovers saved owner wait, navigates exact row, dispatches once 
   assert.deepEqual(Object.keys(f.sent[0]).sort(), ['requestId', 'requestVersion', 'text']);
   assert.equal(f.sent[0].text, 'Harness: требуется ваше участие. Откройте центр запросов.');
   assert.equal((await core.getHarnessNotifications(f.project)).deliveries.find((row) => row.channel === 'windows')?.state, 'delivered');
+  // Synthetic retained history: navigation remains read-only after the waiting row is no longer active.
+  const savedFile = path.join(f.dataDir, 'harness', 'runs', f.saved.id + '.json');
+  const historical = JSON.parse(fs.readFileSync(savedFile, 'utf8')) as HarnessRun;
+  historical.status = 'passed';
+  historical.attempts[0].stages[0].status = 'passed';
+  fs.writeFileSync(savedFile, JSON.stringify(historical));
+  await core.recoverBackground();
+  const retained = (await core.getHarnessNotifications(f.project)).requests.find((item) => item.ref.id === request.ref.id)!;
+  assert.notEqual(retained.state, 'open');
+  assert.equal((await core.openHarnessNotification(f.project, retained.ref)).runId, f.saved.id);
   await core.closeBackground();
   core.kernel.closeMemoryServices();
   core = f.open();
@@ -125,7 +136,8 @@ test('real Core recovers saved owner wait, navigates exact row, dispatches once 
   await core.tickBackground();
   assert.equal(f.sent.length, 1);
   assert.equal(f.models(), 0);
-  await assert.rejects(core.openHarnessNotification(f.project, { ...request.ref, version: request.ref.version + 1 }));
+  await assert.rejects(core.openHarnessNotification(f.project, request.ref));
+  await assert.rejects(core.openHarnessNotification(f.project, { ...retained.ref, version: retained.ref.version + 1 }));
 });
 
 test('private Core artifact navigation uses exact persisted attempt/current project and never allocates a lease', async (t) => {
@@ -158,7 +170,7 @@ test('private Core artifact navigation uses exact persisted attempt/current proj
   await f.members.saveProjectAccess(f.registration.projectId, access.memberVersion, access.accessVersion, {});
   const lease = (core as unknown as { notificationAuthority(project: string): { assertCurrent(): void } }).notificationAuthority(f.project);
   await f.members.saveProjectAccess(f.registration.projectId, access.memberVersion, access.accessVersion + 1, {});
-  assert.throws(() => lease.assertCurrent(), /NOTIFICATION_PROJECT_CHANGED/);
+  assert.throws(() => lease.assertCurrent(), /NOTIFICATION_PROJECT_DENIED/);
   assert.equal(f.models(), 0);
   assert.equal(f.sent.length, 0);
 });

@@ -294,12 +294,13 @@ function startHost(): CoreHost {
               supported: () => !HIDDEN && host === current && !current.stopping && !quitting && Notification.isSupported(),
               create: (options) => new Notification(options),
               onClick: async (requestId, requestVersion) => {
+                if (host !== current || current.stopping || quitting) return;
+                focusWindow();
                 const target = (await callHarnessOwner(
                   { action: 'notification', requestId, requestVersion },
                   current,
                 )) as HarnessNotificationTarget;
                 if (host !== current || current.stopping || quitting) return;
-                focusWindow();
                 win?.webContents.send('harness:go', target);
               },
             });

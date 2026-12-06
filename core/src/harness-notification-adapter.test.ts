@@ -11,7 +11,7 @@ import type { AdapterServicePorts } from './adapters/service.js';
 import type { AdapterSecretPort } from './model/adapter-secrets.js';
 
 const text = 'Harness: требуется ваше участие. Откройте центр запросов.' as const;
-async function fixture(t: test.TestContext) {
+async function fixture(t: test.TestContext, acknowledged = true) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'notification-adapter-')),
     profile = path.join(root, 'profile'),
     project = path.join(root, 'project'),
@@ -122,7 +122,7 @@ async function fixture(t: test.TestContext) {
       key: request.key,
       operation: request.operation,
       state: 'succeeded',
-      output: { accepted: true },
+      output: { accepted: acknowledged },
       artifacts: {},
     };
   };
@@ -190,4 +190,10 @@ test('revoked final notification admission prevents execute and cannot be bypass
   const [row] = await f.service.history(f.project);
   assert.notEqual(row.state, 'succeeded');
   await assert.rejects(f.service.action(f.project, row.key, row.seq, 'retry'), /NOTIFICATION_ADAPTER_ACTION_UNAVAILABLE/);
+});
+
+test('a successful adapter state without a positive notification acknowledgement stays unknown', async (t) => {
+  const f = await fixture(t, false);
+  assert.equal(await f.service.sendNotification(f.project, f.id, f.input, 'notification-control-unacknowledged', f.admit), 'unknown');
+  assert.equal(f.effects(), 1);
 });
