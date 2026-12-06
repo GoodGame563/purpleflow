@@ -31,7 +31,7 @@ function token(value: unknown, limit = 128): string {
   return value as string;
 }
 export function jobSourceDestination(value: unknown): string {
-  if (typeof value !== 'string' || value.length > 2048) return invalid();
+  if (typeof value !== 'string' || value.length > 2048 || /[?#\s]/u.test(value)) return invalid();
   let url: URL;
   try {
     url = new URL(value);

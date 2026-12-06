@@ -70,6 +70,8 @@ test('descriptor is descriptive only, cannot grant writes, merge projections, em
     { ...operation, verified: true },
     { ...operation, accountId: 'self-asserted' },
     { ...operation, destination: 'https://user:token@example.invalid/' },
+    { ...operation, destination: 'https://control.jobs.harness.invalid/?' },
+    { ...operation, destination: 'https://control.jobs.harness.invalid/#' },
   ])
     assert.throws(() => parseJobSourceDescriptor({ ...descriptor, operations: [changed] }, { manifest }), JobSourceQualificationError);
   assert.throws(() => parseJobSourceDescriptor({ ...descriptor, operations: [operation, operation] }, { manifest }));
