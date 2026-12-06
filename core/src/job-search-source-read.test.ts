@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import type { Json, ValueSchema } from './model/adapters.js';
 import type { JobCommandInput, JobVersionRef } from './model/job-search.js';
 import type { JobSourceOperationIdentity } from './model/job-search-source-workspace.js';
-import type { JobSourceReadPort, JobSourceReadResult } from './model/job-search-source-read.js';
+import type { JobSourceReadAuthorityFactory, JobSourceReadPort, JobSourceReadResult } from './model/job-search-source-read.js';
 import { JobSearchService } from './services/job-search.js';
 import { JobSearchStore } from './services/job-search-store.js';
 
@@ -37,13 +37,20 @@ const draft: JobSourceReadResult = {
     edges: [],
   },
 };
-function fixture(t: { after(fn: () => void): void }, missingPort = false) {
+function fixture(t: { after(fn: () => void): void }, missingPort = false, missingAuthority = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'job-source-read-'));
   let allowed = true,
-    revision = 0;
+    revision = 0,
+    membership = 1;
   let source: JobVersionRef;
   const requests: { input?: Json }[] = [];
-  const hooks: { run?: (input?: Json) => Promise<void>; result?: JobSourceReadResult; fail?: boolean; authorize?: () => void } = {};
+  const hooks: {
+    run?: (input?: Json) => Promise<void>;
+    result?: JobSourceReadResult;
+    fail?: boolean;
+    authorize?: () => void;
+    capture?: JobSourceReadAuthorityFactory;
+  } = {};
   const identity = (): JobSourceOperationIdentity => ({
     projectId: 'p',
     source,
@@ -84,6 +91,20 @@ function fixture(t: { after(fn: () => void): void }, missingPort = false) {
       if (!allowed) throw new Error('PRIVATE access');
       hooks.authorize?.();
     },
+    ...(missingAuthority
+      ? {}
+      : {
+          sourceReadAuthority: (projectId: string) => {
+            assert.equal(projectId, 'p');
+            if (hooks.capture) return hooks.capture(projectId);
+            const version = membership;
+            return {
+              assertCurrent: () => {
+                if (!allowed || version !== membership) throw new Error('PRIVATE source authority changed');
+              },
+            };
+          },
+        }),
     ...(missingPort ? {} : { sourceRead: port }),
     sources: {
       listSourceOptions: async () => ({
@@ -153,6 +174,9 @@ function fixture(t: { after(fn: () => void): void }, missingPort = false) {
     revoke: () => {
       allowed = false;
     },
+    changeMembership: () => {
+      membership++;
+    },
   };
 }
 
@@ -207,6 +231,143 @@ test('absent port or absent selected read option is unavailable without preparat
   assert.ok(!denied.ok);
   assert.equal(denied.code, 'unavailable');
   assert.equal(unselected.requests.length, 0);
+});
+
+test('absent or asynchronous authority cannot authorize a port call', async (t) => {
+  const missing = fixture(t, false, true);
+  await missing.setup();
+  const result = await missing.read();
+  assert.ok(!result.ok);
+  assert.equal(result.code, 'unavailable');
+  assert.equal(missing.requests.length, 0);
+  const asynchronous = fixture(t);
+  await asynchronous.setup();
+  asynchronous.hooks.capture = (() => Promise.resolve({ assertCurrent: () => {} })) as unknown as JobSourceReadAuthorityFactory;
+  assert.equal((await asynchronous.read()).ok, false);
+  assert.equal(asynchronous.requests.length, 0);
+  asynchronous.hooks.capture = () => ({
+    assertCurrent: async () => {
+      throw new Error('PRIVATE asynchronous denial');
+    },
+  });
+  const denied = await asynchronous.read();
+  assert.ok(!denied.ok);
+  assert.equal(denied.code, 'forbidden');
+  assert.equal(asynchronous.requests.length, 0);
+});
+
+for (const phase of ['schema', 'draft'] as const) {
+  test(`access revoked in the inner check return gap prevents ${phase} dispatch`, async (t) => {
+    const f = fixture(t);
+    await f.setup();
+    let checks = 0;
+    f.hooks.authorize = () => {
+      if (++checks === (phase === 'schema' ? 2 : 3)) queueMicrotask(() => queueMicrotask(f.revoke));
+    };
+    const result = await f.read(phase === 'draft' ? { filters: { query: 'x' } } : undefined);
+    assert.ok(!result.ok);
+    assert.equal(result.code, 'forbidden');
+    assert.equal(f.requests.length, phase === 'schema' ? 0 : 1);
+    assert.ok(f.requests.every((request) => request.input === undefined));
+  });
+  for (const change of ['access', 'membership'] as const) {
+    test(`${change} changed without SQLite write before ${phase} publication returns forbidden`, async (t) => {
+      const f = fixture(t);
+      await f.setup();
+      const before = f.snapshot();
+      f.hooks.run = async (input) => {
+        if ((phase === 'draft') !== (input !== undefined)) return;
+        f.hooks.authorize = () => {
+          f.hooks.authorize = undefined;
+          queueMicrotask(() => queueMicrotask(change === 'access' ? f.revoke : f.changeMembership));
+        };
+      };
+      const result = await f.read(phase === 'draft' ? { filters: { query: 'x' } } : undefined);
+      assert.ok(!result.ok);
+      assert.equal(result.code, 'forbidden');
+      assert.equal(result.revision, 0);
+      assert.equal('sourceRead' in result, false);
+      assert.doesNotMatch(result.message, /PRIVATE/);
+      assert.deepEqual(f.snapshot(), before);
+    });
+  }
+}
+
+test('public draft rejects graph, stage and nested authority extensions', async (t) => {
+  const f = fixture(t);
+  await f.setup();
+  const graph = draft.workflow;
+  const marker = 'SYNTHETIC_HOST_NOTE';
+  const variants = [
+    { ...graph, hostOnlyNote: marker },
+    { ...graph, stages: [{ ...graph.stages[0], localContext: { note: marker } }] },
+    { ...graph, stages: [{ ...graph.stages[0], args: Object.assign([], { localContext: marker }) }] },
+    { ...graph, stages: Object.assign([...graph.stages], { localContext: marker }) },
+    {
+      ...graph,
+      stages: [
+        { ...graph.stages[0], pageImport: { version: 1, sourceId: 's', accountId: 'public', streamId: 'default', authority: marker } },
+      ],
+    },
+    { ...graph, stages: [{ ...graph.stages[0], instructionChoice: { enabled: [], disabled: [], extra: '', authority: marker } }] },
+    {
+      ...graph,
+      stages: [
+        {
+          id: 'read',
+          title: 'Проверка',
+          role: 'checks',
+          timeoutMs: 1000,
+          kind: 'external',
+          profile: { model: 'fixture', effort: 'low', instructions: '', skills: [], tools: [], localContext: marker },
+        },
+      ],
+    },
+    {
+      ...graph,
+      stages: [graph.stages[0], { ...graph.stages[0], id: 'next' }],
+      edges: [{ from: 'read', to: 'next', on: 'pass', authority: marker }],
+    },
+  ];
+  for (const workflow of variants) {
+    f.hooks.run = async (input) => {
+      f.hooks.result = input === undefined ? undefined : ({ ...draft, workflow } as JobSourceReadResult);
+    };
+    const result = await f.read({ filters: { query: 'x' } });
+    assert.ok(!result.ok);
+    assert.equal(result.code, 'unavailable');
+    assert.doesNotMatch(JSON.stringify(result), /SYNTHETIC_HOST_NOTE|localContext|hostOnlyNote/);
+  }
+});
+
+test('declared nested graph fields survive closed draft validation', async (t) => {
+  const f = fixture(t);
+  await f.setup();
+  const workflow = {
+    ...draft.workflow,
+    stages: [
+      {
+        ...draft.workflow.stages[0],
+        pageImport: { version: 1, sourceId: 's', accountId: 'public', streamId: 'default' },
+        instructionChoice: { enabled: [], disabled: [], extra: '' },
+      },
+      {
+        id: 'next',
+        title: 'Проверка',
+        role: 'checks',
+        timeoutMs: 1000,
+        kind: 'external',
+        profile: { model: 'fixture', effort: 'low', instructions: '', skills: [], tools: [] },
+      },
+    ],
+    edges: [{ from: 'read', to: 'next', on: 'pass' }],
+  };
+  f.hooks.run = async (input) => {
+    f.hooks.result = input === undefined ? undefined : ({ ...draft, workflow } as JobSourceReadResult);
+  };
+  const result = await f.read({ filters: { query: 'x' } });
+  assert.ok(result.ok);
+  assert.deepEqual(result.sourceRead, { ...draft, workflow });
 });
 
 test('only declared public input reaches draft builder; private fields/raw command context fail closed', async (t) => {

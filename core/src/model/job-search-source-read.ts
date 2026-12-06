@@ -11,3 +11,9 @@ export type JobSourceReadResult = { state: 'input'; schema: ValueSchema } | { st
 export interface JobSourceReadPort {
   prepareSourceRead(projectId: string, request: JobSourceReadRequest): Promise<JobSourceReadResult>;
 }
+
+/** Host-only synchronous lease over current project membership/access and verified roots. */
+export interface JobSourceReadAuthority {
+  assertCurrent(): void;
+}
+export type JobSourceReadAuthorityFactory = (projectId: string) => JobSourceReadAuthority;
