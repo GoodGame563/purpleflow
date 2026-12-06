@@ -5,7 +5,7 @@ import { Button, Field, TextArea } from '../../components/ui';
 import { cleanErr } from '../../lib/api';
 import { duration } from '../../lib/format';
 import { parseEvidence, ROLE_OPTIONS } from './draft';
-import { hasUnlimitedCycles, isOrdinaryRun } from './operations';
+import { hasUnlimitedCycles, hasUnknownAdapterOutcome, isOrdinaryRun } from './operations';
 import { RunInstructions } from './Instructions';
 import { InstructionQuestions, type AnswerInstruction } from './InstructionQuestions';
 
@@ -221,16 +221,23 @@ export function RunDetails({
           <div className="harness-retry">
             <Button
               icon={<RotateCcw size={15} />}
-              disabled={!selectionReady || (!hasUnlimitedCycles(run) && run.cycle >= 6) || Boolean(run.quarantineReason)}
+              disabled={
+                !selectionReady ||
+                hasUnknownAdapterOutcome(run) ||
+                (!hasUnlimitedCycles(run) && run.cycle >= 6) ||
+                Boolean(run.quarantineReason)
+              }
               busy={busy}
               onClick={retry}
             >
               Новый цикл
             </Button>
             <span className="harness-meta">
-              {!hasUnlimitedCycles(run) && run.cycle >= 6
-                ? 'Достигнут предел шести циклов. Нужен разбор результатов'
-                : 'Повторит исходный снимок сценария с причинами предыдущего отказа'}
+              {hasUnknownAdapterOutcome(run)
+                ? 'Исход операции адаптера неизвестен. Сначала требуется сверка; новый цикл недоступен.'
+                : !hasUnlimitedCycles(run) && run.cycle >= 6
+                  ? 'Достигнут предел шести циклов. Нужен разбор результатов'
+                  : 'Повторит исходный снимок сценария с причинами предыдущего отказа'}
             </span>
           </div>
         )}

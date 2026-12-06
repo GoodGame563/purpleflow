@@ -117,6 +117,7 @@ let raw='';process.stdin.setEncoding('utf8');process.stdin.on('data',x=>raw+=x);
  const r=JSON.parse(raw); fs.appendFileSync('calls.txt',r.method+'\\n');
  const common={protocol:1,method:r.method,key:r.key,operation:r.operation};
  ${mode === 'slow-read' ? "if(r.method==='execute'&&r.input.text!=='fast'){fs.writeFileSync('execute-started','x');setTimeout(()=>{fs.writeFileSync('execute-finished','x');process.stdout.write(JSON.stringify({...common,state:'succeeded',output:{text:'late'},artifacts:{}}));},3000);return;}" : ''}
+ ${mode === 'slow-preflight' ? "if(r.method==='preflight'&&r.input.text==='slow'){fs.writeFileSync('preflight-started','x');setTimeout(()=>{fs.writeFileSync('preflight-finished','x');process.stdout.write(JSON.stringify({...common,state:'ready',checked:['runtime','config','connection']}));},3000);return;}" : ''}
  ${mode === 'retry-once' ? "if(r.method==='execute'&&!fs.existsSync('failed-once')){fs.writeFileSync('failed-once','x');process.exit(1);return;}" : ''}
  ${mode === 'pending-write' ? "if(r.method==='execute'&&r.operation==='write'){process.stdout.write(JSON.stringify({...common,state:'pending',externalId:'local-pending'}));return;}" : ''}
  process.stdout.write(JSON.stringify({...common,...(r.method==='preflight' ?
@@ -596,6 +597,49 @@ test('stopping a later real adapter stage preserves the earlier validated result
     );
     await delay(3200);
     assert.equal(fs.existsSync(path.join(work, 'execute-finished')), false);
+    assert.equal(host.modelCalls(), 0);
+  } finally {
+    await host.close();
+  }
+});
+
+test('stopping the second preflight preserves the first success and permits an explicit new cycle without false unknowns', async (t) => {
+  const f = await fixture(t);
+  const connection = await f.register(f.packageDir('multi-preflight-stop-package', 'slow-preflight'));
+  await f.service.close();
+  const host = coreFor(f);
+  try {
+    const workflow = stageWorkflow(connection);
+    const first = workflow.stages[0];
+    if (first.kind !== 'program') assert.fail();
+    first.adapterCall!.input = { text: 'fast' };
+    workflow.stages.push({
+      ...structuredClone(first),
+      id: 'later-check',
+      title: 'Slow second preflight',
+      adapterCall: { ...first.adapterCall!, input: { text: 'slow' } },
+    });
+    await host.core.saveHarnessWorkflow(f.repo, workflow);
+    const initial = await host.core.startHarnessRun(f.repo, 'Fast then slow preflight', workflow);
+    const work = path.join(f.dataDir, 'adapters', 'work', connection.record.connectionId);
+    const deadline = Date.now() + 20000;
+    while (!fs.existsSync(path.join(work, 'preflight-started'))) {
+      assert.ok(Date.now() < deadline, 'Second preflight must start');
+      await delay(25);
+    }
+    const running = await host.core.getHarnessRun(initial.id);
+    const earlier = structuredClone(running!.attempts[0].stages[0]);
+    const stopped = await host.core.stopHarnessRun(initial.id);
+    assert.deepEqual(stopped.attempts[0].stages[0], earlier);
+    assert.equal(stopped.attempts[0].stages[1].unknown, undefined);
+    assert.equal(stopped.attempts[0].stages[1].adapterOperation?.code, 'STOPPED_BEFORE_SEND');
+    const calls = fs.readFileSync(path.join(work, 'calls.txt'), 'utf8').trim().split('\n');
+    assert.equal(calls.filter((method) => method === 'execute').length, 1);
+    assert.equal(fs.existsSync(path.join(work, 'preflight-finished')), false);
+    const retried = await host.core.retryHarnessRun(initial.id);
+    assert.equal(retried.cycle, 2);
+    assert.equal(retried.status, 'passed');
+    assert.deepEqual(retried.attempts[0].stages[0], earlier);
     assert.equal(host.modelCalls(), 0);
   } finally {
     await host.close();

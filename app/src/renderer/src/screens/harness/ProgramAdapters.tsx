@@ -167,7 +167,13 @@ export function ProgramAdapters({
           input,
         }
       : null;
-  const checked = preflight?.binding === JSON.stringify(binding) ? preflight.reply : undefined;
+  const readinessKey = JSON.stringify({
+    binding,
+    epoch: selected?.record.epoch,
+    trusted: selected?.record.trusted,
+    revoked: selected?.record.revoked,
+  });
+  const checked = selected?.record.trusted && !selected.record.revoked && preflight?.binding === readinessKey ? preflight.reply : undefined;
   const act = (row: AdapterOperationRow, action: Parameters<ProgramAdaptersApi['actProgramAdapter']>[3]) =>
     void performLong(
       `${action}:${row.key}`,
@@ -441,7 +447,7 @@ export function ProgramAdapters({
                       void performLong(
                         'preflight',
                         () => api.preflightProgramAdapter(projectPath, binding),
-                        (reply) => setPreflight({ binding: JSON.stringify(binding), reply }),
+                        (reply) => setPreflight({ binding: readinessKey, reply }),
                       )
                     }
                   >
@@ -551,7 +557,7 @@ export function ProgramAdapters({
                 </pre>
               </details>
               <div className="harness-schedule-actions">
-                {row.state === 'ask' && (
+                {row.context.source !== 'stage' && row.state === 'ask' && (
                   <>
                     <Button tone="approve" onClick={() => act(row, 'approve')}>
                       Разрешить эту отправку
@@ -561,10 +567,18 @@ export function ProgramAdapters({
                     </Button>
                   </>
                 )}
-                {['unknown', 'pending', 'absent'].includes(row.state) && (
+                {row.context.source !== 'stage' && ['unknown', 'pending', 'absent'].includes(row.state) && (
                   <Button onClick={() => act(row, 'reconcile')}>Сверить статус</Button>
                 )}
-                {['failed', 'absent'].includes(row.state) && <Button onClick={() => act(row, 'retry')}>Проверить безопасный повтор</Button>}
+                {row.context.source !== 'stage' && ['failed', 'absent'].includes(row.state) && (
+                  <Button onClick={() => act(row, 'retry')}>Проверить безопасный повтор</Button>
+                )}
+                {row.context.source === 'stage' && ['ask', 'unknown', 'pending', 'absent', 'failed'].includes(row.state) && (
+                  <p className="harness-meta">
+                    Операция принадлежит этапу. Отдельные повтор и сверка из этой истории пока недоступны; при неизвестном исходе новый цикл
+                    заблокирован.
+                  </p>
+                )}
                 {['queued', 'dispatching', 'pending', 'unknown'].includes(row.state) && (
                   <Button onClick={() => act(row, 'stop')}>Остановить локальную работу</Button>
                 )}

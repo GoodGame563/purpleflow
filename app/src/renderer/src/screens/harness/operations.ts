@@ -1,5 +1,8 @@
 import type { HarnessEvidence, HarnessRun } from '@purpleflow/core';
 
+export const hasUnknownAdapterOutcome = (run: HarnessRun): boolean =>
+  run.attempts.some((attempt) => attempt.stages.some((row) => Boolean(row.adapterOperationKey && row.unknown)));
+
 export const isOrdinaryRun = (run: HarnessRun): boolean =>
   run.workflow.version === 1 &&
   run.workflow.stages.length === 1 &&
@@ -200,6 +203,7 @@ export class HarnessOperations {
       run &&
       (run.status === 'failed' || run.status === 'blocked' || (run.status === 'interrupted' && run.workflow.version !== 2)) &&
       !(run.joint && (run.joint.phase === 'issued' || run.status === 'interrupted')) &&
+      !hasUnknownAdapterOutcome(run) &&
       (hasUnlimitedCycles(run) || run.cycle < 6),
     );
   }
