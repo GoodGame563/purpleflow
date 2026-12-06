@@ -38,6 +38,10 @@ interface JobApplicationOption {
   title: string;
   connectionId: string;
   connectionRevision: string;
+  connectionEpoch: number;
+  configHash: string;
+  packageDigest: string;
+  operation: string;
   accountId: string;
   destination: string;
   policyEpoch: number;
@@ -97,3 +101,11 @@ interface JobApplicationPort {
 На локальном зарегистрированном стенде: preparation сохраняет точные refs/hash/intent; Forbidden и Ask дают ноль effect до решения; одобрение связывается с exact operation seq; Automatic остаётся в выданной области; новые profile/CV versions не меняют подготовленное; timeout/restart сохраняет тот же intent, read-only reconcile находит внешнюю receipt, второй execute отсутствует; смена account/policy блокирует старую выдачу; другой CV/alias не обходит unknown; недоступный status не превращается в успех. Схема старого профиля проверяется на копии с backup/restore. Реальные аккаунты, отклики, письма и входы в разработке запрещены.
 
 Контракт требует подтверждения узкой точки injection и domain guard от 05. После согласования — реализация, scoped проверки и отдельное source review; Terra и финальный аудит только на целом 09. Документ не переводит ACCEPT/JWS в accepted.
+
+## Согласование с 05, 06.12.2026
+
+05 подтвердил injection `JobSearchDependencies.applications: JobApplicationPort`, создаваемый в trusted Orchestrator поверх ProgramAdapters. Leaf 09 может реализовываться с этим портом и закрытым отсутствием портов. Два CoreApi метода сохраняются; общий код меняет только 05.
+
+05 берёт малое расширение существующего журнала: private `domainTargetKey` от квалифицированного provider/account/vacancy resolver сохраняется в AdapterJournalRecord. Begin и последний pre-spawn guard сравнивают ключ по всем profile rows, включая другие проекты и aliases; unresolved write не обходится новым CV или intent. Это не второй журнал. При недоказанной identity/resolver option остаётся unavailable. Legacy unresolved rows без нового ключа нельзя молча считать отсутствующими: невозможность доказать их target закрывает выдачу до сверки/qualification.
+
+Option дополнительно фиксирует общий connectionEpoch, configHash, packageDigest и operation, поскольку смена config/secret binding может не менять package revision или конкретный mode. Binder и submit сверяют точный snapshot вместе с policyEpoch/trustEpoch; секреты и их reference IDs в DTO не входят. Сам qualification/provider mapping ещё должен быть подключён и проверен: leaf-тесты не подменяют общей проверки guard 05 на объединённом кандидате.
