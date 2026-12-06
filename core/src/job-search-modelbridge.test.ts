@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { filterJobVacancy, JobSearchModelBridge, type JobAnalysisRequest, type JobModelPort } from './services/job-search-modelbridge.js';
+
+const profile = {
+  id: 'profile',
+  version: 1,
+  createdAt: '2026-12-06T00:00:00.000Z',
+  name: 'Инженер',
+  directions: ['Backend'],
+  constraints: [],
+  preferences: ['Удалённо'],
+  notes: 'Возможно, неполная неделя',
+};
+const vacancy = {
+  reference: { sourceId: 'fixture', accountId: 'owner', id: 'a', version: '1' },
+  title: 'Backend',
+  text: 'Работа над сервисом',
+  company: 'Fixture',
+  location: '',
+  employment: 'full',
+};
+const request = (): JobAnalysisRequest => ({
+  projectId: 'p',
+  logicVersion: 'evaluation-1',
+  task: { kind: 'vacancy-evaluation', profile, vacancy },
+});
+const generated = { summary: 'Подходит по направлению', score: 80, sections: [], proposedConstraints: [], unsupportedClaims: [] };
+function fixture(t: { after(fn: () => void): void }, port: JobModelPort) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-job-analysis-'));
+  const bridges: JobSearchModelBridge[] = [];
+  t.after(() => {
+    for (const bridge of bridges) {
+      try {
+        bridge.close();
+      } catch {
+        /* Already closed for restart. */
+      }
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return () => {
+    const bridge = new JobSearchModelBridge(dir, port);
+    bridges.push(bridge);
+    return bridge;
+  };
+}
+test('unchanged and parallel inputs call the runner once, restart reuses the saved result, cost remains unknown', async (t) => {
+  let calls = 0;
+  let access = 0;
+  const open = fixture(t, {
+    authorize: async () => {
+      access++;
+    },
+    run: async () => {
+      calls++;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      return { output: generated, measurement: { modelCalls: 1, inputTokens: 10, outputTokens: 5, costUsd: null } };
+    },
+  });
+  let bridge = open();
+  const [first, second] = await Promise.all([bridge.analyze(request()), bridge.analyze(request())]);
+  assert.equal(calls, 1);
+  assert.equal(first.runnerCalls + second.runnerCalls, 1);
+  assert.equal(first.key, second.key);
+  assert.equal(second.measurement.costUsd, null);
+  bridge.close();
+  bridge = open();
+  const repeated = await bridge.analyze(request());
+  assert.equal(calls, 1);
+  assert.equal(repeated.modelCalls, 0);
+  assert.equal(repeated.cacheHit, true);
+  assert.equal(access, 3);
+});
+test('only changed vacancy/profile/material/logic keys are recomputed while prior history remains reusable', async (t) => {
+  let calls = 0;
+  const bridge = fixture(t, {
+    authorize: async () => {},
+    run: async () => {
+      calls++;
+      return { output: generated, measurement: { modelCalls: 1, inputTokens: null, outputTokens: null, costUsd: null } };
+    },
+  })();
+  const a = request();
+  const b = request();
+  if (b.task.kind === 'vacancy-evaluation') b.task = { ...b.task, vacancy: { ...vacancy, reference: { ...vacancy.reference, id: 'b' } } };
+  await bridge.analyze(a);
+  await bridge.analyze(b);
+  assert.equal(calls, 2);
+  const changedA = structuredClone(a);
+  if (changedA.task.kind === 'vacancy-evaluation')
+    changedA.task.vacancy = { ...vacancy, reference: { ...vacancy.reference, version: '2' }, text: 'Изменённая задача' };
+  await bridge.analyze(changedA);
+  await bridge.analyze(b);
+  assert.equal(calls, 3);
+  const changedProfile = structuredClone(changedA);
+  if (changedProfile.task.kind === 'vacancy-evaluation')
+    changedProfile.task.profile = { ...profile, version: 2, preferences: ['Гибкий график'] };
+  await bridge.analyze(changedProfile);
+  await bridge.analyze(b);
+  assert.equal(calls, 4);
+  await bridge.analyze({ ...changedProfile, logicVersion: 'evaluation-2' });
+  assert.equal(calls, 5);
+  assert.equal((await bridge.analyze(a)).cacheHit, true);
+  assert.equal(calls, 5);
+});
+test('revoked access rejects even a cache hit and denied access never calls the runner', async (t) => {
+  let allowed = true;
+  let calls = 0;
+  const bridge = fixture(t, {
+    authorize: async () => {
+      if (!allowed) throw new Error('Access revoked');
+    },
+    run: async () => {
+      calls++;
+      return { output: generated, measurement: { modelCalls: 1, inputTokens: null, outputTokens: null, costUsd: null } };
+    },
+  })();
+  await bridge.analyze(request());
+  allowed = false;
+  await assert.rejects(bridge.analyze(request()), /Access revoked/);
+  assert.equal(calls, 1);
+});
+test('model cannot confirm wording or cite unknown facts, errors are not cached', async (t) => {
+  let invalid = true;
+  let calls = 0;
+  const bridge = fixture(t, {
+    authorize: async () => {},
+    run: async () => {
+      calls++;
+      return {
+        output: {
+          ...generated,
+          sections: [
+            { heading: 'Опыт', text: 'Новый текст', facts: invalid ? [{ id: 'invented', version: 1 }] : [], confirmedByOwner: false },
+          ],
+        },
+        measurement: { modelCalls: 1, inputTokens: null, outputTokens: null, costUsd: null },
+      };
+    },
+  })();
+  await assert.rejects(bridge.analyze(request()), /неподключённый/);
+  invalid = false;
+  const result = await bridge.analyze(request());
+  assert.equal(calls, 2);
+  assert.equal(result.output.sections[0].confirmedByOwner, false);
+});
+test('formal filters use only structured constraints and unknown fields remain visible without model work', () => {
+  const p = { ...profile, constraints: [{ field: 'title' as const, operator: 'contains' as const, value: 'backend' }] };
+  assert.equal(filterJobVacancy(vacancy, p).state, 'pass');
+  assert.equal(filterJobVacancy({ ...vacancy, title: 'Accountant' }, p).state, 'reject');
+  assert.equal(filterJobVacancy({ ...vacancy, title: '' }, p).state, 'unknown');
+  assert.equal(filterJobVacancy(vacancy, profile).state, 'pass');
+});
