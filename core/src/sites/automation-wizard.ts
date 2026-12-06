@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SiteAutomationApi, SiteBrief, SiteBriefInput, SiteRequestedOperation } from '../model/site-automation.js';
 
 export class SiteAutomationError extends Error {
-  constructor(readonly code: 'INVALID' | 'CONFLICT' | 'CORRUPT') {
+  constructor(readonly code: 'INVALID' | 'CONFLICT' | 'CORRUPT' | 'ACCESS') {
     super(code);
     this.name = 'SiteAutomationError';
   }
@@ -50,10 +50,21 @@ export function parseSiteBrief(url: string, goal: string): Pick<SiteBriefInput, 
     parsed.port ||
     labels.length < 2 ||
     labels.some((label) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) ||
-    !/^[a-z]+$/.test(labels.at(-1)!) ||
+    !/^(?:[a-z]+|xn--[a-z0-9-]+)$/.test(labels.at(-1)!) ||
     ['localhost', 'local', 'internal'].includes(labels.at(-1)!)
   )
     return fail('INVALID');
+  let publicPath = parsed.pathname;
+  for (let depth = 0; depth < 8; depth += 1) {
+    if (/[@\u0000-\u001f\u007f\\]/u.test(publicPath)) return fail('INVALID');
+    if (!/%[a-f0-9]{2}/i.test(publicPath)) break;
+    try {
+      publicPath = decodeURIComponent(publicPath);
+    } catch {
+      return fail('INVALID');
+    }
+    if (depth === 7 || /[@\u0000-\u001f\u007f\\]/u.test(publicPath)) return fail('INVALID');
+  }
   return { url: parsed.href, goal: text(goal, 2000, true) };
 }
 
@@ -129,7 +140,7 @@ export class SiteAutomationWizard implements SiteAutomationApi {
   private readonly db: DatabaseSync;
   constructor(
     dataDir: string,
-    private readonly ports: { assertProject(projectId: string): void | Promise<void>; now?: () => string },
+    private readonly ports: { assertProject(projectId: string): void; now?: () => string },
   ) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(path.join(dataDir, 'site-automations.sqlite'));
@@ -148,19 +159,31 @@ export class SiteAutomationWizard implements SiteAutomationApi {
       throw error;
     }
   }
+  private assertProject(projectId: string): void {
+    try {
+      // This synchronous private host guard must check current members/access generations.
+      // Thenables and predicate results are not authority, and are never awaited.
+      const result: unknown = this.ports.assertProject(projectId);
+      if (result !== undefined) fail('ACCESS');
+    } catch {
+      fail('ACCESS');
+    }
+  }
   async listSiteAutomations(projectId: string): Promise<SiteBrief[]> {
     identity(projectId);
-    await this.ports.assertProject(projectId);
+    this.assertProject(projectId);
     const rows = this.db
       .prepare(
         `SELECT id,revision,payload FROM site_briefs b WHERE project=? AND revision=(SELECT MAX(revision) FROM site_briefs v WHERE v.project=b.project AND v.id=b.id) ORDER BY id`,
       )
       .all(projectId) as { id: string; revision: number; payload: string }[];
-    return rows.map((row) => readBrief(row.payload, projectId, row.id, row.revision));
+    const briefs = rows.map((row) => readBrief(row.payload, projectId, row.id, row.revision));
+    this.assertProject(projectId);
+    return briefs;
   }
   async saveSiteAutomation(projectId: string, value: SiteBriefInput, expectedRevision: number): Promise<SiteBrief> {
     identity(projectId);
-    await this.ports.assertProject(projectId);
+    this.assertProject(projectId);
     const input = parseInput(value);
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || (!input.id && expectedRevision !== 0)) fail('INVALID');
     this.db.exec('BEGIN IMMEDIATE');
@@ -186,9 +209,11 @@ export class SiteAutomationWizard implements SiteAutomationApi {
         incidentId: null,
       };
       readBrief(JSON.stringify(brief), projectId, id, brief.revision);
+      this.assertProject(projectId);
       this.db
         .prepare('INSERT INTO site_briefs(project,id,revision,payload) VALUES(?,?,?,?)')
         .run(projectId, id, brief.revision, JSON.stringify(brief));
+      this.assertProject(projectId);
       this.db.exec('COMMIT');
       return brief;
     } catch (error) {

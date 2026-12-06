@@ -55,6 +55,8 @@ test('credentials, even empty query and fragment, local addresses and unsafe goa
     'https://site.internal/',
     'https://example.org:8443/',
     'https://example.org\\private',
+    'https://example.org/people/fixture%40example.invalid',
+    'https://example.org/people/fixture%2540example.invalid',
   ]) {
     assert.throws(
       () => parseSiteBrief(url, 'Проверять новости'),
@@ -62,6 +64,13 @@ test('credentials, even empty query and fragment, local addresses and unsafe goa
     );
   }
   for (const goal of ['', ' ', '\0secret', 'a'.repeat(2001)]) assert.throws(() => parseSiteBrief('https://example.org', goal));
+});
+test('international HTTPS domains and public non-English paths retain their canonical form', () => {
+  const url = 'https://пример.рф/новости';
+  const canonical = new URL(url).href;
+  assert.equal(parseSiteBrief(url, 'Читать новости').url, canonical);
+  assert.equal(parseSiteBrief(canonical, 'Читать новости').url, canonical);
+  assert.equal(decodeURIComponent(new URL(canonical).pathname), '/новости');
 });
 test('saving and listing drafts neither dispatch a task nor install a package, and reject invented authority', async () => {
   const { service } = fixture();
@@ -174,4 +183,77 @@ test('host-owned task/package/connection links survive reopen and an unresolved 
     (error: unknown) => error instanceof SiteAutomationError && error.code === 'CONFLICT',
   );
   assert.deepEqual(await reopened.listSiteAutomations('project-a'), [linked]);
+});
+test('only a synchronous undefined-returning project guard admits access; false and async guards never read or write', async () => {
+  const { dir, service } = fixture();
+  const saved = await service.saveSiteAutomation('project-a', input(), 0);
+  for (const guard of [() => false, () => Promise.resolve(), () => 'allowed']) {
+    const invalid = new SiteAutomationWizard(dir, { assertProject: guard as never });
+    services.push(invalid);
+    await assert.rejects(
+      invalid.listSiteAutomations('project-a'),
+      (error: unknown) => error instanceof SiteAutomationError && error.code === 'ACCESS',
+    );
+    await assert.rejects(
+      invalid.saveSiteAutomation('project-a', { ...input(), id: saved.id }, 1),
+      (error: unknown) => error instanceof SiteAutomationError && error.code === 'ACCESS',
+    );
+  }
+  assert.deepEqual(await service.listSiteAutomations('project-a'), [saved]);
+});
+test('revocation at final read publication or transactional commit denies exposure and rolls back a staged version', async () => {
+  const { dir, service } = fixture();
+  const saved = await service.saveSiteAutomation('project-a', input(), 0);
+  let calls = 0;
+  const gated = new SiteAutomationWizard(dir, {
+    assertProject() {
+      calls += 1;
+      if (calls === 2) throw new Error('private path must not escape');
+    },
+  });
+  services.push(gated);
+  await assert.rejects(
+    gated.listSiteAutomations('project-a'),
+    (error: unknown) => error instanceof SiteAutomationError && error.code === 'ACCESS' && !error.message.includes('private'),
+  );
+  calls = -1; // initial=0, pre-insert=1, pre-commit=2
+  await assert.rejects(
+    gated.saveSiteAutomation('project-a', { ...input(), id: saved.id, goal: 'Не должно сохраниться' }, 1),
+    (error: unknown) => error instanceof SiteAutomationError && error.code === 'ACCESS',
+  );
+  assert.deepEqual(await service.listSiteAutomations('project-a'), [saved]);
+});
+test('a synchronous operation finishes before queued revocation; subsequent operations are denied', async () => {
+  const { dir, service } = fixture();
+  const saved = await service.saveSiteAutomation('project-a', input(), 0);
+  let allowed = true;
+  let queued = false;
+  const order: string[] = [];
+  const gated = new SiteAutomationWizard(dir, {
+    assertProject() {
+      order.push('guard');
+      if (!allowed) throw new Error('revoked');
+      if (!queued) {
+        queued = true;
+        queueMicrotask(() => {
+          order.push('revoke');
+          allowed = false;
+        });
+      }
+    },
+  });
+  services.push(gated);
+  const pending = gated.listSiteAutomations('project-a');
+  assert.deepEqual(order, ['guard', 'guard'], 'there is no async gap between admission, SQLite read and final publication');
+  assert.deepEqual(await pending, [saved], 'the already admitted synchronous read is not retroactively cancelled');
+  assert.equal(allowed, false);
+  await assert.rejects(
+    gated.listSiteAutomations('project-a'),
+    (error: unknown) => error instanceof SiteAutomationError && error.code === 'ACCESS',
+  );
+  await assert.rejects(
+    gated.saveSiteAutomation('project-a', { ...input(), id: saved.id }, 1),
+    (error: unknown) => error instanceof SiteAutomationError && error.code === 'ACCESS',
+  );
+  assert.deepEqual(await service.listSiteAutomations('project-a'), [saved]);
 });

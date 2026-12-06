@@ -9,6 +9,20 @@ const toInput = (brief: SiteBrief): SiteBriefInput => ({
   goal: brief.goal,
   operations: brief.operations.map((operation) => ({ ...operation })),
 });
+const briefIdentity = (brief: SiteBrief) =>
+  JSON.stringify([
+    brief.id,
+    brief.projectId,
+    brief.revision,
+    brief.url,
+    brief.goal,
+    brief.operations.map(({ id, title, access }) => [id, title, access]),
+    brief.task && [brief.task.requestKey, brief.task.runId, brief.task.state],
+    brief.package && [brief.package.gitSha, brief.package.digest, brief.package.directory],
+    brief.connectionId,
+    brief.incidentId,
+    brief.createdAt,
+  ]);
 
 /** Host callbacks own task preparation and authority. Reading/editing this form never invokes them. */
 export function SiteAutomationWizard(props: {
@@ -31,8 +45,10 @@ function Wizard({ projectId, api, onPrepare, onOpenTask }: Parameters<typeof Sit
   const lock = useRef(false);
   const readEpoch = useRef(0);
   const dirty = !selected || JSON.stringify(input) !== JSON.stringify(toInput(selected));
+  const authoritative = loaded && Boolean(selected && briefs.some((brief) => briefIdentity(brief) === briefIdentity(selected)));
   const refresh = useCallback(async () => {
     const epoch = ++readEpoch.current;
+    setLoaded(false);
     try {
       const rows = await api.listSiteAutomations(projectId);
       if (alive.current && epoch === readEpoch.current) {
@@ -91,7 +107,7 @@ function Wizard({ projectId, api, onPrepare, onOpenTask }: Parameters<typeof Sit
     }
   }
   async function prepare() {
-    if (lock.current || !selected || selected.task || dirty || !onPrepare) return;
+    if (lock.current || !authoritative || !selected || selected.task || dirty || !onPrepare) return;
     lock.current = true;
     setBusy(true);
     setError('');
@@ -106,8 +122,10 @@ function Wizard({ projectId, api, onPrepare, onOpenTask }: Parameters<typeof Sit
           setNotice('Запрос подготовки передан. Готовность пакета подтверждается проверками и Git-версией в сохранённой задаче.');
       }
     } catch {
-      if (alive.current)
+      if (alive.current) {
+        setLoaded(false);
         setError('Исход подготовки не подтверждён. Обновите сохранённую задачу; повторный запуск может быть недоступен до сверки.');
+      }
     } finally {
       lock.current = false;
       if (alive.current) setBusy(false);
@@ -230,11 +248,14 @@ function Wizard({ projectId, api, onPrepare, onOpenTask }: Parameters<typeof Sit
         <Button disabled={busy || !loaded || !dirty} onClick={() => void save()}>
           Сохранить заявку
         </Button>
-        <Button disabled={busy || !selected || dirty || !onPrepare || Boolean(selected.task)} onClick={() => void prepare()}>
+        <Button
+          disabled={busy || !authoritative || !selected || dirty || !onPrepare || Boolean(selected.task)}
+          onClick={() => void prepare()}
+        >
           Создать адаптер
         </Button>
         {selected?.task && onOpenTask && (
-          <Button disabled={busy} onClick={() => onOpenTask(selected.task!.runId)}>
+          <Button disabled={busy || !authoritative} onClick={() => onOpenTask(selected.task!.runId)}>
             Открыть задачу
           </Button>
         )}
@@ -246,6 +267,12 @@ function Wizard({ projectId, api, onPrepare, onOpenTask }: Parameters<typeof Sit
         <p>
           Сохранена версия {selected.revision}.{' '}
           {selected.package ? `Пакет: Git ${selected.package.gitSha}.` : 'Проверенного пакета пока нет.'}
+        </p>
+      )}
+      {selected && !authoritative && (
+        <p role="status">
+          Выбранная версия не подтверждена текущим списком. Ввод остаётся в форме; обновите список и явно выберите актуальную версию перед
+          созданием адаптера.
         </p>
       )}
       {notice && <p role="status">{notice}</p>}
