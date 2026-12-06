@@ -726,7 +726,9 @@ export class HarnessService {
           continue;
         }
         const pendingBytes =
-          graphLock && savedRun && ownerText === `${owner}\nHARNESS_GRAPH_V2` ? fs.readFileSync(this.file(id), 'utf8') : undefined;
+          graphLock && savedRun && Number.isSafeInteger(owner) && owner > 0 && ownerText === `${owner}\nHARNESS_GRAPH_V2`
+            ? fs.readFileSync(this.file(id), 'utf8')
+            : undefined;
         const pendingRecovery =
           pendingBytes !== undefined &&
           savedRun &&
@@ -986,7 +988,7 @@ export class HarnessService {
         this.uncertainLocks.has(run.id) ||
         this.retainedLocks.has(run.id) ||
         !this.instructions?.pendingWait ||
-        run.workflow.stages.some((stage) => stage.kind !== 'program' || stage.pageImport)
+        run.workflow.stages.some((stage) => stage.kind !== 'program' || stage.pageImport || 'adapterCall' in stage)
       )
         return false;
       const rows = this.stages(run);
@@ -1002,6 +1004,7 @@ export class HarnessService {
           row.ownerPid !== undefined ||
           row.launchState !== undefined ||
           row.agentExecution ||
+          'adapterOperationKey' in row ||
           row.backgroundProgram ||
           row.assignment ||
           row.jointCheck ||

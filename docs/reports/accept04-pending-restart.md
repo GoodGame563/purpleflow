@@ -23,3 +23,11 @@ An already stranded lock is recoverable only for that same proven state, with an
 `D:/CodexTemp/accept04-pending-restart-negative-final.log`: 14/14 PASS after adding the explicit external-state negative and explicit revision assertion. It includes the expanded pending negative group plus the two existing meaningful compatibility tests: dead V2 external graph locks remain quarantined, and validated V1 PID-only recovery still works. The unchanged positive and race cases above were reused.
 
 Core test TypeScript, scoped ESLint/Prettier and diff-check PASS. Native helper, real Codex/model, live GUI, full check and build were not run. Independent source review and a fresh build/retest of the actual GUI wait are still required; ACCEPT-04 is not closed by this source correction.
+
+## R2 correction: valid PID and ordinary-program boundary
+
+Independent R1 REQUEST_CHANGES remains recorded: `D:/codex-evidence/accept04-pending-restart-review-0ff8b81/source-review.md`, SHA256 `889EAEE928A00138B55D716F1432B64FD407AC9902D24B8AC433A87380ACA002`. Its 2 P1 and 1 P2 findings are not superseded by the earlier positive test count.
+
+The shared mutation lock recovery now requires a positive safe-integer PID before its canonical-header and dead-owner checks. A negative PID cannot recover through an owner answer even if signal-0 reports ESRCH. The narrow program proof also explicitly excludes `adapterCall` stages and `adapterOperationKey` rows, preserving the agreed boundary when the independently developed 05 broker is merged.
+
+Targeted actual-child tests in `D:/CodexTemp/accept04-pending-restart-r2-full.log` confirm get + owner mutation reject the negative-PID lock with unchanged run/registry/header and zero effects. Both adapter-field negatives pass. GUI/native/model/full build/check were not run.

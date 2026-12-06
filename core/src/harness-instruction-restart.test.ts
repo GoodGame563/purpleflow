@@ -188,6 +188,18 @@ test('pending lock recovery rejects ambiguous headers, issued or unknown state, 
     registry = fs.readFileSync(f.registry);
   const mutations: [string, (run: HarnessRun) => void][] = [
     [
+      'adapter-stage',
+      (run) => {
+        Object.assign(run.workflow.stages[0]!, { adapterCall: {} });
+      },
+    ],
+    [
+      'adapter-operation',
+      (run) => {
+        Object.assign(run.attempts[0]!.stages[0]!, { adapterOperationKey: 'operation' });
+      },
+    ],
+    [
       'issued',
       (run) => {
         run.attempts[0]!.stages[0]!.launchState = 'issued';
@@ -354,4 +366,24 @@ test('recovery election refuses an owner or run change without deleting the chan
       assert.deepEqual(fs.readFileSync(f.registry), registry);
       assert.equal(fs.existsSync(f.marker('route')), false);
     });
+});
+
+test('negative PID cannot recover a pending graph through get or the owner mutation', async (t) => {
+  const f = await fixture(t),
+    runBytes = fs.readFileSync(f.file),
+    registry = fs.readFileSync(f.registry);
+  const malformed = '-7\nHARNESS_GRAPH_V2';
+  fs.writeFileSync(f.lock, malformed);
+  const core = f.open(),
+    state = JSON.parse(registry.toString()),
+    q = state.questions[0];
+  assert.ok((await core.getHarnessRun(f.run.id))?.quarantineReason);
+  await assert.rejects(
+    () => core.answerHarnessInstructionQuestion(f.project, f.run.id, 1, f.run.attempts[0]!.stages[0]!.executionId!, q.id, state.rev, true),
+    /quarantined|manual verification/,
+  );
+  assert.equal(fs.readFileSync(f.lock, 'utf8'), malformed);
+  assert.deepEqual(fs.readFileSync(f.file), runBytes);
+  assert.deepEqual(fs.readFileSync(f.registry), registry);
+  assert.equal(fs.existsSync(f.marker('route')), false);
 });
