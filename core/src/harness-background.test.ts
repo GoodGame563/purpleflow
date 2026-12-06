@@ -1,3 +1,5 @@
+import { Orchestrator } from './orchestrator.js';
+import type { CoreSettings } from './types.js';
 import { createInstructionService } from './services/instructions.js';
 import { HarnessInstructions } from './services/harness-instructions.js';
 import { ProjectMembersService } from './services/project-members.js';
@@ -170,6 +172,10 @@ async function fixture(t: TestContext, page = true, loop = false, pageSize = 3, 
     project,
     snapshot,
     effects,
+    get instructions() {
+      return instructions;
+    },
+    questions: (run: HarnessRun) => instructionPort().questions(project, run, run.cycle),
     get analysisCalls() {
       return analysisCalls;
     },
@@ -849,5 +855,52 @@ test('missing, altered or oversized input cursors quarantine without inferring l
     assert.equal(await f.service.recoverClaim(f.claim, f.snapshot), 'quarantined');
     assert.deepEqual(f.journal.bindings.activeClaims()[0], f.claim);
     assert.deepEqual(fs.readFileSync(file), before);
+  }
+});
+
+test('public scheduled owner answer returns the same sanitized projection as history after a private page receipt', async (t) => {
+  const f = await fixture(t);
+  f.instructions.saveDocument(f.instructions.revision, {
+    id: 'page-rule',
+    level: 'global',
+    owner: 'global',
+    text: 'Only page one is pre-authorized.',
+    rules: [{ key: 'page', scope: 'python', value: '1', quote: 'Only page one is pre-authorized.' }],
+  });
+  await f.service.beginClaim(f.claim, f.snapshot);
+  const waiting = (await f.settled()).run!;
+  assert.equal(waiting.attempts[0]!.stages[0]!.instructionGate?.state, 'waiting');
+  assert.equal(f.effects.length, 1);
+  const questions = await f.questions(waiting);
+  const question = questions.questions.find((question) => question.status === 'pending')!;
+  const core = new Orchestrator({
+    dataDir: f.data,
+    env: process.env,
+    promptsDir: path.resolve('core/prompts'),
+    getSettings: () => ({ toolPaths: { git: 'git' } }) as CoreSettings,
+  });
+  // Use the real bound scheduled service with its inert owner fixture. No new
+  // helper or second journal is created by the public facade in this probe.
+  Object.defineProperty(core, 'harness', { value: f.service });
+  try {
+    const result = await core.answerHarnessInstructionQuestion(
+      f.project,
+      waiting.id,
+      1,
+      waiting.attempts[0]!.stages[0]!.executionId!,
+      question.id,
+      questions.revision,
+      true,
+    );
+    const row = result.attempts[0]!.stages[0]!;
+    assert.equal(row.backgroundProgram, undefined);
+    assert.ok(row.backgroundSummary && row.backgroundSummary.pages >= 1);
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PAGE_VALUE|previousCursor|localStop/);
+    assert.match(fs.readFileSync(path.join(f.data, 'harness', 'runs', waiting.id + '.json'), 'utf8'), /PRIVATE_PAGE_VALUE/);
+    assert.equal((await f.settled()).run!.status, 'passed');
+    assert.equal(f.effects.length, 2);
+    assert.equal(f.analysisCalls, 0);
+  } finally {
+    core.kernel.closeMemoryServices();
   }
 });

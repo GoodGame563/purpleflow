@@ -43,3 +43,9 @@ Core test TypeScript, renderer TypeScript, scoped ESLint/Prettier и diff-check 
 Первое исправление: агент получает frozen effectiveText плюс отдельный scoped контекст подтверждённых owner exceptions для точно совпадающих snapshot/attempt/stage/action/scope/effect/order/plan. Контекст содержит цитаты, ID/версии документов и question ID. Disclosure-решения и другие действия исключены; постоянный snapshot и ACL не изменены. Программные command/args не меняются.
 
 Новый named real-Git/synthetic-callback контроль `agent receives the exact scoped owner exception…`: 1/1 PASS, `D:/CodexTemp/accept04-owner-exception-input.log`. В actual systemPrompt есть owner answer для правильного action, snapshot и document version остались прежними, другой executionId получает только frozenText. Один synthetic checker и один synthetic executor; native/model/GUI не запускались. Scoped core test types/lint/format/diff-check PASS. Остальные finding R1 остаются в работе.
+
+## Source correction: scheduled answer public DTO
+
+Фоновый ответ возвращается через существующий publicBackgroundRun, как get/list: закрытые backgroundProgram/commands/wire/receipt и page output не проходят в GUI, измеренная backgroundSummary сохраняется. Приватный run journal не меняется этой проекцией.
+
+Новый public-facade regression после первой страницы и до ответа второй: 1/1 PASS, `D:/CodexTemp/accept04-scheduled-answer-dto.log`. Настоящие Harness/InstructionService/Git/SQLite, инертный synthetic owner; после ответа две страницы имеют по одному эффекту, private journal содержит исходный canary, ответ API — нет. Ноль analyzer calls, без native/Python/model/GUI. Scoped core test types/lint/format/diff-check PASS. Lifecycle ожидания scheduler исправляется отдельно.

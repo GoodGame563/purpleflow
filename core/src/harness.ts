@@ -3066,7 +3066,10 @@ export class HarnessService {
       delete row.ownerPid;
       delete row.launchState;
     };
-    if (snapshot.workflow.version === 2) return this.graphStep(id, change);
+    if (snapshot.workflow.version === 2) {
+      const resumed = await this.graphStep(id, change);
+      return resumed.background ? publicBackgroundRun(resumed) : resumed;
+    }
     const run = await this.locked(id, async () => {
       const current = this.load(id)!;
       await this.inspect(current);
