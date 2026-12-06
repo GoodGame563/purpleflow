@@ -125,6 +125,7 @@ export function StageObservability({ row, executor }: { row: HarnessRunObservati
 }
 
 export function RunObservability({ run, view }: { run: HarnessRun; view: HarnessRunObservationView }) {
+  const titles = new Map(run.workflow.stages.map((stage) => [stage.id, stage.title]));
   const [cycle, setCycle] = useState('');
   const [stageId, setStageId] = useState('');
   const [status, setStatus] = useState('');
@@ -214,7 +215,7 @@ export function RunObservability({ run, view }: { run: HarnessRun; view: Harness
         {visible.map((row) => (
           <li key={`${row.cycle}:${row.index}`}>
             <a href={`#harness-stage-${run.id}-${row.cycle}-${row.index}`}>
-              Цикл {row.cycle} · {run.workflow.stages.find((stage) => stage.id === row.stageId)?.title ?? row.stageId} · {row.status}
+              Цикл {row.cycle} · {titles.get(row.stageId) ?? row.stageId} · {row.status}
             </a>
           </li>
         ))}

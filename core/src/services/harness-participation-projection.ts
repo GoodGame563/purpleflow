@@ -3,7 +3,7 @@ import { canonical } from '../adapters/schema.js';
 import type { HarnessRun } from '../model/harness.js';
 import type { ParticipationBlocker, ParticipationStore } from '../model/background.js';
 import type { HarnessNotificationStore } from '../background/notification-delivery.js';
-import { harnessExecutionRef } from './harness-execution-ref.js';
+import { indexHarnessExecutions } from './harness-execution-ref.js';
 
 /** Host-only after-save projection. It never grants rights, answers questions, dispatches or resumes a run. */
 export function synchronizeHarnessParticipation(
@@ -12,10 +12,11 @@ export function synchronizeHarnessParticipation(
   notifications: Pick<HarnessNotificationStore, 'projectionSequence'>,
   now: number,
 ): void {
+  const references = indexHarnessExecutions(run);
   for (const attempt of run.attempts) {
     for (let index = 0; index < attempt.stages.length; index++) {
       const row = attempt.stages[index];
-      const executionId = harnessExecutionRef(run, attempt.cycle, index);
+      const executionId = references.get(attempt.cycle, index);
       if (!executionId) continue;
       const source = { project: run.projectPath, kind: 'graph' as const, id: `${run.id}:${executionId}` };
       let blocker: ParticipationBlocker | null = null;
@@ -59,7 +60,7 @@ export function synchronizeHarnessParticipation(
             cycle: attempt.cycle,
             stageId: row.stageId,
             executionId,
-            attempt: attempt.stages.slice(0, index + 1).filter((candidate) => candidate.stageId === row.stageId).length,
+            attempt: references.ordinal(attempt.cycle, index)!,
           },
           scheduleId: run.background?.claim.scheduleId ?? null,
           reason,

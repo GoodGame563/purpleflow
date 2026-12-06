@@ -1,5 +1,11 @@
 import { useRef, useState } from 'react';
-import { harnessExecutionRef, projectHarnessRun, type HarnessEvidence, type HarnessRun, type HarnessStageResult } from '@purpleflow/core';
+import {
+  indexHarnessExecutions,
+  projectHarnessRun,
+  type HarnessEvidence,
+  type HarnessRun,
+  type HarnessStageResult,
+} from '@purpleflow/core';
 import { RotateCcw } from 'lucide-react';
 import { Button, Field, TextArea } from '../../components/ui';
 import { cleanErr } from '../../lib/api';
@@ -134,6 +140,9 @@ export function RunDetails({
 }) {
   const ordinaryRun = isOrdinaryRun(run);
   const observations = projectHarnessRun(run);
+  const references = indexHarnessExecutions(run);
+  const stagesById = new Map(run.workflow.stages.map((stage) => [stage.id, stage]));
+  const observationsByPosition = new Map(observations.rows.map((row) => [`${row.cycle}:${row.index}`, row]));
   const [artifactError, setArtifactError] = useState('');
   const currentRun = useRef(run.id);
   currentRun.current = run.id;
@@ -142,7 +151,7 @@ export function RunDetails({
         attempt.stages.map((result) => ({
           attempt,
           result,
-          stage: run.workflow.stages.find((item) => item.id === result.stageId),
+          stage: stagesById.get(result.stageId),
         })),
       )
     : [];
@@ -274,8 +283,7 @@ export function RunDetails({
           <ul className="harness-run-graph-edges">
             {run.workflow.edges.map((edge, index) => (
               <li key={`${index}:${edge.from}:${edge.to}`}>
-                {run.workflow.stages.find((stage) => stage.id === edge.from)?.title ?? edge.from} →{' '}
-                {run.workflow.stages.find((stage) => stage.id === edge.to)?.title ?? edge.to} ·{' '}
+                {stagesById.get(edge.from)?.title ?? edge.from} → {stagesById.get(edge.to)?.title ?? edge.to} ·{' '}
                 {'maxReturns' in edge
                   ? `возврат после отказа, до ${edge.maxReturns} раз`
                   : edge.on === 'pass'
@@ -300,10 +308,10 @@ export function RunDetails({
           />
           <ol className="harness-timeline">
             {attempt.stages.map((result, resultIndex) => {
-              const stage = run.workflow.stages.find((s) => s.id === result.stageId);
+              const stage = stagesById.get(result.stageId);
               const rowId = result.executionId ?? result.stageId;
-              const artifactExecution = harnessExecutionRef(run, attempt.cycle, resultIndex);
-              const pass = attempt.stages.slice(0, resultIndex + 1).filter((row) => row.stageId === result.stageId).length;
+              const artifactExecution = references.get(attempt.cycle, resultIndex);
+              const pass = references.ordinal(attempt.cycle, resultIndex) ?? 0;
               const awaitingExternal =
                 attempt.cycle === run.cycle &&
                 !run.stop &&
@@ -371,7 +379,7 @@ export function RunDetails({
                     )}
                   </dl>
                   <StageObservability
-                    row={observations.rows.find((row) => row.cycle === attempt.cycle && row.index === resultIndex)!}
+                    row={observationsByPosition.get(`${attempt.cycle}:${resultIndex}`)!}
                     executor={stage?.kind === 'program' ? 'Программа' : stage?.kind === 'agent' ? 'Codex CLI' : 'Внешний отчёт'}
                   />
                   {result.exitCode != null && (

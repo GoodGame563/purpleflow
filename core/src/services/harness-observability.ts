@@ -176,10 +176,11 @@ export function projectHarnessRun(run: HarnessRun, now = Date.now()) {
   const active: Interval[] = [];
   const waiting: Interval[] = [];
   const scripted: Interval[] = [];
+  const stages = new Map(run.workflow.stages.map((stage) => [stage.id, stage]));
   const rows = run.attempts.flatMap((attempt) =>
     attempt.stages.map((result, index) => {
       const row = result as ObservedRow;
-      const stage = run.workflow.stages.find((stage) => stage.id === row.stageId);
+      const stage = stages.get(row.stageId);
       const sealed = timestamp(row.observation?.attemptEndedAt);
       const rowEnd = Number.isFinite(sealed) ? Math.min(end, sealed) : attempt.cycle === run.cycle ? end : null;
       const work = intervals(row, 'running', rowEnd);

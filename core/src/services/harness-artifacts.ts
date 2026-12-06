@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { HarnessRun } from '../model/harness.js';
-import { harnessExecutionRef } from './harness-execution-ref.js';
+import { indexHarnessExecutions } from './harness-execution-ref.js';
 
 const contains = (root: string, target: string) => {
   const relative = path.relative(root, target);
@@ -49,9 +49,8 @@ export function resolveHarnessArtifact(
   if (!Number.isSafeInteger(cycle) || !Number.isSafeInteger(artifactIndex) || artifactIndex < 0 || !executionId)
     throw new Error('Invalid artifact reference');
   const attempts = run.attempts.filter((attempt) => attempt.cycle === cycle);
-  const rows = attempts.flatMap((attempt) =>
-    attempt.stages.filter((_row, index) => harnessExecutionRef(run, cycle, index) === executionId),
-  );
+  const references = indexHarnessExecutions(run);
+  const rows = attempts.flatMap((attempt) => attempt.stages.filter((_row, index) => references.get(cycle, index) === executionId));
   if (attempts.length !== 1 || rows.length !== 1) throw new Error('Artifact attempt is missing or ambiguous');
   const artifact = rows[0].artifacts[artifactIndex];
   localPath(artifact, false);
