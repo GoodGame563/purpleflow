@@ -39,6 +39,23 @@ function pendingRecord(key: string): Omit<AdapterJournalRecord, 'version'> {
   };
 }
 
+test('journal rejects non-string external identity metadata before public projection', (t) => {
+  const dir = temp(t),
+    journal = new AdapterJournal(dir, true);
+  t.after(() => journal.close());
+  for (const field of ['code', 'externalId', 'url', 'event.externalId'] as const) {
+    const record = pendingRecord(randomUUID());
+    record.row.call.intent = record.row.key;
+    if (field === 'event.externalId')
+      record.events = [
+        { id: 'notice-1', kind: 'sent', canonical: '{}', at: new Date().toISOString(), externalId: { private: 'invalid' } as never },
+      ];
+    else record.row[field] = { private: 'invalid' } as never;
+    assert.throws(() => journal.create(record), { code: 'JOURNAL_CORRUPT' });
+  }
+  assert.equal(journal.list().length, 0);
+});
+
 test('native WRITE ref can be attached only to a currently active explicitly unissued write attempt', (t) => {
   const dir = temp(t),
     journal = new AdapterJournal(dir, true);

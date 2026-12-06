@@ -6,7 +6,7 @@ import type { ProgramAdapterConnection, ProgramAdapterRegistration } from '../mo
 import { AdapterConnectionStore } from '../adapters/connections.js';
 import { inspect, install, verifyInstalledPackage } from '../adapters/packages.js';
 import { canonical, validate } from '../adapters/schema.js';
-import { AdapterService, type AdapterServiceConnection, type AdapterServicePorts } from '../adapters/service.js';
+import { AdapterService, AdapterServiceError, type AdapterServiceConnection, type AdapterServicePorts } from '../adapters/service.js';
 import { invoke, type AdapterOwnedInvocation } from '../adapters/transport.js';
 import type { LocalOwnerPort } from '../windows-receipts.js';
 import type { ProjectMembersService } from './project-members.js';
@@ -646,7 +646,8 @@ export class ProgramAdapters {
     if (action === 'reconcile') return this.operations.reconcile(ctx, key);
     if (action === 'retry') return this.operations.retry(ctx, key, seq);
     if (action === 'stop') {
-      return this.operations.stop(ctx, key);
+      if (row.seq !== seq) throw new AdapterServiceError('SEQUENCE');
+      return this.operations.stop(ctx, key, seq);
     }
     return fail('ADAPTER_ACTION');
   }
