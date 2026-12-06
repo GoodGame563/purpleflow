@@ -47,7 +47,7 @@ export function OperationRecovery({ row, connection }: { row: AdapterOperationRo
   const guidance = operationRecovery(row, connection);
   const events = row.events ?? [];
   return (
-    <section aria-label={`Восстановление операции ${row.key}`}>
+    <section className="harness-wrap" aria-label={`Восстановление операции ${row.key}`}>
       {events.length ? (
         <>
           <ol aria-label={`События операции ${row.key}`}>
