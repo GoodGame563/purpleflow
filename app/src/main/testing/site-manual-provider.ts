@@ -21,6 +21,7 @@ export interface SiteManualProvider {
 interface BrowserSession {
   csrf: string;
   account: Account | null;
+  expiresAt: number | null;
 }
 interface Grant {
   binding: Readonly<SiteManualProviderBinding>;
@@ -33,6 +34,7 @@ class HttpFailure extends Error {
   }
 }
 const token = () => randomBytes(32).toString('base64url');
+const AUTH_TTL_SECONDS = 3600;
 const isToken = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 function exact(value: unknown, keys: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('SITE_MANUAL_INVALID_BINDING');
@@ -112,7 +114,18 @@ export async function startSiteManualProvider(): Promise<SiteManualProvider> {
     if (matches.length !== 1) return null;
     const key = matches[0].slice(cookieName.length + 1),
       session = isToken(key) ? sessions.get(key) : undefined;
+    if (session?.account && (session.expiresAt === null || !Number.isFinite(session.expiresAt) || Date.now() >= session.expiresAt)) {
+      sessions.delete(key);
+      return null;
+    }
     return session ? { key, session } : null;
+  }
+  function setCookie(response: ServerResponse, key: string, session: BrowserSession): void {
+    const lifetime =
+      session.account && session.expiresAt !== null
+        ? `; Max-Age=${Math.max(0, Math.min(AUTH_TTL_SECONDS, Math.ceil((session.expiresAt - Date.now()) / 1000)))}; Expires=${new Date(session.expiresAt).toUTCString()}`
+        : '';
+    response.setHeader('Set-Cookie', `${cookieName}=${key}; Path=/manual; HttpOnly; SameSite=Strict${lifetime}`);
   }
   function sendPage(response: ServerResponse, session: BrowserSession, complete: boolean): void {
     response.writeHead(200, { ...headers, 'Content-Type': 'text/html; charset=utf-8' });
@@ -132,11 +145,11 @@ export async function startSiteManualProvider(): Promise<SiteManualProvider> {
       let current = browser(request);
       if (!current) {
         const key = token(),
-          session: BrowserSession = { csrf: token(), account: null };
+          session: BrowserSession = { csrf: token(), account: null, expiresAt: null };
         sessions.set(key, session);
         current = { key, session };
       }
-      response.setHeader('Set-Cookie', `${cookieName}=${current.key}; Path=/manual; HttpOnly; SameSite=Strict`);
+      setCookie(response, current.key, current.session);
       sendPage(response, current.session, false);
       return;
     }
@@ -157,6 +170,8 @@ export async function startSiteManualProvider(): Promise<SiteManualProvider> {
       const account = SITE_MANUAL_ACCOUNTS.find((value) => value === form.get('account'));
       if (!account) throw new HttpFailure(400);
       current.session.account = account;
+      current.session.expiresAt = Date.now() + AUTH_TTL_SECONDS * 1000;
+      setCookie(response, current.key, current.session);
       response.writeHead(303, { ...headers, Location: '/manual/complete' });
       response.end();
       return;

@@ -198,3 +198,37 @@ test('the organizer closes explicitly and cannot mint or reuse grants afterwards
   assert.throws(() => provider.issue(binding()), /PROVIDER_CLOSED/);
   await assert.rejects(fetch(provider.origin + '/manual/login'));
 });
+test('only authenticated cookies persist, repeated GET retains the absolute expiry, and server expiry denies a stale jar', async (t) => {
+  const provider = await fixture(t),
+    jar = new CookieJar(provider.origin),
+    { challenge } = provider.issue(binding());
+  const base = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: base });
+  t.after(() => t.mock.timers.reset());
+  const first = await jar.request('/manual/login');
+  assert.equal(/Max-Age=|Expires=/i.test(first.headers.get('set-cookie') ?? ''), false);
+  await first.text();
+  const login = await jar.login('synthetic-account-a');
+  const cookie = login.headers.get('set-cookie') ?? '';
+  assert.equal(Number(/Max-Age=(\d+)/i.exec(cookie)?.[1]), 3600);
+  assert.equal(/Expires=/i.test(cookie) && /HttpOnly/i.test(cookie), true);
+  await login.text();
+  const initialProof = await (await jar.verify(challenge)).json();
+  assert.equal(initialProof.state, 'verified');
+  t.mock.timers.setTime(base + 600_000);
+  const reopened = await jar.request('/manual/login');
+  assert.equal(
+    Number(/Max-Age=(\d+)/i.exec(reopened.headers.get('set-cookie') ?? '')?.[1]),
+    3000,
+    'GET must not downgrade or extend the authenticated cookie',
+  );
+  await reopened.text();
+  assert.equal((await (await jar.verify(challenge)).json()).proofId, initialProof.proofId);
+  t.mock.timers.setTime(base + 3_600_000);
+  const expired = await jar.verify(challenge);
+  assert.equal(expired.status, 401);
+  await expired.text();
+  const retry = await jar.request('/manual/login');
+  assert.equal(/Max-Age=|Expires=/i.test(retry.headers.get('set-cookie') ?? ''), false);
+  await retry.text();
+});
