@@ -4,6 +4,7 @@ import type { InstructionDocument, InstructionProjection, InstructionQuestion, I
 // Orchestrator реализует этот интерфейс; список методов для моста — CORE_METHODS в app/src/shared/ipc.ts.
 import type { BackgroundApi } from './background.js';
 import type { ProgramAdaptersApi } from './program-adapters.js';
+import type { JobSearchApi } from './job-search.js';
 import type { ChatBrowserAction } from '../services/chatbrowser.js';
 import type {
   ChatFile,
@@ -59,7 +60,7 @@ export interface ChangeDocs {
   specs: { path: string; content: string }[];
 }
 
-export interface CoreApi extends BackgroundApi, ProgramAdaptersApi {
+export interface CoreApi extends BackgroundApi, ProgramAdaptersApi, JobSearchApi {
   createProject(input: NewProject): Promise<ProjectMembers>;
   attachProject(root: string): Promise<ProjectMembers>;
   changeMembers(projectId: string, version: number, roots: string[]): Promise<ProjectMembers>;

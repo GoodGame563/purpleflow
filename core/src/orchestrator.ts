@@ -1,5 +1,7 @@
 import { HarnessInstructions, type HarnessDocumentInput } from './services/harness-instructions.js';
 import { ProgramAdapters } from './services/program-adapters.js';
+import { JobSearchService } from './services/job-search.js';
+import type { JobCommand } from './model/job-search.js';
 import type { AdapterBinding, AdapterCall } from './model/adapters.js';
 import type { ProgramAdapterRegistration } from './model/program-adapters.js';
 import type { AdapterSecretOwnerCommand } from './model/adapter-secrets.js';
@@ -88,6 +90,7 @@ export class Orchestrator implements CoreApi {
   private readonly backgroundRuntime?: CoreBackgroundRuntime;
   private programAdapters?: ProgramAdapters;
   private closingBackground = false;
+  private jobSearch?: JobSearchService;
 
   constructor(opts: CoreOptions) {
     // Acquire the existing exclusive profile writer before Kernel changes trackers/trace.
@@ -205,6 +208,27 @@ export class Orchestrator implements CoreApi {
     // Keep cancellation and status available until all existing scheduled claims stop.
     await this.backgroundRuntime?.close();
     await this.programAdapters?.close();
+    this.jobSearch?.close();
+    this.jobSearch = undefined;
+  }
+
+  private jobSearchService() {
+    if (this.closingBackground) throw new Error('JOB_SEARCH_CLOSING');
+    this.jobSearch ??= new JobSearchService(this.kernel.opts.dataDir, {
+      assertProject: (projectId) => {
+        const members = this.projectMembersService();
+        const project = members.getMembers(projectId);
+        if (!project.members.length) throw new Error('JOB_SEARCH_PROJECT_UNAVAILABLE');
+        for (const member of project.members) members.verifyMember(member);
+      },
+    });
+    return this.jobSearch;
+  }
+  getJobSearchWorkspace(projectId: string) {
+    return this.jobSearchService().getJobSearchWorkspace(projectId);
+  }
+  applyJobSearchCommand(projectId: string, command: JobCommand) {
+    return this.jobSearchService().applyJobSearchCommand(projectId, command);
   }
 
   private adaptersService() {

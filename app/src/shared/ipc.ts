@@ -192,6 +192,8 @@ export const CORE_METHODS: Record<CoreMethod, true> = {
   listProjectMembers: true,
   getProjectAccess: true,
   saveProjectAccess: true,
+  getJobSearchWorkspace: true,
+  applyJobSearchCommand: true,
   inspectProgramAdapter: true,
   registerProgramAdapter: true,
   listProgramAdapters: true,

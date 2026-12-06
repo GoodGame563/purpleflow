@@ -8,6 +8,7 @@ export type View =
   /** Главный экран: «Создать задачу» или «Новый чат». */
   | { name: 'home' }
   | { name: 'harness'; project?: string }
+  | { name: 'job-search'; projectId?: string }
   /** review — открыть сразу в режиме «Ревью кода» с выбранной целью (из вкладки «Git»). */
   | { name: 'new'; project?: string; draft?: NextPartDraft; review?: ReviewTarget }
   | { name: 'run'; runId: string }

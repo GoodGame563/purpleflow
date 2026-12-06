@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Bug,
+  Briefcase,
   CalendarDays,
   ChevronDown,
   FolderGit2,
@@ -319,6 +320,7 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
         {rail('Новый дизайн', <PenTool size={18} />, () => go({ name: 'design' }), v.name === 'design' && !v.chatId)}
         {rail('Проекты', <FolderGit2 size={18} />, () => go({ name: 'projects' }), v.name === 'projects' || v.name === 'project')}
         {rail('Сценарии', <ListOrdered size={18} />, () => go({ name: 'harness' }), v.name === 'harness')}
+        {rail('Поиск работы', <Briefcase size={18} />, () => go({ name: 'job-search' }), v.name === 'job-search')}
         <span className="grow" />
         {noProjects && rail('Как начать?', <Rocket size={18} />, () => go({ name: 'start' }))}
         {rail(
@@ -572,6 +574,9 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
       </nav>
 
       <div className="side-bottom">
+        <button className={`side-link ${v.name === 'job-search' ? 'is-on' : ''}`} onClick={() => go({ name: 'job-search' })}>
+          <Briefcase size={16} /> Поиск работы
+        </button>
         <button className={`side-link ${v.name === 'harness' ? 'is-on' : ''}`} onClick={() => go({ name: 'harness' })}>
           <ListOrdered size={16} /> Сценарии
         </button>
