@@ -122,6 +122,7 @@ export type JobSourceOnboardingView = Readonly<{
   operations: readonly JobSourceOperationView[];
   proposalKey: string | null;
   taskRef: JobSourceTaskRef | null;
+  taskPreparation: Readonly<{ requestKey: string; state: 'requested' | 'linked' | 'unknown'; reason: string }> | null;
 }>;
 export type JobSourceWorkspaceView = Readonly<{ sources: readonly JobSourceOnboardingView[] }>;
 export type JobSourceWorkspaceCommand =
