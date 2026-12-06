@@ -16,3 +16,5 @@ Validation uses copies of the independent R1 probes with imports redirected to t
 - Core test TypeScript, scoped ESLint/Prettier and diff-check PASS. No full build or external network/model operation was run.
 
 This is a candidate for independent R2 source recheck, not acceptance of the whole job scenario or GUI.
+
+Independent R2 source PASS on e9bc107: D:/codex-evidence/accept09-native-job-source-e9bc107/source-review.md, SHA256 87AB8B8233C2260BBC6C7E0A9DE07528A1E7FC54E5C481A91D7793B8FCB458FC. The remaining P3 wording is corrected separately: ordinary reads without pageImport say “stopped before completion”; only page imports mention publication. No admission, release or integrity classification changes in this wording delta. Scoped ESLint/Prettier and diff-check PASS.

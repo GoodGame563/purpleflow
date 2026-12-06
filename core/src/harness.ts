@@ -2695,11 +2695,10 @@ export class HarnessService {
           result.stderr = redactDiagnostics(output.stderr, this.env).slice(-64000);
         }
         const stopping = () => !!run.stop || this.backgroundStops.has(id);
-        let failure = eventError
-          ? 'Background output could not be persisted'
-          : stopping()
-            ? 'Scheduled run stopped before page publication'
-            : undefined;
+        const stopMessage = task.stage.pageImport
+          ? 'Scheduled run stopped before page publication'
+          : 'Scheduled run stopped before completion';
+        let failure = eventError ? 'Background output could not be persisted' : stopping() ? stopMessage : undefined;
         if (task.stage.adapterCall) {
           if (!adapterResult || adapterResult.operation.state !== 'succeeded' || adapterResult.reply?.state !== 'succeeded')
             failure ??= 'ADAPTER_RESPONSE_INVALID: registered read has no validated successful response';
@@ -2711,7 +2710,7 @@ export class HarnessService {
         const revision = await this.revision(run.projectPath);
         // Stop can close admission while revision yields under the existing graph
         // lock. Treat it as a stopped current page before any first publication.
-        if (stopping() && !eventError) failure = 'Scheduled run stopped before page publication';
+        if (stopping() && !eventError) failure = stopMessage;
         if (!revision.clean || revision.sha !== run.baseSha) failure = 'Project changed after background command';
         if (!stopped) failure = 'Owned command stop is unverified; outcome unknown';
         else if (!cleanOwnedOutcome(output))
