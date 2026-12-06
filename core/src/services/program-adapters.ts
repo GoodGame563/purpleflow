@@ -409,6 +409,7 @@ export class ProgramAdapters {
       !proof.quiet ||
       proof.unissued ||
       proof.row.state !== 'succeeded' ||
+      canonical(proof.row.context as unknown as Json) !== canonical(ctx as unknown as Json) ||
       !proof.executedAt ||
       !Number.isFinite(Date.parse(proof.executedAt)) ||
       proof.row.call.intent !== intent ||

@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { ProgramAdapters } from './services/program-adapters.js';
 import { ProjectMembersService } from './services/project-members.js';
 import { createLocalOwnerPort } from './windows-receipts.js';
-import type { AdapterBinding } from './model/adapters.js';
+import type { AdapterBinding, AdapterContext } from './model/adapters.js';
 import { Orchestrator } from './orchestrator.js';
 import type { CoreSettings, HarnessRun, HarnessWorkflow, ProgramAdapterConnection } from './types.js';
 import type { AdapterMode } from './model/adapters.js';
@@ -1606,6 +1606,24 @@ test(
       await host.core.recoverBackground();
       let view = await host.core.getJobSearchWorkspace(projectId);
       assert.equal(view.sourceWorkspaceView.sources[0].operations[0].receipt?.id, receiptId);
+      const evidence = view.sourceWorkspaceView.sources[0].operations[0].receipt!.evidenceRefs;
+      const operationKey = evidence.find((ref) => ref.startsWith('adapter:'))!.slice('adapter:'.length);
+      const pathToOperation = path.join(f.dataDir, 'adapters', 'operations', `${operationKey}.json`);
+      const originalOperation = fs.readFileSync(pathToOperation, 'utf8');
+      for (const patch of [{ runId: 'other-run' }, { stageId: 'other-stage' }, { executionId: 'other-execution' }, { attempt: 999 }]) {
+        const changed = JSON.parse(originalOperation) as { row: { context: AdapterContext } };
+        Object.assign(changed.row.context, patch);
+        fs.writeFileSync(pathToOperation, JSON.stringify(changed));
+        const changedContext = await host.core.applyJobSearchCommand(projectId, {
+          kind: 'qualifySource',
+          source: reference!,
+          optionId,
+          operation: 'search',
+          expectedRevision: view.revision,
+        });
+        assert.equal(changedContext.ok, false, 'The same intent must not conceal a different complete execution context');
+      }
+      fs.writeFileSync(pathToOperation, originalOperation);
       const pathToRun = path.join(f.dataDir, 'harness', 'runs', `${runId}.json`);
       const original = fs.readFileSync(pathToRun, 'utf8');
       const changed = JSON.parse(original) as HarnessRun;
