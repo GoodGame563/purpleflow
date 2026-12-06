@@ -4,6 +4,7 @@ import type { BackgroundProgramExecution } from '../background/graph-port.js';
 import type { AgentExecutionRecord } from '../services/harness-codex.js';
 import type { Grants, Pins } from './snapshot.js';
 import type { AdapterBinding, AdapterOperationRow } from './adapters.js';
+import type { HarnessObservation, HarnessToolObservation } from '../services/harness-observability.js';
 
 /** Pinned public facts, independently resolved by the host before each adapter dispatch. */
 export type HarnessAdapterBinding = AdapterBinding & {
@@ -92,6 +93,8 @@ export interface HarnessEvidence {
 }
 
 export interface HarnessStageResult {
+  /** Observed measurements only; never stage or tool authority. Missing/partial history stays unknown. */
+  observation?: HarnessObservation;
   /** Secret-free operation receipt; retained in the stage history. */
   adapterOperation?: AdapterOperationRow;
   adapterOperationKey?: string;
@@ -131,7 +134,7 @@ export interface HarnessStageResult {
   exitCode?: number | null;
   stdout?: string;
   stderr?: string;
-  events?: { at: string; stream: 'stdout' | 'stderr'; text: string }[];
+  events?: { at: string; stream: 'stdout' | 'stderr'; text: string; toolObservation?: HarnessToolObservation }[];
 }
 
 export interface HarnessRun {

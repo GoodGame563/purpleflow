@@ -158,7 +158,11 @@ export type ParticipationDecision = {
   outcome: ParticipationOutcome | null;
 };
 
-export type ParticipationDelivery = { channel: ParticipationChannel; state: 'queued' };
+export type ParticipationDelivery = {
+  channel: ParticipationChannel;
+  /** Channel receipt only; it never confirms owner participation. */
+  state: 'queued' | 'disabled' | 'unconfigured' | 'sending' | 'delivered' | 'failed' | 'unknown';
+};
 
 export type NeedsParticipation = {
   ref: ParticipationRequestRef;
