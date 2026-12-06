@@ -247,3 +247,71 @@ test('failed migration preserves live bytes and unsupported schema fails closed'
   future.close();
   assert.throws(() => new JobSearchStore(f.dir), /не поддерживается/);
 });
+
+test('mapped JSON export contains only selected platform fields, without excluded document sections', async (t) => {
+  const { open } = fixture(t);
+  const service = open();
+  const doc = await apply(service, {
+    kind: 'saveDocument',
+    input: document([], {
+      sections: [
+        { heading: 'Опыт', text: 'Публичный опыт', facts: [], confirmedByOwner: true },
+        { heading: 'Личные заметки', text: 'PRIVATE_SENTINEL', facts: [], confirmedByOwner: true },
+      ],
+    }),
+  });
+  const template = await apply(service, {
+    kind: 'saveExportTemplate',
+    input: { name: 'Публичная площадка', fields: [{ key: 'work', label: 'Опыт', heading: 'Опыт', required: true }] },
+  });
+  const result = await service.applyJobSearchCommand('p', {
+    kind: 'exportDocument',
+    reference: doc,
+    format: 'json',
+    template,
+    expectedRevision: (await service.getJobSearchWorkspace('p')).revision,
+  });
+  assert.ok(result.ok && result.exported);
+  if (!result.ok || !result.exported) return;
+  assert.deepEqual(JSON.parse(result.exported.text), { fields: { work: 'Публичный опыт' } });
+  assert.equal(result.exported.text.includes('PRIVATE_SENTINEL'), false);
+});
+
+test('migration rejects a dangling document reference before replacing any live bytes', (t) => {
+  const f = fixture(t);
+  const file = path.join(f.dir, 'job-search.sqlite');
+  const db = new DatabaseSync(file);
+  db.exec('CREATE TABLE workspaces(project TEXT PRIMARY KEY,revision INTEGER NOT NULL,payload TEXT NOT NULL); PRAGMA user_version=1');
+  const data = emptyJobWorkspace();
+  data.documents.push({
+    ...document([], { base: { id: 'missing', version: 1 } }),
+    id: 'doc',
+    version: 1,
+    createdAt: new Date().toISOString(),
+  });
+  db.prepare('INSERT INTO workspaces VALUES(?,?,?)').run('p', 1, JSON.stringify(data));
+  db.close();
+  const original = fs.readFileSync(file);
+  assert.throws(() => new JobSearchStore(f.dir), /отсутствующую основу/);
+  assert.deepEqual(fs.readFileSync(file), original);
+});
+
+test('durable history can grow past the command input bound without blocking later saves', async (t) => {
+  const f = fixture(t);
+  const service = f.open();
+  const profileRef = await apply(service, { kind: 'saveProfile', input: profile });
+  service.close();
+  const db = new DatabaseSync(path.join(f.dir, 'job-search.sqlite'));
+  const data = JSON.parse((db.prepare('SELECT payload FROM workspaces WHERE project=?').get('p') as { payload: string }).payload);
+  data.history = Array.from({ length: 10_000 }, (_, i) => ({
+    id: `event-${i}`,
+    kind: 'saveProfile',
+    at: '2026-12-06T00:00:00.000Z',
+    reference: profileRef,
+  }));
+  db.prepare('UPDATE workspaces SET payload=? WHERE project=?').run(JSON.stringify(data), 'p');
+  db.close();
+  const restarted = f.open();
+  await apply(restarted, { kind: 'saveProfile', input: { ...profile, id: profileRef.id } });
+  assert.equal((await restarted.getJobSearchWorkspace('p')).history.length, 10_001);
+});

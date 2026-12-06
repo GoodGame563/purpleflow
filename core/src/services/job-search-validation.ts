@@ -16,6 +16,10 @@ export function list(value: unknown): unknown[] {
   if (!Array.isArray(value) || value.length > 10_000) throw new Error('Некорректный список');
   return value;
 }
+function storedList(value: unknown): unknown[] {
+  if (!Array.isArray(value)) throw new Error('Повреждён список в хранилище');
+  return value;
+}
 export function flag(value: unknown): boolean {
   if (typeof value !== 'boolean') throw new Error('Требуется явный выбор');
   return value;
@@ -32,10 +36,10 @@ export function ref(value: unknown): { id: string; version: number } {
 }
 export function checkWorkspace(value: unknown): asserts value is JobWorkspaceData {
   const state = object(value);
-  for (const key of ['profiles', 'facts', 'documents', 'templates', 'history']) list(state[key]);
+  for (const key of ['profiles', 'facts', 'documents', 'templates', 'history']) storedList(state[key]);
   for (const key of ['profiles', 'facts', 'documents', 'templates']) {
     const seen = new Set<string>();
-    for (const item of list(state[key])) {
+    for (const item of storedList(state[key])) {
       const row = object(item);
       const identity = ref(row);
       const signature = JSON.stringify(identity);
@@ -44,10 +48,10 @@ export function checkWorkspace(value: unknown): asserts value is JobWorkspaceDat
       text(row.createdAt, 'Дата');
       if (key === 'profiles') {
         text(row.name, 'Название');
-        list(row.directions).forEach((v) => text(v, 'Направление'));
-        list(row.preferences).forEach((v) => text(v, 'Предпочтение'));
+        storedList(row.directions).forEach((v) => text(v, 'Направление'));
+        storedList(row.preferences).forEach((v) => text(v, 'Предпочтение'));
         text(row.notes, 'Заметки', true);
-        list(row.constraints).forEach((v) => {
+        storedList(row.constraints).forEach((v) => {
           const rule = object(v);
           oneOf(rule.field, ['title', 'company', 'location', 'employment']);
           oneOf(rule.operator, ['contains', 'equals', 'excludes']);
@@ -70,16 +74,16 @@ export function checkWorkspace(value: unknown): asserts value is JobWorkspaceDat
           const vacancy = object(row.vacancy);
           for (const field of ['sourceId', 'accountId', 'id', 'version']) text(vacancy[field], field);
         }
-        list(row.sections).forEach((v) => {
+        storedList(row.sections).forEach((v) => {
           const section = object(v);
           text(section.heading, 'Раздел');
           text(section.text, 'Текст');
           flag(section.confirmedByOwner);
-          list(section.facts).forEach(ref);
+          storedList(section.facts).forEach(ref);
         });
       } else {
         text(row.name, 'Название');
-        list(row.fields).forEach((v) => {
+        storedList(row.fields).forEach((v) => {
           const field = object(v);
           text(field.key, 'Ключ');
           text(field.label, 'Подпись');
@@ -89,11 +93,33 @@ export function checkWorkspace(value: unknown): asserts value is JobWorkspaceDat
       }
     }
   }
-  for (const value of list(state.history)) {
+  for (const value of storedList(state.history)) {
     const row = object(value);
     text(row.id, 'ID');
     text(row.at, 'Дата');
     text(row.kind, 'Действие');
     if (row.reference !== null) ref(row.reference);
+  }
+  const typed = value as JobWorkspaceData;
+  const key = (reference: { id: string; version: number }) => JSON.stringify([reference.id, reference.version]);
+  const factKeys = new Set(typed.facts.map(key));
+  const profileKeys = new Set(typed.profiles.map(key));
+  const documents = new Map(typed.documents.map((document) => [key(document), document]));
+  for (const document of typed.documents) {
+    if (document.profile && !profileKeys.has(key(document.profile))) throw new Error('Документ ссылается на отсутствующую версию профиля');
+    for (const section of document.sections)
+      for (const reference of section.facts) {
+        if (!factKeys.has(key(reference))) throw new Error('Документ ссылается на отсутствующую версию факта');
+      }
+    const visited = new Set<string>([key(document)]);
+    let base = document.base;
+    while (base) {
+      const signature = key(base);
+      if (visited.has(signature)) throw new Error('Циклическая основа документа');
+      visited.add(signature);
+      const source = documents.get(signature);
+      if (!source) throw new Error('Документ ссылается на отсутствующую основу');
+      base = source.base;
+    }
   }
 }

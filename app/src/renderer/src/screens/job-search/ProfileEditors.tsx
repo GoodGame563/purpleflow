@@ -17,7 +17,9 @@ export function ProfileEditor({ view, apply }: { view: JobWorkspaceView; apply: 
     <div className="job-columns">
       <aside className="job-panel job-list">
         <h2>Профили поиска</h2>
-        <Button onClick={() => setDraft(blankProfile())}>Новый профиль</Button>
+        <Button type="button" onClick={() => setDraft(blankProfile())}>
+          Новый профиль
+        </Button>
         {latest(view.profiles).map((profile) => (
           <button type="button" key={profile.id} aria-pressed={draft.id === profile.id} onClick={() => setDraft({ ...profile })}>
             <strong>{profile.name}</strong>
@@ -84,6 +86,7 @@ export function ProfileEditor({ view, apply }: { view: JobWorkspaceView; apply: 
               onChange={(e) => updateRule(index, { value: e.target.value })}
             />
             <Button
+              type="button"
               aria-label={`Удалить ограничение ${index + 1}`}
               onClick={() => patch({ constraints: draft.constraints.filter((_, i) => i !== index) })}
             >
@@ -91,7 +94,10 @@ export function ProfileEditor({ view, apply }: { view: JobWorkspaceView; apply: 
             </Button>
           </div>
         ))}
-        <Button onClick={() => patch({ constraints: [...draft.constraints, { field: 'title', operator: 'contains', value: '' }] })}>
+        <Button
+          type="button"
+          onClick={() => patch({ constraints: [...draft.constraints, { field: 'title', operator: 'contains', value: '' }] })}
+        >
           Добавить ограничение
         </Button>
         <Field label="Предпочтения, каждое с новой строки" hint="Помогают оценить вакансию, но не исключают её автоматически">
@@ -117,7 +123,9 @@ export function ExperienceEditor({ view, apply }: { view: JobWorkspaceView; appl
     <div className="job-columns">
       <aside className="job-panel job-list">
         <h2>База опыта</h2>
-        <Button onClick={() => setDraft(blankFact())}>Добавить запись</Button>
+        <Button type="button" onClick={() => setDraft(blankFact())}>
+          Добавить запись
+        </Button>
         {latest(view.facts).map((fact) => (
           <button type="button" key={fact.id} aria-pressed={draft.id === fact.id} onClick={() => setDraft({ ...fact })}>
             <strong>{fact.title}</strong>

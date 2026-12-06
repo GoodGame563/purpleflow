@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { JobConstraint, JobDocument, JobFact, JobProfile, JobVacancyRef, JobVersionRef } from '../model/job-search.js';
 import { flag, integer, list, object, oneOf, ref, text } from './job-search-validation.js';
+import { projectJobAnalysis } from './job-search-model-input.js';
 
 export interface JobAnalysisVacancy {
   reference: JobVacancyRef;
@@ -146,7 +147,7 @@ export class JobSearchModelBridge {
 
   async analyze(request: JobAnalysisRequest): Promise<JobAnalysisResult> {
     // Capture inputs before awaiting access/model code; callers cannot mutate the keyed projection in flight.
-    const encoded = canonical(request);
+    const encoded = canonical(projectJobAnalysis(request));
     if (Buffer.byteLength(encoded, 'utf8') > 1024 * 1024) throw new Error('Вход анализа превышает 1 МиБ');
     const frozen = JSON.parse(encoded) as JobAnalysisRequest;
     text(frozen.projectId, 'Проект');

@@ -1,4 +1,4 @@
-import type { JobDocumentInput, JobVersionRef } from '../../../../../../core/src/model/job-search.js';
+import type { JobDocumentInput, JobDocumentSection, JobVersionRef } from '../../../../../../core/src/model/job-search.js';
 
 export function latest<T extends JobVersionRef>(items: readonly T[]): T[] {
   const result = new Map<string, T>();
@@ -7,6 +7,11 @@ export function latest<T extends JobVersionRef>(items: readonly T[]): T[] {
 }
 export const sameRef = (a: JobVersionRef, b: JobVersionRef): boolean => a.id === b.id && a.version === b.version;
 export const refKey = (value: JobVersionRef): string => JSON.stringify([value.id, value.version]);
+export function ownerTextProvenance(section: Pick<JobDocumentSection, 'confirmedByOwner'>): string {
+  return section.confirmedByOwner
+    ? 'Текст подтверждён владельцем без ссылок на базу опыта'
+    : 'Текст не подтверждён; ссылки на базу опыта не выбраны';
+}
 export const blankDocument = (): JobDocumentInput => ({
   title: '',
   kind: 'base-resume',

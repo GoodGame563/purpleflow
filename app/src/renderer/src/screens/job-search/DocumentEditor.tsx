@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { JobDocumentInput, JobDocumentSection, JobWorkspaceView } from '../../../../../../core/src/model/job-search.js';
 import { Button, Field, Input, TextArea } from '../../components/ui';
-import { blankDocument, importDocument, latest, refKey, sameRef } from './draft';
+import { blankDocument, importDocument, latest, ownerTextProvenance, refKey, sameRef } from './draft';
 import type { JobApply } from './JobSearchScreen';
 
 const labels = { 'base-resume': 'Базовое резюме', 'resume-variant': 'Вариант резюме', 'cover-letter': 'Сопроводительное письмо' };
@@ -24,7 +24,9 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
     <div className="job-document-layout">
       <aside className="job-panel job-list">
         <h2>Документы</h2>
-        <Button onClick={newDocument}>Новое резюме или письмо</Button>
+        <Button type="button" onClick={newDocument}>
+          Новое резюме или письмо
+        </Button>
         {view.documents.length === 0 && (
           <p className="job-muted">Создайте первое резюме или импортируйте текст. Один опыт можно использовать в нескольких вариантах.</p>
         )}
@@ -159,7 +161,9 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
               <div className="job-heading">
                 <h3>Раздел {index + 1}</h3>
                 {draft.sections.length > 1 && (
-                  <Button onClick={() => patch({ sections: draft.sections.filter((_, i) => i !== index) })}>Удалить раздел</Button>
+                  <Button type="button" onClick={() => patch({ sections: draft.sections.filter((_, i) => i !== index) })}>
+                    Удалить раздел
+                  </Button>
                 )}
               </div>
               <Field label={`Заголовок раздела ${index + 1}`}>
@@ -214,7 +218,10 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
             </section>
           ))}
           <div className="job-actions">
-            <Button onClick={() => patch({ sections: [...draft.sections, { heading: '', text: '', facts: [], confirmedByOwner: false }] })}>
+            <Button
+              type="button"
+              onClick={() => patch({ sections: [...draft.sections, { heading: '', text: '', facts: [], confirmedByOwner: false }] })}
+            >
               Добавить раздел
             </Button>
             <Button tone="primary" type="submit">
@@ -227,6 +234,7 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
             <div className="job-heading">
               <h2>Сохранённая версия {saved.version}</h2>
               <Button
+                type="button"
                 onClick={() => {
                   setDraft({
                     ...structuredClone(saved),
@@ -270,7 +278,7 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
                           return `${fact?.title ?? r.id} · v${r.version}`;
                         })
                         .join('; ')
-                    : 'Текст подтверждён владельцем без ссылок на базу опыта'}
+                    : ownerTextProvenance(item)}
                 </small>
               </article>
             ))}
@@ -287,6 +295,7 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
             <div className="job-actions">
               {(['markdown', 'json'] as const).map((format) => (
                 <Button
+                  type="button"
                   key={format}
                   disabled={!checked.ready}
                   onClick={() => {

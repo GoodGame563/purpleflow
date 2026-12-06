@@ -250,7 +250,7 @@ export class JobSearchService implements JobSearchApi {
     return {
       filename: `resume-${document.id}-v${document.version}.${format === 'json' ? 'json' : 'md'}`,
       mime: format === 'json' ? 'application/json' : 'text/markdown',
-      text: format === 'json' ? JSON.stringify({ document, template, fields: mapped }, null, 2) : `# ${document.title}\n\n${body}\n`,
+      text: format === 'json' ? JSON.stringify(mapped ? { fields: mapped } : { document }, null, 2) : `# ${document.title}\n\n${body}\n`,
     };
   }
 

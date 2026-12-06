@@ -155,3 +155,28 @@ test('formal filters use only structured constraints and unknown fields remain v
   assert.equal(filterJobVacancy({ ...vacancy, title: '' }, p).state, 'unknown');
   assert.equal(filterJobVacancy(vacancy, profile).state, 'pass');
 });
+
+test('unlisted profile/task/request data never reaches authorization, runner or changes the cache key', async (t) => {
+  let calls = 0;
+  const check = (request: JobAnalysisRequest) => assert.equal(JSON.stringify(request).includes('PRIVATE_SENTINEL'), false);
+  const bridge = fixture(t, {
+    authorize: async (request) => {
+      check(request);
+    },
+    run: async (request) => {
+      check(request);
+      calls++;
+      return { output: generated, measurement: { modelCalls: 1, inputTokens: null, outputTokens: null, costUsd: null } };
+    },
+  })();
+  const plain = request();
+  const first = await bridge.analyze(plain);
+  const extra = structuredClone(plain) as JobAnalysisRequest & { credentials: string };
+  extra.credentials = 'PRIVATE_SENTINEL';
+  Object.assign(extra.task, { unrelatedMail: 'PRIVATE_SENTINEL' });
+  if (extra.task.kind === 'vacancy-evaluation') Object.assign(extra.task.profile, { secret: 'PRIVATE_SENTINEL' });
+  const second = await bridge.analyze(extra);
+  assert.equal(second.key, first.key);
+  assert.equal(second.cacheHit, true);
+  assert.equal(calls, 1);
+});

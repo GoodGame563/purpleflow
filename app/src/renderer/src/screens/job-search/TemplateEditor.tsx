@@ -11,7 +11,9 @@ export function TemplateEditor({ view, apply }: { view: JobWorkspaceView; apply:
     <div className="job-columns">
       <aside className="job-panel job-list">
         <h2>Форматы документов</h2>
-        <Button onClick={() => setDraft(blank())}>Новый формат площадки</Button>
+        <Button type="button" onClick={() => setDraft(blank())}>
+          Новый формат площадки
+        </Button>
         {latest(view.templates).map((template) => (
           <button
             key={template.id}
@@ -69,6 +71,7 @@ export function TemplateEditor({ view, apply }: { view: JobWorkspaceView; apply:
               Обязательное поле
             </label>
             <Button
+              type="button"
               disabled={draft.fields.length === 1}
               onClick={() => setDraft({ ...draft, fields: draft.fields.filter((_, i) => i !== index) })}
             >
@@ -77,7 +80,10 @@ export function TemplateEditor({ view, apply }: { view: JobWorkspaceView; apply:
           </section>
         ))}
         <div className="job-actions">
-          <Button onClick={() => setDraft({ ...draft, fields: [...draft.fields, { key: '', label: '', heading: '', required: false }] })}>
+          <Button
+            type="button"
+            onClick={() => setDraft({ ...draft, fields: [...draft.fields, { key: '', label: '', heading: '', required: false }] })}
+          >
             Добавить поле
           </Button>
           <Button type="submit" tone="primary">

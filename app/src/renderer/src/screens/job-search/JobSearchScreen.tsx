@@ -1,15 +1,10 @@
 import { useEffect, useState } from 'react';
-import type {
-  JobCommand,
-  JobCommandInput,
-  JobSearchApi,
-  JobVersionRef,
-  JobWorkspaceView,
-} from '../../../../../../core/src/model/job-search.js';
+import type { JobCommandInput, JobSearchApi, JobVersionRef, JobWorkspaceView } from '../../../../../../core/src/model/job-search.js';
 import { Button, Topbar } from '../../components/ui';
 import { ProfileEditor, ExperienceEditor } from './ProfileEditors';
 import { DocumentEditor } from './DocumentEditor';
 import { TemplateEditor } from './TemplateEditor';
+import { executeJobCommand } from './operations';
 import './job-search.css';
 
 export type JobApply = (command: JobCommandInput) => Promise<JobVersionRef | null>;
@@ -63,19 +58,24 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
     setError('');
     setNotice('');
     try {
-      const result = await api.applyJobSearchCommand(projectId, { ...command, expectedRevision: view.revision } as JobCommand);
+      const { result, view: refreshed, refreshFailed } = await executeJobCommand(api, projectId, view.revision, command);
+      if (refreshed) setView(refreshed);
       if (!result.ok) {
         setError(result.message);
-        if (result.code === 'conflict') setView(await api.getJobSearchWorkspace(projectId));
         return null;
       }
-      setView(await api.getJobSearchWorkspace(projectId));
+      if (!refreshed) setView((old) => (old ? { ...old, revision: result.revision } : old));
+      if (refreshFailed) setError('Изменение сохранено, но список не обновился. Нажмите «Обновить».');
       if (result.exported) {
         const url = URL.createObjectURL(new Blob([result.exported.text], { type: result.exported.mime }));
         const anchor = document.createElement('a');
         anchor.href = url;
         anchor.download = result.exported.filename;
-        anchor.click();
+        try {
+          anchor.click();
+        } catch {
+          setError('Документ сохранён, но файл не открылся. Повторите экспорт.');
+        }
         setTimeout(() => URL.revokeObjectURL(url), 1000);
         setNotice('Файл подготовлен. Сохранённая версия документа осталась в истории.');
       } else setNotice('Изменение сохранено. Предыдущие версии доступны в истории.');
@@ -90,7 +90,7 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
   return (
     <div className="screen job-search-screen">
       <Topbar title="Поиск работы" sub="Ваш опыт → версия под вакансию → проверенный отклик">
-        <Button onClick={() => setReload((n) => n + 1)} disabled={busy}>
+        <Button type="button" onClick={() => setReload((n) => n + 1)} disabled={busy}>
           Обновить
         </Button>
       </Topbar>

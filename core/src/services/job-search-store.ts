@@ -19,8 +19,17 @@ export class JobSearchStore {
     fs.mkdirSync(dataDir, { recursive: true });
     this.file = path.join(dataDir, 'job-search.sqlite');
     this.db = new DatabaseSync(this.file);
-    this.migrationBackup = this.initialize();
-    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
+    try {
+      this.migrationBackup = this.initialize();
+      this.db.exec('PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
+    } catch (error) {
+      try {
+        this.db.close();
+      } catch {
+        /* Initialization may already have closed the invalid store. */
+      }
+      throw error;
+    }
   }
 
   private initialize(): string | null {
