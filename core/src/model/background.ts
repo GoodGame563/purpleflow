@@ -55,6 +55,15 @@ export interface BackgroundPages {
     passId: string,
     stop: { ref: StopRef; owner: LocalOwnerPort },
   ): { outcome: 'abandoned'; cursor: string | null };
+  /** Internal graph-lock capability. Called synchronously inside the journal transaction;
+   * it must prove this exact persisted claim/pass has no issued or unknown command. */
+  abandonUnissuedPass(
+    claim: BackgroundClaim,
+    executionId: string,
+    stream: string,
+    passId: string,
+    verifyUnissued: () => boolean,
+  ): { outcome: 'abandoned'; cursor: string | null };
   openPass(claim: BackgroundClaim, executionId: string, stream: string): BackgroundImportCheckpoint;
   commitPage(
     claim: BackgroundClaim,

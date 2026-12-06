@@ -386,6 +386,112 @@ function receipt(row: ReceiptRow, executionId: string, passId: string, pageNo: n
 
 /** Durable page data receipts. They do not prove that the local command stopped. */
 export function createBackgroundPages(db: DatabaseSync, transaction: Transaction, hooks: PageHooks): BackgroundPages & SitePageWriter {
+  function abandon(
+    claim: BackgroundClaim,
+    executionId: string,
+    stream: string,
+    passId: string,
+    proof: { stop: Parameters<BackgroundPages['abandonPass']>[4] } | { unissued: () => boolean },
+  ) {
+    const stop = 'stop' in proof ? proof.stop : undefined;
+    if (
+      typeof executionId !== 'string' ||
+      !executionId ||
+      executionId.length > 512 ||
+      typeof passId !== 'string' ||
+      !passId ||
+      passId.length > 512
+    )
+      invalid('Invalid abandonment binding');
+    hooks.validateStream(stream);
+    if (
+      'stop' in proof &&
+      (!stop ||
+        !stop.ref ||
+        !stop.owner ||
+        typeof stop.owner.lookup !== 'function' ||
+        Object.keys(stop.ref).sort().join(',') !== 'attemptId,ownerId,profileId' ||
+        Object.values(stop.ref).some(
+          (value) => typeof value !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value),
+        ))
+    )
+      invalid('Invalid owned stop reference');
+    return transaction(() => {
+      hooks.requireCurrentClaim(claim);
+      if (db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
+        throw new Error('Job-bound pass cannot be abandoned through generic path');
+      const binding = db
+        .prepare(
+          `SELECT b.generation,b.stream,b.pass_id,i.done,i.owner_run_id,i.owner_generation,s.cursor,c.pass_id AS current_pass
+          FROM claim_import_passes b JOIN import_passes i ON i.stream=b.stream AND i.pass_id=b.pass_id
+          JOIN streams s ON s.stream=b.stream LEFT JOIN current_imports c ON c.stream=b.stream
+          WHERE b.run_id=? AND b.execution_id=?`,
+        )
+        .get(claim.runId, executionId) as
+        | {
+            generation: string;
+            stream: string;
+            pass_id: string;
+            done: number;
+            owner_run_id: string;
+            owner_generation: string;
+            cursor: string | null;
+            current_pass: string | null;
+          }
+        | undefined;
+      if (
+        !binding ||
+        binding.generation !== claim.generation ||
+        binding.stream !== stream ||
+        binding.pass_id !== passId ||
+        binding.done !== 0 ||
+        binding.owner_run_id !== claim.runId ||
+        binding.owner_generation !== claim.generation
+      )
+        throw new Error('Abandonment does not match current claim and unfinished pass');
+      const old = db
+        .prepare('SELECT stop_ref_json,cursor,generation FROM graph_pass_abandonments WHERE run_id=? AND execution_id=?')
+        .get(claim.runId, executionId) as { stop_ref_json: string; cursor: string | null; generation: string } | undefined;
+      const ref = stop
+        ? JSON.stringify({ profileId: stop.ref.profileId, attemptId: stop.ref.attemptId, ownerId: stop.ref.ownerId })
+        : JSON.stringify({ unissued: true });
+      const verify = () => {
+        if (stop) {
+          if (stop.owner.lookup(stop.ref) !== 'verified') throw new Error('Owned stop is unverified');
+        } else {
+          if (
+            !('unissued' in proof) ||
+            typeof proof.unissued !== 'function' ||
+            proof.unissued() !== true ||
+            db.prepare('SELECT 1 FROM graph_page_receipts WHERE run_id=? AND execution_id=?').get(claim.runId, executionId)
+          )
+            throw new Error('Pass is not proven unissued');
+        }
+      };
+      const head = db.prepare('SELECT pass_id FROM background_stream_heads WHERE stream=?').get(stream) as { pass_id: string } | undefined;
+      if (!head || head.pass_id !== passId) throw new Error('Abandoned pass changed or a newer pass owns the stream');
+      if (old) {
+        if (
+          old.stop_ref_json !== ref ||
+          old.generation !== claim.generation ||
+          binding.current_pass !== null ||
+          binding.cursor !== old.cursor
+        )
+          throw new Error('Abandoned pass changed or a newer pass owns the stream');
+        verify();
+        return { outcome: 'abandoned' as const, cursor: old.cursor };
+      }
+      if (binding.current_pass !== passId) throw new Error('Abandonment cannot release a different current pass');
+      verify();
+      db.prepare(
+        `INSERT INTO graph_pass_abandonments(run_id,execution_id,stream,pass_id,generation,stop_ref_json,cursor,outcome)
+          VALUES(?,?,?,?,?,?,?,'abandoned')`,
+      ).run(claim.runId, executionId, stream, passId, claim.generation, ref, binding.cursor);
+      const result = db.prepare('DELETE FROM current_imports WHERE stream=? AND pass_id=?').run(stream, passId);
+      if (Number(result.changes) !== 1) throw new Error('Current pass changed during abandonment');
+      return { outcome: 'abandoned' as const, cursor: binding.cursor };
+    });
+  }
   return {
     readPageReceipt(claim, executionId, pageNo, stream, passId, previous, wire) {
       if (
@@ -573,88 +679,10 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       });
     },
     abandonPass(claim, executionId, stream, passId, stop) {
-      if (
-        typeof executionId !== 'string' ||
-        !executionId ||
-        executionId.length > 512 ||
-        typeof passId !== 'string' ||
-        !passId ||
-        passId.length > 512
-      )
-        invalid('Invalid abandonment binding');
-      hooks.validateStream(stream);
-      if (
-        !stop ||
-        !stop.ref ||
-        !stop.owner ||
-        typeof stop.owner.lookup !== 'function' ||
-        Object.keys(stop.ref).sort().join(',') !== 'attemptId,ownerId,profileId' ||
-        Object.values(stop.ref).some(
-          (value) => typeof value !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value),
-        )
-      )
-        invalid('Invalid owned stop reference');
-      return transaction(() => {
-        hooks.requireCurrentClaim(claim);
-        if (db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
-          throw new Error('Job-bound pass cannot be abandoned through generic path');
-        const binding = db
-          .prepare(
-            `SELECT b.generation,b.stream,b.pass_id,i.done,i.owner_run_id,i.owner_generation,s.cursor,c.pass_id AS current_pass
-          FROM claim_import_passes b JOIN import_passes i ON i.stream=b.stream AND i.pass_id=b.pass_id
-          JOIN streams s ON s.stream=b.stream LEFT JOIN current_imports c ON c.stream=b.stream
-          WHERE b.run_id=? AND b.execution_id=?`,
-          )
-          .get(claim.runId, executionId) as
-          | {
-              generation: string;
-              stream: string;
-              pass_id: string;
-              done: number;
-              owner_run_id: string;
-              owner_generation: string;
-              cursor: string | null;
-              current_pass: string | null;
-            }
-          | undefined;
-        if (
-          !binding ||
-          binding.generation !== claim.generation ||
-          binding.stream !== stream ||
-          binding.pass_id !== passId ||
-          binding.done !== 0 ||
-          binding.owner_run_id !== claim.runId ||
-          binding.owner_generation !== claim.generation
-        )
-          throw new Error('Abandonment does not match current claim and unfinished pass');
-        const old = db
-          .prepare('SELECT stop_ref_json,cursor,generation FROM graph_pass_abandonments WHERE run_id=? AND execution_id=?')
-          .get(claim.runId, executionId) as { stop_ref_json: string; cursor: string | null; generation: string } | undefined;
-        const ref = JSON.stringify({ profileId: stop.ref.profileId, attemptId: stop.ref.attemptId, ownerId: stop.ref.ownerId });
-        const head = db.prepare('SELECT pass_id FROM background_stream_heads WHERE stream=?').get(stream) as
-          { pass_id: string } | undefined;
-        if (!head || head.pass_id !== passId) throw new Error('Abandoned pass changed or a newer pass owns the stream');
-        if (old) {
-          if (
-            old.stop_ref_json !== ref ||
-            old.generation !== claim.generation ||
-            binding.current_pass !== null ||
-            binding.cursor !== old.cursor
-          )
-            throw new Error('Abandoned pass changed or a newer pass owns the stream');
-          if (stop.owner.lookup(stop.ref) !== 'verified') throw new Error('Owned stop is unverified');
-          return { outcome: 'abandoned' as const, cursor: old.cursor };
-        }
-        if (binding.current_pass !== passId) throw new Error('Abandonment cannot release a different current pass');
-        if (stop.owner.lookup(stop.ref) !== 'verified') throw new Error('Owned stop is unverified');
-        db.prepare(
-          `INSERT INTO graph_pass_abandonments(run_id,execution_id,stream,pass_id,generation,stop_ref_json,cursor,outcome)
-          VALUES(?,?,?,?,?,?,?,'abandoned')`,
-        ).run(claim.runId, executionId, stream, passId, claim.generation, ref, binding.cursor);
-        const result = db.prepare('DELETE FROM current_imports WHERE stream=? AND pass_id=?').run(stream, passId);
-        if (Number(result.changes) !== 1) throw new Error('Current pass changed during abandonment');
-        return { outcome: 'abandoned' as const, cursor: binding.cursor };
-      });
+      return abandon(claim, executionId, stream, passId, { stop });
+    },
+    abandonUnissuedPass(claim, executionId, stream, passId, verify) {
+      return abandon(claim, executionId, stream, passId, { unissued: verify });
     },
     openPass(claim, executionId, stream) {
       if (typeof executionId !== 'string' || !executionId || executionId.length > 512) invalid('Invalid page execution ID');

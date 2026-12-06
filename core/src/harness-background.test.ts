@@ -904,3 +904,67 @@ test('public scheduled owner answer returns the same sanitized projection as his
     core.kernel.closeMemoryServices();
   }
 });
+
+test('first imported instruction refusal releases only the exact unissued pass and fences late use', async (t) => {
+  const f = await fixture(t);
+  f.instructions.saveDocument(f.instructions.revision, {
+    id: 'command-rule',
+    level: 'global',
+    owner: 'global',
+    text: 'Use only another command.',
+    rules: [{ key: 'command', scope: 'python', value: 'another-command', quote: 'Use only another command.' }],
+  });
+  await f.service.beginClaim(f.claim, f.snapshot);
+  const waiting = (await f.settled()).run!;
+  const row = waiting.attempts[0]!.stages[0]!;
+  assert.equal(waiting.status, 'waiting');
+  assert.equal(row.backgroundProgram!.commands.length, 0);
+  assert.equal(row.backgroundProgram!.nextPage, 1);
+  const q = await f.questions(waiting);
+  const question = q.questions.find((entry) => entry.status === 'pending')!;
+  const file = path.join(f.data, 'harness', 'runs', waiting.id + '.json');
+  const original = fs.readFileSync(file);
+  // Neither an issued nor an unknown row can use this no-command proof.
+  for (const change of [
+    (value: typeof row) => {
+      value.launchState = 'issued';
+    },
+    (value: typeof row) => {
+      value.unknown = true;
+    },
+  ]) {
+    const altered = structuredClone(waiting);
+    change(altered.attempts[0]!.stages[0]!);
+    fs.writeFileSync(file, JSON.stringify(altered));
+    await assert.rejects(() => f.service.answerInstruction(f.project, waiting.id, 1, row.executionId!, question.id, q.revision, false));
+    assert.equal(f.instructions.revision, q.revision);
+    assert.equal(f.effects.length, 0);
+    fs.writeFileSync(file, original);
+  }
+  const result = await f.service.answerInstruction(f.project, waiting.id, 1, row.executionId!, question.id, q.revision, false);
+  assert.equal(result.status, 'blocked');
+  const inspected = await f.service.inspectClaim(f.claim);
+  assert.equal(inspected.safeToFinish, true);
+  assert.equal(inspected.run!.attempts[0]!.stages[0]!.backgroundProgram!.phase, 'abandoned');
+  const execution = row.backgroundProgram!;
+  assert.throws(() => f.journal.pages.openPass(f.claim, row.executionId!, execution.stream!), /abandon|current|unfinished/i);
+  assert.throws(
+    () =>
+      f.journal.pages.commitPage(f.claim, row.executionId!, 1, execution.stream!, execution.passId!, execution.cursor, {
+        records: [],
+        nextCursor: null,
+        done: true,
+      }),
+    /abandon|current|unfinished/i,
+  );
+  await assert.rejects(() =>
+    f.service.answerInstruction(f.project, waiting.id, 1, row.executionId!, question.id, f.instructions.revision, true),
+  );
+  assert.equal(f.effects.length, 0);
+  const old = structuredClone(f.claim);
+  await f.reopen();
+  assert.equal((await f.service.inspectClaim(old)).safeToFinish, true);
+  assert.equal(await f.service.recoverClaim(old, f.snapshot), 'paused');
+  assert.equal(f.effects.length, 0);
+  assert.equal(f.analysisCalls, 0);
+});

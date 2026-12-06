@@ -551,13 +551,16 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       } catch {
         throw new Error('Abandoned stop reference is corrupt');
       }
+      const unissued = !!ref && row.stop_ref_json === '{"unissued":true}';
       if (
-        !ref ||
-        Object.keys(ref).sort().join(',') !== 'attemptId,ownerId,profileId' ||
-        Object.values(ref).some(
-          (value) => typeof value !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value),
-        ) ||
-        JSON.stringify({ profileId: ref.profileId, attemptId: ref.attemptId, ownerId: ref.ownerId }) !== row.stop_ref_json
+        !unissued &&
+        (!ref ||
+          Object.keys(ref).sort().join(',') !== 'attemptId,ownerId,profileId' ||
+          Object.values(ref).some(
+            (value) =>
+              typeof value !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value),
+          ) ||
+          JSON.stringify({ profileId: ref.profileId, attemptId: ref.attemptId, ownerId: ref.ownerId }) !== row.stop_ref_json)
       )
         throw new Error('Abandoned stop reference is corrupt');
       const last = this.db
@@ -577,6 +580,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         (row.head_pass === row.pass_id && row.stream_cursor !== row.cursor) ||
         (row.cursor !== null && (typeof row.cursor !== 'string' || Buffer.byteLength(row.cursor, 'utf8') > 16384)) ||
         last?.done === 1 ||
+        (unissued && !!last) ||
         (last && last.next_cursor !== row.cursor) ||
         !this.db
           .prepare('SELECT 1 FROM cursor_history WHERE stream=? AND pass_id=? AND cursor_key=?')

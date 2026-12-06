@@ -182,3 +182,69 @@ test('schema7 current import requires its exact stream head, missing or foreign 
     db.close();
   }
 });
+
+test('unissued abandonment cannot erase committed data and rejects false proof or late pass writes', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'background-unissued-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let journal = new SqliteBackgroundJournal(dir);
+  const db = new DatabaseSync(path.join(dir, 'background.sqlite'));
+  try {
+    const body = {
+      project: 'C:/synthetic/unissued-project',
+      request: 'No command',
+      workflow: { version: 2 as const, name: 'Pages', stages: [], edges: [] },
+      baseSha: 'b'.repeat(40),
+    };
+    const snapshot = { ...body, digest: backgroundDigest(body) };
+    journal.bindings.bind({ id: 'unissued', revision: 1, enabled: true, firstDue: 0, periodMs: 60000, timeZone: 'UTC' }, null, snapshot);
+    const claim = journal.bindings.claimCurrent('unissued', 1, 0, 'manual')!;
+    const stream = JSON.stringify([body.project, 's', 'a', 'records']);
+    const first = journal.pages.openPass(claim, 'first', stream);
+    journal.pages.commitPage(claim, 'first', 1, stream, first.passId, null, {
+      records: [{ id: 'one', version: '1', value: 1 }],
+      nextCursor: '1',
+      done: false,
+    });
+    assert.throws(() => journal.pages.abandonUnissuedPass(claim, 'first', stream, first.passId, () => true), /not proven unissued/);
+    assert.equal(db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor, '1');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM records').get()?.n, 1);
+    // Existing owned-stop path is still required for this committed prefix.
+    const owner = createLocalOwnerPort(dir, randomUUID(), {
+      exe: process.execPath,
+      sha256: createHash('sha256').update(fs.readFileSync(process.execPath)).digest('hex'),
+    });
+    const prepared = owner.prepare();
+    fs.writeFileSync(
+      path.join(prepared.target.root, prepared.target.ref.attemptId + '.json'),
+      JSON.stringify({ version: 1, ...prepared.target.ref, localStop: 'verified' }),
+    );
+    journal.pages.abandonPass(claim, 'first', stream, first.passId, { ref: prepared.target.ref, owner });
+    const next = journal.pages.openPass(claim, 'next', stream);
+    assert.equal(next.cursor, '1');
+    assert.throws(() => journal.pages.abandonUnissuedPass(claim, 'next', stream, next.passId, () => false), /not proven unissued/);
+    assert.equal(db.prepare('SELECT pass_id FROM current_imports WHERE stream=?').get(stream)?.pass_id, next.passId);
+    assert.deepEqual(
+      journal.pages.abandonUnissuedPass(claim, 'next', stream, next.passId, () => true),
+      { outcome: 'abandoned', cursor: '1' },
+    );
+    assert.equal(
+      db.prepare('SELECT stop_ref_json FROM graph_pass_abandonments WHERE execution_id=?').get('next')?.stop_ref_json,
+      '{"unissued":true}',
+    );
+    assert.equal(db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor, '1');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM records').get()?.n, 1);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM graph_page_receipts').get()?.n, 1);
+    assert.throws(() => journal.pages.openPass(claim, 'next', stream), /current|abandon|unfinished/i);
+    assert.throws(
+      () => journal.pages.commitPage(claim, 'next', 1, stream, next.passId, '1', { records: [], nextCursor: null, done: true }),
+      /current|abandon|unfinished/i,
+    );
+    journal.close();
+    journal = new SqliteBackgroundJournal(dir);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM current_imports').get()?.n, 0);
+    assert.equal(db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor, '1');
+  } finally {
+    journal.close();
+    db.close();
+  }
+});

@@ -2105,7 +2105,34 @@ export class HarnessService {
     if (!execution || execution.phase === 'finished' || execution.phase === 'abandoned') return true;
     const command = execution.commands.at(-1);
     if (!command) {
-      if (execution.stream !== null || result.launchState === 'issued' || result.unknown) return false;
+      if (result.launchState === 'issued' || result.unknown || execution.phase !== 'between' || execution.nextPage !== 1) return false;
+      if (execution.stream !== null) {
+        if (!execution.passId || !result.executionId || !run.background) return false;
+        this.background!.journal.pages.abandonUnissuedPass(
+          run.background.claim,
+          result.executionId,
+          execution.stream,
+          execution.passId,
+          () => {
+            // The caller holds the existing graph lock. Re-read its persisted
+            // record synchronously inside the journal transaction, before release.
+            const current = this.load(run.id);
+            const row = current && this.stages(current).find((row) => row.executionId === result.executionId);
+            return (
+              !!current &&
+              current.cycle === run.cycle &&
+              !current.stop &&
+              JSON.stringify(current.background) === JSON.stringify(run.background) &&
+              row?.status === 'waiting' &&
+              row.instructionGate?.state === 'waiting' &&
+              row.launchState !== 'issued' &&
+              !row.unknown &&
+              !row.ownerPid &&
+              JSON.stringify(row.backgroundProgram) === JSON.stringify(execution)
+            );
+          },
+        );
+      }
       execution.phase = 'abandoned';
       return true;
     }
