@@ -51,6 +51,7 @@ function api(c: Orchestrator): CoreApi {
 
 let methods: CoreApi | null = null;
 let backgroundTimer: ReturnType<typeof createBackgroundTimer> | null = null;
+let backgroundReportedError = false;
 let shuttingDown = false;
 let windowsSequence = 0;
 const windowsPending = new Map<
@@ -162,6 +163,7 @@ port.on('message', async (e: { data: HostRequest | AdapterSecretHostRequest | Ha
             clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
           },
           (error) => {
+            backgroundReportedError = true;
             console.error('[core-host] background', error);
             send({ kind: 'background-status', error: error instanceof Error ? error.message : String(error) });
           },
@@ -177,8 +179,9 @@ port.on('message', async (e: { data: HostRequest | AdapterSecretHostRequest | Ha
     try {
       await core.recover();
       if (backgroundTimer && !shuttingDown) {
+        backgroundReportedError = false;
         await backgroundTimer.start();
-        send({ kind: 'background-status', error: null });
+        if (!backgroundReportedError) send({ kind: 'background-status', error: null });
       }
     } catch (err) {
       // Прогоны не восстановились — но остальное работает, а вызовы окна не должны висеть вечно.
