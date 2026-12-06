@@ -1,0 +1,159 @@
+import { useEffect, useState } from 'react';
+import type {
+  JobCommand,
+  JobCommandInput,
+  JobSearchApi,
+  JobVersionRef,
+  JobWorkspaceView,
+} from '../../../../../../core/src/model/job-search.js';
+import { Button, Topbar } from '../../components/ui';
+import { ProfileEditor, ExperienceEditor } from './ProfileEditors';
+import { DocumentEditor } from './DocumentEditor';
+import { TemplateEditor } from './TemplateEditor';
+import './job-search.css';
+
+export type JobApply = (command: JobCommandInput) => Promise<JobVersionRef | null>;
+type Tab = 'profile' | 'experience' | 'documents' | 'platforms' | 'history';
+const tabs: { id: Tab; label: string }[] = [
+  { id: 'profile', label: 'Поиск' },
+  { id: 'experience', label: 'Мой опыт' },
+  { id: 'documents', label: 'Резюме и письма' },
+  { id: 'platforms', label: 'Площадки' },
+  { id: 'history', label: 'История' },
+];
+const actions: Record<string, string> = {
+  saveProfile: 'Профиль поиска',
+  saveFact: 'Запись опыта',
+  saveDocument: 'Версия документа',
+  saveExportTemplate: 'Поля площадки',
+  exportDocument: 'Экспорт документа',
+};
+
+/** A new project resets every editor; an old pending read cannot populate the next project. */
+export function JobSearchScreen(props: { projectId: string; api: JobSearchApi }) {
+  return <Workspace key={props.projectId} {...props} />;
+}
+function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi }) {
+  const [view, setView] = useState<JobWorkspaceView | null>(null);
+  const [tab, setTab] = useState<Tab>('profile');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [reload, setReload] = useState(0);
+  useEffect(() => {
+    let active = true;
+    void api
+      .getJobSearchWorkspace(projectId)
+      .then((next) => {
+        if (active) {
+          setView(next);
+          setError('');
+        }
+      })
+      .catch(() => {
+        if (active) setError('Не удалось открыть данные поиска работы. Повторите загрузку.');
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, projectId, reload]);
+  const apply: JobApply = async (command) => {
+    if (!view || busy) return null;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const result = await api.applyJobSearchCommand(projectId, { ...command, expectedRevision: view.revision } as JobCommand);
+      if (!result.ok) {
+        setError(result.message);
+        if (result.code === 'conflict') setView(await api.getJobSearchWorkspace(projectId));
+        return null;
+      }
+      setView(await api.getJobSearchWorkspace(projectId));
+      if (result.exported) {
+        const url = URL.createObjectURL(new Blob([result.exported.text], { type: result.exported.mime }));
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = result.exported.filename;
+        anchor.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setNotice('Файл подготовлен. Сохранённая версия документа осталась в истории.');
+      } else setNotice('Изменение сохранено. Предыдущие версии доступны в истории.');
+      return result.reference;
+    } catch {
+      setError('Не удалось выполнить действие. Проверьте данные и повторите.');
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="screen job-search-screen">
+      <Topbar title="Поиск работы" sub="Ваш опыт → версия под вакансию → проверенный отклик">
+        <Button onClick={() => setReload((n) => n + 1)} disabled={busy}>
+          Обновить
+        </Button>
+      </Topbar>
+      <div className="scroll">
+        <div className="job-workspace">
+          <nav className="job-tabs" aria-label="Разделы поиска работы">
+            {tabs.map((item) => (
+              <button key={item.id} type="button" aria-current={tab === item.id ? 'page' : undefined} onClick={() => setTab(item.id)}>
+                {item.label}
+              </button>
+            ))}
+          </nav>
+          {error && (
+            <div role="alert" className="job-alert">
+              {error}
+            </div>
+          )}
+          {notice && (
+            <p role="status" className="job-notice">
+              {notice}
+            </p>
+          )}
+          {!view ? (
+            <p>{error ? 'Данные не открыты.' : 'Открываем ваше рабочее пространство…'}</p>
+          ) : (
+            <fieldset disabled={busy} className="job-fieldset">
+              {tab === 'profile' && <ProfileEditor view={view} apply={apply} />}
+              {tab === 'experience' && <ExperienceEditor view={view} apply={apply} />}
+              {tab === 'documents' && <DocumentEditor view={view} apply={apply} />}
+              {tab === 'platforms' && (
+                <>
+                  <section className="job-panel">
+                    <h2>Подключения</h2>
+                    <p>{view.connections.reason}</p>
+                    <p className="job-muted">
+                      Адрес площадки сам по себе не даёт доступ. Поиск, сообщения и отправка проверяются отдельно. Пароли здесь не вводятся.
+                    </p>
+                  </section>
+                  <TemplateEditor view={view} apply={apply} />
+                </>
+              )}
+              {tab === 'history' && (
+                <section className="job-panel">
+                  <h2>История изменений</h2>
+                  {view.history.length === 0 ? (
+                    <p>Сохраните первый профиль или документ — здесь появится его история.</p>
+                  ) : (
+                    <ol className="job-history">
+                      {[...view.history].reverse().map((entry) => (
+                        <li key={entry.id}>
+                          <span>{actions[entry.kind] ?? entry.kind}</span>
+                          <time dateTime={entry.at}>{new Date(entry.at).toLocaleString()}</time>
+                          <small>{entry.reference ? `${entry.reference.id} · версия ${entry.reference.version}` : ''}</small>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                </section>
+              )}
+            </fieldset>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

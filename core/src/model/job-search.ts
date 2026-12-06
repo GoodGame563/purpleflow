@@ -92,13 +92,13 @@ export interface JobWorkspaceView extends JobWorkspaceData {
   /** An unavailable connection is not an empty or successful import. */
   connections: { state: 'unavailable'; reason: string };
 }
-type JobMutation =
+export type JobCommandInput =
   | { kind: 'saveProfile'; input: JobProfileInput }
   | { kind: 'saveFact'; input: JobFactInput }
   | { kind: 'saveDocument'; input: JobDocumentInput }
   | { kind: 'saveExportTemplate'; input: JobExportTemplateInput }
   | { kind: 'exportDocument'; reference: JobVersionRef; format: 'markdown' | 'json'; template: JobVersionRef | null };
-export type JobCommand = JobMutation & { expectedRevision: number };
+export type JobCommand = JobCommandInput & { expectedRevision: number };
 export interface JobExport {
   filename: string;
   mime: string;
