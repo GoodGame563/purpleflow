@@ -41,6 +41,8 @@ import {
   assertJobSourceReadAccess,
   JobSourceReadAccessChanged,
 } from './job-search-source-read.js';
+import type { JobPreparedApplicationAuthority, JobPreparedApplicationRequest } from '../model/job-search-prepared-application.js';
+import { storedPreparedJobApplication } from './job-search-prepared-application.js';
 
 function next<T extends JobVersionRef>(items: T[], input: Record<string, unknown>): JobVersionRef {
   if (input.id === undefined) return { id: randomUUID(), version: 1 };
@@ -158,6 +160,16 @@ export class JobSearchService implements JobSearchApi {
   readJobSourceAuthority(projectId: string, request: JobSourceAuthorityRequest): JobSourceAuthority {
     text(projectId, 'Проект');
     return jobSourceAuthority(projectId, this.store.read(projectId), request);
+  }
+
+  /** Private synchronous pins only. Caller verifies membership/access and current source authority separately. */
+  readPreparedJobApplication(projectId: string, request: JobPreparedApplicationRequest): JobPreparedApplicationAuthority | null {
+    try {
+      text(projectId, 'Проект');
+      return storedPreparedJobApplication(this.store.read(projectId), request);
+    } catch {
+      return null;
+    }
   }
 
   /** Private host discovery only. Authorization and RunStore identity checks belong to the caller. */
