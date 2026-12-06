@@ -1,0 +1,152 @@
+/** Owner-facing source preferences are separate from host-owned connection authority. */
+export const JOB_SOURCE_OPERATIONS = ['search', 'read-recruiter-messages', 'read-mail', 'apply', 'update-resume'] as const;
+export type JobSourceOperation = (typeof JOB_SOURCE_OPERATIONS)[number];
+export type JobSourceRef = Readonly<{ id: string; version: number }>;
+export type JobSourceInput = Readonly<{
+  id?: string;
+  address: string;
+  desiredOperations: readonly JobSourceOperation[];
+  existingConnectionId: string | null;
+}>;
+/** Version changes only when owner input/config changes. Links use workspace CAS independently. */
+export type JobSourceRecord = Readonly<Omit<JobSourceInput, 'id'> & JobSourceRef>;
+export type JobSourceManualStep = Readonly<{
+  kind: 'configure' | 'consent' | 'login' | 'otp' | 'captcha' | 'install' | 'repair';
+  message: string;
+}>;
+export type JobSourceAccount = Readonly<{
+  providerId: string;
+  accountId: string;
+  verification: Readonly<{ kind: 'anonymous' | 'verified'; basis: string; evidenceRefs: readonly string[] }>;
+}>;
+/** Exact current host identity. No credentials, config values, secret refs, or permission resolvers. */
+export type JobSourceOperationIdentity = Readonly<{
+  projectId: string;
+  source: JobSourceRef;
+  connectionId: string;
+  revision: string;
+  epoch: number;
+  packageDigest: string;
+  configHash: string;
+  policyEpoch: number;
+  trustEpoch: number;
+  destination: string;
+  host: string;
+  account: JobSourceAccount;
+  operation: JobSourceOperation;
+  operationId: string;
+  capability: string;
+  access: 'read' | 'write';
+  logicalSourceId: string;
+  streamId: string;
+  normalizerVersion: string;
+}>;
+export type JobSourceOption = Readonly<{
+  optionId: string;
+  operation: JobSourceOperation;
+  identity: JobSourceOperationIdentity | null;
+  state: 'prepared' | 'needs_owner' | 'available' | 'unavailable';
+  reason: string;
+  manualStep: JobSourceManualStep | null;
+}>;
+export type JobSourceQualificationReceipt = Readonly<{
+  id: string;
+  identity: JobSourceOperationIdentity;
+  contour: 'control' | 'live';
+  evidenceRefs: readonly string[];
+  checkedAt: string;
+}>;
+export type JobSourceQualificationResult =
+  | Readonly<{ state: 'qualified'; receipt: JobSourceQualificationReceipt }>
+  | Readonly<{ state: 'unavailable'; reason: string; manualStep: JobSourceManualStep | null }>;
+export type JobSourceOptionsResult =
+  | Readonly<{ state: 'ready'; options: readonly JobSourceOption[] }>
+  | Readonly<{ state: 'pending' | 'unavailable'; reason: string; manualStep: JobSourceManualStep | null }>;
+
+/** References to the existing PurpleFlow chat/runner, never a new executor or task ledger. */
+export type JobSourceTaskRef = Readonly<{
+  kind: 'chat' | 'harness';
+  id: string;
+  state: 'running' | 'ready' | 'unknown' | 'failed';
+  resultSha: string | null;
+}>;
+export type JobSourceTaskLookup =
+  Readonly<{ state: 'linked'; task: JobSourceTaskRef }> | Readonly<{ state: 'missing' | 'unknown' | 'unavailable'; reason: string }>;
+export type JobSourcePackageRequest = Readonly<{
+  source: JobSourceRef;
+  requestKey: string;
+  address: string;
+  operations: readonly JobSourceOperation[];
+  contractVersion: 1;
+  reason: string;
+}>;
+export type JobSourceSelectionLink = Readonly<{
+  kind: 'selection';
+  source: JobSourceRef;
+  operation: JobSourceOperation;
+  optionId: string;
+  identity: JobSourceOperationIdentity;
+}>;
+export type JobSourceQualificationLink = Readonly<{
+  kind: 'qualification';
+  source: JobSourceRef;
+  operation: JobSourceOperation;
+  optionId: string;
+  receipt: JobSourceQualificationReceipt;
+}>;
+export type JobSourceProposalLink = Readonly<{ kind: 'proposal'; source: JobSourceRef; proposalKey: string }>;
+/** Reserve requestKey through workspace CAS BEFORE awaiting host preparation; retain it after unknown. */
+export type JobSourceTaskLink = Readonly<{
+  kind: 'task';
+  source: JobSourceRef;
+  requestKey: string;
+  task: JobSourceTaskRef | null;
+  state: 'requested' | 'linked' | 'unknown';
+  reason: string;
+}>;
+export type JobSourceLink = JobSourceSelectionLink | JobSourceQualificationLink | JobSourceProposalLink | JobSourceTaskLink;
+/** Append immutable input versions and links in the existing JobSearchStore only. Latest matching link wins. */
+export type JobSourceWorkspaceData = Readonly<{ sources: readonly JobSourceRecord[]; links: readonly JobSourceLink[] }>;
+export type JobSourceOperationView = Readonly<{
+  operation: JobSourceOperation;
+  state: 'desired' | 'missingadapter' | 'prepared' | 'needs_owner' | 'qualified' | 'unavailable';
+  reason: string;
+  options: readonly JobSourceOption[];
+  selectedOptionId: string | null;
+  receipt: JobSourceQualificationReceipt | null;
+  evidenceRefs: readonly string[];
+  manualStep: JobSourceManualStep | null;
+}>;
+export type JobSourceOnboardingView = Readonly<{
+  source: JobSourceRecord;
+  operations: readonly JobSourceOperationView[];
+  proposalKey: string | null;
+  taskRef: JobSourceTaskRef | null;
+}>;
+export type JobSourceWorkspaceView = Readonly<{ sources: readonly JobSourceOnboardingView[] }>;
+export type JobSourceWorkspaceCommand =
+  | Readonly<{ kind: 'saveSource'; input: JobSourceInput }>
+  | Readonly<{ kind: 'selectSourceConnection'; source: JobSourceRef; optionId: string }>
+  | Readonly<{ kind: 'qualifySource'; source: JobSourceRef; optionId: string; operation: JobSourceOperation }>
+  | Readonly<{ kind: 'linkSourceProposal'; source: JobSourceRef; analysisKey: string }>
+  | Readonly<{ kind: 'prepareSourcePackage'; source: JobSourceRef; reason: string }>;
+
+export type JobSourceWorkspaceDependencies = Readonly<{
+  assertProject(projectId: string): void | Promise<void>;
+  listSourceOptions(projectId: string, source: JobSourceRecord): Promise<JobSourceOptionsResult>;
+  getQualifiedJobOperation(
+    projectId: string,
+    source: JobSourceRef,
+    connectionId: string,
+    operation: JobSourceOperation,
+    optionId: string,
+  ): Promise<JobSourceQualificationResult>;
+  getSourceProposal(
+    projectId: string,
+    analysisKey: string,
+  ): Promise<
+    Readonly<{ projectId: string; kind: 'proposeSource'; key: string; address: string; operations: readonly JobSourceOperation[] }>
+  >;
+  prepareSourcePackage(projectId: string, request: JobSourcePackageRequest): Promise<JobSourceTaskLookup>;
+  lookupSourcePackageTask(projectId: string, source: JobSourceRef, requestKey: string): Promise<JobSourceTaskLookup>;
+}>;
