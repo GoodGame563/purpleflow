@@ -1352,6 +1352,18 @@ test('Harness rejects persisted return usage over budget across cycles before ef
 
 test('Harness CLI applies different and duplicate graph receipts safely across processes', async (t) => {
   const { service, project, data, git } = fixture(t);
+  const start = async (request: string, workflow: HarnessWorkflow) => {
+    // Admission and later receipts must use the same production instruction
+    // boundary; a bare HarnessService fixture has no project/snapshot port.
+    const saved = await runHarnessCli({ action: 'save', dataDir: data, projectPath: project, workflow });
+    assert.equal(saved.response.ok, true, JSON.stringify(saved.response));
+    const started = await runHarnessCli({ action: 'start', dataDir: data, projectPath: project, request, workflow });
+    assert.equal(started.response.ok, true, JSON.stringify(started.response));
+    const run = started.response.result as HarnessRun;
+    assert.equal(run.status, 'waiting', run.attempts[0]?.stages.at(-1)?.message);
+    assert.ok(run.attempts[0]?.instructionSnapshot, 'production admission must capture frozen instructions');
+    return run;
+  };
   const concurrent = graph(
     ['left', 'right', 'join'],
     [
@@ -1362,7 +1374,7 @@ test('Harness CLI applies different and duplicate graph receipts safely across p
   concurrent.stages[0] = externalStage('left');
   concurrent.stages[1] = externalStage('right');
   concurrent.stages[2] = programStage('join', "require('fs').appendFileSync('.harness/join','x')");
-  const waiting = await trustedStart(service, project, 'Concurrent independent receipts', concurrent);
+  const waiting = await start('Concurrent independent receipts', concurrent);
   const rootRows = waiting.attempts[0].stages;
   const left = receipt(waiting, 'left-session', git('rev-parse', 'HEAD'));
   left.executionId = rootRows.find((row) => row.stageId === 'left')!.executionId;
@@ -1377,7 +1389,8 @@ test('Harness CLI applies different and duplicate graph receipts safely across p
   ]);
   assert.equal(results.filter((result) => result.response.ok).length, 2, JSON.stringify(results.map((result) => result.response)));
   assert.equal(results.filter((result) => !result.response.ok).length, 1, JSON.stringify(results.map((result) => result.response)));
-  assert.equal((await service.get(waiting.id))?.status, 'passed');
+  const finished = await service.get(waiting.id);
+  assert.equal(finished?.status, 'passed', finished?.attempts[0]?.stages.at(-1)?.message);
   const savedReceipts = (await service.get(waiting.id))!.attempts[0].stages;
   assert.equal(savedReceipts.find((row) => row.stageId === 'left')?.evidence?.executionId, left.executionId);
   assert.equal(savedReceipts.find((row) => row.stageId === 'right')?.evidence?.executionId, right.executionId);
@@ -1386,7 +1399,7 @@ test('Harness CLI applies different and duplicate graph receipts safely across p
   const duplicate = graph(['gate', 'effect'], [{ from: 'gate', to: 'effect', on: 'pass' }]);
   duplicate.stages[0] = externalStage('gate');
   duplicate.stages[1] = programStage('effect', "require('fs').appendFileSync('.harness/effect','x')");
-  const duplicateRun = await trustedStart(service, project, 'Duplicate external receipt', duplicate);
+  const duplicateRun = await start('Duplicate external receipt', duplicate);
   const evidence = receipt(duplicateRun, 'same-session', git('rev-parse', 'HEAD'));
   evidence.executionId = duplicateRun.attempts[0].stages[0].executionId;
   const same = await Promise.all([
