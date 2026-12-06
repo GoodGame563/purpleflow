@@ -940,7 +940,12 @@ export class AdapterService implements AdapterOperations {
   }
 
   private jobTarget(context: AdapterContext, call: AdapterBinding, connection: AdapterServiceConnection): string | null {
-    const key = this.ports.jobTargets ? this.ports.jobTargets.resolve(context, call, connection) : null;
+    let key: string | null;
+    try {
+      key = this.ports.jobTargets ? this.ports.jobTargets.resolve(context, call, connection) : null;
+    } catch {
+      throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
+    }
     if (key !== null && (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key))) throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
     return key;
   }

@@ -1701,3 +1701,40 @@ test('a late qualified job hold is checked after secret resolution and before on
   assert.equal(current.row.code, 'JOB_TARGET_CONFLICT');
   assert.equal(current.consent?.consumed, false);
 });
+
+test('job resolver exceptions are safe unavailable before journal create and after execute-secret await', async (t) => {
+  const f = fixture(t, 'ask');
+  await f.service.close();
+  let unavailable = true;
+  const resolver = {
+    ...jobResolver,
+    resolve: () => {
+      if (unavailable) throw Object.assign(new Error('PRIVATE_PROFILE_PATH_AND_ACCOUNT'), { code: 'EIO' });
+      return jobTarget;
+    },
+  };
+  const service = f.createService({ jobTargets: resolver });
+  t.after(() => service.close());
+  await assert.rejects(
+    service.submit(owner, jobCall('resolver-before-begin')),
+    (error) => error instanceof AdapterServiceError && error.code === 'JOB_TARGET_UNAVAILABLE' && !String(error).includes('PRIVATE_'),
+  );
+  assert.equal((await service.list(owner)).length, 0);
+  unavailable = false;
+  const asked = await service.submit(owner, jobCall('resolver-final-spawn'));
+  assert.equal(asked.state, 'ask');
+  f.connection.secrets = async (method) => {
+    if (method === 'execute') unavailable = true;
+    return {};
+  };
+  const result = await service.decide(owner, asked.key, asked.seq, true);
+  assert.equal(result.code, 'JOB_TARGET_UNAVAILABLE');
+  assert.equal(JSON.stringify(result).includes('PRIVATE_'), false);
+  assert.equal(f.effects(), 0);
+  const record = (service as unknown as { journal: AdapterJournal }).journal.get(asked.key);
+  assert.equal(record.consent?.consumed, false);
+  assert.equal(
+    record.attempts.some((attempt) => attempt.method === 'execute' && attempt.mayHaveSent !== false),
+    false,
+  );
+});
