@@ -21,13 +21,17 @@ export function mergeJobDraft<T extends object>(base: T, mine: T, current: T): {
   // Confirmation belongs to the exact fact payload the owner saw, not to an independently merged boolean.
   const mergedRecord = merged as Record<string, unknown>;
   const mineRecord = mine as Record<string, unknown>;
+  const currentRecord = current as Record<string, unknown>;
   if (mergedRecord.confirmed === true) {
     const payload = (record: Record<string, unknown>) =>
       Object.keys(record)
         .filter((key) => key !== 'confirmed')
         .sort()
         .map((key) => [key, record[key]]);
-    if (JSON.stringify(payload(mergedRecord)) !== JSON.stringify(payload(mineRecord))) mergedRecord.confirmed = false;
+    const mergedPayload = JSON.stringify(payload(mergedRecord));
+    const mineConfirmedThisPayload = mineRecord.confirmed === true && JSON.stringify(payload(mineRecord)) === mergedPayload;
+    const currentConfirmedThisPayload = currentRecord.confirmed === true && JSON.stringify(payload(currentRecord)) === mergedPayload;
+    if (!mineConfirmedThisPayload && !currentConfirmedThisPayload) mergedRecord.confirmed = false;
   }
   return { merged, conflicts };
 }

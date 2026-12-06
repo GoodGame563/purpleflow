@@ -70,3 +70,16 @@ test('confirmation of an old fact payload never approves unseen concurrent text 
   const { id, ...withoutId } = base;
   assert.equal(mergeJobDraft(base, mine, { ...withoutId, id }).merged.confirmed, true);
 });
+
+test('reverse interleaving cannot carry confirmation of old content onto a locally edited unconfirmed fact', () => {
+  const base = { id: 'fact', kind: 'project', title: 'Fact', text: 'Old text', source: 'Seen source', confirmed: false };
+  const mine = { ...base, text: 'New unconfirmed text' };
+  const otherConfirmation = { ...base, confirmed: true };
+  const merged = mergeJobDraft(base, mine, otherConfirmation).merged;
+  assert.equal(merged.text, mine.text);
+  assert.equal(merged.confirmed, false);
+  const confirmedBase = { ...base, confirmed: true };
+  assert.equal(mergeJobDraft(confirmedBase, { ...confirmedBase, confirmed: false }, confirmedBase).merged.confirmed, false);
+  assert.equal(mergeJobDraft(confirmedBase, confirmedBase, { ...confirmedBase, confirmed: false }).merged.confirmed, false);
+  assert.equal(mergeJobDraft(base, base, otherConfirmation).merged.confirmed, true);
+});
