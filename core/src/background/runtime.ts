@@ -37,6 +37,7 @@ export class CoreBackgroundRuntime implements BackgroundApi {
   private closing: Promise<void> | undefined;
   private recovery: Promise<void> | undefined;
   private readonly active = new Map<string, Promise<void>>();
+  private readonly observeAgain = new Set<string>();
   private readonly dispatches = new Map<string, Promise<BackgroundDispatch | null>>();
 
   constructor(
@@ -404,6 +405,15 @@ export class CoreBackgroundRuntime implements BackgroundApi {
     if (!state.activeRunId) this.deps.journal.pauseSchedule(id, revision);
     this.changed();
   }
+  /** Trusted owner continuation: observe the exact durable claim, never create a new run. */
+  observeInstructionAnswer(claim: BackgroundClaim): void {
+    if (this.closed || this.closingRequested) return;
+    const active = this.deps.journal.bindings.activeClaims().find((entry) => entry.runId === claim.runId);
+    if (!active || !same(active, claim)) return;
+    if (this.active.has(claim.runId)) this.observeAgain.add(claim.runId);
+    else this.watch(active, this.deps.journal.bindings.snapshot(active.scheduleId, active.revision));
+    this.changed();
+  }
   private watch(claim: BackgroundClaim, snapshot: BackgroundSnapshot): void {
     if (this.active.has(claim.runId)) return;
     const task = (async () => {
@@ -452,13 +462,18 @@ export class CoreBackgroundRuntime implements BackgroundApi {
           });
       })
       .finally(() => {
-        if (this.active.get(claim.runId) === task) this.active.delete(claim.runId);
+        if (this.active.get(claim.runId) === task) {
+          this.active.delete(claim.runId);
+          if (this.observeAgain.delete(claim.runId)) this.observeInstructionAnswer(claim);
+        }
       });
     this.active.set(claim.runId, task);
     void task.catch(() => {});
   }
   async tick(now = this.now()): Promise<void> {
     if (!this.accepting || this.closed) return;
+    for (const claim of this.deps.journal.bindings.activeClaims())
+      if (!this.problem(claim.scheduleId)?.message) this.observeInstructionAnswer(claim);
     await Promise.all(
       this.deps.journal.bindings
         .states()

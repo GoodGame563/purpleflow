@@ -218,7 +218,7 @@ export class Orchestrator implements CoreApi {
     if (!run) throw new Error('Harness run not found');
     return this.harnessInstructions().questions(projectPath, run, cycle);
   }
-  answerHarnessInstructionQuestion(
+  async answerHarnessInstructionQuestion(
     projectPath: string,
     id: string,
     cycle: number,
@@ -227,7 +227,9 @@ export class Orchestrator implements CoreApi {
     revision: number,
     allowOnce: boolean,
   ) {
-    return this.harness.answerInstruction(projectPath, id, cycle, executionId, questionId, revision, allowOnce);
+    const run = await this.harness.answerInstruction(projectPath, id, cycle, executionId, questionId, revision, allowOnce);
+    if (run.background) this.backgroundRuntime?.observeInstructionAnswer(run.background.claim);
+    return run;
   }
   /** Existing owner entry points may open a legacy Git root before it has registry identity.
    * Register exactly that physical root with no stage grants; reads never invent an ID. */

@@ -1631,7 +1631,7 @@ export class HarnessService {
       run.ownerPid = live[0].ownerPid;
     } else {
       delete run.ownerPid;
-      run.status = run.stop ?? 'interrupted';
+      run.status = run.stop ?? (this.stages(run).some((row) => row.status === 'waiting') ? 'waiting' : 'interrupted');
     }
   }
 
@@ -2104,7 +2104,12 @@ export class HarnessService {
     const execution = result.backgroundProgram;
     if (!execution || execution.phase === 'finished' || execution.phase === 'abandoned') return true;
     const command = execution.commands.at(-1);
-    if (!command || !ownedCommandStopped(command, this.background!.owner)) return false;
+    if (!command) {
+      if (execution.stream !== null || result.launchState === 'issued' || result.unknown) return false;
+      execution.phase = 'abandoned';
+      return true;
+    }
+    if (!ownedCommandStopped(command, this.background!.owner)) return false;
     // Both the ref and its result belong to this exact private persisted command.
     // A receipt for an unrelated stopped process cannot release this pass.
     if (execution.stream !== null && execution.passId !== null) {
@@ -3118,6 +3123,8 @@ export class HarnessService {
       if (!row || row.status !== 'waiting' || row.launchState === 'issued' || row.unknown)
         throw new Error('Instruction answer has no waiting unissued execution');
       await this.instructions!.answer(projectPath, run, cycle, executionId, questionId, revision, allowOnce);
+      if (!allowOnce && run.background && !this.abandonBackgroundProgram(run, row))
+        throw new Error('Scheduled instruction refusal requires reconciliation of its import pass');
       row.status = allowOnce ? 'pending' : 'blocked';
       row.instructionGate = allowOnce ? undefined : { state: 'denied', question: questionId, reason: 'owner-followed-rule' };
       row.message = allowOnce
