@@ -151,21 +151,22 @@ test('Harness P2a: graph draft edits accessible edges and saves after preview va
       { from: saved.stages[1].id, to: saved.stages[1].id, on: 'fail', maxReturns: 2 },
     ]);
     const previewOrder = await l.page.evaluate(
-      (workflow) => (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core.previewHarnessWorkflow(workflow),
-      saved,
+      (workflowJson) =>
+        (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core.previewHarnessWorkflow(JSON.parse(workflowJson)),
+      JSON.stringify(saved),
     );
     expect([...previewOrder].sort()).toEqual(saved.stages.map((stage) => stage.id).sort());
     const cycleRejected = await l.page.evaluate(
-      async (workflow) => {
+      async (workflowJson) => {
         const core = (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core;
         try {
-          await core.previewHarnessWorkflow(workflow);
+          await core.previewHarnessWorkflow(JSON.parse(workflowJson));
           return false;
         } catch {
           return true;
         }
       },
-      { ...saved, edges: [...saved.edges, { from: saved.stages[1].id, to: saved.stages[0].id, on: 'pass' as const }] },
+      JSON.stringify({ ...saved, edges: [...saved.edges, { from: saved.stages[1].id, to: saved.stages[0].id, on: 'pass' as const }] }),
     );
     expect(cycleRejected).toBe(true);
     expect(l.errors).toEqual([]);

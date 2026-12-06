@@ -43,13 +43,14 @@ async function openHarness(page: Page) {
 
 async function startOnProject(l: Launched, project: string, workflow: HarnessGraph, request: string): Promise<HarnessRun> {
   return l.page.evaluate(
-    async ({ project, workflow, request }) => {
+    async ({ project, workflowJson, request }) => {
       const core = (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core;
+      const workflow = JSON.parse(workflowJson) as HarnessGraph;
       await core.previewHarnessWorkflow(workflow);
       await core.saveHarnessWorkflow(project, workflow);
       return core.startHarnessRun(project, request, workflow);
     },
-    { project, workflow, request },
+    { project, workflowJson: JSON.stringify(workflow), request },
   );
 }
 
@@ -392,9 +393,12 @@ test('Harness graph runtime: trust revocation and dirty SHA stop later program e
     if (!next || next.kind !== 'program') throw new Error('Expected trusted-host program');
     next.args = ['-c', "print('changed command')"];
     await l.page.evaluate(
-      ({ project, changed }) =>
-        (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core.saveHarnessWorkflow(project, changed),
-      { project: box.repo, changed },
+      ({ project, changedJson }) =>
+        (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core.saveHarnessWorkflow(
+          project,
+          JSON.parse(changedJson) as HarnessGraph,
+        ),
+      { project: box.repo, changedJson: JSON.stringify(changed) },
     );
     const denied = await submitEvidence(
       l,
@@ -471,12 +475,13 @@ test('Harness P2a UI: invalid cycles keep an editable route and narrow stage for
       ],
     );
     await l.page.evaluate(
-      async ({ project, workflow }) => {
+      async ({ project, workflowJson }) => {
         const core = (window as unknown as { purpleflow: PurpleFlowBridge }).purpleflow.core;
+        const workflow = JSON.parse(workflowJson) as HarnessGraph;
         await core.previewHarnessWorkflow(workflow);
         await core.saveHarnessWorkflow(project, workflow);
       },
-      { project: box.repo, workflow },
+      { project: box.repo, workflowJson: JSON.stringify(workflow) },
     );
     await openHarness(l.page);
     const graphRegion = l.page.getByRole('region', { name: 'Граф этапов' });
