@@ -166,7 +166,7 @@ export class JobSourceTasks {
     const git = this.ports.kernel.opts.getSettings().toolPaths.git || which('git', this.ports.kernel.opts.env);
     if (!git) return false;
     const read = async (args: string[], maxBytes = 256 * 1024) => {
-      const result = await run(git, ['--no-optional-locks', '-C', runFile.projectPath, ...args], {
+      const result = await run(git, ['--no-replace-objects', '--no-optional-locks', '-C', runFile.projectPath, ...args], {
         cwd: runFile.projectPath,
         env: { ...this.ports.kernel.opts.env, GIT_OPTIONAL_LOCKS: '0' },
         timeoutMs: 10000,

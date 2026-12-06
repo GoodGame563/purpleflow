@@ -375,6 +375,27 @@ test('prepared task readiness references the exact committed package and recorde
     'qualified',
     'A prepared package never self-qualifies its provider',
   );
+  const replacementTest = path.join(at, 'source.test.cjs'),
+    originalReplacementTest = fs.readFileSync(replacementTest);
+  fs.appendFileSync(replacementTest, '// Replacement tree must not alter the recorded commit identity\n');
+  git('add', '.');
+  git('commit', '-qm', 'Local replacement tree');
+  const replacement = git('rev-parse', 'HEAD');
+  git('replace', sha, replacement);
+  try {
+    assert.match(git('show', `${sha}:${directory}/source.test.cjs`), /Replacement tree/);
+    await f.prepare();
+    view = await f.core.getJobSearchWorkspace(f.project.projectId);
+    assert.equal(view.sourceWorkspaceView.sources[0].taskRef?.state, 'ready');
+    assert.equal(
+      view.sourceWorkspaceView.sources[0].taskRef?.resultSha,
+      sha,
+      'Proof must read the original immutable commit, not its local replacement tree',
+    );
+  } finally {
+    git('replace', '-d', sha);
+    fs.writeFileSync(replacementTest, originalReplacementTest);
+  }
   fs.writeFileSync(path.join(at, 'adapter.cjs'), '// Uncommitted worker claim\n');
   await f.prepare();
   view = await f.core.getJobSearchWorkspace(f.project.projectId);
