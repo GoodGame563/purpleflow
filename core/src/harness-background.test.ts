@@ -1116,3 +1116,80 @@ test('durable owner stop recovers when interrupted before the unissued SQL relea
   assert.equal(f.effects.length, 0);
   assert.equal(f.analysisCalls, 0);
 });
+
+test('historical refusal checkpoint is read-only after another claim opens and completes the same stream', async (t) => {
+  const { f, run, row, history, question, file } = await instructionWaitingImport(t);
+  const lostCheckpoint = fs.readFileSync(file);
+  await f.service.answerInstruction(f.project, run.id, 1, row.executionId!, question.id, history.revision, false);
+  fs.writeFileSync(file, lostCheckpoint);
+  const oldClaim = structuredClone(f.claim);
+  await f.reopen();
+  assert.equal(await f.service.recoverClaim(oldClaim, f.snapshot), 'waiting');
+  f.refreshClaim();
+  const recoveredWaiting = fs.readFileSync(file);
+  const stream = row.backgroundProgram!.stream!,
+    passId = row.backgroundProgram!.passId!,
+    executionId = row.executionId!;
+  f.journal.bindings.bind(
+    { id: 'next-schedule', revision: 1, enabled: true, firstDue: 0, periodMs: 60000, timeZone: 'UTC' },
+    null,
+    f.snapshot,
+  );
+  const nextClaim = f.journal.bindings.claimCurrent('next-schedule', 1, 0, 'manual')!;
+  const nextPass = f.journal.pages.openPass(nextClaim, 'next-import', stream);
+  const db = new DatabaseSync(path.join(f.data, 'background.sqlite'));
+  const capture = () => ({
+    current: db.prepare('SELECT * FROM current_imports').all(),
+    head: db.prepare('SELECT * FROM background_stream_heads').all(),
+    streams: db.prepare('SELECT * FROM streams').all(),
+    records: db.prepare('SELECT * FROM records').all(),
+    receipts: db.prepare('SELECT * FROM graph_page_receipts').all(),
+    passes: db.prepare('SELECT * FROM import_passes').all(),
+    releases: db.prepare('SELECT * FROM graph_pass_abandonments').all(),
+  });
+  try {
+    const opened = capture();
+    assert.throws(
+      () => f.journal.pages.acknowledgeUnissuedPass(oldClaim, executionId, stream, passId, () => true),
+      /Stale background claim/,
+    );
+    assert.throws(
+      () => f.journal.pages.acknowledgeUnissuedPass(f.claim, executionId, stream, nextPass.passId, () => true),
+      /not proven unissued/,
+    );
+    assert.throws(() => f.journal.pages.acknowledgeUnissuedPass(f.claim, executionId, stream, passId, () => false), /not proven unissued/);
+    assert.equal(
+      f.journal.pages.acknowledgeUnissuedPass(nextClaim, executionId, stream, passId, () => true),
+      null,
+    );
+    assert.throws(
+      () => f.journal.pages.abandonUnissuedPass(f.claim, executionId, stream, passId, () => true),
+      /newer|current|generation|claim/,
+    );
+    assert.deepEqual(capture(), opened);
+    const acknowledge = async () => {
+      const current = (await f.service.inspectClaim(f.claim)).run!;
+      const q = await f.questions(current);
+      await f.service.answerInstruction(f.project, run.id, 1, executionId, question.id, q.revision, false);
+      assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, true);
+    };
+    await acknowledge();
+    assert.deepEqual(capture(), opened, 'old graph checkpoint must not touch the new active pass');
+    f.journal.pages.commitPage(nextClaim, 'next-import', 1, stream, nextPass.passId, nextPass.cursor, {
+      records: [{ id: 'next', version: '1', value: 'next owner' }],
+      nextCursor: '2',
+      done: true,
+    });
+    const completed = capture();
+    assert.equal(db.prepare('SELECT cursor FROM streams').get()?.cursor, '2');
+    assert.equal(db.prepare('SELECT count(*) AS n FROM records').get()?.n, 1);
+    fs.writeFileSync(file, recoveredWaiting); // Same old checkpoint can be restored after the next import finished.
+    await acknowledge();
+    assert.deepEqual(capture(), completed, 'old graph checkpoint must not touch the completed import/cursor/ledger');
+    await assert.rejects(() => f.service.answerInstruction(f.project, run.id, 1, executionId, question.id, f.instructions.revision, false));
+    assert.equal(f.effects.length, 0);
+    assert.equal(f.analysisCalls, 0);
+  } finally {
+    db.close();
+  }
+});

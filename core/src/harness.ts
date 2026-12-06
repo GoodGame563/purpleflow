@@ -2120,39 +2120,36 @@ export class HarnessService {
       if (result.launchState === 'issued' || result.unknown || execution.phase !== 'between' || execution.nextPage !== 1) return false;
       if (execution.stream !== null) {
         if (!execution.passId || !result.executionId || !run.background) return false;
-        this.background!.journal.pages.abandonUnissuedPass(
-          run.background.claim,
-          result.executionId,
-          execution.stream,
-          execution.passId,
-          () => {
-            // The caller holds the existing graph lock. Re-read its persisted
-            // record synchronously inside the journal transaction, before release.
-            const current = this.load(run.id);
-            const row = current && this.stages(current).find((row) => row.executionId === result.executionId);
-            return (
-              !!current &&
-              current.cycle === run.cycle &&
-              !!current.background &&
-              !!run.background &&
-              current.background.snapshotDigest === run.background.snapshotDigest &&
-              sameBackgroundClaim(
-                {
-                  ...current.background.claim,
-                  generation: stopping ? run.background.claim.generation : current.background.claim.generation,
-                },
-                run.background.claim,
-              ) &&
-              (stopping
-                ? !!current.stop && current.stop === run.stop && row?.status === result.status && row?.ownerPid === result.ownerPid
-                : !current.stop && row?.status === 'waiting' && row.instructionGate?.state === 'waiting' && !row.ownerPid) &&
-              !!row &&
-              row.launchState !== 'issued' &&
-              !row.unknown &&
-              JSON.stringify(row.backgroundProgram) === JSON.stringify(execution)
-            );
-          },
-        );
+        const verify = () => {
+          // The caller holds the existing graph lock. Re-read its persisted
+          // record synchronously inside the journal transaction, before release.
+          const current = this.load(run.id);
+          const row = current && this.stages(current).find((row) => row.executionId === result.executionId);
+          return (
+            !!current &&
+            current.cycle === run.cycle &&
+            !!current.background &&
+            !!run.background &&
+            current.background.snapshotDigest === run.background.snapshotDigest &&
+            sameBackgroundClaim(
+              {
+                ...current.background.claim,
+                generation: stopping ? run.background.claim.generation : current.background.claim.generation,
+              },
+              run.background.claim,
+            ) &&
+            (stopping
+              ? !!current.stop && current.stop === run.stop && row?.status === result.status && row?.ownerPid === result.ownerPid
+              : !current.stop && row?.status === 'waiting' && row.instructionGate?.state === 'waiting' && !row.ownerPid) &&
+            !!row &&
+            row.launchState !== 'issued' &&
+            !row.unknown &&
+            JSON.stringify(row.backgroundProgram) === JSON.stringify(execution)
+          );
+        };
+        const pages = this.background!.journal.pages;
+        if (!pages.acknowledgeUnissuedPass(run.background.claim, result.executionId, execution.stream, execution.passId, verify))
+          pages.abandonUnissuedPass(run.background.claim, result.executionId, execution.stream, execution.passId, verify);
       }
       execution.phase = 'abandoned';
       return true;

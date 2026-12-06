@@ -64,6 +64,15 @@ export interface BackgroundPages {
     passId: string,
     verifyUnissued: () => boolean,
   ): { outcome: 'abandoned'; cursor: string | null };
+  /** Read-only checkpoint acknowledgement of this execution's historical unissued release.
+   * Never requires ownership of today's stream head and never releases a current pass. */
+  acknowledgeUnissuedPass(
+    claim: BackgroundClaim,
+    executionId: string,
+    stream: string,
+    passId: string,
+    verifyUnissued: () => boolean,
+  ): { outcome: 'abandoned'; cursor: string | null } | null;
   openPass(claim: BackgroundClaim, executionId: string, stream: string): BackgroundImportCheckpoint;
   commitPage(
     claim: BackgroundClaim,

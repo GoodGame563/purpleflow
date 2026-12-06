@@ -460,24 +460,6 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       };
       const head = db.prepare('SELECT pass_id FROM background_stream_heads WHERE stream=?').get(stream) as { pass_id: string } | undefined;
       if (!head || head.pass_id !== passId) throw new Error('Abandoned pass changed or a newer pass owns the stream');
-      // A completed unissued release is historical proof, not another release.
-      // Adoption does not rewrite a closed pass's original generation.
-      if (
-        'unissued' in proof &&
-        old?.stop_ref_json === ref &&
-        binding &&
-        binding.stream === stream &&
-        binding.pass_id === passId &&
-        binding.done === 0 &&
-        binding.owner_run_id === claim.runId &&
-        binding.generation === old.generation &&
-        binding.owner_generation === old.generation &&
-        binding.current_pass === null &&
-        binding.cursor === old.cursor
-      ) {
-        verify();
-        return { outcome: 'abandoned' as const, cursor: old.cursor };
-      }
       if (
         !binding ||
         binding.generation !== claim.generation ||
@@ -701,6 +683,70 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
     },
     abandonUnissuedPass(claim, executionId, stream, passId, verify) {
       return abandon(claim, executionId, stream, passId, { unissued: verify });
+    },
+    acknowledgeUnissuedPass(claim, executionId, stream, passId, verify) {
+      if (
+        typeof executionId !== 'string' ||
+        !executionId ||
+        executionId.length > 512 ||
+        typeof passId !== 'string' ||
+        !passId ||
+        passId.length > 512
+      )
+        invalid('Invalid abandonment acknowledgement binding');
+      hooks.validateStream(stream);
+      return transaction(() => {
+        hooks.requireCurrentClaim(claim);
+        const old = db
+          .prepare(
+            `SELECT a.*,b.generation AS binding_generation,
+          b.stream AS binding_stream,b.pass_id AS binding_pass,i.done,i.owner_run_id,i.owner_generation
+          FROM graph_pass_abandonments a
+          JOIN claim_import_passes b ON b.run_id=a.run_id AND b.execution_id=a.execution_id
+          JOIN import_passes i ON i.stream=a.stream AND i.pass_id=a.pass_id
+          WHERE a.run_id=? AND a.execution_id=?`,
+          )
+          .get(claim.runId, executionId) as
+          | {
+              stream: string;
+              pass_id: string;
+              generation: string;
+              stop_ref_json: string;
+              cursor: string | null;
+              outcome: string;
+              binding_generation: string;
+              binding_stream: string;
+              binding_pass: string;
+              done: number;
+              owner_run_id: string;
+              owner_generation: string;
+            }
+          | undefined;
+        if (!old) return null;
+        // Historical proof belongs to its original owner/generation. The new
+        // head, cursor and current pass are neither consulted nor modified.
+        if (
+          old.stream !== stream ||
+          old.pass_id !== passId ||
+          old.outcome !== 'abandoned' ||
+          old.stop_ref_json !== '{"unissued":true}' ||
+          old.binding_stream !== stream ||
+          old.binding_pass !== passId ||
+          old.binding_generation !== old.generation ||
+          old.owner_run_id !== claim.runId ||
+          old.owner_generation !== old.generation ||
+          old.done !== 0 ||
+          db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId) ||
+          db.prepare('SELECT 1 FROM graph_page_receipts WHERE run_id=? AND execution_id=?').get(claim.runId, executionId) ||
+          !db
+            .prepare('SELECT 1 FROM cursor_history WHERE stream=? AND pass_id=? AND cursor_key=?')
+            .get(stream, passId, JSON.stringify(old.cursor)) ||
+          typeof verify !== 'function' ||
+          verify() !== true
+        )
+          throw new Error('Historical pass is not proven unissued');
+        return { outcome: 'abandoned' as const, cursor: old.cursor };
+      });
     },
     openPass(claim, executionId, stream) {
       if (typeof executionId !== 'string' || !executionId || executionId.length > 512) invalid('Invalid page execution ID');
