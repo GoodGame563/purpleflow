@@ -1,6 +1,6 @@
 import type { HarnessInstructionPort } from './services/harness-instructions.js';
 import type { InstructionGate } from './services/instructions.js';
-import type { HarnessAdapterPort } from './services/harness-adapters.js';
+import type { HarnessAdapterPort, HarnessOwnedAdapterResult } from './services/harness-adapters.js';
 import type { Json } from './model/adapters.js';
 import { canonical } from './adapters/schema.js';
 import fs from 'node:fs';
@@ -124,13 +124,12 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
         object(s.adapterCall);
         const call = s.adapterCall;
         if (
-          value.version !== 1 ||
           s.command !== '@harness/adapter-operation' ||
           (s.args as string[]).length ||
           s.isolation !== 'trusted-host' ||
           s.pageImport !== undefined
         )
-          throw new Error('Adapter operations require a linear trusted-host stage with the fixed non-executable command and no arguments');
+          throw new Error('Adapter operations require a trusted-host stage with the fixed non-executable command and no arguments');
         if (Object.keys(call).sort().join(',') !== 'accountId,configHash,connectionId,destination,digest,epoch,input,operation,revision')
           throw new Error('Invalid adapter operation binding');
         for (const key of ['connectionId', 'revision', 'operation', 'accountId', 'destination']) text(call[key], `adapter ${key}`, 512);
@@ -271,7 +270,7 @@ export function graphGrant(g: HarnessGraph): string {
       s.kind,
       s.kind === 'program'
         ? s.adapterCall
-          ? [s.command, s.args, s.isolation, s.timeoutMs, s.adapterCall]
+          ? [s.command, s.args, s.isolation, s.timeoutMs, canonical(s.adapterCall as unknown as Json)]
           : s.pageImport
             ? [
                 s.command,
@@ -1241,8 +1240,10 @@ export class HarnessService {
     text(request, 'request', 100000);
     const project = await this.project(projectPath);
     const config = validateHarnessWorkflow(workflow ?? (await this.getWorkflow(project)));
-    if ((background || selection) && config.stages.some((stage) => stage.kind === 'program' && stage.adapterCall))
-      throw new Error('Adapter stages are not yet available for schedules or joint checks');
+    const adapterStages = config.stages.some((stage) => stage.kind === 'program' && stage.adapterCall);
+    if (selection && adapterStages) throw new Error('Adapter stages are not available for joint checks');
+    if (adapterStages && config.version === 2 && (!background || !this.adapters?.executeOwned || !this.instructions))
+      throw new Error('ADAPTER_BACKGROUND_UNAVAILABLE: registered graph reads require the existing background owner and instruction gate');
     if (process.platform !== 'win32' && config.stages.some((stage) => stage.kind === 'agent' && stage.runtime?.windowsSandbox))
       throw new Error('Windows sandbox backend requires Windows');
     if (!background && config.version === 2 && config.stages.some((stage) => stage.kind === 'program' && stage.pageImport)) {
@@ -1466,6 +1467,11 @@ export class HarnessService {
         if (abandoned) this.save(run);
       }),
     );
+    const stopping = this.load(claim.runId);
+    if (stopping)
+      for (const row of this.stages(stopping))
+        if (row.adapterOperationKey && row.backgroundProgram && !['finished', 'abandoned'].includes(row.backgroundProgram.phase))
+          await this.adapters?.stop(stopping.projectPath, row.adapterOperationKey);
     await killGroup(`harness-${claim.runId}`);
     while (this.backgroundTasks.get(claim.runId)?.size) await Promise.all([...this.backgroundTasks.get(claim.runId)!]);
     await this.queuedGraph(claim.runId, () =>
@@ -2332,6 +2338,7 @@ export class HarnessService {
 
   private async executeBackgroundGraphProgram(id: string, task: GraphProgramTask): Promise<void> {
     let outputPromise: Promise<Awaited<ReturnType<typeof runProc>>> | undefined;
+    let adapterResult: HarnessOwnedAdapterResult | undefined;
     let commandRef: BackgroundOwnedCommand['ref'] | undefined;
     let eventWrites = Promise.resolve();
     let eventError: Error | undefined;
@@ -2403,7 +2410,7 @@ export class HarnessService {
           const admission = new Promise<void>((resolve) => {
             admitted = resolve;
           });
-          const beforeSpawn = () => {
+          const beforeSpawn = (adapterKey?: string, method: 'preflight' | 'execute' | 'status' = 'execute') => {
             const current = this.load(id);
             if (!current?.background || current.workflow.version !== 2) throw new Error('Scheduled run disappeared before admission');
             const currentSnapshot = this.backgroundSnapshot(current);
@@ -2433,6 +2440,15 @@ export class HarnessService {
               throw new Error('Scheduled command is no longer admitted');
             this.checkProgramTrust(current.projectPath, current.workflow);
             this.background!.assertClaim(current.background.claim, currentSnapshot);
+            if (adapterKey) {
+              if (currentRow.adapterOperationKey && currentRow.adapterOperationKey !== adapterKey)
+                throw new Error('Scheduled adapter operation changed');
+              currentRow.adapterOperationKey = adapterKey;
+              if (method !== 'execute') {
+                this.save(current);
+                return;
+              }
+            }
             if (this.instructions) {
               const gate = this.instructions.guard(current, task.stage, currentRow, () => {
                 this.checkProgramTrust(current.projectPath, current.workflow);
@@ -2451,11 +2467,30 @@ export class HarnessService {
           };
           // The helper awaits READY. Keep this existing graph lock until its
           // synchronous final admission callback and START, not for the program.
-          outputPromise = this.executeProgram(task.stage, run.projectPath, id, emit, this.env, false, {
-            launch: { ...prepared, beforeSpawn },
-            input,
-            page: Boolean(task.stage.pageImport),
-          });
+          if (task.stage.adapterCall) {
+            if (!this.adapters?.executeOwned || !this.instructions) throw new Error('ADAPTER_BACKGROUND_UNAVAILABLE');
+            outputPromise = this.adapters
+              .executeOwned(
+                run.projectPath,
+                task.stage.adapterCall,
+                task.stage.timeoutMs,
+                { runId: run.id, stageId: task.stageId, executionId: task.executionId, attempt: task.cycle },
+                execution.nextPage,
+                beforeSpawn,
+                prepared,
+              )
+              .then((value) => {
+                adapterResult = value;
+                if (!value.outcome) throw new Error('Scheduled adapter has no native execution proof');
+                return value.outcome;
+              });
+          } else {
+            outputPromise = this.executeProgram(task.stage, run.projectPath, id, emit, this.env, false, {
+              launch: { ...prepared, beforeSpawn: () => beforeSpawn() },
+              input,
+              page: Boolean(task.stage.pageImport),
+            });
+          }
           await Promise.race([
             admission,
             outputPromise.then(
@@ -2512,6 +2547,14 @@ export class HarnessService {
           result.stderr = redactDiagnostics(output.stderr, this.env).slice(-64000);
         }
         let failure = eventError ? 'Background output could not be persisted' : undefined;
+        if (task.stage.adapterCall) {
+          if (!adapterResult || adapterResult.operation.state !== 'succeeded' || adapterResult.reply?.state !== 'succeeded')
+            failure ??= 'ADAPTER_RESPONSE_INVALID: registered read has no validated successful response';
+          else {
+            result.adapterOperationKey = adapterResult.operation.key;
+            result.adapterOperation = structuredClone(adapterResult.operation);
+          }
+        }
         const revision = await this.revision(run.projectPath);
         if (!revision.clean || revision.sha !== run.baseSha) failure = 'Project changed after background command';
         if (!stopped) failure = 'Owned command stop is unverified; outcome unknown';

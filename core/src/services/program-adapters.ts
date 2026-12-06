@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { AdapterBinding, AdapterCall, AdapterConnectionRecord, AdapterContext, AdapterPreview, Json } from '../model/adapters.js';
 import type { ProgramAdapterConnection, ProgramAdapterRegistration } from '../model/program-adapters.js';
 import { AdapterConnectionStore } from '../adapters/connections.js';
-import { inspect, install } from '../adapters/packages.js';
+import { inspect, install, verifyInstalledPackage } from '../adapters/packages.js';
 import { canonical, validate } from '../adapters/schema.js';
 import { AdapterService, type AdapterServiceConnection } from '../adapters/service.js';
 import { invoke, type AdapterOwnedInvocation } from '../adapters/transport.js';
@@ -337,6 +337,19 @@ export class ProgramAdapters {
     const operation = preview.manifest.operations.find((operation) => operation.id === binding.operation);
     if (!operation || operation.access !== 'read') return fail('ADAPTER_STAGE_WRITE_UNAVAILABLE');
     return operation;
+  }
+
+  backgroundProgram(projectPath: string, binding: HarnessAdapterBinding) {
+    const ctx = this.context(projectPath);
+    this.assertStageBinding(ctx, binding);
+    // Schema/readiness and all current reference generations are checked before preview and again at issue.
+    const connection = this.resolve(ctx, binding);
+    verifyInstalledPackage(connection.preview);
+    const preview = connection.preview;
+    const script = path.join(preview.installedPath!, ...preview.manifest.entry.split(/[\\/]/));
+    const interpreter = preview.manifest.runtime === 'native' ? script : preview.runtimePath;
+    if (!interpreter) return fail('ADAPTER_RUNTIME_UNAVAILABLE');
+    return { interpreter, script };
   }
 
   async executeStage(

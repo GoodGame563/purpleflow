@@ -125,6 +125,7 @@ export class Orchestrator implements CoreApi {
         this.harnessInstructions(),
         {
           execute: (...args) => this.adaptersService().executeStage(...args),
+          executeOwned: (...args) => this.adaptersService().executeOwnedStage(...args),
           stop: (...args) => this.adaptersService().stopStage(...args),
         },
       );
@@ -138,6 +139,7 @@ export class Orchestrator implements CoreApi {
           owner,
           binary: opts.background!.ownerBinary,
           onChange: opts.background!.onChange,
+          registeredProgram: (project, binding) => this.adaptersService().backgroundProgram(project, binding),
         });
       this.backgroundRuntime = background;
     } catch (error) {

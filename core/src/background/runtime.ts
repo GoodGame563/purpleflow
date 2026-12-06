@@ -17,7 +17,7 @@ import { ownerBinaryMatches } from '../windows-receipts.js';
 import { trace } from '../trace.js';
 import { redactDiagnostics } from '../redact.js';
 import { writeAtomic } from '../store.js';
-import { BackgroundAuthority, backgroundDigest } from './authority.js';
+import { BackgroundAuthority, backgroundDigest, type BackgroundRegisteredProgram } from './authority.js';
 import type { SqliteBackgroundJournal } from './store.js';
 
 import type { BackgroundGraphPort } from './graph-port.js';
@@ -51,9 +51,10 @@ export class CoreBackgroundRuntime implements BackgroundApi {
       binary: OwnerBinary;
       onChange?: () => void;
       clock?: () => number;
+      registeredProgram?: BackgroundRegisteredProgram;
     },
   ) {
-    this.authority = new BackgroundAuthority(deps.harness, deps.env);
+    this.authority = new BackgroundAuthority(deps.harness, deps.env, deps.registeredProgram);
     this.dir = path.join(deps.dataDir, 'background-grants');
     fs.mkdirSync(this.dir, { recursive: true });
     const stat = fs.lstatSync(this.dir);

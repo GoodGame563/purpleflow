@@ -4,6 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { validateHarnessWorkflow, type HarnessService } from '../harness.js';
 import type { BackgroundSchedulePreview, BackgroundProgramIdentity } from '../model/background.js';
+import type { HarnessAdapterBinding } from '../model/harness.js';
+
+export type BackgroundRegisteredProgram = (project: string, binding: HarnessAdapterBinding) => { interpreter: string; script: string };
 
 export function backgroundDigest(value: unknown): string {
   const canonical = (item: unknown): string => {
@@ -91,6 +94,7 @@ export class BackgroundAuthority {
   constructor(
     private readonly harness: HarnessService,
     private readonly env: NodeJS.ProcessEnv,
+    private readonly registeredProgram?: BackgroundRegisteredProgram,
   ) {}
 
   canonicalProject(project: string): string {
@@ -129,6 +133,12 @@ export class BackgroundAuthority {
     for (const stage of workflow.stages) {
       if (stage.kind !== 'program' || stage.isolation !== 'trusted-host')
         throw new Error('Background v1 supports trusted-host program graphs only');
+      if (stage.adapterCall) {
+        if (!this.registeredProgram) throw new Error('ADAPTER_BACKGROUND_UNAVAILABLE');
+        const selected = this.registeredProgram(project, stage.adapterCall);
+        programs.push({ stageId: stage.id, interpreter: measuredFile(selected.interpreter), script: measuredFile(selected.script) });
+        continue;
+      }
       const interpreter = measuredFile(resolveBackgroundExecutable(stage.command, this.env));
       if (!/^python(?:[0-9.]+)?(?:\.exe)?$/i.test(path.basename(interpreter.path)))
         throw new Error('Background v1 requires a selected Python interpreter');

@@ -14,7 +14,6 @@ import { Orchestrator } from './orchestrator.js';
 import type { CoreSettings, HarnessRun, HarnessWorkflow, ProgramAdapterConnection } from './types.js';
 import type { AdapterMode } from './model/adapters.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import { validateHarnessWorkflow } from './harness.js';
 import { AdapterJournal } from './adapters/journal.js';
 import type { AdapterSecretPort } from './model/adapter-secrets.js';
 
@@ -310,7 +309,10 @@ test('installed adapter runs as a linear stage with validated receipt and remain
       host.core.actProgramAdapter(f.repo, row.adapterOperationKey!, row.adapterOperation!.seq, 'retry'),
       /ADAPTER_STAGE_ACTION_UNAVAILABLE/,
     );
-    assert.throws(() => validateHarnessWorkflow({ ...workflow, version: 2, edges: [] }), /linear/);
+    await assert.rejects(
+      host.core.harness.start(f.repo, 'Graph requires background authority', { ...workflow, version: 2, edges: [] }),
+      /ADAPTER_BACKGROUND_UNAVAILABLE/,
+    );
     const badWorkflow = stageWorkflow(invalid);
     await host.core.saveHarnessWorkflow(f.repo, badWorkflow);
     const failed = await host.core.harness.start(f.repo, 'Invalid package output', badWorkflow);
@@ -897,5 +899,119 @@ test(
       .trim()
       .split('\n');
     assert.equal(calls.filter((method) => method === 'execute').length, 2);
+  },
+);
+
+test(
+  'existing background scheduler launches a registered read with one owner proof and zero model calls',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t);
+    const connection = await f.register(f.packageDir('scheduled-registered-read'));
+    await f.service.close();
+    let host = coreFor(f);
+    let runId = '';
+    const scheduleId = randomUUID();
+    try {
+      await host.core.recoverBackground();
+      const linear = stageWorkflow(connection);
+      const graph = { ...linear, version: 2 as const, edges: [] };
+      await host.core.saveHarnessWorkflow(f.repo, graph);
+      const preview = await host.core.previewBackgroundSchedule(f.repo, 'Registered read through the existing timer');
+      assert.equal(preview.programs[0].interpreter.path.toLowerCase(), fs.realpathSync.native(process.execPath).toLowerCase());
+      assert.match(preview.programs[0].script.path, /index\.cjs$/);
+      await host.core.saveBackgroundSchedule(
+        f.repo,
+        {
+          id: scheduleId,
+          revision: 1,
+          enabled: true,
+          firstDue: 0,
+          periodMs: 60000,
+          timeZone: 'UTC',
+        },
+        null,
+        preview,
+        'allowExact',
+      );
+      const dispatch = await host.core.runBackgroundSchedule(f.repo, scheduleId, 1);
+      runId = dispatch.runId;
+      const run = await settled(host.core, runId);
+      assert.equal(run.status, 'passed', JSON.stringify(run));
+      const row = run.attempts[0].stages[0];
+      assert.equal(row.adapterOperation?.state, 'succeeded');
+      assert.deepEqual(row.adapterOperation?.output, { text: 'hello world' });
+      assert.equal(row.instructionGate?.state, 'consumed');
+      const saved = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'harness', 'runs', `${runId}.json`), 'utf8')) as HarnessRun;
+      const command = saved.attempts[0].stages[0].backgroundProgram?.commands[0];
+      assert.equal(command?.state, 'proved');
+      assert.equal(command?.outcome?.localStop, 'verified');
+      assert.equal(command?.outcome?.stdout, '');
+      assert.equal(command?.outcome?.stderr, '');
+      assert.equal(host.modelCalls(), 0);
+    } finally {
+      await host.close();
+    }
+    host = coreFor(f);
+    try {
+      await host.core.recoverBackground();
+      assert.equal((await host.core.getHarnessRun(runId))?.status, 'passed');
+      const history = await host.core.listProgramAdapterOperations(f.repo);
+      assert.equal(history.filter((row) => row.context.runId === runId).length, 1);
+      await host.core.revokeProgramAdapter(f.repo, connection.record.connectionId, connection.record.epoch);
+      await assert.rejects(host.core.runBackgroundSchedule(f.repo, scheduleId, 1), /ADAPTER_STAGE_BINDING_CHANGED/);
+      const calls = fs
+        .readFileSync(path.join(f.dataDir, 'adapters', 'work', connection.record.connectionId, 'calls.txt'), 'utf8')
+        .trim()
+        .split('\n');
+      assert.equal(calls.filter((method) => method === 'execute').length, 1);
+      assert.equal(host.modelCalls(), 0);
+    } finally {
+      await host.close();
+    }
+  },
+);
+
+test(
+  'existing schedule stop cancels its actual registered read and preserves owned proof without a late result',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t);
+    const connection = await f.register(f.packageDir('scheduled-slow-read', 'slow-read'));
+    await f.service.close();
+    const host = coreFor(f);
+    try {
+      await host.core.recoverBackground();
+      await host.core.saveHarnessWorkflow(f.repo, { ...stageWorkflow(connection), version: 2, edges: [] });
+      const preview = await host.core.previewBackgroundSchedule(f.repo, 'Stop the existing registered read');
+      const scheduleId = randomUUID();
+      await host.core.saveBackgroundSchedule(
+        f.repo,
+        { id: scheduleId, revision: 1, enabled: true, firstDue: 0, periodMs: 60000, timeZone: 'UTC' },
+        null,
+        preview,
+        'allowExact',
+      );
+      const dispatch = await host.core.runBackgroundSchedule(f.repo, scheduleId, 1);
+      const work = path.join(f.dataDir, 'adapters', 'work', connection.record.connectionId);
+      const deadline = Date.now() + 15000;
+      while (!fs.existsSync(path.join(work, 'execute-started'))) {
+        assert.ok(Date.now() < deadline, 'Native registered read must actually start');
+        await delay(20);
+      }
+      await host.core.stopBackgroundScheduleRun(f.repo, scheduleId, dispatch.runId);
+      await delay(3200);
+      assert.equal(fs.existsSync(path.join(work, 'execute-finished')), false);
+      const saved = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'harness', 'runs', `${dispatch.runId}.json`), 'utf8')) as HarnessRun;
+      const row = saved.attempts[0].stages[0];
+      assert.notEqual(row.status, 'passed');
+      const command = row.backgroundProgram?.commands[0];
+      assert.equal(command?.outcome?.localStop, 'verified');
+      assert.equal(command?.outcome?.stdout, '');
+      assert.equal(command?.receipt, undefined);
+      assert.equal(host.modelCalls(), 0);
+    } finally {
+      await host.close();
+    }
   },
 );
