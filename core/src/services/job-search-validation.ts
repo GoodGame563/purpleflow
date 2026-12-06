@@ -24,7 +24,7 @@ export function assertModelDocumentOrigin(document: JobDocumentInput, analyses: 
   )
     throw new Error('Источник модельного варианта не соответствует основе, профилю или версии вакансии');
 }
-export function checkWorkspace(value: unknown): asserts value is JobWorkspaceData {
+export function checkWorkspace(value: unknown, schema5Applications = false): asserts value is JobWorkspaceData {
   const state = object(value);
   for (const key of ['profiles', 'facts', 'documents', 'templates', 'history', 'analyses']) storedList(state[key]);
   for (const key of ['profiles', 'facts', 'documents', 'templates']) {
@@ -190,5 +190,5 @@ export function checkWorkspace(value: unknown): asserts value is JobWorkspaceDat
   for (const document of typed.documents) {
     assertModelDocumentOrigin(document, typed.analyses);
   }
-  assertPreparedApplications(typed);
+  assertPreparedApplications(typed, schema5Applications);
 }

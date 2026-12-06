@@ -1,7 +1,7 @@
 import type { AdapterBinding, Json } from '../model/adapters.js';
 import type { JobApplicationOption, JobPreparedApplication } from '../model/job-search-applications.js';
 import type { JobWorkspaceData } from '../model/job-search.js';
-import { applicationMaterial, hashJobValue, resolveJobVersion } from './job-search-documents.js';
+import { applicationMaterial, hashJobValue, legacyJobDocumentHash, resolveJobVersion } from './job-search-documents.js';
 import { integer, object, oneOf, ref, storedList, text } from './job-search-values.js';
 
 const MAX_BYTES = 1024 * 1024;
@@ -59,9 +59,13 @@ export function applicationBinding(value: unknown): AdapterBinding {
   return binding;
 }
 export type JobApplicationPayload = Omit<JobPreparedApplication, 'id' | 'intent' | 'createdAt' | 'fingerprint'>;
-export function applicationFingerprint(value: JobApplicationPayload): string {
+function optionIdentity(value: JobApplicationOption) {
+  const { title: _title, ...identity } = applicationOption(value);
+  return identity;
+}
+export function applicationFingerprint(value: JobApplicationPayload, schema5 = false): string {
   return hashJobValue({
-    option: value.option,
+    option: schema5 ? value.option : optionIdentity(value.option),
     vacancy: value.vacancy,
     resume: value.resume,
     letter: value.letter,
@@ -72,9 +76,9 @@ export function applicationFingerprint(value: JobApplicationPayload): string {
   });
 }
 export function sameApplicationOption(left: JobApplicationOption, right: JobApplicationOption): boolean {
-  return hashJobValue(applicationOption(left)) === hashJobValue(applicationOption(right));
+  return hashJobValue(optionIdentity(left)) === hashJobValue(optionIdentity(right));
 }
-export function assertPreparedApplications(data: JobWorkspaceData): void {
+export function assertPreparedApplications(data: JobWorkspaceData, schema5 = false): void {
   const ids = new Set<string>();
   for (const raw of storedList(data.preparedApplications)) {
     const row = object(raw);
@@ -126,19 +130,20 @@ export function assertPreparedApplications(data: JobWorkspaceData): void {
       if (hashJobValue(resolveJobVersion(data.templates, templateRef)) !== jobHash(template.hash))
         throw new Error('Изменена схема подготовленного резюме');
     }
-    if (hashJobValue(row.resume) !== hashJobValue(applicationMaterial(data, resumeRef, templateRef)))
-      throw new Error('Изменено резюме подготовленного отклика');
+    const resumeMaterial = applicationMaterial(data, resumeRef, templateRef);
+    if (schema5) resumeMaterial.documentHash = legacyJobDocumentHash(resumeDocument);
+    if (hashJobValue(row.resume) !== hashJobValue(resumeMaterial)) throw new Error('Изменено резюме подготовленного отклика');
     if (row.letter !== null) {
       const letter = object(row.letter);
       const letterRef = ref(letter.reference);
-      if (
-        resolveJobVersion(data.documents, letterRef).kind !== 'cover-letter' ||
-        hashJobValue(row.letter) !== hashJobValue(applicationMaterial(data, letterRef, null))
-      )
+      const letterDocument = resolveJobVersion(data.documents, letterRef);
+      const letterMaterial = applicationMaterial(data, letterRef, null);
+      if (schema5) letterMaterial.documentHash = legacyJobDocumentHash(letterDocument);
+      if (resolveJobVersion(data.documents, letterRef).kind !== 'cover-letter' || hashJobValue(row.letter) !== hashJobValue(letterMaterial))
         throw new Error('Изменено письмо подготовленного отклика');
     }
     text(row.targetKey, 'Цель отклика');
     const prepared = row as unknown as JobPreparedApplication;
-    if (applicationFingerprint(prepared) !== jobHash(row.fingerprint)) throw new Error('Повреждён снимок подготовленного отклика');
+    if (applicationFingerprint(prepared, schema5) !== jobHash(row.fingerprint)) throw new Error('Повреждён снимок подготовленного отклика');
   }
 }

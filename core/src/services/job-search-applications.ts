@@ -87,6 +87,19 @@ function clonedVacancy(value: JobAnalysisVacancy, requested: JobVacancyRef): Job
     employment: text(value.employment, 'Занятость', true),
   };
 }
+function sameSelection(
+  left: JobPreparedApplication,
+  right: Omit<JobPreparedApplication, 'id' | 'intent' | 'createdAt' | 'fingerprint'>,
+): boolean {
+  const materials = (item: typeof right) => ({
+    vacancy: item.vacancy,
+    resume: item.resume,
+    letter: item.letter,
+    resumeTemplate: item.resumeTemplate,
+    targetKey: item.targetKey,
+  });
+  return sameApplicationOption(left.option, right.option) && hashJobValue(materials(left)) === hashJobValue(materials(right));
+}
 export interface JobApplicationDependencies {
   port?: JobApplicationPort;
   getVacancy?: (projectId: string, reference: JobVacancyRef) => Promise<JobAnalysisVacancy>;
@@ -128,8 +141,12 @@ export class JobApplications {
     ]);
     await this.deps.authorize(projectId);
     let options: JobApplicationWorkspace['options'] = [];
+    let catalogAvailable = false;
     try {
-      if (optionResult.status === 'fulfilled') options = optionResult.value.map(applicationOption);
+      if (optionResult.status === 'fulfilled') {
+        options = optionResult.value.map(applicationOption);
+        catalogAvailable = true;
+      }
     } catch {
       /* Invalid metadata cannot authorize sending. */
     }
@@ -162,12 +179,14 @@ export class JobApplications {
       }
     });
     return {
-      state: rows ? 'available' : 'unavailable',
+      state: rows && catalogAvailable ? 'available' : 'unavailable',
       reason: !rows
         ? 'Журнал недоступен. Отправка заблокирована.'
-        : options.length
-          ? 'Права и исход проверяет существующий исполнитель подключений.'
-          : 'Квалифицированных операций отклика нет. История сохранена; настройте и проверьте подключение.',
+        : !catalogAvailable
+          ? 'Каталог операций временно недоступен. Сохранённая история читается; повторите загрузку подключений.'
+          : options.length
+            ? 'Права и исход проверяет существующий исполнитель подключений.'
+            : 'Квалифицированных операций отклика нет. История сохранена; настройте и проверьте подключение.',
       options,
       items,
     };
@@ -185,8 +204,12 @@ export class JobApplications {
     const prepared = snapshot.data.preparedApplications.find((item) => item.id === id);
     if (!prepared) throw new Error('Подготовленный отклик не найден в этом проекте');
     let rows: AdapterOperationRow[];
+    const related = snapshot.data.preparedApplications.filter((item) => sameSelection(item, prepared));
     try {
-      rows = await port.listOperations(projectId, [prepared.intent]);
+      rows = await port.listOperations(
+        projectId,
+        related.map((item) => item.intent),
+      );
     } catch {
       return unavailable('Не удалось прочитать исходную операцию. Отправка заблокирована до сверки журнала.');
     }
@@ -203,6 +226,13 @@ export class JobApplications {
     if (kind !== 'submitApplication' && !operation)
       return unavailable('В журнале нет исходной операции. Новая отправка при сверке не выполняется.');
     const approve = kind === 'decideApplication' ? flag(raw.approve) : false;
+    if (
+      (kind === 'submitApplication' || approve) &&
+      related.some((item) => item.id !== prepared.id && operationView(projectId, item, rows))
+    )
+      return unavailable(
+        'В истории уже есть операция для этих точных материалов и цели. Сверьте её исход; вторая передача не выполняется.',
+      );
     if (kind === 'decideApplication' && (integer(raw.operationSeq) !== operation!.seq || operation!.state !== 'ask'))
       throw new JobRevisionConflict('Запрос разрешения уже изменился. Обновите историю.');
     if (kind === 'submitApplication' || approve) await this.currentBinding(projectId, prepared, port);
@@ -250,7 +280,13 @@ export class JobApplications {
     const source = ref(raw.source);
     const optionId = text(raw.optionId, 'Операция отклика');
     const requested = jobVacancyRef(raw.vacancy);
-    const vacancy = clonedVacancy(await this.deps.getVacancy(projectId, requested), requested);
+    let sourceVacancy: JobAnalysisVacancy;
+    try {
+      sourceVacancy = await this.deps.getVacancy(projectId, requested);
+    } catch {
+      return unavailable('Сохранённая вакансия временно недоступна. Обновите источник перед подготовкой отклика.');
+    }
+    const vacancy = clonedVacancy(sourceVacancy, requested);
     await this.deps.authorize(projectId);
     const resumeRef = ref(raw.resume);
     const resumeDocument = resolveJobVersion(data.documents, resumeRef);
@@ -290,6 +326,42 @@ export class JobApplications {
       targetKey,
     };
     const fingerprint = applicationFingerprint(payload);
+    // Schema migration may strengthen material hashes while the historic journal input must stay byte-exact.
+    // An already handed-off application for the same immutable materials and lease is still the same intent.
+    const historicCandidates = data.preparedApplications.filter((item) => sameSelection(item, payload));
+    if (historicCandidates.length) {
+      let rows: AdapterOperationRow[];
+      try {
+        rows = await port.listOperations(
+          projectId,
+          historicCandidates.map((item) => item.intent),
+        );
+      } catch {
+        return unavailable('История прежнего отклика недоступна. Новое намерение не создаётся до сверки.');
+      }
+      await this.deps.authorize(projectId);
+      for (const historic of historicCandidates) {
+        const operation = operationView(projectId, historic, rows);
+        if (!operation) continue;
+        if (this.store.read(projectId).revision !== revision)
+          throw new JobRevisionConflict('Рабочее пространство изменилось. Обновите снимок.');
+        return {
+          ok: true,
+          revision,
+          reference: { id: historic.id, version: 1 },
+          application: {
+            prepared: historic,
+            receiptState: 'known',
+            operation,
+            staleOption: historic.bindingHash !== payload.bindingHash,
+            issue:
+              historic.bindingHash !== payload.bindingHash
+                ? 'Исторический отклик сохранён с прежней привязкой. Сверьте его исход; новая отправка не создана.'
+                : null,
+          },
+        };
+      }
+    }
     const saved = this.store.update(projectId, revision, (current) => {
       let prepared = current.preparedApplications.find((item) => item.fingerprint === fingerprint);
       if (!prepared) {

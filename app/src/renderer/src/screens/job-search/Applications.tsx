@@ -36,6 +36,15 @@ function safeText(value: unknown): string {
     return String(value);
   }
 }
+function safeReceiptUrl(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password && !parsed.search && !parsed.hash ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
 
 export function ApplicationPanel({
   workspace,
@@ -214,6 +223,7 @@ function PreparedCard({
   send(command: JobApplicationCommand): Promise<void>;
 }) {
   const { prepared, operation } = item;
+  const receiptUrl = safeReceiptUrl(operation?.url);
   const stale =
     item.staleOption ||
     !currentOptions.some(
@@ -241,6 +251,10 @@ function PreparedCard({
       <h3>
         {prepared.vacancy.title} · {prepared.vacancy.company}
       </h3>
+      <p className="job-muted">
+        Вакансия: источник {prepared.vacancy.reference.sourceId} · аккаунт {prepared.vacancy.reference.accountId} · ID{' '}
+        {prepared.vacancy.reference.id} · версия {prepared.vacancy.reference.version}
+      </p>
       <p className="job-muted">
         {prepared.option.title} · {prepared.option.accountId} · {prepared.option.destination} · {modeLabels[prepared.option.mode]} ·
         подготовлен {prepared.createdAt}
@@ -280,6 +294,13 @@ function PreparedCard({
       </p>
       {item.issue && <p className="job-alert">{item.issue}</p>}
       {operation?.externalId && <p style={{ overflowWrap: 'anywhere' }}>Идентификатор площадки: {operation.externalId}</p>}
+      {receiptUrl && (
+        <p>
+          <a href={receiptUrl} target="_blank" rel="noopener noreferrer">
+            Открыть квитанцию площадки
+          </a>
+        </p>
+      )}
       {operation?.output != null && <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{safeText(operation.output)}</pre>}
       {stale && (
         <p className="job-alert">

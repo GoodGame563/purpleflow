@@ -17,6 +17,18 @@ export const hashJobValue = (value: unknown): string =>
     .digest('hex');
 export function jobDocumentHash(document: JobDocument): string {
   return hashJobValue({
+    ...documentHashContent(document),
+    source: document.source,
+    analysisKey: document.analysisKey ?? null,
+    createdAt: document.createdAt,
+  });
+}
+/** Schema5 compatibility only: validates the original hash before copy migration. */
+export function legacyJobDocumentHash(document: JobDocument): string {
+  return hashJobValue(documentHashContent(document));
+}
+function documentHashContent(document: JobDocument) {
+  return {
     id: document.id,
     version: document.version,
     kind: document.kind,
@@ -26,7 +38,7 @@ export function jobDocumentHash(document: JobDocument): string {
     vacancy: document.vacancy,
     platform: document.platform,
     sections: document.sections,
-  });
+  };
 }
 /** Reuses the owner export projection. A platform mapping never forwards excluded source sections. */
 export function applicationMaterial(

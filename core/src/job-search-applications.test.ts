@@ -21,6 +21,8 @@ function fixture(t: { after(fn: () => void): void }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'job-applications-'));
   let allowed = true,
     journalAvailable = true,
+    catalogAvailable = true,
+    vacancyAvailable = true,
     failAfterSubmit = false,
     calls = 0;
   let option: JobApplicationOption = {
@@ -41,7 +43,10 @@ function fixture(t: { after(fn: () => void): void }) {
   };
   const rows = new Map<string, AdapterOperationRow>();
   const port: JobApplicationPort = {
-    listOptions: async () => [option],
+    listOptions: async () => {
+      if (!catalogAvailable) throw new Error('private catalog diagnostic');
+      return [option];
+    },
     bind: async (_project, selected) => ({
       option,
       targetKey: 'fixture/owner/v',
@@ -92,7 +97,10 @@ function fixture(t: { after(fn: () => void): void }) {
       assertProject: () => {
         if (!allowed) throw new Error('revoked');
       },
-      getVacancy: async () => vacancy,
+      getVacancy: async () => {
+        if (!vacancyAvailable) throw new Error('private source diagnostic');
+        return vacancy;
+      },
       applications: port,
     });
     services.push(s);
@@ -162,6 +170,12 @@ function fixture(t: { after(fn: () => void): void }) {
     unavailable: () => {
       journalAvailable = false;
     },
+    catalogUnavailable: () => {
+      catalogAvailable = false;
+    },
+    sourceUnavailable: () => {
+      vacancyAvailable = false;
+    },
     loseReceipt: () => {
       failAfterSubmit = true;
     },
@@ -194,6 +208,57 @@ test('preparation pins exact versions and mapped fields; repeated preparation an
   f.restart();
   assert.deepEqual((await f.view()).preparedApplications[0], prepared);
   assert.equal(f.calls(), 0);
+});
+
+test('cosmetic title changes preserve prepared identity and the known journal receipt', async (t) => {
+  const f = fixture(t);
+  const resume = await f.resume();
+  const first = await f.prepare(resume);
+  await f.command({ kind: 'submitApplication', applicationId: first.id });
+  f.change({ title: 'Renamed connection' });
+  const second = await f.prepare(resume);
+  assert.equal(first.id, second.id);
+  assert.equal(first.intent, second.intent);
+  assert.equal((await f.view()).applications.items[0].staleOption, false);
+  await f.command({ kind: 'submitApplication', applicationId: second.id });
+  assert.equal(f.calls(), 1);
+});
+
+test('source diagnostics are hidden and catalog outages preserve readable history as unavailable', async (t) => {
+  const f = fixture(t);
+  const resume = await f.resume();
+  const prepared = await f.prepare(resume);
+  await f.command({ kind: 'submitApplication', applicationId: prepared.id });
+  f.sourceUnavailable();
+  const failed = await f.command({
+    kind: 'prepareApplication',
+    source: f.option().source,
+    optionId: f.option().id,
+    vacancy: vacancy.reference,
+    resume,
+    letter: null,
+    resumeTemplate: null,
+  });
+  assert.ok(!failed.ok && failed.code === 'unavailable');
+  assert.equal(JSON.stringify(failed).includes('private source diagnostic'), false);
+  f.catalogUnavailable();
+  const view = await f.view();
+  assert.equal(view.applications.state, 'unavailable');
+  assert.match(view.applications.reason, /Каталог.*недоступен/);
+  assert.equal(view.applications.items[0].operation?.state, 'ask');
+  assert.ok((await f.command({ kind: 'reconcileApplication', applicationId: prepared.id })).ok);
+});
+
+test('exact document provenance is part of the stored prepared version integrity', async (t) => {
+  const f = fixture(t);
+  await f.prepare(await f.resume());
+  const db = new DatabaseSync(path.join(f.dir, 'job-search.sqlite'));
+  const data = JSON.parse((db.prepare('SELECT payload FROM workspaces WHERE project=?').get('p') as { payload: string }).payload);
+  data.documents[0].source = 'import';
+  db.prepare('UPDATE workspaces SET payload=? WHERE project=?').run(JSON.stringify(data), 'p');
+  db.close();
+  await assert.rejects(f.view(), /Изменено резюме/);
+  assert.throws(f.restart, /Изменено резюме/);
 });
 
 test('Ask uses exact journal sequence, unknown result is read-only and never creates another submission', async (t) => {

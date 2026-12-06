@@ -5,8 +5,10 @@ import { DatabaseSync } from 'node:sqlite';
 import type { JobDocumentInput, JobWorkspaceData } from '../model/job-search.js';
 import type { JobAnalysisHistory } from '../model/job-search-analysis.js';
 import { assertModelDocumentOrigin, checkWorkspace, object } from './job-search-validation.js';
+import { applicationFingerprint } from './job-search-applications-validation.js';
+import { jobDocumentHash, resolveJobVersion } from './job-search-documents.js';
 
-const VERSION = 5;
+const VERSION = 6;
 export const emptyJobWorkspace = (): JobWorkspaceData => ({
   profiles: [],
   facts: [],
@@ -45,6 +47,15 @@ function migrateWorkspace(value: unknown, fromVersion: number): JobWorkspaceData
       } catch {
         document.source = 'owner';
       }
+    }
+  }
+  if (fromVersion === 5) {
+    checkWorkspace(migrated, true);
+    for (const prepared of migrated.preparedApplications) {
+      prepared.resume.documentHash = jobDocumentHash(resolveJobVersion(migrated.documents, prepared.resume.reference));
+      if (prepared.letter) prepared.letter.documentHash = jobDocumentHash(resolveJobVersion(migrated.documents, prepared.letter.reference));
+      // The exact historic journal call and stable intent cannot be rewritten.
+      prepared.fingerprint = applicationFingerprint(prepared);
     }
   }
   checkWorkspace(migrated);
@@ -87,7 +98,7 @@ export class JobSearchStore {
       );
       return null;
     }
-    if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== VERSION) {
+    if (![1, 2, 3, 4, 5, VERSION].includes(version)) {
       this.db.close();
       throw new Error('Версия данных поиска работы не поддерживается');
     }

@@ -104,7 +104,10 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
       else setNotice('Изменение сохранено. Предыдущие версии доступны в истории.');
       return result.reference;
     } catch {
-      setError('Не удалось выполнить действие. Проверьте данные и повторите.');
+      if (['submitApplication', 'decideApplication', 'reconcileApplication'].includes(command.kind)) {
+        setRefreshRequired(true);
+        setError('Ответ на действие с откликом не получен. Исход неизвестен. Обновите и сверьте исходную операцию.');
+      } else setError('Не удалось выполнить действие. Проверьте данные и повторите.');
       return null;
     } finally {
       setBusy(false);

@@ -11,7 +11,20 @@ export async function executeJobCommand(
   view: JobWorkspaceView | null;
   refreshFailed: boolean;
 }> {
-  const result = await api.applyJobSearchCommand(projectId, { ...command, expectedRevision: revision });
+  let result: JobCommandResult;
+  try {
+    result = await api.applyJobSearchCommand(projectId, { ...command, expectedRevision: revision });
+  } catch (error) {
+    if (!['submitApplication', 'decideApplication', 'reconcileApplication'].includes(command.kind)) throw error;
+    result = {
+      ok: false,
+      code: 'unavailable',
+      revision,
+      refreshRequired: true,
+      message:
+        'Ответ на действие с откликом не получен. Исход неизвестен; обновите и сверьте исходную операцию. Повторная передача из старого снимка заблокирована.',
+    };
+  }
   if (!result.ok && result.code !== 'conflict' && !result.refreshRequired) return { result, view: null, refreshFailed: false };
   try {
     return { result, view: await api.getJobSearchWorkspace(projectId), refreshFailed: false };
