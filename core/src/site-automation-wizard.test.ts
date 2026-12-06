@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, test } from 'node:test';
+import { parseSiteBrief, SiteAutomationError, SiteAutomationWizard } from './sites/automation-wizard.js';
+
+const dirs: string[] = [];
+const services: SiteAutomationWizard[] = [];
+const input = () => ({
+  url: 'https://news.example.org/public',
+  goal: 'Проверять новые статьи',
+  operations: [{ id: 'collect', title: 'Собрать статьи', access: 'read' as const }],
+});
+function fixture(authorized = new Set(['project-a', 'project-b'])) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'site-wizard-'));
+  dirs.push(dir);
+  const ports = {
+    assertProject(projectId: string) {
+      if (!authorized.has(projectId)) throw new Error('ACCESS');
+    },
+  };
+  const service = new SiteAutomationWizard(dir, ports);
+  services.push(service);
+  return { dir, service, ports, authorized };
+}
+afterEach(() => {
+  for (const service of services.splice(0)) service.close();
+  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('brief validation accepts a public HTTPS path without contacting its host', () => {
+  assert.deepEqual(parseSiteBrief('https://news.example.org/public', '  Проверять новости  '), {
+    url: 'https://news.example.org/public',
+    goal: 'Проверять новости',
+  });
+  assert.equal(
+    parseSiteBrief('https://news.example.org/public', 'Собрать статьи\nСохранить ссылки').goal,
+    'Собрать статьи\nСохранить ссылки',
+  );
+});
+test('credentials, even empty query and fragment, local addresses and unsafe goals are refused without echoing input', () => {
+  for (const url of [
+    'https://user:secret@example.org/',
+    'https://@example.org/',
+    'https://example.org/?',
+    'https://example.org/#',
+    'https://example.org/?token=secret',
+    'https://example.org/#secret',
+    'file:///private',
+    'http://example.org/',
+    'https://127.0.0.1/',
+    'https://localhost/',
+    'https://site.internal/',
+    'https://example.org:8443/',
+    'https://example.org\\private',
+  ]) {
+    assert.throws(
+      () => parseSiteBrief(url, 'Проверять новости'),
+      (error: unknown) => error instanceof SiteAutomationError && error.code === 'INVALID' && !error.message.includes('secret'),
+    );
+  }
+  for (const goal of ['', ' ', '\0secret', 'a'.repeat(2001)]) assert.throws(() => parseSiteBrief('https://example.org', goal));
+});
+test('saving and listing drafts neither dispatch a task nor install a package, and reject invented authority', async () => {
+  const { service } = fixture();
+  const saved = await service.saveSiteAutomation('project-a', input(), 0);
+  assert.equal(saved.revision, 1);
+  assert.deepEqual([saved.task, saved.package, saved.connectionId, saved.incidentId], [null, null, null, null]);
+  assert.deepEqual(await service.listSiteAutomations('project-a'), [saved]);
+  for (const extra of [{ task: { runId: 'invented' } }, { connectionId: 'invented' }, { password: 'secret' }, { rights: 'automatic' }]) {
+    await assert.rejects(service.saveSiteAutomation('project-a', { ...input(), ...extra }, 0), SiteAutomationError);
+  }
+  assert.deepEqual(await service.listSiteAutomations('project-a'), [saved]);
+});
+test('project access is checked before reads and writes, and another project cannot overwrite an existing ID', async () => {
+  const { service, authorized } = fixture();
+  const saved = await service.saveSiteAutomation('project-a', input(), 0);
+  assert.deepEqual(await service.listSiteAutomations('project-b'), []);
+  await assert.rejects(
+    service.saveSiteAutomation('project-b', { ...input(), id: saved.id }, 1),
+    (error: unknown) => error instanceof SiteAutomationError && error.code === 'CONFLICT',
+  );
+  authorized.delete('project-a');
+  await assert.rejects(service.listSiteAutomations('project-a'), /ACCESS/);
+  await assert.rejects(service.saveSiteAutomation('project-a', { ...input(), id: saved.id }, 1), /ACCESS/);
+});
+test('concurrent stale save is rejected and all prior brief versions survive profile copy and reopen', async () => {
+  const { dir, service, ports } = fixture();
+  const first = await service.saveSiteAutomation('project-a', input(), 0);
+  const attempts = await Promise.allSettled([
+    service.saveSiteAutomation('project-a', { ...input(), id: first.id, goal: 'Новая задача A' }, 1),
+    service.saveSiteAutomation('project-a', { ...input(), id: first.id, goal: 'Новая задача B' }, 1),
+  ]);
+  assert.equal(attempts.filter((attempt) => attempt.status === 'fulfilled').length, 1);
+  assert.equal(attempts.filter((attempt) => attempt.status === 'rejected').length, 1);
+  const head = await service.listSiteAutomations('project-a');
+  assert.equal(head[0].revision, 2);
+  const copy = fs.mkdtempSync(path.join(os.tmpdir(), 'site-wizard-copy-'));
+  dirs.push(copy);
+  // The live SQLite connection is coherent and uses the default DELETE journal.
+  fs.copyFileSync(path.join(dir, 'site-automations.sqlite'), path.join(copy, 'site-automations.sqlite'));
+  const reopened = new SiteAutomationWizard(copy, ports);
+  services.push(reopened);
+  assert.deepEqual(await reopened.listSiteAutomations('project-a'), head);
+  const db = new DatabaseSync(path.join(copy, 'site-automations.sqlite'), { readOnly: true });
+  try {
+    const rows = db.prepare('SELECT revision,payload FROM site_briefs ORDER BY revision').all() as { revision: number; payload: string }[];
+    assert.deepEqual(
+      rows.map((row) => row.revision),
+      [1, 2],
+    );
+    assert.deepEqual(JSON.parse(rows[0].payload), first);
+  } finally {
+    db.close();
+  }
+});
+test('operation declarations cannot duplicate IDs, smuggle permissions or silently become write capabilities', async () => {
+  const { service } = fixture();
+  for (const operations of [
+    [],
+    [...input().operations, ...input().operations],
+    [{ id: 'collect', title: 'Read', access: 'automatic' }],
+    [{ id: 'collect', title: 'Read', access: 'read', mode: 'automatic' }],
+  ]) {
+    await assert.rejects(service.saveSiteAutomation('project-a', { ...input(), operations } as never, 0), SiteAutomationError);
+  }
+  const saved = await service.saveSiteAutomation(
+    'project-a',
+    { ...input(), operations: [{ id: 'reply', title: 'Отправлять ответ', access: 'write' }] },
+    0,
+  );
+  assert.equal(saved.operations[0].access, 'write');
+  assert.equal(saved.connectionId, null, 'requesting a write operation grants no connection or permission');
+});
+test('corrupt persisted content fails closed instead of returning an empty workspace or overwriting it', async () => {
+  const { dir, service } = fixture();
+  const saved = await service.saveSiteAutomation('project-a', input(), 0);
+  const db = new DatabaseSync(path.join(dir, 'site-automations.sqlite'));
+  try {
+    db.prepare('UPDATE site_briefs SET payload=? WHERE id=?').run('{"password":"secret"}', saved.id);
+  } finally {
+    db.close();
+  }
+  await assert.rejects(
+    service.listSiteAutomations('project-a'),
+    (error: unknown) => error instanceof SiteAutomationError && error.code === 'CORRUPT',
+  );
+  await assert.rejects(service.saveSiteAutomation('project-a', { ...input(), id: saved.id }, 1), SiteAutomationError);
+});
+test('host-owned task/package/connection links survive reopen and an unresolved task cannot be abandoned by editing', async () => {
+  const { dir, service, ports } = fixture();
+  const brief = await service.saveSiteAutomation('project-a', input(), 0);
+  const linked = {
+    ...brief,
+    task: { requestKey: 'request-1', runId: 'run-1', state: 'unknown' },
+    package: { gitSha: 'a'.repeat(40), digest: 'b'.repeat(64), directory: 'integrations/news' },
+    connectionId: 'connection-1',
+    incidentId: null,
+  };
+  // Simulate the future trusted task host; owner input cannot write any of these fields.
+  const db = new DatabaseSync(path.join(dir, 'site-automations.sqlite'));
+  try {
+    db.prepare('UPDATE site_briefs SET payload=? WHERE id=?').run(JSON.stringify(linked), brief.id);
+  } finally {
+    db.close();
+  }
+  const reopened = new SiteAutomationWizard(dir, ports);
+  services.push(reopened);
+  assert.deepEqual(await reopened.listSiteAutomations('project-a'), [linked]);
+  await assert.rejects(
+    reopened.saveSiteAutomation('project-a', { ...input(), id: brief.id, goal: 'Новая задача' }, 1),
+    (error: unknown) => error instanceof SiteAutomationError && error.code === 'CONFLICT',
+  );
+  assert.deepEqual(await reopened.listSiteAutomations('project-a'), [linked]);
+});
