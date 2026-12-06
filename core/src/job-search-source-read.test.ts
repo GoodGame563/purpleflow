@@ -370,6 +370,73 @@ test('declared nested graph fields survive closed draft validation', async (t) =
   assert.deepEqual(result.sourceRead, { ...draft, workflow });
 });
 
+test('registered read draft retains declared binding/job pins while rejecting nested extensions and public host fields', async (t) => {
+  const f = fixture(t);
+  await f.setup();
+  const workflow = structuredClone(draft.workflow);
+  const stage = workflow.stages[0];
+  assert.ok(stage.kind === 'program');
+  stage.command = '@harness/adapter-operation';
+  stage.adapterCall = {
+    connectionId: 'c',
+    revision: 'r1',
+    operation: 'search',
+    digest: 'a'.repeat(64),
+    configHash: 'b'.repeat(64),
+    accountId: 'public',
+    destination: 'https://synthetic.example/',
+    epoch: 1,
+    input: { filters: { query: 'Owner filter' }, firstPageOfPass: true },
+  };
+  stage.pageImport = {
+    version: 1,
+    sourceId: 's',
+    accountId: 'public',
+    streamId: 'vacancies',
+    job: {
+      ruleVersion: 'v1',
+      rules: [{ id: 'source', kind: 'vacancy', category: 'open', status: 'new' }],
+      qualification: {
+        version: 1,
+        projectId: 'p',
+        source: f.source(),
+        optionId: 'read-option',
+        descriptorHash: 'c'.repeat(64),
+        proofContractId: 'job-read-control-v1',
+        contour: 'control',
+      },
+    },
+  };
+  const setGraph = (value: typeof workflow) => {
+    f.hooks.run = async (input) => {
+      f.hooks.result = input === undefined ? undefined : { ...draft, workflow: value };
+    };
+  };
+  setGraph(workflow);
+  const result = await f.read({ filters: { query: 'Owner filter' } });
+  assert.ok(result.ok && result.sourceRead?.state === 'draft');
+  assert.deepEqual(result.sourceRead.workflow, workflow);
+  const before = f.snapshot();
+  for (const mutate of [
+    (value: typeof stage) => Object.assign(value.adapterCall!, { authority: true }),
+    (value: typeof stage) => Object.assign(value.pageImport!.job!, { authority: true }),
+    (value: typeof stage) => Object.assign(value.pageImport!.job!.rules[0], { authority: true }),
+    (value: typeof stage) => Object.assign(value.pageImport!.job!.qualification!, { authority: true }),
+    (value: typeof stage) => Object.assign(value.pageImport!.job!.qualification!.source, { authority: true }),
+  ]) {
+    const changed = structuredClone(workflow);
+    const row = changed.stages[0];
+    assert.ok(row.kind === 'program');
+    mutate(row);
+    setGraph(changed);
+    assert.equal((await f.read({ filters: { query: 'Owner filter' } })).ok, false);
+    assert.deepEqual(f.snapshot(), before);
+  }
+  const requests = f.requests.length;
+  assert.equal((await f.read({ filters: { query: 'x' }, firstPageOfPass: true })).ok, false);
+  assert.equal(f.requests.length, requests);
+});
+
 test('only declared public input reaches draft builder; private fields/raw command context fail closed', async (t) => {
   const f = fixture(t);
   await f.setup();

@@ -56,7 +56,7 @@ export function captureJobSourceReadAuthority(
   return authority;
 }
 /** Bound JSON before cloning/IPC; schema validation separately enforces declared public fields. */
-function json(value: unknown, limit: number): Json {
+function json(value: unknown, limit: number, hostDraft = false): Json {
   let size = 0;
   const visit = (item: unknown, depth: number): void => {
     if (depth > 16 || ++size > limit) throw new Error('Слишком большой ввод проверочного чтения');
@@ -77,7 +77,8 @@ function json(value: unknown, limit: number): Json {
       throw new Error('Некорректный ввод проверочного чтения');
     for (const [key, child] of Object.entries(item)) {
       size += key.length;
-      if (privateKeys.has(key)) throw new Error('Служебные поля проверочного чтения задаёт приложение');
+      if (['__proto__', 'prototype', 'constructor'].includes(key) || (!hostDraft && privateKeys.has(key)))
+        throw new Error('Служебные поля проверочного чтения задаёт приложение');
       visit(child, depth + 1);
     }
   };
@@ -98,7 +99,8 @@ function schemaResult(result: JobSourceReadResult): ValueSchema {
 
 /** Execution validation deliberately preserves extensions. Public drafts cannot publish them. */
 function publicGraph(value: unknown): HarnessGraph {
-  const workflow = validateHarnessWorkflow(json(value, 1_000_000));
+  // Host-created binding inputs include firstPageOfPass. It remains forbidden in public filters/schema.
+  const workflow = validateHarnessWorkflow(json(value, 1_000_000, true));
   if (workflow.version !== 2) return unavailable();
   const closed = (item: object, allowed: readonly string[]) => {
     if (Object.keys(item).some((key) => !allowed.includes(key))) return unavailable();
@@ -107,8 +109,15 @@ function publicGraph(value: unknown): HarnessGraph {
   for (const stage of workflow.stages) {
     const shared = ['id', 'title', 'role', 'timeoutMs', 'kind', 'instructionChoice'];
     if (stage.kind === 'program') {
-      closed(stage, [...shared, 'command', 'args', 'isolation', 'pageImport']);
-      if (stage.pageImport) closed(stage.pageImport, ['version', 'sourceId', 'accountId', 'streamId']);
+      closed(stage, [...shared, 'command', 'args', 'isolation', 'pageImport', 'adapterCall']);
+      // The execution validator checks the exact adapter binding and qualification fields.
+      if (stage.pageImport) {
+        closed(stage.pageImport, ['version', 'sourceId', 'accountId', 'streamId', 'job']);
+        if (stage.pageImport.job) {
+          closed(stage.pageImport.job, ['ruleVersion', 'rules', 'qualification']);
+          for (const rule of stage.pageImport.job.rules) closed(rule, ['id', 'kind', 'category', 'status', 'nextStep']);
+        }
+      }
     } else {
       // validateHarnessWorkflow already limits v2 to program or external checks.
       closed(stage, [...shared, 'profile']);

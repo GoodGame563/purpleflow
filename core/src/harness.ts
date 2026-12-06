@@ -440,9 +440,10 @@ export class HarnessService {
     return fs.existsSync(file) ? validateHarnessWorkflow(JSON.parse(fs.readFileSync(file, 'utf8'))) : defaultHarnessWorkflow();
   }
 
-  async saveWorkflow(projectPath: string, workflow: HarnessWorkflow): Promise<HarnessWorkflow> {
+  async saveWorkflow(projectPath: string, workflow: HarnessWorkflow, beforeWrite?: () => void): Promise<HarnessWorkflow> {
     const validated = validateHarnessWorkflow(workflow);
     const file = this.config(await this.project(projectPath));
+    beforeWrite?.();
     fs.mkdirSync(path.dirname(file), { recursive: true });
     // This pattern ignores itself too: local instructions/tools/config never enter commits accidentally.
     const ignore = path.join(path.dirname(file), '.gitignore');

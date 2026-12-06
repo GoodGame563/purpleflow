@@ -89,7 +89,8 @@ export function JobSourceReadPanel({
         <Button onClick={onBack}>К поиску работы</Button>
       </div>
       <p className="harness-note">
-        Задайте фильтры, сохраните сценарий и разрешите чтение в расписаниях. Результат появится в рабочем пространстве источника.
+        Задайте фильтры и сохраните сценарий. Затем отдельно разрешите и запустите чтение в расписаниях. Успешный запуск сохраняет карточки
+        источника; подключение подтверждается отдельно по его результату.
       </p>
       {error && (
         <p role="alert" className="harness-error">
@@ -102,15 +103,17 @@ export function JobSourceReadPanel({
         </Button>
       )}
       {schema && (
-        <SchemaForm
-          schema={schema}
-          value={input}
-          label="Фильтры чтения"
-          onChange={(value) => {
-            setInput(value);
-            setDraft(null);
-          }}
-        />
+        <fieldset disabled={busy}>
+          <SchemaForm
+            schema={schema}
+            value={input}
+            label="Фильтры чтения"
+            onChange={(value) => {
+              setInput(value);
+              setDraft(null);
+            }}
+          />
+        </fieldset>
       )}
       <div className="harness-actions">
         <Button disabled={busy || !schema} onClick={() => void build()}>

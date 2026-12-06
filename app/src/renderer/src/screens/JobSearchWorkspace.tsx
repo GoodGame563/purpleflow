@@ -1,9 +1,60 @@
-import { useEffect, useState } from 'react';
-import type { ProjectMembers } from '@purpleflow/core';
+import { useCallback, useEffect, useState } from 'react';
+import type { HarnessGraph, Json, ProjectMembers } from '@purpleflow/core';
+import type { JobSourceRef } from '../../../../../core/src/model/job-search-source-workspace.js';
 import { Briefcase } from 'lucide-react';
 import { Button, Empty, Topbar } from '../components/ui';
 import { bridge, cleanErr } from '../lib/api';
 import { JobSearchScreen } from './job-search/JobSearchScreen';
+import { JobSourceReadPanel } from './harness/JobSourceReadPanel';
+
+type ReadSelection = { source: JobSourceRef; optionId: string; key: string };
+const saveRead = (root: string, workflow: HarnessGraph) => bridge.core.saveHarnessWorkflow(root, workflow);
+
+function SourceRead({ projectId, selection, onBack }: { projectId: string; selection: ReadSelection; onBack(): void }) {
+  const { id, version } = selection.source;
+  const optionId = selection.optionId;
+  const prepare = useCallback(
+    async (input?: Json) => {
+      const current = await bridge.core.getJobSearchWorkspace(projectId);
+      const result = await bridge.core.applyJobSearchCommand(projectId, {
+        kind: 'prepareSourceRead',
+        source: { id, version },
+        optionId,
+        ...(input === undefined ? {} : { input }),
+        expectedRevision: current.revision,
+      });
+      if (!result.ok) throw new Error(result.message);
+      if (!result.sourceRead) throw new Error('Форма чтения недоступна');
+      return result.sourceRead;
+    },
+    [projectId, id, version, optionId],
+  );
+  return <JobSourceReadPanel prepare={prepare} save={saveRead} onBack={onBack} />;
+}
+
+/** Keep explicitly opened editors mounted, including their unsaved public filters. */
+function ProjectWorkspace({ projectId }: { projectId: string }) {
+  const [reads, setReads] = useState<ReadSelection[]>([]);
+  const [selectedRead, setSelectedRead] = useState('');
+  const openRead = useCallback((source: JobSourceRef, optionId: string) => {
+    const key = JSON.stringify([source.id, source.version, optionId]);
+    setReads((current) => (current.some((item) => item.key === key) ? current : [...current, { source, optionId, key }]));
+    setSelectedRead(key);
+  }, []);
+  const back = useCallback(() => setSelectedRead(''), []);
+  return (
+    <>
+      <div hidden={!!selectedRead}>
+        <JobSearchScreen projectId={projectId} api={bridge.core} onOpenSourceRead={openRead} />
+      </div>
+      {reads.map((selection) => (
+        <div key={selection.key} hidden={selection.key !== selectedRead}>
+          <SourceRead projectId={projectId} selection={selection} onBack={back} />
+        </div>
+      ))}
+    </>
+  );
+}
 
 /** Owner-only workspace selection. Stable project IDs, never a renderer-supplied data path. */
 export function JobSearchWorkspaceScreen({ initialProjectId = '' }: { initialProjectId?: string }) {
@@ -64,7 +115,7 @@ export function JobSearchWorkspaceScreen({ initialProjectId = '' }: { initialPro
         .filter((id) => projects.some((project) => project.projectId === id))
         .map((id) => (
           <div key={id} hidden={id !== projectId}>
-            <JobSearchScreen projectId={id} api={bridge.core} />
+            <ProjectWorkspace projectId={id} />
           </div>
         ))}
       {!selected && (

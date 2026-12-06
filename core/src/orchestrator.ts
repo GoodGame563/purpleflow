@@ -3,6 +3,7 @@ import { ProgramAdapters } from './services/program-adapters.js';
 import { JobSearchService } from './services/job-search.js';
 import { jobSearchCodex } from './services/job-search-codex.js';
 import { JobSourceHost } from './services/job-source-host.js';
+import { captureJobSourceReadAuthority } from './services/job-source-read-authority.js';
 import type { JobCommand } from './model/job-search.js';
 import type { JobVacancyReadPort } from './model/job-search-sources.js';
 import type { AdapterBinding, AdapterCall } from './model/adapters.js';
@@ -253,6 +254,14 @@ export class Orchestrator implements CoreApi {
     });
     this.jobSearch ??= new JobSearchService(this.kernel.opts.dataDir, {
       assertProject: (projectId) => this.assertJobProject(projectId),
+      sourceReadAuthority: (projectId) =>
+        captureJobSourceReadAuthority(this.projectMembersService(), projectId, () => {
+          if (this.closingBackground) throw new Error('JOB_SEARCH_CLOSING');
+        }),
+      sourceRead: {
+        prepareSourceRead: async (projectId, { source, optionId, input }) =>
+          this.jobSourceHost().prepareRead(projectId, source, optionId, input),
+      },
       model: this.jobModel.port,
       sources: {
         listSourceOptions: (...args) => this.jobSourceHost().listSourceOptions(...args),
@@ -467,10 +476,30 @@ export class Orchestrator implements CoreApi {
     return validated.version === 2 ? compileGraph(validated).order : validated.stages.map((stage) => stage.id);
   }
   async saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow) {
+    const validated = validateHarnessWorkflow(workflow);
+    const pinned = validated.stages.filter(
+      (stage) => stage.kind === 'program' && stage.adapterCall && stage.pageImport?.job?.qualification,
+    );
+    const leases = pinned.map((stage) => {
+      if (stage.kind !== 'program') throw new Error('JOB_SOURCE_AUTHORITY_UNAVAILABLE');
+      const projectId = stage.pageImport!.job!.qualification!.projectId;
+      return captureJobSourceReadAuthority(this.projectMembersService(), projectId, () => {
+        if (this.closingBackground) throw new Error('JOB_SEARCH_CLOSING');
+      });
+    });
+    const assertPinned = () => {
+      for (const lease of leases) lease.assertCurrent();
+      for (const stage of pinned) {
+        if (stage.kind !== 'program') throw new Error('JOB_SOURCE_AUTHORITY_UNAVAILABLE');
+        this.jobSourceHost().assertRead(projectPath, stage.adapterCall!, stage.pageImport!);
+      }
+    };
+    assertPinned();
     // Saving a template is permitted before the first commit. A launch still
     // requires HEAD, trust, and exact registered membership in prepare().
     if (await this.harnessProjectHasHead(projectPath)) await this.prepareHarnessProject(projectPath);
-    return this.harness.saveWorkflow(projectPath, workflow);
+    assertPinned();
+    return this.harness.saveWorkflow(projectPath, validated, assertPinned);
   }
   async startHarnessRun(
     projectPath: string,
