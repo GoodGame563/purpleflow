@@ -7,6 +7,7 @@ import { duration } from '../../lib/format';
 import { parseEvidence, ROLE_OPTIONS } from './draft';
 import { hasUnlimitedCycles, isOrdinaryRun } from './operations';
 import { RunInstructions } from './Instructions';
+import { InstructionQuestions, type AnswerInstruction } from './InstructionQuestions';
 
 export const STATUS: Record<HarnessRun['status'] | HarnessStageResult['status'], string> = {
   pending: 'В очереди',
@@ -19,6 +20,14 @@ export const STATUS: Record<HarnessRun['status'] | HarnessStageResult['status'],
   skipped: 'Пропущено',
 };
 const date = (value?: string) => (value ? new Date(value).toLocaleString('ru-RU') : '—');
+export function runStatus(run: HarnessRun): string {
+  if (run.status === 'waiting') {
+    const rows = run.attempts.at(-1)?.stages ?? [];
+    if (rows.some((row) => row.status === 'waiting' && row.instructionGate?.state === 'waiting')) return 'Ждёт ответа владельца';
+    if (rows.some((row) => row.status === 'waiting' && row.instructionGate?.state === 'unavailable')) return 'Ожидает уточнения инструкций';
+  }
+  return STATUS[run.status];
+}
 
 function EvidenceForm({
   run,
@@ -111,6 +120,7 @@ export function RunDetails({
   retry,
   stop,
   submit,
+  answerInstruction,
 }: {
   run: HarnessRun;
   busy: boolean;
@@ -118,6 +128,7 @@ export function RunDetails({
   retry: () => void;
   stop?: () => void;
   submit: (stageId: string, evidence: HarnessEvidence) => Promise<void>;
+  answerInstruction: AnswerInstruction;
 }) {
   const ordinaryRun = isOrdinaryRun(run);
   const quarantineRows = run.quarantineReason
@@ -143,7 +154,7 @@ export function RunDetails({
           <span className="harness-status is-quarantined">Карантин</span>
         ) : (
           <span className={`harness-status is-${run.status}`}>
-            {ordinaryRun && run.status === 'passed' ? 'Исполнение завершено' : STATUS[run.status]}
+            {ordinaryRun && run.status === 'passed' ? 'Исполнение завершено' : runStatus(run)}
           </span>
         )}
       </div>
@@ -258,6 +269,14 @@ export function RunDetails({
         <section className="harness-attempt" key={attempt.cycle}>
           <h3>Цикл {attempt.cycle}</h3>
           <RunInstructions key={`${run.id}:${attempt.cycle}`} run={run} cycle={attempt.cycle} />
+          <InstructionQuestions
+            key={`questions:${run.id}:${attempt.cycle}`}
+            run={run}
+            cycle={attempt.cycle}
+            busy={busy}
+            selectionReady={selectionReady}
+            answer={answerInstruction}
+          />
           <ol className="harness-timeline">
             {attempt.stages.map((result, resultIndex) => {
               const stage = run.workflow.stages.find((s) => s.id === result.stageId);
@@ -281,7 +300,11 @@ export function RunDetails({
                       </span>
                     </div>
                     <span className={`harness-status is-${result.status}`}>
-                      {ordinaryRun && stage?.kind === 'agent' && result.status === 'passed' ? 'Ответ получен' : STATUS[result.status]}
+                      {result.status === 'waiting' && result.instructionGate
+                        ? 'Ждёт решения по инструкции'
+                        : ordinaryRun && stage?.kind === 'agent' && result.status === 'passed'
+                          ? 'Ответ получен'
+                          : STATUS[result.status]}
                     </span>
                   </div>
                   {stage?.kind === 'program' && (

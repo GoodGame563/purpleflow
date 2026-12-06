@@ -1,8 +1,16 @@
+import type { HarnessInstructionAnalysis, HarnessInstructionAnalysisContext } from './harness-instruction-analysis.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { HarnessRun, HarnessWorkflow } from '../model/harness.js';
+import type { HarnessRun, HarnessStage, HarnessStageResult, HarnessWorkflow } from '../model/harness.js';
 import type { ProjectMembersService } from './project-members.js';
-import type { InstructionDocumentInput, InstructionProjection, InstructionService, InstructionSnapshot } from './instructions.js';
+import type {
+  InstructionAction,
+  InstructionDocumentInput,
+  InstructionGate,
+  InstructionProjection,
+  InstructionService,
+  InstructionSnapshot,
+} from './instructions.js';
 
 export type HarnessDocumentInput = Omit<InstructionDocumentInput, 'owner'>;
 export interface HarnessInstructionPort {
@@ -15,6 +23,22 @@ export interface HarnessInstructionPort {
     expectedDigest?: string,
   ): Promise<string>;
   snapshot(projectPath: string, run: HarnessRun, cycle: number): Promise<InstructionSnapshot | null>;
+  check(
+    run: HarnessRun,
+    stage: HarnessStage,
+    row: HarnessStageResult,
+    context?: HarnessInstructionAnalysisContext,
+  ): Promise<InstructionGate>;
+  guard(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult, finalize: () => boolean): InstructionGate;
+  answer(
+    projectPath: string,
+    run: HarnessRun,
+    cycle: number,
+    executionId: string,
+    questionId: string,
+    revision: number,
+    allowOnce: boolean,
+  ): Promise<number>;
 }
 const samePath = (a: string, b: string) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
 
@@ -24,6 +48,7 @@ export class HarnessInstructions implements HarnessInstructionPort {
     private readonly members: () => ProjectMembersService,
     private readonly store: () => InstructionService,
     private readonly prepareLaunchProject?: (projectPath: string) => Promise<void>,
+    private readonly analyze?: HarnessInstructionAnalysis,
   ) {}
 
   private async inProject<T>(projectPath: string, fn: (projectId: string) => T): Promise<T> {
@@ -88,6 +113,176 @@ export class HarnessInstructions implements HarnessInstructionPort {
         throw new Error('Инструкции изменились после предпросмотра. Обновите итог перед запуском.');
       return this.store().createSnapshot(this.store().revision, { ...input, attempt: `${runId}:${cycle}` }).id;
     });
+  }
+
+  private action(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult): InstructionAction {
+    const snapshot = run.attempts.at(-1)?.instructionSnapshot;
+    if (!snapshot || !row.executionId) throw new Error('Instruction action has no captured attempt/execution');
+    const page = run.background ? (row.backgroundProgram?.nextPage ?? 1) : undefined;
+    const cursor = run.background ? (row.backgroundProgram?.cursor ?? null) : undefined;
+    return {
+      attempt: `${run.id}:${run.cycle}`,
+      snapshot,
+      stage: stage.id,
+      actionId: `${row.executionId}${page !== undefined ? `:page-${page}` : ''}`,
+      scope: stage.id,
+      effect:
+        stage.kind === 'program'
+          ? {
+              kind: stage.kind,
+              command: stage.command,
+              arguments: JSON.stringify(stage.args),
+              isolation: stage.isolation,
+              timeoutMs: String(stage.timeoutMs),
+              request: run.request,
+              ...(page !== undefined ? { page, cursor } : {}),
+            }
+          : {
+              kind: stage.kind,
+              request: run.request,
+              model: stage.kind === 'agent' && stage.runtime ? stage.runtime.model : stage.profile.model,
+              effort: stage.kind === 'agent' && stage.runtime ? stage.runtime.effort : stage.profile.effort,
+              access: stage.kind === 'agent' ? (stage.runtime?.access ?? stage.isolation) : 'external',
+              tools: JSON.stringify(stage.profile.tools),
+              skills: JSON.stringify(stage.profile.skills),
+            },
+    };
+  }
+
+  private disclosure(action: InstructionAction): InstructionAction {
+    const input = this.store().analysisInput(action);
+    return {
+      ...action,
+      actionId: `${action.actionId}:instruction-analysis`,
+      scope: 'instruction-analysis',
+      effect: {
+        target: 'codex',
+        transport: 'model',
+        documents: JSON.stringify(input.documents.map((doc) => ({ id: doc.id, version: doc.version, hash: doc.hash }))),
+      },
+    };
+  }
+
+  async check(
+    run: HarnessRun,
+    stage: HarnessStage,
+    row: HarnessStageResult,
+    context?: HarnessInstructionAnalysisContext,
+  ): Promise<InstructionGate> {
+    try {
+      const snapshot = await this.snapshot(run.projectPath, run, run.cycle);
+      if (!snapshot) return { state: 'unavailable', reason: 'instruction-snapshot-unavailable' };
+      const action = this.action(run, stage, row);
+      const store = this.store();
+      const formal = store.gateFormal(action);
+      if (formal.state !== 'unavailable' || stage.kind === 'program') return formal;
+      const prior = store.gate(action);
+      if (prior.state !== 'unavailable' || prior.reason !== 'strict-instruction-analyzer-unavailable') return prior;
+      if (stage.kind !== 'agent' || !stage.runtime || !this.analyze || !context)
+        return { state: 'unavailable', reason: 'ordinary-instruction-check-unavailable' };
+      const disclosure = this.disclosure(action);
+      const transmission = store.gateDisclosure(disclosure);
+      if (transmission.state !== 'ready') return transmission;
+      await context.authorize();
+      const admitted = store.guardedDisclosure(disclosure, () => true);
+      if (admitted.state !== 'ready') return admitted;
+      const revision = store.revision;
+      const result = await this.analyze(store.analysisInput(action), stage, {
+        ...context,
+        dispatch: async <T>(start: () => Promise<T>) => {
+          const scope = row.assignment;
+          if (!scope || scope.projectId !== snapshot.project) throw new Error('Checker has no assigned project authority');
+          const launched = await this.members().withProjectAuthority(snapshot.project, ({ project, accessVersion, stages }) => {
+            const member = project.members.find((member) => samePath(member.root, run.projectPath));
+            if (!member || project.version !== scope.memberVersion || accessVersion !== scope.accessVersion)
+              throw new Error('Assignment changed before checker dispatch');
+            this.members().verifyMember(member);
+            const grant = scope.grants[member.repoId];
+            if (!grant || !stages.executor?.[member.repoId] || (grant === 'write' && stages.executor[member.repoId] !== 'write'))
+              throw new Error('Checker project access was revoked');
+            if (!samePath(fs.realpathSync.native(context.cwd), path.resolve(context.cwd)) || (context.current && !context.current()))
+              throw new Error('Checker dispatch is no longer current');
+            // Same existing pattern as the ordinary runner: initiate under
+            // authority, release the lock, then observe the running promise.
+            return { promise: start() };
+          });
+          return launched.promise;
+        },
+      });
+      if (result.analysis.status === 'unavailable') return { state: 'unavailable', reason: result.analysis.reason };
+      if (!result.checker) return { state: 'unavailable', reason: 'instruction-check-receipt-unavailable' };
+      store.recordAnalysis(revision, action, result.analysis, result.checker);
+      return store.gate(action);
+    } catch (error) {
+      return { state: 'unavailable', reason: `instruction-preflight-failed: ${(error as Error).message}` };
+    }
+  }
+
+  guard(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult, finalize: () => boolean): InstructionGate {
+    try {
+      const action = this.action(run, stage, row);
+      const formal = this.store().gateFormal(action);
+      return formal.state === 'unavailable' ? this.store().guarded(action, finalize) : this.store().guardedFormal(action, finalize);
+    } catch (error) {
+      return { state: 'unavailable', reason: `instruction-final-guard-failed: ${(error as Error).message}` };
+    }
+  }
+
+  async questions(projectPath: string, run: HarnessRun, cycle: number) {
+    const snapshot = await this.snapshot(projectPath, run, cycle);
+    if (!snapshot) return { revision: this.store().revision, order: run.request, questions: [] };
+    return { ...this.store().questions(snapshot.id), order: snapshot.order };
+  }
+
+  async answer(
+    projectPath: string,
+    run: HarnessRun,
+    cycle: number,
+    executionId: string,
+    questionId: string,
+    revision: number,
+    allowOnce: boolean,
+  ) {
+    if (typeof allowOnce !== 'boolean') throw new Error('Invalid instruction answer');
+    if (cycle !== run.cycle) throw new Error('Instruction answer belongs to an old cycle');
+    const snapshot = await this.snapshot(projectPath, run, cycle);
+    const row = run.attempts.at(-1)?.stages.find((row) => row.executionId === executionId);
+    const stage = run.workflow.stages.find((stage) => stage.id === row?.stageId);
+    if (
+      !snapshot ||
+      !row ||
+      !stage ||
+      row.status !== 'waiting' ||
+      row.launchState === 'issued' ||
+      row.unknown ||
+      row.instructionGate?.question !== questionId
+    )
+      throw new Error('Instruction answer has no waiting, unissued action');
+    const question = this.store()
+      .questions(snapshot.id)
+      .questions.find((question) => question.id === questionId);
+    if (!question) throw new Error('Instruction question is missing');
+    const action = this.action(run, stage, row);
+    const expected = question.mode === 'disclosure' ? this.disclosure(action) : action;
+    const input = this.store().analysisInput(expected);
+    if (
+      question.attempt !== expected.attempt ||
+      question.stage !== expected.stage ||
+      question.actionId !== expected.actionId ||
+      question.scope !== expected.scope ||
+      question.effectHash !== input.effectHash ||
+      question.orderHash !== input.orderHash ||
+      question.planHash !== input.planHash
+    )
+      throw new Error('Instruction answer no longer matches the actual action');
+    if (question.status !== 'pending') {
+      // Recovery of a committed owner answer whose waiting run transition did
+      // not persist. The final consumed gate still prevents effect replay.
+      if (question.status !== (allowOnce ? 'allowed-once' : 'follow-rule') || revision !== this.store().revision)
+        throw new Error('Instruction answer is stale or already decided differently');
+      return revision;
+    }
+    return this.store().answer(revision, questionId, allowOnce);
   }
 
   snapshot(projectPath: string, run: HarnessRun, cycle: number) {

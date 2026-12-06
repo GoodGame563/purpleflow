@@ -25,6 +25,7 @@ export type {
   InstructionDocument,
   InstructionDocumentInput,
   InstructionProjection,
+  InstructionQuestion,
   InstructionSnapshot,
   InstructionStageProjection,
   InstructionRuleInput,

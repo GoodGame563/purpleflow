@@ -1,3 +1,4 @@
+import { harnessInstructionAnalysis } from './services/harness-instruction-analysis.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -198,6 +199,7 @@ test(
     const invocation = path.join(f.root, 'SYNTHETIC-codex-invocation.cmd');
     fs.writeFileSync(invocation, 'SYNTHETIC fixture only; never executed');
     let calls = 0;
+    let semanticCalls = 0;
     let frozenPrompt = '';
     let outcome: 'success' | 'turnFailed' | 'callbackError' | 'missingTerminal' | 'held' | 'retryHeld' | 'stopAtCommitCheck' = 'success';
     let releaseRetry = () => {};
@@ -235,6 +237,22 @@ test(
       getSettings: () => ({ toolPaths: { git: 'git' }, agentTimeoutMin: 1 }) as CoreSettings,
       runners: {
         codex: async (o) => {
+          if (o.systemPrompt?.startsWith('Проверь только соответствие')) {
+            semanticCalls++;
+            o.onSession?.('synthetic-compatible-check');
+            o.onTerminal?.({
+              startedAt: new Date().toISOString(),
+              finishedAt: new Date().toISOString(),
+              durationMs: 1,
+              code: 0,
+              signal: null,
+              timedOut: false,
+              killed: false,
+              turnCompleted: true,
+              turnFailed: false,
+            });
+            return { ok: true, text: JSON.stringify({ status: 'checked', conflicts: [] }), usage: emptyUsage() };
+          }
           calls++;
           assert.equal(o.userConfig, false);
           if (calls === 1) {
@@ -315,6 +333,8 @@ test(
     const instructionPort = new HarnessInstructions(
       () => f.members,
       () => k.getMemoryServices().instructions,
+      undefined,
+      harnessInstructionAnalysis(k),
     );
     f.cleanup.push(() => k.closeMemoryServices());
     const savedDocument = await instructionPort.saveDocument(f.two, 0, {
@@ -362,6 +382,7 @@ test(
     assert.equal(await backend().verifyCompletion(run.id, row.executionId!, record, run.cycle), true);
     assert.equal(await backend().verifyCompletion(run.id, row.executionId!, { ...record, sessionId: 'forged' }, run.cycle), false);
     assert.equal(calls, 1);
+    assert.equal(semanticCalls, 1, 'one synthetic compatible check precedes the captured executor input');
     assert.equal(f.g(f.one, 'rev-parse', 'HEAD'), f.target.expectedStageSha);
     assert.equal(fs.existsSync(path.join(f.two, 'agent-change.txt')), false);
     const listed = await new HarnessService(f.data, f.env, f.reopen(), backend()).list(f.two);

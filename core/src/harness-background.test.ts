@@ -1,3 +1,6 @@
+import { createInstructionService } from './services/instructions.js';
+import { HarnessInstructions } from './services/harness-instructions.js';
+import { ProjectMembersService } from './services/project-members.js';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -74,7 +77,21 @@ async function fixture(t: TestContext, page = true, loop = false, pageSize = 3, 
       journal.bindings.claimState(claim);
     },
   });
-  let service = new HarnessService(data, process.env, undefined, undefined, support());
+  const members = new ProjectMembersService(data, 'git', process.env);
+  await members.attachProject(fs.realpathSync.native(project));
+  let instructions = createInstructionService({ dataDir: data });
+  let analysisCalls = 0;
+  const instructionPort = () =>
+    new HarnessInstructions(
+      () => members,
+      () => instructions,
+      undefined,
+      async () => {
+        analysisCalls++;
+        throw new Error('Scheduled program must not invoke instruction analysis');
+      },
+    );
+  let service = new HarnessService(data, process.env, undefined, undefined, support(), instructionPort());
   await service.saveWorkflow(project, workflow);
   journal.bindings.bind({ id: 'schedule', revision: 1, enabled: true, firstDue: 0, periodMs: 60000, timeZone: 'UTC' }, null, snapshot);
   let claim = journal.bindings.claimCurrent('schedule', 1, 0, 'manual')!;
@@ -142,6 +159,7 @@ async function fixture(t: TestContext, page = true, loop = false, pageSize = 3, 
     } catch {
       /* Preserve original assertion. */
     }
+    instructions.close();
     journal.close();
     assert.ok(path.resolve(dir).startsWith(tempRoot + path.sep));
     fs.rmSync(dir, { recursive: true, force: true });
@@ -152,6 +170,9 @@ async function fixture(t: TestContext, page = true, loop = false, pageSize = 3, 
     project,
     snapshot,
     effects,
+    get analysisCalls() {
+      return analysisCalls;
+    },
     owner,
     get service() {
       return service;
@@ -181,7 +202,9 @@ async function fixture(t: TestContext, page = true, loop = false, pageSize = 3, 
     async reopen() {
       journal.close();
       journal = new SqliteBackgroundJournal(data);
-      service = new HarnessService(data, process.env, undefined, undefined, support());
+      instructions.close();
+      instructions = createInstructionService({ dataDir: data });
+      service = new HarnessService(data, process.env, undefined, undefined, support(), instructionPort());
       fake(service);
     },
     refreshClaim: () => {
@@ -263,6 +286,7 @@ test('unknown receipt at a proved pre-SQL boundary prevents commit and a new pro
 
 test('synthetic owned graph commits 3+2 pages once and public history omits private proof', async (t) => {
   const f = await fixture(t);
+  t.after(() => assert.equal(f.analysisCalls, 0));
   const initial = await f.service.beginClaim(f.claim, f.snapshot);
   assert.equal(initial.id, f.claim.runId);
   const done = await f.settled();

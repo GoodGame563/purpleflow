@@ -195,6 +195,8 @@ export const CORE_METHODS: Record<CoreMethod, true> = {
   saveHarnessInstructionDocument: true,
   previewHarnessInstructions: true,
   getHarnessRunInstructions: true,
+  getHarnessInstructionQuestions: true,
+  answerHarnessInstructionQuestion: true,
   getHarnessWorkflow: true,
   previewHarnessWorkflow: true,
   saveHarnessWorkflow: true,

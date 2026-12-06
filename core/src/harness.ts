@@ -1,4 +1,5 @@
 import type { HarnessInstructionPort } from './services/harness-instructions.js';
+import type { InstructionGate } from './services/instructions.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -1142,6 +1143,24 @@ export class HarnessService {
     );
   }
 
+  private instructionDecision(run: HarnessRun, row: HarnessStageResult, gate: InstructionGate): boolean {
+    if (gate.state === 'ready') return true;
+    row.instructionGate =
+      gate.state === 'waiting' ? { state: 'waiting', question: gate.question.id } : { state: gate.state, reason: gate.reason };
+    row.status = gate.state === 'waiting' || (run.workflow.version === 2 && gate.state === 'unavailable') ? 'waiting' : 'blocked';
+    row.message =
+      gate.state === 'waiting'
+        ? 'Поручение расходится с инструкцией. Зависимое действие ждёт ответа владельца.'
+        : `Действие не разрешено проверкой инструкций: ${gate.reason}`;
+    delete row.ownerPid;
+    if (run.workflow.version === 1) {
+      run.status = row.status === 'waiting' ? 'waiting' : 'blocked';
+      delete run.ownerPid;
+      this.save(run);
+    }
+    return false;
+  }
+
   /** Desktop start: persist its ID before running in the living core host. */
   async begin(
     projectPath: string,
@@ -1716,6 +1735,10 @@ export class HarnessService {
           result.status = 'waiting';
           result.message = 'Ожидается отчёт для этого выполнения и SHA';
         } else if (stage.kind === 'program' && stage.isolation === 'trusted-host') {
+          if (this.instructions && !run.background) {
+            const gate = await this.instructions.check(run, stage, result);
+            if (!this.instructionDecision(run, result, gate)) continue;
+          }
           result.status = 'running';
           result.ownerPid = process.pid;
           result.launchState = 'reserved';
@@ -1954,6 +1977,18 @@ export class HarnessService {
             return;
           }
 
+          if (this.instructions) {
+            const gate = this.instructions.guard(current, task.stage, currentResult, () => {
+              this.checkProgramTrust(current.projectPath, current.workflow);
+              return !current.stop && !this.graphStopRequests.has(id);
+            });
+            if (!this.instructionDecision(current, currentResult, gate)) {
+              this.updateGraphAggregate(current);
+              this.save(current);
+              return;
+            }
+            currentResult.instructionGate = { state: 'consumed' };
+          }
           currentResult.launchState = 'issued';
           this.rememberGraphNoSpawn(id, task.executionId);
           this.save(current);
@@ -2130,6 +2165,14 @@ export class HarnessService {
           const execution = row.backgroundProgram;
           if (execution.phase !== 'between' || execution.commands.at(-1)?.state === 'reserved')
             throw new Error('Background command reservation is unresolved');
+          if (this.instructions) {
+            const gate = await this.instructions.check(run, task.stage, row);
+            if (!this.instructionDecision(run, row, gate)) {
+              this.updateGraphAggregate(run);
+              this.save(run);
+              return;
+            }
+          }
           const prepared = this.background!.owner.prepare();
           commandRef = prepared.target.ref;
           execution.commands.push({
@@ -2174,6 +2217,15 @@ export class HarnessService {
               throw new Error('Scheduled command is no longer admitted');
             this.checkProgramTrust(current.projectPath, current.workflow);
             this.background!.assertClaim(current.background.claim, currentSnapshot);
+            if (this.instructions) {
+              const gate = this.instructions.guard(current, task.stage, currentRow, () => {
+                this.checkProgramTrust(current.projectPath, current.workflow);
+                this.background!.assertClaim(current.background!.claim, currentSnapshot);
+                return !current.stop && !this.backgroundStops.has(id);
+              });
+              if (gate.state !== 'ready') throw new Error(`Scheduled instruction admission failed: ${gate.state}`);
+              currentRow.instructionGate = { state: 'consumed' };
+            }
             this.background!.journal.bindings.markClaimIssued(current.background.claim);
             command.state = 'issued';
             currentExecution!.phase = 'issued';
@@ -2846,6 +2898,22 @@ export class HarnessService {
             const leases = await this.assignments.allocate(target, result.assignment);
             if (stage.runtime && this.codex) {
               if (this.stopRequests.has(run.id)) throw new Error('Остановка запрошена до запуска Codex');
+              if (this.instructions) {
+                const gate = await this.instructions.check(run, stage, result, {
+                  cwd: leases[0].path,
+                  current: () => !this.stopRequests.has(run.id),
+                  authorize: async () => {
+                    const current = await this.assignments!.capture(target);
+                    if (JSON.stringify(current) !== JSON.stringify(result.assignment))
+                      throw new Error('Assignment changed before instruction analysis');
+                    if (this.stopRequests.has(run.id)) throw new Error('Execution stopped before instruction analysis');
+                  },
+                });
+                if (!this.instructionDecision(run, result, gate)) return run;
+                const guarded = this.instructions.guard(run, stage, result, () => !this.stopRequests.has(run.id));
+                if (!this.instructionDecision(run, result, guarded)) return run;
+                result.instructionGate = { state: 'consumed' };
+              }
               result.status = 'running';
               result.events = [];
               result.launchState = 'issued';
@@ -2917,6 +2985,19 @@ export class HarnessService {
         );
         return run;
       }
+      if (this.instructions) {
+        result.executionId ??= randomUUID();
+        this.save(run);
+        const gate = await this.instructions.check(run, stage, result);
+        if (!this.instructionDecision(run, result, gate)) return run;
+        const guarded = this.instructions.guard(run, stage, result, () => {
+          this.checkProgramTrust(run.projectPath, run.workflow);
+          return !this.stopRequests.has(run.id);
+        });
+        if (!this.instructionDecision(run, result, guarded)) return run;
+        result.instructionGate = { state: 'consumed' };
+        result.launchState = 'issued';
+      }
       result.status = 'running';
       result.tools = [stage.command];
       result.events = [];
@@ -2955,6 +3036,49 @@ export class HarnessService {
     delete run.ownerPid;
     this.save(run);
     return run;
+  }
+
+  async answerInstruction(
+    projectPath: string,
+    id: string,
+    cycle: number,
+    executionId: string,
+    questionId: string,
+    revision: number,
+    allowOnce: boolean,
+  ): Promise<HarnessRun> {
+    if (!this.instructions) throw new Error('Instruction service unavailable');
+    const snapshot = this.load(id);
+    if (!snapshot) throw new Error('Harness run not found');
+    const change = async (run: HarnessRun) => {
+      if (run.cycle !== cycle || run.stop || run.quarantineReason || run.storageFault)
+        throw new Error('Instruction answer belongs to an unavailable run');
+      if (run.background) this.background!.assertClaim(run.background.claim, this.backgroundSnapshot(run));
+      const row = this.stages(run).find((row) => row.executionId === executionId);
+      if (!row || row.status !== 'waiting' || row.launchState === 'issued' || row.unknown)
+        throw new Error('Instruction answer has no waiting unissued execution');
+      await this.instructions!.answer(projectPath, run, cycle, executionId, questionId, revision, allowOnce);
+      row.status = allowOnce ? 'pending' : 'blocked';
+      row.instructionGate = allowOnce ? undefined : { state: 'denied', question: questionId, reason: 'owner-followed-rule' };
+      row.message = allowOnce
+        ? 'Разовый ответ сохранён; доступ и фактическое действие проверяются заново.'
+        : 'Владелец выбрал соблюсти правило. Спорное действие не выполнялось.';
+      delete row.ownerPid;
+      delete row.launchState;
+    };
+    if (snapshot.workflow.version === 2) return this.graphStep(id, change);
+    const run = await this.locked(id, async () => {
+      const current = this.load(id)!;
+      await this.inspect(current);
+      await change(current);
+      current.status = allowOnce ? 'running' : 'blocked';
+      if (allowOnce) current.ownerPid = process.pid;
+      else delete current.ownerPid;
+      this.save(current);
+      return current;
+    });
+    if (allowOnce) this.launch(run);
+    return structuredClone(run);
   }
 
   async evidence(id: string, stageId: string, evidence: HarnessEvidence): Promise<HarnessRun> {

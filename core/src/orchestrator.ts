@@ -20,6 +20,7 @@ import { createLocalOwnerPort } from './windows-receipts.js';
 import type { BackgroundSchedule, BackgroundSchedulePreview } from './model/background.js';
 import { harnessAssignments } from './services/harness-assignments.js';
 import { harnessPurpleFlowCodex } from './services/harness-purpleflow-codex.js';
+import { harnessInstructionAnalysis } from './services/harness-instruction-analysis.js';
 import { compileGraph } from './harness-graph.js';
 import type { HarnessEvidence, HarnessProducerSelection, HarnessWorkflow } from './model/harness.js';
 import type { CoreOptions, Listener } from './runtime.js';
@@ -195,6 +196,7 @@ export class Orchestrator implements CoreApi {
       () => this.projectMembersService(),
       () => this.kernel.getMemoryServices().instructions,
       (projectPath) => this.prepareHarnessProject(projectPath),
+      harnessInstructionAnalysis(this.kernel),
     );
   }
   async getHarnessInstructionDocuments(projectPath: string) {
@@ -210,6 +212,22 @@ export class Orchestrator implements CoreApi {
     const run = await this.harness.get(id);
     if (!run) throw new Error('Harness run not found');
     return this.harnessInstructions().snapshot(projectPath, run, cycle);
+  }
+  async getHarnessInstructionQuestions(projectPath: string, id: string, cycle: number) {
+    const run = await this.harness.get(id);
+    if (!run) throw new Error('Harness run not found');
+    return this.harnessInstructions().questions(projectPath, run, cycle);
+  }
+  answerHarnessInstructionQuestion(
+    projectPath: string,
+    id: string,
+    cycle: number,
+    executionId: string,
+    questionId: string,
+    revision: number,
+    allowOnce: boolean,
+  ) {
+    return this.harness.answerInstruction(projectPath, id, cycle, executionId, questionId, revision, allowOnce);
   }
   /** Existing owner entry points may open a legacy Git root before it has registry identity.
    * Register exactly that physical root with no stage grants; reads never invent an ID. */

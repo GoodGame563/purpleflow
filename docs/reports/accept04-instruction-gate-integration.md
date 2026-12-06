@@ -1,0 +1,37 @@
+# ACCEPT-04: интеграция инструкции → вопрос → ответ → эффект
+
+06.12.2026. Пакет поверх source-qualified сервиса `4db828a` и GUI исправления `1d28d5e`. Это source freeze для независимого ревью, не приёмка целого ACCEPT-04. Реестр приёмки не изменён.
+
+## Контракт
+
+Harness строит action из фактических stage/execution/attempt, request, command, JSON arguments, isolation/timeout либо текущих model/effort/access/tools/skills. Используется сохранённый приватный snapshot попытки. Program и no-doc/formally-complete пути не вызывают semantic checker. Неразмеченная проза/неизвестный факт программы дают видимую недоступность; таймер не запускает LLM, чтобы их интерпретировать.
+
+Содержательная проверка агентного этапа использует существующий `k.codex`, runtime model/effort, read-only и userConfig=false. На сетевую границу попадают только собственный stage/action/order, активные документы этого этапа, их версии/правила и хеши. Whole snapshot, неактивные и чужие этапные документы и полный plan не отправляются. Результат требует session + успешный completed terminal; затем приватный сервис проверяет цитаты и сохраняет bound receipt. Невалидный JSON, отсутствие terminal и недоступность остаются отказом. Свободный текст unavailable-причины модели не публикуется в run DTO; SyntaxError не раскрывает фрагмент приватного ответа.
+
+Перед передачей проверяются явные owner-аннотированные факты области `instruction-analysis`: target=codex, transport=model и точный список документов. Противоречие/неизвестный факт создают отдельный вопрос до checker; его ответ не разрешает саму операцию. Это ограниченная формальная проверка, не универсальный DLP для произвольного свободного текста. Инициирование checker дополнительно сериализовано с обновлениями прав через существующий ProjectMembers.withProjectAuthority; `{promise}` возвращается сразу после запуска, ожидание модели происходит вне lock. Снова проверяются версии, выбранный физический участник, grant, cwd и stop/current.
+
+На границе фактического эффекта используется существующий guarded/consumed. Program trust и claim проверяются заново; обычный Codex сохраняет собственную проверку assignment/ACL и lease. Разовый ответ не меняет документы или права. В графе независимая разрешённая ветвь может завершаться, пока зависимая ждёт. Scheduled page action дополнительно связывается с page/cursor; каждый эффект расходуется отдельно.
+
+Owner API ответа проверяет выбранный physical project, run/cycle/execution, сохранённый вопрос, фактическое действие/хеши и ревизию. Ответ, уже записанный до сбоя сохранения run transition, можно безопасно продолжить из того же ожидания; consumed всё равно не допускает повтор эффекта. Другой ответ/параметры/завершённое выполнение не переиспользуют решение.
+
+GUI показывает поручение, цитату, источник/версию, причину, область и историю ответа. Два пути — «Разрешить разово» и «Соблюсти правило»; для восстановленного решения есть явное продолжение. Кнопки привязаны к выбранному подтверждённому прогону и revision. Ошибки ответа не исчезают при автоматическом чтении контекста. Статус ожидания инструкции не обозначается как ожидание внешнего отчёта. Смысл requested tools/skills D-19 сохранён.
+
+## Точечные свидетельства
+
+Все модельные ответы ниже — синтетические callbacks, не живой Codex. Git и локальные Node marker процессы настоящие. TEMP/кэши/worktree на D:. Проверки уже пройденных сценариев после возобновления не повторялись.
+
+| Проверка | Результат и артефакт |
+| --- | --- |
+| Local marker: ожидание и restart, один эффект после ответа, новая версия только в новом run, wrong project/execution/revision, follow-rule и revoked command trust, независимая ветвь + join, disclosure до checker и revoked executor ACL, durable-answer/run-transition gap | 5/5 PASS, `D:/CodexTemp/accept04-gate-integration-final.log`. Это свидетельство перед последней узкой ACL initiation-добавкой; эти неизменные проверки переиспользуются. |
+| DTO checker: нет disabled/other-stage/whole-plan canary, terminal/session/JSON/citation negatives и запрет до dispatch | 1/1 PASS, `D:/CodexTemp/accept04-checker-dto.log`, также до последней ACL initiation-добавки. |
+| Новая финальная дельта ACL initiation: отозванный после upstream authorization grant не доходит до callback под текущим authority lock | 1/1 PASS, `D:/CodexTemp/accept04-checker-acl-initiation.log`; ноль вызовов модели. |
+| Existing frozen-runner/real Git case после подключения checker | 1/1 PASS, `D:/CodexTemp/accept04-runner-with-check-r2.log`; один synthetic check и один synthetic executor. Первый FAIL `.log` сохранён: в тестовый private port не был передан checker; fixture исправлена, production gate не ослаблялся. |
+| Scheduled owned graph 3+2 страниц через новый instruction port | 1/1 PASS, `D:/CodexTemp/accept04-background-no-model.log`; synthetic owner receipts, ноль analyzer, без native helper/Python. Это не новый живой timer witness. |
+| GUI editor handlers | `D:/CodexTemp/accept04-gui-gate-state.log`: cancel invalid draft → select и прежние refresh/conflict/race/history cases PASS. |
+| GUI question handlers | `D:/CodexTemp/accept04-question-handlers.log`: 4 PASS — точные IDs/revision, запрет unconfirmed selection, сохранение answer error, отдельная disclosure purpose. |
+
+Core test TypeScript, renderer TypeScript, scoped ESLint/Prettier и diff-check — PASS. TypeScript narrowing после введения dispatch closure исправлен сохранением runtime в локальной константе. Последняя проверка типов включает новый ACL regression. Повторный baseline/full check, build, installer packaging, GUI, native owner и реальные модели не запускались.
+
+## Осталось до приёмки
+
+Независимое source review этого freeze; необходимые whole-04 check/build; затем Terra на собранном GUI и отдельный финальный аудит Astra. Сквозной GUI сценарий должен включить документы/preview, запуск, вопрос/ответ, историю и построение/исполнение условного параллельного графа видимыми элементами. Существующий .10 и старые положительные/отрицательные результаты сохраняются. Живой малый Codex контроль — только по отдельному ROOT GO. Строгие lists/sandbox/runtime этапа 19 не реализуются, 05/09 этим пакетом не начаты.

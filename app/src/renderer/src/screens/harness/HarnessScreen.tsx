@@ -18,7 +18,7 @@ import {
 } from './draft';
 import { KIND_OPTIONS, StageEditor } from './StageEditor';
 import { GraphEditor } from './GraphEditor';
-import { RunDetails, STATUS } from './RunDetails';
+import { RunDetails, STATUS, runStatus } from './RunDetails';
 import { InstructionDocuments, InstructionSelection, InstructionView } from './Instructions';
 import { Schedules } from './Schedules';
 import { prepareScheduleNavigation } from './schedule-navigation';
@@ -485,6 +485,28 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
       finishOperation(operation);
     }
   };
+  const answerInstruction = async (cycle: number, executionId: string, questionId: string, revision: number, allowOnce: boolean) => {
+    if (operations.current.busy || !operations.current.canOperateSelectedRun()) throw new Error('Сначала проверьте выбранный прогон');
+    const operation = operations.current.begin();
+    setBusy(true);
+    try {
+      if (!operations.current.isCurrent(operation, true) || !operations.current.canOperateSelectedRun(operation.runId))
+        throw new Error('Выбор прогона изменился. Обновите вопрос перед ответом');
+      const request = operations.current.issueRequest('action', operation.runId);
+      const next = await bridge.core.answerHarnessInstructionQuestion(
+        operation.project,
+        operation.runId,
+        cycle,
+        executionId,
+        questionId,
+        revision,
+        allowOnce,
+      );
+      acceptRun(next, operation, request, false, true);
+    } finally {
+      finishOperation(operation);
+    }
+  };
 
   return (
     <div className="screen harness-screen">
@@ -893,7 +915,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                               ? 'Карантин'
                               : isOrdinaryRun(item) && item.status === 'passed'
                                 ? 'Исполнение завершено'
-                                : STATUS[item.status]}
+                                : runStatus(item)}
                           </span>
                           <small>
                             {new Date(item.createdAt).toLocaleString('ru-RU')} ·{' '}
@@ -912,6 +934,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                     busy={busy}
                     selectionReady={selectionConfirmed}
                     submit={submit}
+                    answerInstruction={answerInstruction}
                     stop={() =>
                       void action(async (operation) => {
                         if (!operations.current.isCurrent(operation, true)) throw new Error('Выбор прогона изменился');

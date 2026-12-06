@@ -81,6 +81,8 @@ export interface HarnessEvidence {
 }
 
 export interface HarnessStageResult {
+  /** Public state only; citations and instruction text stay in the private owner API. */
+  instructionGate?: { state: 'waiting' | 'unavailable' | 'denied' | 'consumed'; question?: string; reason?: string };
   /** Private durable command proof. Public history removes this capability-bearing field. */
   backgroundProgram?: BackgroundProgramExecution;
   /** Read response only: measured page receipts, never execution authority. */
