@@ -108,7 +108,7 @@ test('queued/running/waiting/terminal transitions produce wall durations without
   const view = projectHarnessRun(value, 99);
   assert.equal(view.elapsedMs, 10);
   assert.equal(view.activeMs, 6);
-  assert.equal(view.waitOnlyMs, 2);
+  assert.equal(view.waitOnlyMs, 4);
   assert.equal(view.rows[0].processMs, 6);
   assert.equal(view.scriptShare, 1);
   assert.equal(view.rows[1].waitOnlyMs, 6);
@@ -181,4 +181,19 @@ test('anonymized export omits raw text, personal paths, IDs and configuration', 
     'Private Name',
   ])
     assert.ok(!serialized.includes(secret), secret);
+});
+
+test('known usage/cost keep their CLI source while extra receipt fields never enter export', () => {
+  const value = run(),
+    row = value.attempts[0].stages[0];
+  row.agentExecution = {
+    backend: 'purpleflow-codex-v1',
+    usage: { input: 7, output: 2, cacheRead: 1, cacheWrite: 0, costUsd: 0, private: 'SECRET-CONTROL' },
+    terminal: { durationMs: 3 },
+  } as unknown as typeof row.agentExecution;
+  const view = projectHarnessRun(value, 10).rows[0];
+  assert.deepEqual(view.usage, { input: 7, output: 2, cacheRead: 1, cacheWrite: 0 });
+  assert.equal(view.cost, 0);
+  assert.equal(view.costSource, 'Codex CLI · USD');
+  assert.ok(!JSON.stringify(exportHarnessObservation(value, 10)).includes('SECRET-CONTROL'));
 });

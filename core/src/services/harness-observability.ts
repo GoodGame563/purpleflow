@@ -31,6 +31,7 @@ type ObservedRow = HarnessStageResult & { observation?: HarnessObservation };
 type Interval = [number, number];
 const timestamp = (at?: string) => (at === undefined ? NaN : Date.parse(at));
 const terminal = (status: ObservedStatus) => !['pending', 'running', 'waiting'].includes(status);
+const usageNumber = (value: number) => Number.isSafeInteger(value) && value >= 0;
 
 function union(intervals: Interval[]): Interval[] {
   const sorted = intervals
@@ -157,12 +158,18 @@ export function projectHarnessRun(run: HarnessRun, now = Date.now()) {
       const stage = run.workflow.stages.find((stage) => stage.id === row.stageId);
       const work = intervals(row, 'running', end);
       const wait = intervals(row, 'waiting', end);
+      const queued = intervals(row, 'pending', end);
       active.push(...work);
-      waiting.push(...wait);
+      waiting.push(...wait, ...queued);
       if (stage?.kind === 'program') scripted.push(...work);
       const observed = observedTimes(work, wait);
       const complete = row.observation?.complete === true;
       const receipt = row.agentExecution?.backend === 'purpleflow-codex-v1' ? row.agentExecution : undefined;
+      const usage = receipt?.usage;
+      const knownUsage =
+        usage && [usage.input, usage.output, usage.cacheRead, usage.cacheWrite].every(usageNumber) && usage.input + usage.output > 0
+          ? { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite }
+          : null;
       const processMs = row.durationMs ?? receipt?.terminal.durationMs ?? null;
       const tools = (row.observation?.tools ?? []).map((tool): HarnessToolCall & { durationMs: number | null } => ({
         ...tool,
@@ -177,8 +184,7 @@ export function projectHarnessRun(run: HarnessRun, now = Date.now()) {
           id: row.executionId ?? 'host-process',
           operation: stage.adapterCall ? 'adapter' : 'program',
           source: 'host-process',
-          startedAt: row.startedAt,
-          finishedAt: row.finishedAt,
+          // Stage timestamps may include instruction/preflight waits; they are not tool timestamps.
           status: row.unknown ? 'unknown' : row.status === 'passed' ? 'passed' : row.status === 'failed' ? 'failed' : 'unknown',
           durationMs: row.durationMs,
         });
@@ -201,14 +207,16 @@ export function projectHarnessRun(run: HarnessRun, now = Date.now()) {
             : null,
         activeMs: complete ? observed.activeMs : null,
         waitOnlyMs: complete ? observed.waitOnlyMs : null,
+        queuedMs: complete ? length(union(queued)) : null,
         observedActiveMs: observed.activeMs,
         processMs,
         tools,
         internalToolsKnown: tools.length > 0,
-        usage: receipt && receipt.usage.input + receipt.usage.output > 0 ? receipt.usage : null,
+        usage: knownUsage,
         usageSource: receipt ? 'Codex CLI' : null,
         modelCalls: null,
-        cost: null,
+        cost: typeof usage?.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd >= 0 ? usage.costUsd : null,
+        costSource: typeof usage?.costUsd === 'number' && Number.isFinite(usage.costUsd) && usage.costUsd >= 0 ? 'Codex CLI · USD' : null,
       };
     }),
   );
@@ -249,11 +257,13 @@ export function exportHarnessObservation(run: HarnessRun, now = Date.now()) {
       elapsedMs: row.elapsedMs,
       activeMs: row.activeMs,
       waitOnlyMs: row.waitOnlyMs,
+      queuedMs: row.queuedMs,
       processMs: row.processMs,
       usage: row.usage,
       usageSource: row.usageSource,
       modelCalls: null,
-      cost: null,
+      cost: row.cost,
+      costSource: row.costSource,
       tools: row.tools.map((tool, toolIndex) => ({
         call: toolIndex + 1,
         operation: tool.operation,
