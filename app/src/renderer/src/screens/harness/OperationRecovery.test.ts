@@ -51,6 +51,13 @@ test('legacy history without events invents no sent, accepted or started fact', 
   assert.doesNotMatch(html, /<time/);
 });
 
+test('active dispatch guides the owner to wait or refresh rather than offering an unavailable reconciliation', () => {
+  const guidance = operationRecovery({ ...row, state: 'dispatching' }, connection);
+  assert.match(guidance?.next ?? '', /Дождитесь ответа/);
+  assert.match(guidance?.next ?? '', /Обновить подключения и историю/);
+  assert.doesNotMatch(guidance?.next ?? '', /Сверить статус/);
+});
+
 test('revoked or unsupported status presents an operation-bound manual next step without claiming a rejection', () => {
   const revoked = { ...connection, record: { ...connection.record, revoked: true } };
   const text = operationRecovery({ ...row, code: 'STATUS_ACCESS' }, revoked);
