@@ -2,7 +2,7 @@
 
 import type { AgentKind, Efforts, Models, Role } from './settings.js';
 import type { ForgeKind, PrFollowupItem } from './pr.js';
-import type { JobSourceRunIdentity } from './job-search-source-run.js';
+import type { JobSourceRunIdentity, JobSourcePackageCheck } from './job-search-source-run.js';
 
 export type StageId =
   'baseline' | 'clarify' | 'gate0' | 'plan' | 'gate1' | 'implement' | 'tests' | 'visual' | 'review' | 'gate2' | 'limit' | 'finish';
@@ -76,6 +76,7 @@ export interface StageAttempt {
 }
 
 export interface CheckResult {
+  sourcePackage?: JobSourcePackageCheck;
   /** hooks — хук pre-commit репозитория (husky, lint-staged…) на изменениях прогона. */
   kind: 'lint' | 'test' | 'hooks';
   command: string;

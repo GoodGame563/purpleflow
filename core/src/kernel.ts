@@ -71,7 +71,7 @@ export class Kernel {
   pumping = false;
   engine!: EngineHooks;
   /** Private source-task admission, wired by the trusted host. Never accepted through StartRunInput. */
-  sourcePackageAuthority?: (run: RunFile) => void;
+  sourcePackageAuthority?: (run: RunFile, phase?: 'initial-save') => void;
 
   readonly opts: CoreOptions;
   private memoryRuntime?: MemoryRuntime;

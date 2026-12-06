@@ -36,8 +36,8 @@ import type { JobSourceRunStart } from './model/job-search-source-run.js';
 import { JobSourceRunError, parseJobSourceRunStart, assertJobSourceRunAuthority, sameJobSourceRun } from './services/job-source-run.js';
 
 /** Synchronous final source/member admission; generic runs do not acquire a new dependency. */
-function assertSourcePackage(k: Kernel, run: RunFile): void {
-  assertJobSourceRunAuthority(run, k.sourcePackageAuthority);
+function assertSourcePackage(k: Kernel, run: RunFile, phase?: 'initial-save'): void {
+  assertJobSourceRunAuthority(run, k.sourcePackageAuthority, phase);
 }
 async function sourcePackageTools(k: Kernel, run: RunFile): Promise<void> {
   if (run.sourcePackage) await k.tools(['git', 'openspec', run.agents.planner, run.agents.executor, run.agents.reviewer]);
@@ -257,7 +257,7 @@ export async function start(k: Kernel, input: StartRunInput, source?: JobSourceR
       return sourceStart.id;
     }
   }
-  assertSourcePackage(k, run);
+  assertSourcePackage(k, run, 'initial-save');
   if (queued) {
     k.save(run);
     k.log(

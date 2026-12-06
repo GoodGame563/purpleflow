@@ -113,7 +113,7 @@ export class Orchestrator implements CoreApi {
       const k = new Kernel(opts);
       k.engine = { drive: (run) => engine.drive(k, run), halt: (id) => engine.halt(k, id) };
       this.kernel = k;
-      k.sourcePackageAuthority = (run) => this.jobSourceTasks().assertCurrent(run);
+      k.sourcePackageAuthority = (run, phase) => this.jobSourceTasks().assertCurrent(run, phase);
       const jobSources = journal?.jobSourceAccess();
       this.jobVacancies = jobSources?.reader;
       let background: CoreBackgroundRuntime | undefined;

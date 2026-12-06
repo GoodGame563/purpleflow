@@ -15,6 +15,8 @@ import { killGroup, run as runProc } from '../proc.js';
 import { ARTIFACT_RE } from '../reviewdiff.js';
 import { projectStats as computeProjectStats } from '../stats.js';
 import { traced } from '../trace.js';
+import { StopSignal } from '../runtime.js';
+import { assertJobSourceRunAuthority } from './job-source-run.js';
 import type {
   AiCommands,
   EnvCheck,
@@ -120,15 +122,26 @@ function scanOptions(k: Kernel) {
   return { agent: s.agents?.scan, model: s.models.scan || undefined, fallback: true, tools: ['Read', 'Glob', 'Grep'] };
 }
 
-export async function profileFor(k: Kernel, repo: string, cwd: string, onOutput: (t: string) => void, group: string): Promise<AgentResult> {
-  return service(k, { ...scanOptions(k), prompt: k.prompts.raw('profile.md'), cwd, group, onOutput, timeoutMs: 10 * 60_000 });
+export async function profileFor(
+  k: Kernel,
+  repo: string,
+  cwd: string,
+  onOutput: (t: string) => void,
+  group: string,
+  owner?: { id: string; token: number },
+): Promise<AgentResult> {
+  return service(k, { ...scanOptions(k), prompt: k.prompts.raw('profile.md'), cwd, group, onOutput, timeoutMs: 10 * 60_000, owner });
 }
 
 /** Профиль проекта — один раз, перед первым планом. Сбой не останавливает прогон. */
 export async function ensureProfile(k: Kernel, run: RunFile, attempt: StageAttempt) {
   if (knowledgeOf(k, run.projectPath).profile) return;
   k.log(run, c.dim('Изучаю проект для профиля — один раз, дальше он достаётся всем агентам…') + '\n');
-  const res = await profileFor(k, run.projectPath, run.worktreePath, (t) => k.log(run, c.dim(t), false), run.id);
+  assertJobSourceRunAuthority(run, k.sourcePackageAuthority);
+  const owner = run.sourcePackage ? { id: run.id, token: k.backgroundToken(run.id) } : undefined;
+  const res = await profileFor(k, run.projectPath, run.worktreePath, (t) => k.log(run, c.dim(t), false), run.id, owner);
+  if (owner && !k.backgroundCurrent(owner.id, owner.token)) throw new StopSignal();
+  assertJobSourceRunAuthority(run, k.sourcePackageAuthority);
   attempt.tokens = addUsage(attempt.tokens ?? emptyUsage(), res.usage);
   run.totals = addUsage(run.totals, res.usage);
   k.checkStop(run);

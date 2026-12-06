@@ -15,6 +15,8 @@ import { which } from '../env.js';
 import { run } from '../proc.js';
 import { parseManifest, parseUniqueJson } from '../adapters/manifest.js';
 import { parseJobSourceDescriptor } from './job-source-descriptor.js';
+import { sourcePackageDirectory } from './job-source-package-check.js';
+export { sourcePackageDirectory } from './job-source-package-check.js';
 
 const unknown = (): JobSourceTaskLookup => ({
   state: 'unknown',
@@ -22,7 +24,6 @@ const unknown = (): JobSourceTaskLookup => ({
 });
 const sameRoot = (a: string, b: string) =>
   process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
-export const sourcePackageDirectory = (source: JobSourceRef) => `integrations/source-${hashJobValue(source).slice(0, 20)}`;
 /** Existing source CAS → assigned profile RunFile → existing coding engine/worktree. No separate task store/executor. */
 export class JobSourceTasks {
   constructor(private readonly ports: { kernel: Kernel; members(): ProjectMembersService; workspace(): JobSearchService }) {}
@@ -34,7 +35,7 @@ export class JobSourceTasks {
     if (access.memberVersion !== members.version) throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
     return { root: members.members[0].root, authorityHash: hashJobValue({ members, access }) };
   }
-  assertCurrent(run: RunFile): void {
+  assertCurrent(run: RunFile, phase?: 'initial-save'): void {
     const source = parseJobSourceRunStart({ id: run.id, identity: run.sourcePackage });
     const scope = this.scope(source.identity.projectId);
     const claim = this.ports
@@ -53,7 +54,11 @@ export class JobSourceTasks {
     const stored = this.ports.kernel.store.readProfileRun(source.id);
     if (
       stored.state === 'corrupt' ||
-      (stored.state === 'missing' && (this.ports.kernel.store.hasKnownRun(source.id) || this.ports.kernel.live.has(source.id))) ||
+      (stored.state === 'missing' &&
+        (phase !== 'initial-save' ||
+          this.ports.kernel.store.hasKnownRun(source.id) ||
+          this.ports.kernel.live.has(source.id) ||
+          this.ports.kernel.preparing.has(source.id))) ||
       (stored.state === 'found' && !sameJobSourceRun(stored.run, source, scope.root))
     )
       throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
@@ -140,15 +145,22 @@ export class JobSourceTasks {
   }
   private async committedPackage(runFile: RunFile, source: JobSourceRef, requested: readonly string[]): Promise<boolean> {
     const sha = runFile.commit;
+    const latest = runFile.tests.at(-1);
+    const checked = latest?.checks?.find(
+      (check) => check.kind === 'test' && check.command === runFile.testCommand && check.passed && check.exitCode === 0 && !check.timedOut,
+    );
+    const proof = checked?.sourcePackage;
     if (
       !sha ||
       !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha) ||
       sha === runFile.baseCommit ||
       runFile.testCommand !== `node --test ${sourcePackageDirectory(source)}/source.test.cjs` ||
-      !runFile.tests.length ||
-      !runFile.tests.at(-1)?.passed ||
-      runFile.tests.at(-1)?.exitCode !== 0 ||
-      runFile.tests.at(-1)?.command !== runFile.testCommand
+      !latest?.passed ||
+      latest.exitCode !== 0 ||
+      latest.timedOut ||
+      !proof ||
+      proof.version !== 1 ||
+      proof.directory !== sourcePackageDirectory(source)
     )
       return false;
     const git = this.ports.kernel.opts.getSettings().toolPaths.git || which('git', this.ports.kernel.opts.env);
@@ -184,11 +196,16 @@ export class JobSourceTasks {
         .split('\0')
         .filter(Boolean)
         .map((line) => {
-          const row = /^(100644|100755) blob [a-f0-9]+\t(.+)$/.exec(line);
-          return row ? [row[2], row[1]] : ['', ''];
+          const row = /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t(.+)$/.exec(line);
+          return row ? [row[3], row[2]] : ['', ''];
         }),
     );
-    return [...manifest.files, 'adapter.json', 'source.test.cjs'].every((file) => tracked.has(`${directory}/${file}`));
+    const paths = [...new Set([...manifest.files, 'adapter.json', 'source.test.cjs'])].sort();
+    if (hashJobValue(paths) !== hashJobValue(proof.files.map((file) => file.path).sort())) return false;
+    return proof.files.every((file) => {
+      const oid = tracked.get(`${directory}/${file.path}`);
+      return !!oid && oid === (oid.length === 40 ? file.blobSha1 : file.blobSha256);
+    });
   }
   async lookupSourcePackageTask(projectId: string, source: JobSourceRef, requestKey: string): Promise<JobSourceTaskLookup> {
     try {

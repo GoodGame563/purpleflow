@@ -12,6 +12,8 @@ import { commitExcludes, envFilesOf } from '../services/workspace.js';
 import { repoChangedFiles, repoDiffText, repoSlots } from '../services/repos.js';
 import type { CheckResult, ReviewResult, RunFile, TestResult } from '../types.js';
 import { reviewFeedback, reviewLoop, reviewPass } from './review.js';
+import { captureSourcePackageCheck } from '../services/job-source-package-check.js';
+import { hashJobValue } from '../services/job-search-documents.js';
 /**
  * Линтер и тесты в worktree. Общий для «Проверок», базовых проверок и воспроизведения бага.
  * hooks — ещё и хук pre-commit репозитория (только на стадии «Проверки»): первым, его автоисправления увидят линтер и тесты.
@@ -63,9 +65,15 @@ export async function runCheck(
   note = '',
 ): Promise<CheckResult> {
   k.log(run, c.sky(`$ ${command}`) + c.dim(`  # ${CHECK_NAME[kind]}${note ? `, ${note}` : ''}`) + '\n');
+  const before = kind === 'test' ? captureSourcePackageCheck(run, command) : null;
   const r = await k.shell(run, command, timeoutMin);
   k.checkStop(run);
-  return checkResult(k, run, kind, command, r);
+  const result = checkResult(k, run, kind, command, r);
+  if (result.passed && before && r.signal === null && !r.killed && !r.limitExceeded && !r.encodingError && !r.spawnError && !r.timedOut) {
+    const after = captureSourcePackageCheck(run, command);
+    if (after && hashJobValue(after) === hashJobValue(before)) result.sourcePackage = before;
+  }
+  return result;
 }
 
 /** Как запускается хук: так его и показываем в логе и в выводе для исполнителя. */

@@ -10,12 +10,16 @@ export class JobSourceRunError extends Error {
   }
 }
 /** Same synchronous host assertion at the existing engine, role-runner and test-command effect boundaries. */
-export function assertJobSourceRunAuthority(run: RunFile, authorize?: (run: RunFile) => void): void {
+export function assertJobSourceRunAuthority(
+  run: RunFile,
+  authorize?: (run: RunFile, phase?: 'initial-save') => void,
+  phase?: 'initial-save',
+): void {
   if (!run.sourcePackage) return;
   try {
     parseJobSourceRunIdentity(run.sourcePackage);
     if (run.mode !== 'task' || run.workspace !== 'worktree' || !authorize) throw new Error('unavailable');
-    const result = authorize(run) as unknown;
+    const result = authorize(run, phase) as unknown;
     if (result !== undefined) {
       if (result instanceof Promise) void result.catch(() => {});
       throw new Error('unavailable');

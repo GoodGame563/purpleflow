@@ -12,6 +12,8 @@ import type { Tools } from './runtime.js';
 import { sourcePackageDirectory } from './services/job-source-tasks.js';
 import { runRole } from './services/agents.js';
 import { JobSourceRunError } from './services/job-source-run.js';
+import { ensureProfile, knowledgeOf } from './services/projects.js';
+import { runChecks } from './stages/checks.js';
 
 async function fixture(t: { after(callback: () => void | Promise<void>): void }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'source-task-host-'));
@@ -28,8 +30,11 @@ async function fixture(t: { after(callback: () => void | Promise<void>): void })
   const settings = {
     toolPaths: { git: 'git' },
     maxParallel: 1,
+    models: {},
+    proxy: {},
+    testTimeoutMin: 1,
     enabledAgents: ['codex'],
-    agents: { planner: 'codex', executor: 'codex', reviewer: 'codex' },
+    agents: { planner: 'codex', executor: 'codex', reviewer: 'codex', scan: 'codex' },
   } as unknown as CoreSettings;
   let models = 0;
   const open = () => {
@@ -175,6 +180,15 @@ test('owner source command reserves one coding RunFile in existing pipeline and 
   fs.renameSync(profileFile, `${profileFile}.held`);
   try {
     assert.throws(() => f.core.kernel.exec(queued.run, process.execPath, ['-e', 'process.exit(0)'], 1), JobSourceRunError);
+    const savedIndex = fs.readFileSync(indexFile);
+    fs.writeFileSync(indexFile, '[]');
+    f.core.kernel.preparing.add(queued.run.id);
+    try {
+      assert.throws(() => f.core.kernel.sourcePackageAuthority!(queued.run), JobSourceRunError);
+    } finally {
+      f.core.kernel.preparing.delete(queued.run.id);
+      fs.writeFileSync(indexFile, savedIndex);
+    }
   } finally {
     fs.renameSync(`${profileFile}.held`, profileFile);
   }
@@ -203,6 +217,40 @@ test('owner source command reserves one coding RunFile in existing pipeline and 
   assert.equal(f.models(), 0);
 });
 
+for (const timing of ['dispatch', 'publication', 'stop'] as const)
+  test(`source project scan checks owner authority at ${timing}`, async (t) => {
+    const f = await fixture(t);
+    await f.prepare();
+    const ref = (await f.core.getJobSearchWorkspace(f.project.projectId)).sourceWorkspaceView.sources[0].taskRef!;
+    const run = (await f.core.getRun(ref.id))!;
+    f.core.kernel.hasTool = async () => true;
+    const revoke = async () => {
+      const access = await f.core.getProjectAccess(f.project.projectId);
+      await f.core.saveProjectAccess(f.project.projectId, access.memberVersion, access.accessVersion, {});
+    };
+    let fakeCalls = 0;
+    if (timing === 'dispatch') {
+      const tools = f.core.kernel.tools;
+      f.core.kernel.tools = async (need) => {
+        await revoke();
+        return tools(need);
+      };
+    } else {
+      f.core.kernel.codex = async () => {
+        fakeCalls++;
+        if (timing === 'stop') f.core.kernel.cancelBackground(run.id);
+        else await revoke();
+        return { ok: true, text: 'SYNTHETIC_PROFILE_MUST_NOT_BE_SAVED', usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+      };
+    }
+    await assert.rejects(
+      ensureProfile(f.core.kernel, run, { stage: 'clarify', attempt: 1, startedAt: new Date().toISOString(), status: 'running' }),
+    );
+    assert.equal(knowledgeOf(f.core.kernel, f.repo).profile, undefined);
+    assert.equal(fakeCalls, timing === 'dispatch' ? 0 : 1);
+    assert.equal(f.models(), 0);
+  });
+
 test('lost first RunFile after the source claim stays unknown across repeat and host restart without a new ID', async (t) => {
   const f = await fixture(t);
   f.core.kernel.tools = async () => {
@@ -230,7 +278,9 @@ test('prepared task readiness references the exact committed package and recorde
   assert.equal(saved.state, 'found');
   if (saved.state !== 'found') assert.fail();
   const directory = sourcePackageDirectory({ id: f.source.id, version: f.source.version });
-  const at = path.join(f.repo, ...directory.split('/'));
+  const run = saved.run;
+  execFileSync('git', ['-C', f.repo, 'worktree', 'add', '-b', run.branch, run.worktreePath, run.baseCommit], { windowsHide: true });
+  const at = path.join(run.worktreePath, ...directory.split('/'));
   fs.mkdirSync(at, { recursive: true });
   const empty = { type: 'object', properties: {}, required: [], additionalProperties: false };
   const operation = (id: string) => ({
@@ -292,36 +342,29 @@ test('prepared task readiness references the exact committed package and recorde
     path.join(at, 'source.test.cjs'),
     "require('node:test').test('local source fixture',()=>require('node:assert/strict').equal(1,1));\n",
   );
-  const checkEnv = { ...process.env };
-  delete checkEnv.NODE_TEST_CONTEXT;
-  const checkedAt = Date.now();
-  const checkOutput = execFileSync(process.execPath, ['--test', `${directory}/source.test.cjs`], {
-    cwd: f.repo,
-    windowsHide: true,
-    env: checkEnv,
-    encoding: 'utf8',
-  });
-  assert.match(checkOutput, /# tests 1/);
-  assert.match(checkOutput, /# pass 1/);
-  const checkDuration = Date.now() - checkedAt;
+  run.lintCommand = `"${process.execPath}" -e "process.exit(0)"`;
+  const savedContext = f.core.kernel.opts.env.NODE_TEST_CONTEXT;
+  delete f.core.kernel.opts.env.NODE_TEST_CONTEXT;
+  let checks;
+  try {
+    checks = await runChecks(f.core.kernel, run);
+  } finally {
+    if (savedContext !== undefined) f.core.kernel.opts.env.NODE_TEST_CONTEXT = savedContext;
+  }
+  assert.equal(checks.result.passed, true);
+  assert.equal(checks.result.checks?.length, 2);
+  assert.ok(checks.result.checks?.find((check) => check.kind === 'test')?.sourcePackage);
+  assert.match(checks.result.output, /# tests 1/);
+  assert.match(checks.result.output, /# pass 1/);
   const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(f.root, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
-  const git = (...args: string[]) => execFileSync('git', ['-C', f.repo, ...args], { env, windowsHide: true, encoding: 'utf8' }).trim();
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-C', run.worktreePath, ...args], { env, windowsHide: true, encoding: 'utf8' }).trim();
   git('add', '.');
   git('commit', '-qm', 'Prepared package fixture');
   const sha = git('rev-parse', 'HEAD');
-  const run = saved.run;
   run.status = 'finished';
   run.commit = sha;
-  run.tests = [
-    {
-      at: new Date().toISOString(),
-      command: run.testCommand,
-      passed: true,
-      exitCode: 0,
-      durationMs: checkDuration,
-      output: checkOutput,
-    },
-  ];
+  run.tests = [checks.result];
   f.core.kernel.store.save(run);
   await f.prepare();
   let view = await f.core.getJobSearchWorkspace(f.project.projectId);
@@ -336,6 +379,37 @@ test('prepared task readiness references the exact committed package and recorde
   await f.prepare();
   view = await f.core.getJobSearchWorkspace(f.project.projectId);
   assert.equal(view.sourceWorkspaceView.sources[0].taskRef?.resultSha, sha, 'Lookup reads immutable commit content');
+  fs.writeFileSync(path.join(at, 'adapter.cjs'), '// Not executed by this metadata control\n');
+  const testFile = path.join(at, 'source.test.cjs'),
+    originalTest = fs.readFileSync(testFile);
+  fs.appendFileSync(
+    testFile,
+    `require('node:fs').appendFileSync(${JSON.stringify(`${directory}/adapter.cjs`)}, '// Changed during check\\n');\n`,
+  );
+  delete f.core.kernel.opts.env.NODE_TEST_CONTEXT;
+  let mutated;
+  try {
+    mutated = await runChecks(f.core.kernel, run);
+  } finally {
+    if (savedContext !== undefined) f.core.kernel.opts.env.NODE_TEST_CONTEXT = savedContext;
+  }
+  assert.equal(mutated.result.passed, true);
+  assert.equal(
+    mutated.result.checks?.find((check) => check.kind === 'test')?.sourcePackage,
+    undefined,
+    'A passing test that changes package bytes cannot certify those bytes',
+  );
+  fs.writeFileSync(path.join(at, 'adapter.cjs'), '// Not executed by this metadata control\n');
+  fs.writeFileSync(testFile, originalTest);
+  fs.appendFileSync(testFile, '// Edited AFTER successful check\n');
+  git('add', '.');
+  git('commit', '-qm', 'Unverified test edit');
+  run.commit = git('rev-parse', 'HEAD');
+  f.core.kernel.store.save(run);
+  await f.prepare();
+  view = await f.core.getJobSearchWorkspace(f.project.projectId);
+  assert.equal(view.sourceWorkspaceView.sources[0].taskRef?.state, 'unknown', 'Old test evidence cannot certify a later package/test edit');
+  fs.writeFileSync(testFile, originalTest);
   fs.rmSync(path.join(at, 'adapter.cjs'));
   git('add', '-u');
   git('commit', '-qm', 'Missing declared file fixture');
