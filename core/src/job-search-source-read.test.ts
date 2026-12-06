@@ -256,6 +256,19 @@ test('absent or asynchronous authority cannot authorize a port call', async (t) 
   assert.equal(asynchronous.requests.length, 0);
 });
 
+test('a predicate return cannot substitute for a synchronous throwing source-read authority', async (t) => {
+  const f = fixture(t);
+  await f.setup();
+  const before = f.snapshot();
+  for (const value of [false, true, null, 0, 'allowed', {}]) {
+    f.hooks.capture = () => ({ assertCurrent: () => value });
+    const result = await f.read();
+    assert.ok(!result.ok && result.code === 'forbidden');
+    assert.equal(f.requests.length, 0);
+    assert.deepEqual(f.snapshot(), before);
+  }
+});
+
 for (const phase of ['schema', 'draft'] as const) {
   test(`access revoked in the inner check return gap prevents ${phase} dispatch`, async (t) => {
     const f = fixture(t);

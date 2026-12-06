@@ -36,7 +36,11 @@ function thenable(value: unknown): boolean {
 }
 export function assertJobSourceReadAccess(authority: JobSourceReadAuthority): void {
   try {
-    if (thenable(authority.assertCurrent())) throw new JobSourceReadAccessChanged();
+    const result = authority.assertCurrent() as unknown;
+    if (result !== undefined) {
+      thenable(result);
+      throw new JobSourceReadAccessChanged();
+    }
   } catch {
     throw new JobSourceReadAccessChanged();
   }
