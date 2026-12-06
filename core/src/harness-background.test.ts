@@ -1036,3 +1036,83 @@ test('unissued refusal restores its exact historical release after graph-checkpo
     db.close();
   }
 });
+
+test('owner stop preserves the pre-stop unissued proof without releasing issued or unknown import passes', async (t) => {
+  const { f, run, row, question, file } = await instructionWaitingImport(t);
+  const original = fs.readFileSync(file);
+  let stoppedBeforeCheckpoint: Buffer | undefined;
+  const write = Reflect.get(f.service, 'writeRun').bind(f.service) as (run: HarnessRun) => void;
+  Object.defineProperty(f.service, 'writeRun', {
+    value: (current: HarnessRun) => {
+      write(current);
+      if (current.stop && current.attempts[0]!.stages[0]!.backgroundProgram?.phase === 'between')
+        stoppedBeforeCheckpoint = fs.readFileSync(file);
+    },
+  });
+  const db = new DatabaseSync(path.join(f.data, 'background.sqlite'));
+  try {
+    for (const change of [
+      (value: typeof row) => {
+        value.launchState = 'issued';
+      },
+      (value: typeof row) => {
+        value.unknown = true;
+      },
+    ]) {
+      const altered = structuredClone(run);
+      change(altered.attempts[0]!.stages[0]!);
+      fs.writeFileSync(file, JSON.stringify(altered));
+      await f.service.stopClaim(f.claim);
+      assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, false);
+      assert.equal(db.prepare('SELECT count(*) AS n FROM graph_pass_abandonments').get()?.n, 0);
+      assert.equal(db.prepare('SELECT pass_id FROM current_imports').get()?.pass_id, row.backgroundProgram!.passId);
+      fs.writeFileSync(file, original);
+    }
+    await f.service.stopClaim(f.claim);
+    const stopped = await f.service.inspectClaim(f.claim);
+    assert.equal(stopped.safeToFinish, true);
+    assert.equal(stopped.run!.attempts[0]!.stages[0]!.backgroundProgram!.phase, 'abandoned');
+    const release = db.prepare('SELECT * FROM graph_pass_abandonments').all();
+    assert.equal(release.length, 1);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM current_imports').get()?.n, 0);
+    assert.equal(db.prepare('SELECT cursor FROM streams').get()?.cursor, null);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM records').get()?.n, 0);
+    await f.service.stopClaim(f.claim);
+    assert.deepEqual(db.prepare('SELECT * FROM graph_pass_abandonments').all(), release);
+    await assert.rejects(() =>
+      f.service.answerInstruction(f.project, run.id, 1, row.executionId!, question.id, f.instructions.revision, true),
+    );
+    const claim = structuredClone(f.claim);
+    assert.ok(stoppedBeforeCheckpoint);
+    fs.writeFileSync(file, stoppedBeforeCheckpoint); // SQL release survived; final graph checkpoint did not.
+    await f.reopen();
+    assert.equal(await f.service.recoverClaim(claim, f.snapshot), 'paused');
+    f.refreshClaim();
+    assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, true);
+    assert.deepEqual(db.prepare('SELECT * FROM graph_pass_abandonments').all(), release);
+    assert.equal(f.effects.length, 0);
+    assert.equal(f.analysisCalls, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test('durable owner stop recovers when interrupted before the unissued SQL release', async (t) => {
+  const { f, file } = await instructionWaitingImport(t);
+  Object.defineProperty(f.journal.pages, 'abandonUnissuedPass', {
+    value: () => {
+      throw new Error('synthetic interruption before release');
+    },
+  });
+  await assert.rejects(() => f.service.stopClaim(f.claim), /synthetic interruption/);
+  const stopped = JSON.parse(fs.readFileSync(file, 'utf8')) as HarnessRun;
+  assert.equal(stopped.stop, 'interrupted');
+  assert.equal(stopped.attempts[0]!.stages[0]!.backgroundProgram!.phase, 'between');
+  const old = structuredClone(f.claim);
+  await f.reopen();
+  assert.equal(await f.service.recoverClaim(old, f.snapshot), 'paused');
+  f.refreshClaim();
+  assert.equal((await f.service.inspectClaim(f.claim)).safeToFinish, true);
+  assert.equal(f.effects.length, 0);
+  assert.equal(f.analysisCalls, 0);
+});

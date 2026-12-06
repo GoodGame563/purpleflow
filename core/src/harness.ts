@@ -1293,9 +1293,21 @@ export class HarnessService {
         const run = this.load(claim.runId)!;
         validateBackgroundRun(run, claim);
         if (run.status === 'passed') return;
+        // Persist the stop before releasing an unissued pass, so a crash cannot
+        // resurrect its pending question as permission to execute that pass.
         this.stopGraph(run, 'interrupted', 'Scheduled run stopped by its owner');
         this.updateGraphAggregate(run);
         this.save(run);
+        let abandoned = false;
+        for (const row of this.stages(run))
+          if (
+            row.backgroundProgram?.phase === 'between' &&
+            row.backgroundProgram.commands.length === 0 &&
+            !row.unknown &&
+            row.launchState !== 'issued'
+          )
+            abandoned = this.abandonBackgroundProgram(run, row, true) || abandoned;
+        if (abandoned) this.save(run);
       }),
     );
     await killGroup(`harness-${claim.runId}`);
@@ -1410,7 +1422,7 @@ export class HarnessService {
               row.finishedAt ??= now();
               delete row.ownerPid;
             } else if (run.stop || (command?.outcome && !cleanOwnedOutcome(command.outcome))) {
-              if (!this.abandonBackgroundProgram(run, row)) return 'quarantined' as const;
+              if (!this.abandonBackgroundProgram(run, row, !!run.stop)) return 'quarantined' as const;
               row.status = 'blocked';
               delete row.ownerPid;
               this.stopGraph(run, 'blocked', 'Recovered a known stopped background command');
@@ -2100,7 +2112,7 @@ export class HarnessService {
     }
   }
 
-  private abandonBackgroundProgram(run: HarnessRun, result: HarnessStageResult): boolean {
+  private abandonBackgroundProgram(run: HarnessRun, result: HarnessStageResult, stopping = false): boolean {
     const execution = result.backgroundProgram;
     if (!execution || execution.phase === 'finished' || execution.phase === 'abandoned') return true;
     const command = execution.commands.at(-1);
@@ -2121,13 +2133,22 @@ export class HarnessService {
             return (
               !!current &&
               current.cycle === run.cycle &&
-              !current.stop &&
-              JSON.stringify(current.background) === JSON.stringify(run.background) &&
-              row?.status === 'waiting' &&
-              row.instructionGate?.state === 'waiting' &&
+              !!current.background &&
+              !!run.background &&
+              current.background.snapshotDigest === run.background.snapshotDigest &&
+              sameBackgroundClaim(
+                {
+                  ...current.background.claim,
+                  generation: stopping ? run.background.claim.generation : current.background.claim.generation,
+                },
+                run.background.claim,
+              ) &&
+              (stopping
+                ? !!current.stop && current.stop === run.stop && row?.status === result.status && row?.ownerPid === result.ownerPid
+                : !current.stop && row?.status === 'waiting' && row.instructionGate?.state === 'waiting' && !row.ownerPid) &&
+              !!row &&
               row.launchState !== 'issued' &&
               !row.unknown &&
-              !row.ownerPid &&
               JSON.stringify(row.backgroundProgram) === JSON.stringify(execution)
             );
           },
