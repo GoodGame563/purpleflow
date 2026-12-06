@@ -24,19 +24,20 @@
 
 **Interface:** Preserve `filterJobVacancy(vacancy: JobAnalysisVacancy, profile: JobProfile): { state: 'pass' | 'reject' | 'unknown'; reasons: string[] }`.
 
-- [ ] Move the existing function body unchanged; keep the old backend export as a re-export.
-- [ ] Verify export identity and pass/reject/unknown behavior, including missing fields and nonmandatory notes/preferences. Reuse existing modelbridge cases.
-- [ ] Bundle the pure module for the browser to prove no Node builtin reaches the GUI.
+- [x] Move the existing function body unchanged; keep the old backend export as a re-export.
+- [x] Verify export identity and pass/reject/unknown behavior, including missing fields and nonmandatory notes/preferences. Reuse existing modelbridge cases.
+- [x] Bundle the pure module for the browser to prove no Node builtin reaches the GUI.
 
 ### Task 2: Saved-profile filtering in the real screen
 
 **Files:** Create `app/src/renderer/src/screens/job-search/FilterPanel.tsx` and a focused React control; modify only composition in `JobSearchScreen.tsx`.
 
-**Interface:** `FilterPanel({ profiles, vacancies }: { profiles: JobProfile[]; vacancies: JobAnalysisVacancy[] })`. No API or mutation callback.
+**Interface:** `FilterPanel({ profiles, vacancies, connections }: { profiles: JobProfile[]; vacancies: JobAnalysisVacancy[]; connections: JobWorkspaceView['connections'] })`. The existing availability field prevents a failed retained-data lookup from appearing as an empty successful filter. No API or mutation callback.
 
-- [ ] Render an initially empty saved-profile/version selector, state counts, reasons and explicit rejected-entry disclosure. Show exact selected vacancy source/account/ID/version and retained content.
-- [ ] Resolve selections by full references against current arrays. A removed selection shows an explicit stale/choose state; newer versions do not replace it. Keep unknown entries visible.
-- [ ] Mount the panel on the search tab beside the existing profile editor; pass only `view.profiles` and `view.vacancies`.
-- [ ] Exercise the real screen and panel through actual ReactDOM: explicit version selection, rejected disclosure, unknown visibility, unsaved editor independence, refresh to newer/removed versions, and zero model/mutation calls from filtering. Use installed dependencies, without Electron/sites/model.
-- [ ] Run scoped tests, core and renderer TypeScript checks, scoped ESLint/Prettier and diff-check; inspect diff and commit the implementation separately from this plan.
-- [ ] Save exact results/limitations in a separate report commit and send the code freeze to Root/Astra. This is not whole-09 acceptance or final GUI acceptance.
+- [x] Render an initially empty saved-profile/version selector, state counts, reasons and explicit rejected-entry disclosure. Show exact selected vacancy source/account/ID/version and retained content.
+- [x] Resolve selections by full references against current arrays. A removed selection shows an explicit stale/choose state; newer versions do not replace it. Keep unknown entries visible.
+- [x] Mount the panel on the search tab beside the existing profile editor; pass only saved arrays and existing availability.
+- [x] Exercise the real screen and panel through actual ReactDOM: explicit version selection, rejected disclosure, unknown visibility, unsaved editor independence, refresh to newer/removed versions, and zero model/mutation calls from filtering. Use installed dependencies, without Electron/sites/model.
+- [x] Run scoped tests, core and renderer TypeScript checks, scoped ESLint/Prettier and diff-check; inspect diff and commit the implementation separately from this plan.
+- [x] Save exact results/limitations in a separate report commit and send the code freeze to Root/Astra. This is not whole-09 acceptance or final GUI acceptance.
+- [ ] Independent SOURCE verdict, coordinated by Root. Code freeze: `0ac86d04e370406f22e09ed513ab56b7f38734dd`.
