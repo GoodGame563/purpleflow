@@ -25,6 +25,23 @@ export interface JobModelMeasurement {
   inputTokens: number | null;
   outputTokens: number | null;
   costUsd: string | null;
+  /** Optional for historical results. Only reported counters and tool names/counts, never prompts or arguments. */
+  execution?: JobModelExecution;
+}
+export interface JobModelExecution {
+  startedAt: string | null;
+  finishedAt: string | null;
+  sessionId: string | null;
+  model: string | null;
+  reportedUsage: {
+    input: number | null;
+    output: number | null;
+    cacheRead: number | null;
+    cacheWrite: number | null;
+    costUsd: string | null;
+  } | null;
+  /** null means instrumentation was unavailable; [] means no tool calls were reported. */
+  tools: { name: string; calls: number }[] | null;
 }
 export interface JobAnalysisResult {
   key: string;

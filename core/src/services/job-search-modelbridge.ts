@@ -3,15 +3,15 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { JobProfile } from '../model/job-search.js';
-import { flag, integer, list, object, oneOf, ref, text } from './job-search-validation.js';
+import { flag, list, object, oneOf, ref, text } from './job-search-validation.js';
 import { projectJobAnalysis } from './job-search-model-input.js';
+import { jobModelMeasurement } from './job-search-measurement.js';
 
 import type {
   JobAnalysisRequest,
   JobAnalysisTask,
   JobAnalysisOutput,
   JobAnalysisResult,
-  JobModelMeasurement,
   JobModelPort,
   JobAnalysisVacancy,
 } from '../model/job-search-analysis.js';
@@ -68,18 +68,6 @@ function output(value: unknown, task: JobAnalysisTask): JobAnalysisOutput {
     unsupportedClaims: list(row.unsupportedClaims).map((value) => text(value, 'Неподтверждённое утверждение')),
   };
 }
-function measurement(value: JobModelMeasurement): JobModelMeasurement {
-  const row = object(value);
-  const tokens = (value: unknown) => (value === null ? null : integer(value));
-  if (row.costUsd !== null && (typeof row.costUsd !== 'string' || !/^\d+(\.\d+)?$/.test(row.costUsd)))
-    throw new Error('Некорректное измерение стоимости');
-  return {
-    modelCalls: tokens(row.modelCalls),
-    inputTokens: tokens(row.inputTokens),
-    outputTokens: tokens(row.outputTokens),
-    costUsd: row.costUsd as string | null,
-  };
-}
 
 /** Durable memoization of pure model work; polling and formal filters never call this class. */
 export class JobSearchModelBridge {
@@ -126,7 +114,7 @@ export class JobSearchModelBridge {
       const completed: JobAnalysisResult = {
         key,
         output: output(cached.output, frozen.task),
-        measurement: measurement(cached.measurement as JobModelMeasurement),
+        measurement: jobModelMeasurement(cached.measurement),
         createdAt: text(cached.createdAt, 'Дата анализа'),
         cacheHit: true,
         modelCalls: 0,
@@ -156,7 +144,7 @@ export class JobSearchModelBridge {
   private async generate(request: JobAnalysisRequest, key: string): Promise<JobAnalysisResult> {
     const generated = await this.model.run(structuredClone(request));
     await this.assertAuthorized(request);
-    const measured = measurement(generated.measurement);
+    const measured = jobModelMeasurement(generated.measurement);
     const result: JobAnalysisResult = {
       key,
       cacheHit: false,

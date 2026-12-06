@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { filterJobVacancy, JobSearchModelBridge, type JobAnalysisRequest, type JobModelPort } from './services/job-search-modelbridge.js';
+import { jobModelMeasurement } from './services/job-search-measurement.js';
 
 const profile = {
   id: 'profile',
@@ -29,6 +30,51 @@ const request = (): JobAnalysisRequest => ({
   task: { kind: 'vacancy-evaluation', profile, vacancy },
 });
 const generated = { summary: 'Подходит по направлению', score: 80, sections: [], proposedConstraints: [], unsupportedClaims: [] };
+
+test('execution telemetry stays immutable across cache/restart and excludes arbitrary runner payloads', async (t) => {
+  const execution = {
+    startedAt: '2026-12-06T01:00:00.000Z',
+    finishedAt: '2026-12-06T01:00:01.000Z',
+    sessionId: 'session-fixture',
+    model: 'fixture-model',
+    reportedUsage: { input: 12, output: 4, cacheRead: 2, cacheWrite: null, costUsd: null },
+    tools: [{ name: 'read-file', calls: 1 }],
+  };
+  let calls = 0;
+  const open = fixture(t, {
+    authorize: async () => {},
+    run: async () => {
+      calls++;
+      return {
+        output: generated,
+        measurement: {
+          modelCalls: null,
+          inputTokens: 12,
+          outputTokens: 4,
+          costUsd: null,
+          execution: { ...execution, rawPrompt: 'must not persist', tools: [{ ...execution.tools[0], arguments: 'private path' }] },
+        },
+      };
+    },
+  });
+  let bridge = open();
+  const first = await bridge.analyze(request());
+  assert.deepEqual(first.measurement.execution, execution);
+  bridge.close();
+  bridge = open();
+  const hit = await bridge.analyze(request());
+  assert.equal(hit.runnerCalls, 0);
+  assert.equal(hit.modelCalls, 0);
+  assert.equal(first.modelCalls, null);
+  assert.deepEqual(hit.measurement.execution, execution);
+  assert.equal(calls, 1);
+  assert.equal(JSON.stringify(hit).includes('must not persist'), false);
+  assert.equal(JSON.stringify(hit).includes('private path'), false);
+  const base = { modelCalls: null, inputTokens: null, outputTokens: null, costUsd: null };
+  assert.deepEqual(jobModelMeasurement(base), base);
+  assert.throws(() => jobModelMeasurement({ ...base, execution: { ...execution, finishedAt: '2026-12-05T00:00:00Z' } }), /предшествует/);
+  assert.throws(() => jobModelMeasurement({ ...base, execution: { ...execution, tools: [{ name: 'x'.repeat(129), calls: 1 }] } }), /метка/);
+});
 function fixture(t: { after(fn: () => void): void }, port: JobModelPort) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-job-analysis-'));
   const bridges: JobSearchModelBridge[] = [];

@@ -1,6 +1,7 @@
 import type { JobDocumentInput, JobWorkspaceData } from '../model/job-search.js';
 import type { JobAnalysisHistory } from '../model/job-search-analysis.js';
 import { assertPreparedApplications } from './job-search-applications-validation.js';
+import { jobModelMeasurement } from './job-search-measurement.js';
 
 import { object, text, integer, storedList, flag, oneOf, ref } from './job-search-values.js';
 export { object, text, integer, list, storedList, flag, oneOf, ref } from './job-search-values.js';
@@ -177,10 +178,7 @@ export function checkWorkspace(value: unknown): asserts value is JobWorkspaceDat
       text(rule.value, 'Предлагаемое условие');
     });
     storedList(output.unsupportedClaims).forEach((value) => text(value, 'Неподтверждённое утверждение'));
-    const measured = object(result.measurement);
-    for (const field of ['modelCalls', 'inputTokens', 'outputTokens']) if (measured[field] !== null) integer(measured[field]);
-    if (measured.costUsd !== null && (typeof measured.costUsd !== 'string' || !/^\d+(\.\d+)?$/.test(measured.costUsd)))
-      throw new Error('Некорректное измерение стоимости');
+    jobModelMeasurement(result.measurement);
     if (row.lastRetrieval !== undefined) {
       const retrieval = object(row.lastRetrieval);
       text(retrieval.at, 'Дата получения');
