@@ -6,8 +6,12 @@ import { Button, Empty, Topbar } from '../components/ui';
 import { bridge, cleanErr } from '../lib/api';
 import { JobSearchScreen } from './job-search/JobSearchScreen';
 import { JobSourceReadPanel } from './harness/JobSourceReadPanel';
+import type { JobSourceTaskTarget } from './job-search/SourceOnboarding';
+import { resolveJobSourceTask } from './job-search/open-source-task';
+import { RunScreen } from './Run';
 
 type ReadSelection = { source: JobSourceRef; optionId: string; key: string };
+type TaskSelection = JobSourceTaskTarget & { key: string };
 const saveRead = (root: string, workflow: HarnessGraph) => bridge.core.saveHarnessWorkflow(root, workflow);
 
 function SourceRead({ projectId, selection, onBack }: { projectId: string; selection: ReadSelection; onBack(): void }) {
@@ -32,24 +36,66 @@ function SourceRead({ projectId, selection, onBack }: { projectId: string; selec
   return <JobSourceReadPanel prepare={prepare} save={saveRead} onBack={onBack} />;
 }
 
+function SourceTask({ projectId, target, onBack }: { projectId: string; target: TaskSelection; onBack(): void }) {
+  const [result, setResult] = useState<Awaited<ReturnType<typeof resolveJobSourceTask>> | null>(null);
+  useEffect(() => {
+    let active = true;
+    void resolveJobSourceTask(projectId, target, bridge.core).then((value) => {
+      if (active) setResult(value);
+    });
+    return () => {
+      active = false;
+    };
+  }, [projectId, target]);
+  return (
+    <section>
+      <Button onClick={onBack}>Вернуться к поиску работы</Button>
+      {!result && <p role="status">Проверяем сохранённую задачу подготовки…</p>}
+      {result?.state === 'unavailable' && (
+        <p role="alert" className="harness-error">
+          {result.message}
+        </p>
+      )}
+      {result?.state === 'ready' && <RunScreen runId={result.id} />}
+    </section>
+  );
+}
+
 /** Keep explicitly opened editors mounted, including their unsaved public filters. */
 function ProjectWorkspace({ projectId }: { projectId: string }) {
   const [reads, setReads] = useState<ReadSelection[]>([]);
   const [selectedRead, setSelectedRead] = useState('');
+  const [tasks, setTasks] = useState<TaskSelection[]>([]);
+  const [selectedTask, setSelectedTask] = useState('');
   const openRead = useCallback((source: JobSourceRef, optionId: string) => {
     const key = JSON.stringify([source.id, source.version, optionId]);
     setReads((current) => (current.some((item) => item.key === key) ? current : [...current, { source, optionId, key }]));
     setSelectedRead(key);
+    setSelectedTask('');
   }, []);
-  const back = useCallback(() => setSelectedRead(''), []);
+  const openTask = useCallback((target: JobSourceTaskTarget) => {
+    const key = JSON.stringify([target.kind, target.id]);
+    setTasks((current) => (current.some((item) => item.key === key) ? current : [...current, { ...target, key }]));
+    setSelectedTask(key);
+    setSelectedRead('');
+  }, []);
+  const back = useCallback(() => {
+    setSelectedRead('');
+    setSelectedTask('');
+  }, []);
   return (
     <>
-      <div hidden={!!selectedRead}>
-        <JobSearchScreen projectId={projectId} api={bridge.core} onOpenSourceRead={openRead} />
+      <div hidden={!!selectedRead || !!selectedTask}>
+        <JobSearchScreen projectId={projectId} api={bridge.core} onOpenSourceRead={openRead} onOpenSourceTask={openTask} />
       </div>
       {reads.map((selection) => (
         <div key={selection.key} hidden={selection.key !== selectedRead}>
           <SourceRead projectId={projectId} selection={selection} onBack={back} />
+        </div>
+      ))}
+      {tasks.map((target) => (
+        <div key={target.key} hidden={target.key !== selectedTask}>
+          <SourceTask projectId={projectId} target={target} onBack={back} />
         </div>
       ))}
     </>
