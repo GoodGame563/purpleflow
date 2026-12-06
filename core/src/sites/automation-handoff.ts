@@ -239,31 +239,51 @@ export class SiteHandoffCheckpoints {
     }
   }
   private head(projectId: string, automationId: string): SiteHaltCheckpoint | null {
-    const row = this.db
+    const rows = this.db
       .prepare(
-        'SELECT checkpoint_id,revision,execution_id,script_digest,step,payload FROM site_handoff_checkpoints WHERE project=? AND automation=? ORDER BY revision DESC LIMIT 1',
+        'SELECT checkpoint_id,revision,execution_id,script_digest,step,payload FROM site_handoff_checkpoints WHERE project=? AND automation=? ORDER BY revision',
       )
-      .get(projectId, automationId) as
-      { checkpoint_id: string; revision: number; execution_id: string; script_digest: string; step: number; payload: string } | undefined;
-    if (!row) return null;
-    const checkpoint = parseCheckpoint(row.payload);
-    if (
-      checkpoint.projectId !== projectId ||
-      checkpoint.ref.automationId !== automationId ||
-      checkpoint.ref.checkpointId !== row.checkpoint_id ||
-      checkpoint.ref.expectedRevision !== row.revision ||
-      checkpoint.pins.link.executionId !== row.execution_id ||
-      checkpoint.pins.scriptDigest !== row.script_digest ||
-      checkpoint.pins.step !== row.step
-    )
-      return fail('CORRUPT');
-    return checkpoint;
+      .all(projectId, automationId) as {
+      checkpoint_id: string;
+      revision: number;
+      execution_id: string;
+      script_digest: string;
+      step: number;
+      payload: string;
+    }[];
+    let head: SiteHaltCheckpoint | null = null;
+    const issued = new Set<string>();
+    for (const row of rows) {
+      const checkpoint = parseCheckpoint(row.payload);
+      if (
+        checkpoint.projectId !== projectId ||
+        checkpoint.ref.automationId !== automationId ||
+        checkpoint.ref.checkpointId !== row.checkpoint_id ||
+        checkpoint.ref.expectedRevision !== row.revision ||
+        checkpoint.pins.link.executionId !== row.execution_id ||
+        checkpoint.pins.scriptDigest !== row.script_digest ||
+        checkpoint.pins.step !== row.step
+      )
+        return fail('CORRUPT');
+      this.assertBrief(projectId, automationId, checkpoint.pins.briefRevision, false);
+      for (const key of checkpoint.issuedOperationKeys) issued.add(key);
+      head = checkpoint;
+    }
+    // Historical records each retain their own verified binding. Enrich the read only;
+    // rewriting the head binding would conflict with its existing participation request.
+    return head ? { ...head, issuedOperationKeys: [...issued] } : null;
   }
-  private assertBrief(projectId: string, automationId: string, revision: number): void {
-    const row = this.db
-      .prepare('SELECT revision,payload FROM site_briefs WHERE project=? AND id=? ORDER BY revision DESC LIMIT 1')
-      .get(projectId, automationId) as { revision: number; payload: string } | undefined;
-    if (!row || row.revision !== revision) return fail('STALE');
+  private assertBrief(projectId: string, automationId: string, revision: number, current = true): void {
+    const row = (
+      current
+        ? this.db
+            .prepare('SELECT revision,payload FROM site_briefs WHERE project=? AND id=? ORDER BY revision DESC LIMIT 1')
+            .get(projectId, automationId)
+        : this.db
+            .prepare('SELECT revision,payload FROM site_briefs WHERE project=? AND id=? AND revision=?')
+            .get(projectId, automationId, revision)
+    ) as { revision: number; payload: string } | undefined;
+    if (!row || row.revision !== revision) return fail(current ? 'STALE' : 'CORRUPT');
     let brief: Record<string, unknown>;
     try {
       brief = JSON.parse(row.payload) as Record<string, unknown>;
