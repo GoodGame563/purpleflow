@@ -164,7 +164,11 @@ export class SiteAutomationWizard implements SiteAutomationApi {
       // This synchronous private host guard must check current members/access generations.
       // Thenables and predicate results are not authority, and are never awaited.
       const result: unknown = this.ports.assertProject(projectId);
-      if (result !== undefined) fail('ACCESS');
+      if (result !== undefined) {
+        // Observe an invalid async guard's failure without granting access or yielding.
+        void Promise.resolve(result).catch(() => undefined);
+        fail('ACCESS');
+      }
     } catch {
       fail('ACCESS');
     }

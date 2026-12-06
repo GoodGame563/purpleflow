@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { spawnSync } from 'node:child_process';
 import { afterEach, test } from 'node:test';
 import { parseSiteBrief, SiteAutomationError, SiteAutomationWizard } from './sites/automation-wizard.js';
 
@@ -255,5 +256,56 @@ test('a synchronous operation finishes before queued revocation; subsequent oper
     gated.saveSiteAutomation('project-a', { ...input(), id: saved.id }, 1),
     (error: unknown) => error instanceof SiteAutomationError && error.code === 'ACCESS',
   );
+  assert.deepEqual(await service.listSiteAutomations('project-a'), [saved]);
+});
+test('invalid rejecting guards are observed without leaking their error or terminating a strict Node host', async () => {
+  const { dir, service } = fixture();
+  const saved = await service.saveSiteAutomation('project-a', input(), 0);
+  const marker = 'private-guard-failure-must-not-leak';
+  const source = `
+    import assert from 'node:assert/strict';
+    const {SiteAutomationWizard}=await import(${JSON.stringify(new URL('./sites/automation-wizard.ts', import.meta.url).href)});
+    const dir=${JSON.stringify(dir)}, marker=${JSON.stringify(marker)}, input=${JSON.stringify({ ...input(), id: saved.id })};
+    const denied=error=>error.code==='ACCESS' && !error.message.includes(marker);
+    for (const guard of [
+      async()=>{throw Error(marker)},
+      ()=>Promise.reject(Error(marker)),
+      ()=>({then(_resolve,reject){reject(Error(marker))}}),
+      ()=>Object.defineProperty({},'then',{get(){throw Error(marker)}})
+    ]) {
+      const store=new SiteAutomationWizard(dir,{assertProject:guard});
+      try {
+        await assert.rejects(store.listSiteAutomations('project-a'),denied);
+        await assert.rejects(store.saveSiteAutomation('project-a',input,1),denied);
+        await new Promise(resolve=>setImmediate(resolve));
+      } finally {store.close()}
+    }
+    let allowed=true;
+    const normal=new SiteAutomationWizard(dir,{assertProject(){if(!allowed)throw Error(marker)}});
+    try {
+      assert.equal((await normal.listSiteAutomations('project-a')).length,1);
+      allowed=false;
+      await assert.rejects(normal.listSiteAutomations('project-a'),denied);
+      await assert.rejects(normal.saveSiteAutomation('project-a',input,1),denied);
+      await new Promise(resolve=>setImmediate(resolve));
+      console.log('strict guard controls passed');
+    } finally {normal.close()}
+  `;
+  const child = spawnSync(
+    process.execPath,
+    [
+      '--unhandled-rejections=strict',
+      '--import',
+      new URL('../../node_modules/tsx/dist/loader.mjs', import.meta.url).href,
+      '--input-type=module',
+      '-e',
+      source,
+    ],
+    { encoding: 'utf8', timeout: 30_000 },
+  );
+  assert.equal(child.status, 0, child.stderr);
+  assert.match(child.stdout, /strict guard controls passed/);
+  assert.equal(child.stdout.includes(marker), false);
+  assert.equal(child.stderr.includes(marker), false);
   assert.deepEqual(await service.listSiteAutomations('project-a'), [saved]);
 });
