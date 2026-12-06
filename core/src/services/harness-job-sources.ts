@@ -22,13 +22,18 @@ export interface HarnessJobSourceAccess {
 }
 
 /** The adapter schema uses an optional string cursor; omission means the initial checkpoint. */
-export function jobInvocationStage(stage: Program, cursor: string | null): Program {
+export function jobInvocationStage(stage: Program, cursor: string | null, pageNo: number): Program {
   if (!stage.pageImport?.job) return stage;
   const input = stage.adapterCall?.input;
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.hasOwn(input, 'cursor'))
     throw new Error('JOB_SOURCE_INPUT: the saved binding must be an object without a cursor');
   const actual = structuredClone(stage);
   actual.adapterCall!.input = cursor === null ? structuredClone(input) : { ...structuredClone(input), cursor };
+  if (Object.hasOwn(input, 'firstPageOfPass')) {
+    if (typeof input.firstPageOfPass !== 'boolean' || !Number.isSafeInteger(pageNo) || pageNo < 1)
+      throw new Error('JOB_SOURCE_INPUT: first page is an existing owner page number');
+    (actual.adapterCall!.input as Record<string, Json>).firstPageOfPass = pageNo === 1;
+  }
   return actual;
 }
 
@@ -145,7 +150,10 @@ export class HarnessJobSources {
     )
       throw new Error('JOB_SOURCE_AUTHORITY_CHANGED');
     this.deps.assertClaim(run);
-    this.deps.assertRead(run.projectPath, jobInvocationStage(stage, row.backgroundProgram?.cursor ?? null));
+    this.deps.assertRead(
+      run.projectPath,
+      jobInvocationStage(stage, row.backgroundProgram?.cursor ?? null, row.backgroundProgram?.nextPage ?? 1),
+    );
     return { run, stage, row };
   }
   prepare(run: HarnessRun, stage: Program, row: HarnessStageResult) {
@@ -179,7 +187,7 @@ export class HarnessJobSources {
     });
     const expectedIntent = `${run.id}:${run.cycle}:${row.executionId}:page:${execution.nextPage}`;
     const key = row.adapterOperation?.call.intent === expectedIntent ? (row.adapterOperationKey ?? null) : null;
-    const binding = jobInvocationStage(stage, execution.cursor).adapterCall!;
+    const binding = jobInvocationStage(stage, execution.cursor, execution.nextPage).adapterCall!;
     const executionRef = { runId: run.id, stageId: stage.id, executionId: row.executionId, attempt: run.cycle };
     const quiet = () => this.deps.quiescent!(run.projectPath, binding, executionRef, execution.nextPage, key);
     const proof = quiet();

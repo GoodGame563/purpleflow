@@ -2455,7 +2455,7 @@ export class HarnessService {
             };
           }
           const execution = row.backgroundProgram;
-          const invocationStage = jobInvocationStage(task.stage, execution.cursor);
+          const invocationStage = jobInvocationStage(task.stage, execution.cursor, execution.nextPage);
           if (execution.phase !== 'between' || execution.commands.at(-1)?.state === 'reserved')
             throw new Error('Background command reservation is unresolved');
           if (this.instructions) {
