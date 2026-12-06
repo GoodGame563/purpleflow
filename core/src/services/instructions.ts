@@ -144,6 +144,13 @@ export interface InstructionQuestion {
   status: 'pending' | 'allowed-once' | 'follow-rule';
 }
 
+export interface InstructionCheckedReceipt {
+  action: InstructionAction;
+  key: string;
+  analysis: Extract<InstructionAnalysis, { status: 'checked' }>;
+  checker: { model: string; session: string; checkedAt: string };
+}
+
 export interface InstructionServiceOptions {
   dataDir: string;
   /** Trusted semantic checker supplied by the strict adapter; absence fails closed. */
@@ -157,7 +164,21 @@ export interface InstructionService {
   saveDocument(rev: number, input: InstructionDocumentInput): { rev: number; document: InstructionDocument };
   createSnapshot(rev: number, request: InstructionSnapshotRequest): { rev: number; id: string };
   getSnapshot(id: string): InstructionSnapshot;
+  analysisInput(action: InstructionAction): InstructionAnalysisInput;
+  recordAnalysis(
+    rev: number,
+    action: InstructionAction,
+    analysis: Extract<InstructionAnalysis, { status: 'checked' }>,
+    checker: InstructionCheckedReceipt['checker'],
+  ): number;
+  questions(snapshot: string): { revision: number; questions: InstructionQuestion[] };
   gate(action: InstructionAction): InstructionGate;
+  /** Deterministic known-operation path; never invokes the semantic checker. */
+  gateFormal(action: InstructionAction): InstructionGate;
+  guardedFormal(action: InstructionAction, finalize: () => boolean): InstructionGate;
+  /** Checks only owner-annotated transmission facts, not arbitrary document semantics. */
+  gateDisclosure(action: InstructionAction): InstructionGate;
+  guardedDisclosure(action: InstructionAction, finalize: () => boolean): InstructionGate;
   /** Runs final synchronous owner checks, then commits the already-evaluated decision without more callbacks. */
   guarded(action: InstructionAction, finalize: () => boolean): InstructionGate;
   answer(rev: number, question: string, allowOnce: boolean): number;
@@ -173,6 +194,7 @@ interface InstructionState {
   snapshots: InstructionSnapshot[];
   questions: InstructionQuestion[];
   consumed: string[];
+  analyses?: InstructionCheckedReceipt[];
 }
 
 const FORMAT = 1;
@@ -293,7 +315,7 @@ function validateState(value: unknown): asserts value is InstructionState {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid instruction registry schema');
   const state = value as InstructionState;
   if (state.schema !== FORMAT || !Number.isSafeInteger(state.rev) || state.rev < 0) throw new Error('Invalid instruction registry schema');
-  if (Object.keys(state).some((key) => !['schema', 'rev', 'documents', 'snapshots', 'questions', 'consumed'].includes(key)))
+  if (Object.keys(state).some((key) => !['schema', 'rev', 'documents', 'snapshots', 'questions', 'consumed', 'analyses'].includes(key)))
     throw new Error('Unknown instruction registry fields');
   if (
     !Array.isArray(state.documents) ||
@@ -402,6 +424,28 @@ function validateState(value: unknown): asserts value is InstructionState {
   }
   if (state.consumed.some((key) => typeof key !== 'string' || key.length > 1024)) throw new Error('Invalid consumed action key');
   if (new Set(state.consumed).size !== state.consumed.length) throw new Error('Duplicate consumed action key');
+  if (state.analyses !== undefined && !Array.isArray(state.analyses)) throw new Error('Invalid instruction analysis receipts');
+  const checkedKeys = new Set<string>();
+  for (const receipt of state.analyses ?? []) {
+    const action = receipt.action;
+    const snapshot = state.snapshots.find((snapshot) => snapshot.id === action?.snapshot && snapshot.attempt === action.attempt);
+    const stage = snapshot?.stages.find((stage) => stage.id === action.stage);
+    if (
+      !snapshot ||
+      !stage ||
+      !validId(action.actionId) ||
+      !validId(action.scope) ||
+      receipt.key !== actionKey(snapshot, action, hash(canonical(action.effect))) ||
+      checkedKeys.has(receipt.key) ||
+      receipt.analysis?.status !== 'checked' ||
+      !receipt.checker?.model ||
+      !receipt.checker.session ||
+      !Number.isFinite(Date.parse(receipt.checker.checkedAt))
+    )
+      throw new Error('Invalid bound instruction analysis receipt');
+    validateConflicts(receipt.analysis.conflicts, stage.activeDocs, action);
+    checkedKeys.add(receipt.key);
+  }
 }
 
 function actionKey(snapshot: InstructionSnapshot, action: InstructionAction, effectHash: string): string {
@@ -516,6 +560,58 @@ export function projectInstructions(
   return { ...projection, digest: hash(canonical(projection)) };
 }
 
+function validateConflicts(conflicts: InstructionConflict[], documents: InstructionDocument[], action: InstructionAction): void {
+  if (!Array.isArray(conflicts)) throw new Error('Instruction analyzer returned invalid conflicts');
+  for (const conflict of conflicts) {
+    if (
+      !conflict ||
+      typeof conflict.reason !== 'string' ||
+      !conflict.reason.trim() ||
+      typeof conflict.quote !== 'string' ||
+      !conflict.quote.trim()
+    )
+      throw new Error('Instruction analyzer returned incomplete conflict evidence');
+    const doc = documents.find((candidate) => candidate.id === conflict.document?.id);
+    if (!doc || doc.version !== conflict.document.version || doc.hash !== conflict.document.hash || !doc.text.includes(conflict.quote))
+      throw new Error('Instruction analyzer citation is stale or invalid');
+    if (!Array.isArray(conflict.affectedActions) || !conflict.affectedActions.includes(action.actionId))
+      throw new Error('Instruction conflict is not scoped to the current action');
+    if (conflict.affectedActions.some((id) => !validId(id))) throw new Error('Invalid affected instruction action');
+  }
+}
+export function formalInstructionConflicts(stage: InstructionStageSnapshot, action: InstructionAction): InstructionConflict[] {
+  const effect =
+    action.effect && typeof action.effect === 'object' && !Array.isArray(action.effect) ? (action.effect as Record<string, unknown>) : {};
+  const groups = new Map<string, InstructionRule[]>();
+  for (const rule of stage.rules) {
+    if (rule.scope !== action.scope) continue;
+    const key = JSON.stringify([rule.key, rule.scope]);
+    const group = groups.get(key) ?? [];
+    group.push(rule);
+    groups.set(key, group);
+  }
+  const conflicts: InstructionConflict[] = [];
+  for (const rules of groups.values()) {
+    const values = new Set(rules.map((rule) => rule.value));
+    const value = effect[rules[0]!.key];
+    if (value === undefined) continue;
+    if (values.size === 1 && String(value) === rules[0]!.value) continue;
+    for (const rule of rules) {
+      const doc = stage.activeDocs.find((candidate) => candidate.id === rule.doc && candidate.version === rule.version)!;
+      conflicts.push({
+        document: { id: doc.id, version: doc.version, hash: doc.hash },
+        quote: rule.quote,
+        reason:
+          values.size > 1
+            ? 'Conflicting rules at the same level affect this action.'
+            : `Action value for ${rule.key} conflicts with the instruction.`,
+        affectedActions: [action.actionId],
+      });
+    }
+  }
+  return conflicts;
+}
+
 export function createInstructionService(options: InstructionServiceOptions): InstructionService {
   if (!options.dataDir || !path.isAbsolute(options.dataDir)) throw new Error('Instruction dataDir must be an absolute path');
   const dir = path.join(options.dataDir, 'instructions');
@@ -588,58 +684,7 @@ export function createInstructionService(options: InstructionServiceOptions): In
     canonical(action.effect);
     return snapshot;
   };
-  const validateConflicts = (conflicts: InstructionConflict[], documents: InstructionDocument[], action: InstructionAction): void => {
-    if (!Array.isArray(conflicts)) throw new Error('Instruction analyzer returned invalid conflicts');
-    for (const conflict of conflicts) {
-      if (
-        !conflict ||
-        typeof conflict.reason !== 'string' ||
-        !conflict.reason.trim() ||
-        typeof conflict.quote !== 'string' ||
-        !conflict.quote.trim()
-      )
-        throw new Error('Instruction analyzer returned incomplete conflict evidence');
-      const doc = documents.find((candidate) => candidate.id === conflict.document?.id);
-      if (!doc || doc.version !== conflict.document.version || doc.hash !== conflict.document.hash || !doc.text.includes(conflict.quote))
-        throw new Error('Instruction analyzer citation is stale or invalid');
-      if (!Array.isArray(conflict.affectedActions) || !conflict.affectedActions.includes(action.actionId))
-        throw new Error('Instruction conflict is not scoped to the current action');
-      if (conflict.affectedActions.some((id) => !validId(id))) throw new Error('Invalid affected instruction action');
-    }
-  };
-  const formalConflicts = (stage: InstructionStageSnapshot, action: InstructionAction): InstructionConflict[] => {
-    const effect =
-      action.effect && typeof action.effect === 'object' && !Array.isArray(action.effect) ? (action.effect as Record<string, unknown>) : {};
-    const groups = new Map<string, InstructionRule[]>();
-    for (const rule of stage.rules) {
-      if (rule.scope !== action.scope) continue;
-      const key = JSON.stringify([rule.key, rule.scope]);
-      const group = groups.get(key) ?? [];
-      group.push(rule);
-      groups.set(key, group);
-    }
-    const conflicts: InstructionConflict[] = [];
-    for (const rules of groups.values()) {
-      const values = new Set(rules.map((rule) => rule.value));
-      const value = effect[rules[0]!.key];
-      if (value === undefined) continue;
-      if (values.size === 1 && String(value) === rules[0]!.value) continue;
-      for (const rule of rules) {
-        const doc = stage.activeDocs.find((candidate) => candidate.id === rule.doc && candidate.version === rule.version)!;
-        conflicts.push({
-          document: { id: doc.id, version: doc.version, hash: doc.hash },
-          quote: rule.quote,
-          reason:
-            values.size > 1
-              ? 'Conflicting rules at the same level affect this action.'
-              : `Action value for ${rule.key} conflicts with the instruction.`,
-          affectedActions: [action.actionId],
-        });
-      }
-    }
-    return conflicts;
-  };
-  const evaluate = (inputAction: InstructionAction): InstructionEvaluation => {
+  const evaluate = (inputAction: InstructionAction, mode: 'semantic' | 'formal' | 'disclosure' = 'semantic'): InstructionEvaluation => {
     const revision = state.rev;
     const callerFingerprint = canonical(inputAction);
     const action = clone(inputAction);
@@ -660,25 +705,58 @@ export function createInstructionService(options: InstructionServiceOptions): In
     if (prior?.status === 'pending') return result({ state: 'waiting', question: clone(prior) });
     if (prior?.status === 'follow-rule') return result({ state: 'denied', reason: 'owner-followed-rule' });
     if (prior?.status === 'allowed-once') return result({ state: 'ready' });
-    if (!options.analyze) return result({ state: 'unavailable', reason: 'strict-instruction-analyzer-unavailable' });
     const stage = snapshot.stages.find((candidate) => candidate.id === action.stage)!;
     const documents = clone(stage.activeDocs);
-    let analysis: InstructionAnalysis;
-    try {
-      analysis = clone(
-        options.analyze({
-          snapshot: clone(snapshot),
-          documents: clone(documents),
-          order: snapshot.order,
-          plan: snapshot.plan,
-          action: clone(action),
-          orderHash: snapshot.orderHash,
-          planHash: snapshot.planHash,
-          effectHash,
-        }),
-      );
-    } catch (error) {
-      return result({ state: 'unavailable', reason: `strict-instruction-analysis-failed: ${(error as Error).message}` });
+    let semanticConflicts: InstructionConflict[] = [];
+    if (mode !== 'semantic') {
+      if (!action.effect || typeof action.effect !== 'object' || Array.isArray(action.effect))
+        return result({ state: 'unavailable', reason: 'structured-action-required' });
+      const effect = action.effect;
+      for (const doc of mode === 'formal' ? stage.activeDocs : []) {
+        let prose = doc.text;
+        for (const rule of doc.rules) {
+          if (doc.text.indexOf(rule.quote) !== doc.text.lastIndexOf(rule.quote))
+            return result({ state: 'unavailable', reason: 'ambiguous-structured-instruction-quote' });
+          prose = prose.replace(rule.quote, '');
+        }
+        if (prose.trim()) return result({ state: 'unavailable', reason: `program-instruction-needs-content-review:${doc.id}` });
+      }
+      for (const rule of stage.rules) {
+        if (rule.scope === action.scope && !Object.hasOwn(effect, rule.key)) {
+          if (mode === 'formal') return result({ state: 'unavailable', reason: `program-instruction-unknown-effect-key:${rule.key}` });
+          const doc = stage.activeDocs.find((doc) => doc.id === rule.doc && doc.version === rule.version)!;
+          semanticConflicts.push({
+            document: { id: doc.id, version: doc.version, hash: doc.hash },
+            quote: rule.quote,
+            reason: `Передача материалов не разрешена: условие ${rule.key} нельзя проверить по известным фактам.`,
+            affectedActions: [action.actionId],
+          });
+        }
+      }
+      // The structurally complete formal operation needs no semantic receipt.
+    } else {
+      const receipt = state.analyses?.find((receipt) => receipt.key === key);
+      if (!options.analyze && !receipt) return result({ state: 'unavailable', reason: 'strict-instruction-analyzer-unavailable' });
+      try {
+        const analysis = receipt
+          ? clone(receipt.analysis)
+          : clone(
+              options.analyze!({
+                snapshot: clone(snapshot),
+                documents: clone(documents),
+                order: snapshot.order,
+                plan: snapshot.plan,
+                action: clone(action),
+                orderHash: snapshot.orderHash,
+                planHash: snapshot.planHash,
+                effectHash,
+              }),
+            );
+        if (analysis.status === 'unavailable') return result({ state: 'unavailable', reason: analysis.reason });
+        semanticConflicts = analysis.conflicts;
+      } catch (error) {
+        return result({ state: 'unavailable', reason: `strict-instruction-analysis-failed: ${(error as Error).message}` });
+      }
     }
     if (state.rev !== revision) return result({ state: 'unavailable', reason: 'instruction-state-changed-during-analysis' });
     try {
@@ -688,9 +766,8 @@ export function createInstructionService(options: InstructionServiceOptions): In
     } catch {
       return result({ state: 'unavailable', reason: 'instruction-action-changed-during-analysis' });
     }
-    if (analysis.status === 'unavailable') return result({ state: 'unavailable', reason: analysis.reason });
     try {
-      const conflicts = [...formalConflicts(stage, action), ...clone(analysis.conflicts)];
+      const conflicts = [...formalInstructionConflicts(stage, action), ...clone(semanticConflicts)];
       validateConflicts(conflicts, documents, action);
       if (!conflicts.length) return result({ state: 'ready' });
       const byKey = new Map(conflicts.map((conflict) => [canonical(conflict), conflict]));
@@ -712,6 +789,42 @@ export function createInstructionService(options: InstructionServiceOptions): In
       return result({ state: 'waiting', question: clone(question) }, question);
     } catch (error) {
       return result({ state: 'unavailable', reason: `invalid-instruction-analysis: ${(error as Error).message}` });
+    }
+  };
+
+  const guarded = (
+    action: InstructionAction,
+    finalize: () => boolean,
+    mode: 'semantic' | 'formal' | 'disclosure' = 'semantic',
+  ): InstructionGate => {
+    try {
+      const evaluation = evaluate(action, mode);
+      if (evaluation.gate.state !== 'ready' && evaluation.gate.state !== 'waiting') return evaluation.gate;
+      let accepted: boolean;
+      try {
+        accepted = finalize();
+      } catch (error) {
+        return { state: 'unavailable', reason: `instruction-guard-failed: ${(error as Error).message}` };
+      }
+      if (!accepted) return { state: 'unavailable', reason: 'instruction-guard-rejected' };
+      if (state.rev !== evaluation.revision) return { state: 'unavailable', reason: 'instruction-state-changed-before-commit' };
+      if (canonical(action) !== evaluation.actionFingerprint)
+        return { state: 'unavailable', reason: 'instruction-action-changed-before-commit' };
+      if (evaluation.pendingQuestion) {
+        transact(evaluation.revision, (next) => {
+          if (next.questions.some((question) => question.id === evaluation.key)) throw new Error('Instruction question already exists');
+          next.questions.push(clone(evaluation.pendingQuestion!));
+        });
+        return evaluation.gate;
+      }
+      if (evaluation.gate.state !== 'ready') return evaluation.gate;
+      transact(evaluation.revision, (next) => {
+        if (next.consumed.includes(evaluation.key)) throw new Error('Instruction action authorization was already consumed');
+        next.consumed.push(evaluation.key);
+      });
+      return { state: 'ready' };
+    } catch (error) {
+      return { state: 'unavailable', reason: `instruction-guard-failed: ${(error as Error).message}` };
     }
   };
 
@@ -775,6 +888,34 @@ export function createInstructionService(options: InstructionServiceOptions): In
       const committed = transact(rev, (next) => next.snapshots.push(snapshot));
       return { rev: committed, id: snapshot.id };
     },
+    analysisInput(action) {
+      const snapshot = snapshotFor(action);
+      return clone({
+        snapshot,
+        documents: snapshot.stages.find((stage) => stage.id === action.stage)!.activeDocs,
+        order: snapshot.order,
+        plan: snapshot.plan,
+        action,
+        orderHash: snapshot.orderHash,
+        planHash: snapshot.planHash,
+        effectHash: hash(canonical(action.effect)),
+      });
+    },
+    recordAnalysis(rev, action, analysis, checker) {
+      const captured = clone(action);
+      const snapshot = snapshotFor(captured);
+      if (analysis.status !== 'checked') throw new Error('Only completed semantic analysis can be recorded');
+      validateConflicts(analysis.conflicts, snapshot.stages.find((stage) => stage.id === captured.stage)!.activeDocs, captured);
+      const key = actionKey(snapshot, captured, hash(canonical(captured.effect)));
+      return transact(rev, (next) => {
+        if (next.analyses?.some((receipt) => receipt.key === key)) throw new Error('Instruction analysis already recorded');
+        (next.analyses ??= []).push({ action: captured, key, analysis: clone(analysis), checker: clone(checker) });
+      });
+    },
+    questions(snapshot) {
+      if (!state.snapshots.some((entry) => entry.id === snapshot)) throw new Error('Instruction snapshot not found');
+      return { revision: state.rev, questions: clone(state.questions.filter((question) => question.snapshot === snapshot)) };
+    },
     getSnapshot(id) {
       const found = state.snapshots.find((snapshot) => snapshot.id === id);
       if (!found) throw new Error('Instruction snapshot not found');
@@ -794,35 +935,25 @@ export function createInstructionService(options: InstructionServiceOptions): In
         return { state: 'unavailable', reason: `instruction-gate-failed: ${(error as Error).message}` };
       }
     },
-    guarded(action, finalize) {
+    guarded: (action, finalize) => guarded(action, finalize),
+    guardedFormal: (action, finalize) => guarded(action, finalize, 'formal'),
+    guardedDisclosure: (action, finalize) => guarded(action, finalize, 'disclosure'),
+    gateDisclosure(action) {
       try {
-        const evaluation = evaluate(action);
-        if (evaluation.gate.state !== 'ready' && evaluation.gate.state !== 'waiting') return evaluation.gate;
-        let accepted: boolean;
-        try {
-          accepted = finalize();
-        } catch (error) {
-          return { state: 'unavailable', reason: `instruction-guard-failed: ${(error as Error).message}` };
-        }
-        if (!accepted) return { state: 'unavailable', reason: 'instruction-guard-rejected' };
-        if (state.rev !== evaluation.revision) return { state: 'unavailable', reason: 'instruction-state-changed-before-commit' };
-        if (canonical(action) !== evaluation.actionFingerprint)
-          return { state: 'unavailable', reason: 'instruction-action-changed-before-commit' };
-        if (evaluation.pendingQuestion) {
-          transact(evaluation.revision, (next) => {
-            if (next.questions.some((question) => question.id === evaluation.key)) throw new Error('Instruction question already exists');
-            next.questions.push(clone(evaluation.pendingQuestion!));
-          });
-          return evaluation.gate;
-        }
-        if (evaluation.gate.state !== 'ready') return evaluation.gate;
-        transact(evaluation.revision, (next) => {
-          if (next.consumed.includes(evaluation.key)) throw new Error('Instruction action authorization was already consumed');
-          next.consumed.push(evaluation.key);
-        });
-        return { state: 'ready' };
+        const evaluation = evaluate(action, 'disclosure');
+        if (evaluation.pendingQuestion) transact(evaluation.revision, (next) => next.questions.push(clone(evaluation.pendingQuestion!)));
+        return evaluation.gate;
       } catch (error) {
-        return { state: 'unavailable', reason: `instruction-guard-failed: ${(error as Error).message}` };
+        return { state: 'unavailable', reason: `instruction-disclosure-gate-failed: ${(error as Error).message}` };
+      }
+    },
+    gateFormal(action) {
+      try {
+        const evaluation = evaluate(action, 'formal');
+        if (evaluation.pendingQuestion) transact(evaluation.revision, (next) => next.questions.push(clone(evaluation.pendingQuestion!)));
+        return evaluation.gate;
+      } catch (error) {
+        return { state: 'unavailable', reason: `instruction-formal-gate-failed: ${(error as Error).message}` };
       }
     },
     answer(rev, questionId, allowOnce) {

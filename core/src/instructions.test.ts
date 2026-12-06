@@ -572,3 +572,173 @@ test('unversioned historical projection stays byte-exact while new captures decl
     reopened.close();
   }
 });
+
+test('formal operation gate never calls semantic analysis and one-off answers cannot bypass final authority', (t) => {
+  let analyzed = 0;
+  const { service } = fixture(t, () => {
+    analyzed++;
+    throw new Error('No model for formal actions');
+  });
+  service.saveDocument(0, {
+    id: 'command-rule',
+    level: 'global',
+    owner: 'global',
+    text: 'Use Python.',
+    rules: [{ key: 'command', scope: 'write-report', value: 'python', quote: 'Use Python.' }],
+  });
+  const snapshot = service.createSnapshot(service.revision, request());
+  const action: InstructionAction = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'actual-command',
+    scope: 'write-report',
+    effect: { command: 'node' },
+  };
+  const waiting = service.gateFormal(action);
+  assert.equal(waiting.state, 'waiting');
+  if (waiting.state !== 'waiting') throw new Error('Question expected');
+  service.answer(service.revision, waiting.question.id, true);
+  assert.deepEqual(
+    service.guardedFormal(action, () => false),
+    { state: 'unavailable', reason: 'instruction-guard-rejected' },
+  );
+  assert.deepEqual(
+    service.guardedFormal(action, () => true),
+    { state: 'ready' },
+  );
+  assert.deepEqual(
+    service.guardedFormal(action, () => true),
+    { state: 'denied', reason: 'action-already-consumed' },
+  );
+  assert.equal(analyzed, 0);
+});
+
+test('formal path exposes unresolved prose and unknown operation keys while no-doc actions remain model-free', (t) => {
+  let analyzed = 0;
+  const { service } = fixture(t, () => {
+    analyzed++;
+    throw new Error('No model');
+  });
+  const snapshot = service.createSnapshot(0, request());
+  const action: InstructionAction = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'program',
+    scope: 'write-report',
+    effect: { command: 'node' },
+  };
+  assert.deepEqual(service.gateFormal(action), { state: 'ready' });
+  service.saveDocument(service.revision, {
+    id: 'unknown',
+    level: 'global',
+    owner: 'global',
+    text: 'Do not publish externally.',
+    rules: [],
+  });
+  const unclear = service.createSnapshot(service.revision, request({ attempt: 'unclear' }));
+  assert.match(
+    (service.gateFormal({ ...action, attempt: 'unclear', snapshot: unclear.id }) as { reason: string }).reason,
+    /needs-content-review/,
+  );
+  service.saveDocument(service.revision, {
+    id: 'format-only',
+    level: 'global',
+    owner: 'global',
+    text: 'Write Markdown.',
+    rules: [{ key: 'format', scope: 'write-report', value: 'md', quote: 'Write Markdown.' }],
+  });
+  const known = service.createSnapshot(
+    service.revision,
+    request({ attempt: 'known', stages: [{ ...request().stages[0]!, disabled: ['unknown'] }] }),
+  );
+  assert.match(
+    (service.gateFormal({ ...action, attempt: 'known', snapshot: known.id }) as { reason: string }).reason,
+    /unknown-effect-key/,
+  );
+  assert.deepEqual(service.gateFormal({ ...action, attempt: 'known', snapshot: known.id, scope: 'independent' }), { state: 'ready' });
+  assert.equal(analyzed, 0);
+});
+
+test('checked receipt is bound to the exact effect and survives restart without another analyzer', (t) => {
+  const { dir, service } = fixture(t);
+  service.saveDocument(0, { id: 'policy', level: 'global', owner: 'global', text: 'Do not publish.', rules: [] });
+  const snapshot = service.createSnapshot(service.revision, request());
+  const action: InstructionAction = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'publish',
+    scope: 'write-report',
+    effect: { target: 'external' },
+  };
+  assert.equal(service.gate(action).state, 'unavailable');
+  const input = service.analysisInput(action);
+  const doc = input.documents[0]!;
+  service.recordAnalysis(
+    service.revision,
+    action,
+    {
+      status: 'checked',
+      conflicts: [
+        {
+          document: { id: doc.id, version: doc.version, hash: doc.hash },
+          quote: doc.text,
+          reason: 'Publishing contradicts the selected document.',
+          affectedActions: [action.actionId],
+        },
+      ],
+    },
+    { model: 'synthetic-model', session: 'synthetic-session', checkedAt: new Date().toISOString() },
+  );
+  const waiting = service.gate(action);
+  assert.equal(waiting.state, 'waiting');
+  if (waiting.state !== 'waiting') throw new Error('Question expected');
+  service.close();
+  const reopened = createInstructionService({ dataDir: dir });
+  try {
+    assert.deepEqual(reopened.gate(action), waiting);
+    assert.equal(reopened.gate({ ...action, effect: { target: 'different' } }).state, 'unavailable');
+    reopened.answer(reopened.revision, waiting.question.id, true);
+    assert.deepEqual(
+      reopened.guarded(action, () => true),
+      { state: 'ready' },
+    );
+    assert.deepEqual(reopened.gate(action), { state: 'denied', reason: 'action-already-consumed' });
+    assert.equal(reopened.questions(snapshot.id).questions[0]!.status, 'allowed-once');
+    assert.equal(reopened.getSnapshot(snapshot.id).stages[0]!.activeDocs[0]!.text, 'Do not publish.');
+  } finally {
+    reopened.close();
+  }
+});
+
+test('transmission question precedes semantic disclosure and its one-off answer grants only that exact transmission', (t) => {
+  const { service } = fixture(t);
+  service.saveDocument(0, {
+    id: 'local-only',
+    level: 'global',
+    owner: 'global',
+    text: 'Keep analysis local.',
+    rules: [{ key: 'transport', scope: 'instruction-analysis', value: 'local', quote: 'Keep analysis local.' }],
+  });
+  const snapshot = service.createSnapshot(service.revision, request());
+  const transfer: InstructionAction = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'run:instruction-analysis',
+    scope: 'instruction-analysis',
+    effect: { transport: 'model', target: 'codex' },
+  };
+  const gate = service.gateDisclosure(transfer);
+  assert.equal(gate.state, 'waiting');
+  if (gate.state !== 'waiting') throw new Error('Expected transmission question');
+  service.answer(service.revision, gate.question.id, true);
+  assert.equal(service.guardedDisclosure(transfer, () => true).state, 'ready');
+  assert.equal(service.gateDisclosure(transfer).state, 'denied');
+  assert.equal(
+    service.gate({ ...transfer, actionId: 'actual-operation', scope: 'write-report', effect: { command: 'node' } }).state,
+    'unavailable',
+  );
+});
