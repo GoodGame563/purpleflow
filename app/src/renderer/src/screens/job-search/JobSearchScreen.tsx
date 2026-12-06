@@ -10,6 +10,7 @@ import type { JobSourceRef } from '../../../../../../core/src/model/job-search-s
 import { JOB_SOURCE_OPERATIONS } from '../../../../../../core/src/model/job-search-source-workspace.js';
 import { Button, Topbar } from '../../components/ui';
 import { ProfileEditor, ExperienceEditor } from './ProfileEditors';
+import { FilterPanel } from './FilterPanel';
 import { DocumentEditor } from './DocumentEditor';
 import { TemplateEditor } from './TemplateEditor';
 import { executeJobCommand } from './operations';
@@ -196,6 +197,7 @@ function Workspace({ projectId, api, onOpenConnections, onOpenSourceRead, onOpen
                   pendingProposalRequest={pendingProposal?.request}
                   onProposalLoaded={() => setPendingProposal(undefined)}
                 />
+                <FilterPanel profiles={view.profiles} vacancies={view.vacancies} connections={view.connections} />
               </div>
               <div hidden={tab !== 'experience'}>
                 <ExperienceEditor view={view} apply={apply} />
