@@ -19,6 +19,8 @@ import {
   JobSourceQualificationError,
 } from './job-source-descriptor.js';
 import { hashJobValue } from './job-search-documents.js';
+import { jobReadPublicSchema, jobReadDraft } from './job-source-read-draft.js';
+import type { Json } from '../model/adapters.js';
 
 type Candidate = {
   option: JobSourceOption;
@@ -94,8 +96,15 @@ export class JobSourceHost {
         const record = snapshot.record;
         if (jobSourceDestination(record.destination) !== descriptor.destination) continue;
         // A descriptor names a route. The accepted control contract additionally fixes the source address.
-        const known = controlContract(descriptor) && jobSourceDestination(source.address) === descriptor.destination;
         const operation = snapshot.preview.manifest.operations.find((row) => row.id === descriptor.operationId)!;
+        let known = controlContract(descriptor) && jobSourceDestination(source.address) === descriptor.destination;
+        if (known) {
+          try {
+            jobReadPublicSchema(operation);
+          } catch {
+            known = false;
+          }
+        }
         const anonymous =
           known &&
           record.accountId === 'control-public' &&
@@ -239,6 +248,48 @@ export class JobSourceHost {
       binding.epoch !== identity.epoch
     )
       return unavailable();
+  }
+  /** Introspection/draft only. The owner separately saves, grants and starts through existing 02 GUI. */
+  prepareRead(projectId: string, source: JobSourceRef, optionId: string, input?: Json) {
+    // The operation is derived from the exact selected current option, never a renderer capability assertion.
+    let candidate: Candidate | undefined;
+    for (const operation of ['search', 'read-recruiter-messages', 'read-mail'] as const) {
+      try {
+        candidate = this.selected(projectId, source, operation, optionId);
+        break;
+      } catch {
+        /* No matching current selection. */
+      }
+    }
+    if (!candidate) return unavailable();
+    const identity = candidate.option.identity!;
+    const snapshot = this.ports.adapters().jobSourceConnection(candidate.root, identity.connectionId);
+    const operation = snapshot.preview.manifest.operations.find((row) => row.id === identity.operationId);
+    if (!operation) return unavailable();
+    const schema = jobReadPublicSchema(operation);
+    if (input === undefined) return { state: 'input' as const, schema };
+    const record = snapshot.record;
+    const workflow = jobReadDraft(
+      operation,
+      identity,
+      {
+        connectionId: record.connectionId,
+        revision: record.revision,
+        operation: operation.id,
+        input: {},
+        digest: record.digest,
+        configHash: record.configHash,
+        accountId: record.accountId,
+        destination: record.destination,
+        epoch: record.epoch,
+      },
+      this.pins(projectId, source, candidate),
+      input,
+    );
+    const stage = workflow.stages[0];
+    if (stage.kind !== 'program') return unavailable();
+    this.ports.adapters().backgroundProgram(candidate.root, stage.adapterCall!, stage.pageImport);
+    return { state: 'draft' as const, projectPath: candidate.root, workflow };
   }
   async getQualifiedJobOperation(
     projectId: string,
