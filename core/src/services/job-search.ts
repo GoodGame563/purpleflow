@@ -251,8 +251,8 @@ export class JobSearchService implements JobSearchApi {
     try {
       const row = object(command);
       const expectedRevision = integer(row.expectedRevision);
-      if (row.kind === 'prepareSourceRead')
-        return await prepareJobSourceRead(
+      if (row.kind === 'prepareSourceRead') {
+        const result = await prepareJobSourceRead(
           this.store,
           this.deps.sourceRead,
           (id) => this.deps.assertProject(id),
@@ -260,6 +260,10 @@ export class JobSearchService implements JobSearchApi {
           expectedRevision,
           row,
         );
+        if (this.store.read(projectId).revision !== expectedRevision)
+          throw new JobRevisionConflict('Состояние проекта изменилось. Обновите форму чтения.');
+        return result;
+      }
       if (
         ['saveSource', 'selectSourceConnection', 'qualifySource', 'linkSourceProposal', 'prepareSourcePackage'].includes(String(row.kind))
       ) {

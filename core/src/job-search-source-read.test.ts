@@ -43,7 +43,7 @@ function fixture(t: { after(fn: () => void): void }, missingPort = false) {
     revision = 0;
   let source: JobVersionRef;
   const requests: { input?: Json }[] = [];
-  const hooks: { run?: (input?: Json) => Promise<void>; result?: JobSourceReadResult; fail?: boolean } = {};
+  const hooks: { run?: (input?: Json) => Promise<void>; result?: JobSourceReadResult; fail?: boolean; authorize?: () => void } = {};
   const identity = (): JobSourceOperationIdentity => ({
     projectId: 'p',
     source,
@@ -82,6 +82,7 @@ function fixture(t: { after(fn: () => void): void }, missingPort = false) {
   const service = new JobSearchService(dir, {
     assertProject: () => {
       if (!allowed) throw new Error('PRIVATE access');
+      hooks.authorize?.();
     },
     ...(missingPort ? {} : { sourceRead: port }),
     sources: {
@@ -128,6 +129,16 @@ function fixture(t: { after(fn: () => void): void }, missingPort = false) {
       store.close();
     }
   };
+  const concurrentWrite = () => {
+    const store = new JobSearchStore(dir);
+    try {
+      store.update('p', store.read('p').revision, (data) => {
+        data.history.push({ id: 'concurrent-write', at: '2026-12-06T00:00:00.000Z', kind: 'synthetic-concurrent', reference: null });
+      });
+    } finally {
+      store.close();
+    }
+  };
   return {
     service,
     command,
@@ -136,12 +147,31 @@ function fixture(t: { after(fn: () => void): void }, missingPort = false) {
     requests,
     hooks,
     snapshot,
+    concurrentWrite,
     source: () => source,
     revision: () => revision,
     revoke: () => {
       allowed = false;
     },
   };
+}
+
+for (const stage of ['schema', 'draft'] as const) {
+  test(`a concurrent CAS in the nested-helper return microtask cannot publish an old ${stage}`, async (t) => {
+    const f = fixture(t);
+    await f.setup();
+    f.hooks.run = async (input) => {
+      if ((stage === 'draft') !== (input !== undefined)) return;
+      f.hooks.authorize = () => {
+        f.hooks.authorize = undefined;
+        queueMicrotask(() => queueMicrotask(f.concurrentWrite));
+      };
+    };
+    const result = await f.read(stage === 'draft' ? { filters: { query: 'x' } } : undefined);
+    assert.ok(!result.ok);
+    assert.equal(result.code, 'conflict');
+    assert.equal('sourceRead' in result, false);
+  });
 }
 
 test('first read without receipt returns public schema/draft without storing, granting or executing', async (t) => {

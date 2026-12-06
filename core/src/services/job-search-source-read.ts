@@ -63,8 +63,7 @@ export async function prepareJobSourceRead(
   const source = ref(command.source);
   const optionId = text(command.optionId, 'Операция');
   const input = command.input === undefined ? undefined : json(command.input, 100_000);
-  const check = async () => {
-    await authorize(projectId);
+  const assertCurrent = () => {
     const snapshot = store.read(projectId);
     if (snapshot.revision !== expectedRevision) throw new JobRevisionConflict('Состояние проекта изменилось. Обновите форму чтения.');
     const selections = new Map<string, JobSourceSelectionLink>();
@@ -78,9 +77,14 @@ export async function prepareJobSourceRead(
     if (selected.length !== 1) return unavailable();
     jobSourceAuthority(projectId, snapshot, { kind: 'selection', source, optionId, operation: selected[0].operation });
   };
+  const check = async () => {
+    await authorize(projectId);
+    assertCurrent();
+  };
   await check();
   if (!port) return unavailable();
   const call = async (supplied?: Json): Promise<JobSourceReadResult> => {
+    assertCurrent();
     let result: JobSourceReadResult;
     try {
       result = await port.prepareSourceRead(projectId, { source, optionId, ...(supplied !== undefined ? { input: supplied } : {}) });
@@ -90,10 +94,13 @@ export async function prepareJobSourceRead(
     await check();
     return result;
   };
-  const schema = schemaResult(await call());
+  const schemaResponse = await call();
+  assertCurrent();
+  const schema = schemaResult(schemaResponse);
   if (input === undefined) return { ok: true, revision: expectedRevision, reference: null, sourceRead: { state: 'input', schema } };
   if (validate(schema, input)) throw new Error('Проверьте открытые фильтры чтения: допускаются только поля показанной формы');
   const result = await call(input);
+  assertCurrent();
   let draft: JobSourceReadResult;
   try {
     if (result.state !== 'draft') return unavailable();
