@@ -1108,6 +1108,45 @@ export class AdapterService implements AdapterOperations {
     return this.track(() => this.begin(ctx, call));
   }
 
+  /** Readiness never executes the operation and never grants write authority. */
+  preflight(ctx: AdapterContext, binding: AdapterBinding): Promise<AdapterReply> {
+    return this.track(async () => {
+      const connection = await this.connection(ctx, binding);
+      this.decision(ctx, connection, binding.connectionId, binding.operation, binding.input);
+      const request: AdapterRequest = {
+        protocol: 1,
+        method: 'preflight',
+        key: randomUUID(),
+        operation: binding.operation,
+        connectionId: binding.connectionId,
+        destination: connection.destination,
+        config: connection.config,
+        input: binding.input,
+        secrets: await connection.secrets('preflight'),
+      };
+      return this.runTransport(
+        connection.preview,
+        request,
+        `adapter-preflight:${request.key}`,
+        () => {},
+        () => {
+          this.assertOpen();
+          this.ports.authorizeSpawn(ctx, binding, connection);
+          this.decision(ctx, connection, binding.connectionId, binding.operation, binding.input);
+        },
+      );
+    });
+  }
+
+  list(ctx: AdapterContext): Promise<AdapterOperationRow[]> {
+    return this.track(async () =>
+      this.journal
+        .list()
+        .filter((record) => record.row.context.project === ctx.project && (ctx.source === 'owner' || sameContext(record.row.context, ctx)))
+        .map(projectRow),
+    );
+  }
+
   get(ctx: AdapterContext, key: string): Promise<AdapterOperationRow> {
     return this.track(async () => {
       const record = this.journal.get(key);

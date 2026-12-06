@@ -9,6 +9,7 @@ export * from './model/git.js';
 export * from './model/api.js';
 export * from './model/harness.js';
 export * from './model/adapters.js';
+export * from './model/program-adapters.js';
 
 export type {
   BackgroundApi,
