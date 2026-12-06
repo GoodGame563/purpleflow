@@ -11,6 +11,7 @@ import type {
   JobSourceWorkspaceDependencies,
 } from './model/job-search-source-workspace.js';
 import { JobSearchService } from './services/job-search.js';
+import { JobSourceWorkspaceError } from './services/job-search-source-workspace.js';
 
 const input = { address: 'https://synthetic.example', desiredOperations: ['search', 'apply'] as const, existingConnectionId: null };
 function fixture(
@@ -118,6 +119,7 @@ function fixture(
   };
   return {
     dir,
+    identity,
     apply,
     save,
     get: (project = 'p') => service.getJobSearchWorkspace(project),
@@ -381,4 +383,154 @@ test('a concurrent unknown observation closes a stale requested reservation befo
   assert.ok((await pending).ok);
   assert.equal(f.creates(), 0);
   assert.equal((await f.get()).sourceWorkspace.links.filter((item) => item.kind === 'task').at(-1)?.state, 'unknown');
+});
+
+test('a late lost preparation reply preserves the confirmed task identity and result after host disconnect', async (t) => {
+  let release!: () => void,
+    entered!: () => void,
+    reads = 0,
+    creates = 0,
+    offline = false;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const f = fixture(t, {
+    prepareSourcePackage: async () => {
+      creates++;
+      entered();
+      await blocked;
+      throw new Error('lost host reply');
+    },
+    lookupSourcePackageTask: async () =>
+      offline
+        ? { state: 'unavailable', reason: 'Host offline' }
+        : ++reads === 1
+          ? { state: 'missing', reason: 'No task' }
+          : { state: 'linked', task: { kind: 'chat', id: 'confirmed-task', state: 'ready', resultSha: 'c'.repeat(40) } },
+  });
+  const source = await f.save();
+  const pending = f.apply({ kind: 'prepareSourcePackage', source, reason: 'New source' });
+  await started;
+  assert.ok((await f.apply({ kind: 'prepareSourcePackage', source, reason: 'Reconcile' })).ok);
+  release();
+  assert.ok((await pending).ok);
+  const latest = (await f.get()).sourceWorkspace.links.filter((item) => item.kind === 'task').at(-1)!;
+  assert.equal(latest.task?.id, 'confirmed-task');
+  assert.equal(latest.task?.state, 'ready');
+  assert.equal(latest.task?.resultSha, 'c'.repeat(40));
+  assert.equal(creates, 1);
+  offline = true;
+  const unavailable = await f.get();
+  assert.equal(unavailable.sourceWorkspaceView.sources[0].taskRef?.id, 'confirmed-task');
+  assert.equal(unavailable.sourceWorkspaceView.sources[0].taskRef?.resultSha, 'c'.repeat(40));
+});
+
+test('GET rejects source qualification built on links replaced while its trusted receipt was pending', async (t) => {
+  let release!: () => void,
+    entered!: () => void,
+    first = true,
+    mode: 'control' | 'live' = 'live';
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const f = fixture(t, {
+    getQualifiedJobOperation: async (project, source) => {
+      if (first) {
+        first = false;
+        entered();
+        await blocked;
+        return {
+          state: 'qualified',
+          receipt: {
+            id: 'fixed-receipt',
+            identity: bound(project, source),
+            contour: 'live',
+            evidenceRefs: ['fixture-live'],
+            checkedAt: '2026-12-06T00:00:00.000Z',
+          },
+        };
+      }
+      return {
+        state: 'qualified',
+        receipt: {
+          id: 'fixed-receipt',
+          identity: bound(project, source),
+          contour: mode,
+          evidenceRefs: [`fixture-${mode}`],
+          checkedAt: '2026-12-06T00:00:00.000Z',
+        },
+      };
+    },
+  });
+  const bound = f.identity;
+  const source = await f.save();
+  assert.ok((await f.apply({ kind: 'selectSourceConnection', source, optionId: 'search-option' })).ok);
+  const pending = f.get();
+  await started;
+  mode = 'control';
+  const accepted = await f.apply({ kind: 'qualifySource', source, optionId: 'search-option', operation: 'search' });
+  assert.ok(accepted.ok, JSON.stringify(accepted));
+  const stale = assert.rejects(pending, (error: unknown) => error instanceof JobSourceWorkspaceError && error.code === 'stale');
+  release();
+  await stale;
+  const current = await f.get();
+  const operation = current.sourceWorkspaceView.sources[0].operations.find((item) => item.operation === 'search')!;
+  assert.equal(operation.state, 'qualified');
+  assert.equal(operation.receipt?.contour, 'control');
+  assert.deepEqual(operation.receipt?.evidenceRefs, ['fixture-control']);
+  mode = 'live';
+  const changed = await f.get();
+  assert.equal(changed.sourceWorkspaceView.sources[0].operations.find((item) => item.operation === 'search')?.state, 'unavailable');
+});
+
+test('a concurrent unrelated profile write preserves a consistent GET snapshot and valid source control', async (t) => {
+  let release!: () => void, entered!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const f = fixture(t, {
+    getQualifiedJobOperation: async (project, source) => {
+      entered();
+      await blocked;
+      return {
+        state: 'qualified',
+        receipt: {
+          id: 'valid-control',
+          identity: bound(project, source),
+          contour: 'control',
+          evidenceRefs: ['fixture-control'],
+          checkedAt: '2026-12-06T00:00:00.000Z',
+        },
+      };
+    },
+  });
+  const bound = f.identity;
+  const source = await f.save();
+  const selected = await f.apply({ kind: 'selectSourceConnection', source, optionId: 'search-option' });
+  assert.ok(selected.ok);
+  const pending = f.get();
+  await started;
+  const saved = await f.raw().applyJobSearchCommand('p', {
+    kind: 'saveProfile',
+    expectedRevision: selected.revision,
+    input: { name: 'Concurrent profile', directions: [], constraints: [], preferences: [], notes: 'Owner notes' },
+  });
+  assert.ok(saved.ok);
+  release();
+  const original = await pending;
+  assert.equal(original.revision, selected.revision);
+  assert.equal(original.profiles.length, 0);
+  assert.equal(original.sourceWorkspaceView.sources[0].operations.find((item) => item.operation === 'search')?.state, 'qualified');
+  const current = await f.get();
+  assert.equal(current.revision, saved.revision);
+  assert.equal(current.profiles[0].name, 'Concurrent profile');
 });

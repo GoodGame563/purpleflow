@@ -107,6 +107,8 @@ export class JobSourceCommands {
     const latest = current.data.sourceWorkspace.links
       .filter((item): item is JobSourceTaskLink => item.kind === 'task' && item.requestKey === reserved.requestKey)
       .at(-1);
+    // A reply from the earlier reservation cannot erase a task established by a newer observer.
+    if (latest?.task && result.state === 'unknown' && hashJobValue(latest) !== hashJobValue(reserved)) result = latest;
     if (
       latest?.state === 'linked' &&
       latest.task?.state === 'ready' &&

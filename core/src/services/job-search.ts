@@ -1,4 +1,4 @@
-import { resolveJobVersion, previewJobDocument, exportJobDocument } from './job-search-documents.js';
+import { resolveJobVersion, previewJobDocument, exportJobDocument, hashJobValue } from './job-search-documents.js';
 import { randomUUID } from 'node:crypto';
 import type {
   JobCommand,
@@ -193,6 +193,8 @@ export class JobSearchService implements JobSearchApi {
     const applications = await this.applications.view(projectId, data);
     const sourceWorkspaceView = await this.sources.service.projectView(projectId, data.sourceWorkspace);
     await this.deps.assertProject(projectId);
+    if (hashJobValue(this.store.read(projectId).data.sourceWorkspace) !== hashJobValue(data.sourceWorkspace))
+      throw new JobSourceWorkspaceError('stale', 'Настройки или подтверждения источников изменились во время чтения. Обновите снимок.');
     return {
       ...data,
       analyses: data.analyses.map((entry) => ({ ...entry, result: originalJobExecution(entry.result) })),
