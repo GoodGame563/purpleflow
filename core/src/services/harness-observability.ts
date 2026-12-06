@@ -1,0 +1,265 @@
+import type { HarnessRun, HarnessStageResult } from '../model/harness.js';
+
+export type ObservedStatus = HarnessStageResult['status'];
+export type ObservedOperation = 'shell' | 'file-change' | 'web-search' | 'mcp' | 'program' | 'adapter';
+export type HarnessToolObservation = {
+  id: string;
+  operation: ObservedOperation;
+  phase: 'started' | 'completed';
+  ok?: boolean;
+};
+export type HarnessToolCall = {
+  id: string;
+  operation: ObservedOperation;
+  source: 'codex-lifecycle' | 'host-process';
+  startedAt?: string;
+  finishedAt?: string;
+  status: 'running' | 'passed' | 'failed' | 'unknown';
+};
+export type HarnessObservation = {
+  version: 1;
+  epoch: string;
+  complete: boolean;
+  trackedAt: string;
+  lastObservedAt: string;
+  lastActivityAt: string;
+  current: { status: ObservedStatus; at: string };
+  intervals: { status: ObservedStatus; from: string; to: string }[];
+  tools: HarnessToolCall[];
+};
+type ObservedRow = HarnessStageResult & { observation?: HarnessObservation };
+type Interval = [number, number];
+const timestamp = (at?: string) => (at === undefined ? NaN : Date.parse(at));
+const terminal = (status: ObservedStatus) => !['pending', 'running', 'waiting'].includes(status);
+
+function union(intervals: Interval[]): Interval[] {
+  const sorted = intervals
+    .filter(([from, to]) => Number.isFinite(from) && Number.isFinite(to) && to > from)
+    .map(([from, to]): Interval => [from, to])
+    .sort((a, b) => a[0] - b[0]);
+  const result: Interval[] = [];
+  for (const [from, to] of sorted) {
+    const last = result.at(-1);
+    if (last && last[1] >= from) last[1] = Math.max(last[1], to);
+    else result.push([from, to]);
+  }
+  return result;
+}
+const length = (intervals: Interval[]) => intervals.reduce((sum, [from, to]) => sum + to - from, 0);
+
+/** Wall time occupied by at least one active stage. Waiting concurrent with work is not added again. */
+export function observedTimes(active: Interval[], waiting: Interval[]): { activeMs: number; waitOnlyMs: number } {
+  const activeUnion = union(active);
+  const waitingUnion = union(waiting);
+  return {
+    activeMs: length(activeUnion),
+    waitOnlyMs: length(union([...activeUnion, ...waitingUnion])) - length(activeUnion),
+  };
+}
+
+/** Called by the existing run writer, never by a getter. This adds facts, not execution authority. */
+export function updateHarnessObservation(run: HarnessRun, at: string, processEpoch: string): void {
+  const time = timestamp(at);
+  if (!Number.isFinite(time) || !processEpoch) throw new Error('Invalid observation clock/epoch');
+  for (const attempt of run.attempts) {
+    for (const result of attempt.stages) {
+      const row = result as ObservedRow;
+      let observation = row.observation;
+      if (!observation) {
+        // Existing records do not gain a fabricated past. A fresh queued row is observed from here.
+        observation = row.observation = {
+          version: 1,
+          epoch: processEpoch,
+          complete: row.status === 'pending' && row.startedAt === undefined,
+          trackedAt: at,
+          lastObservedAt: at,
+          lastActivityAt: at,
+          current: { status: row.status, at },
+          intervals: [],
+          tools: [],
+        };
+      } else if (terminal(observation.current.status)) {
+        // A terminal attempt is immutable even when another attempt is written after a restart.
+        continue;
+      } else {
+        const previousAt = timestamp(observation.lastObservedAt);
+        const from = timestamp(observation.current.at);
+        if (time < previousAt || !Number.isFinite(previousAt) || !Number.isFinite(from)) {
+          observation.complete = false;
+          observation.current = { status: row.status, at };
+          observation.epoch = processEpoch;
+        } else if (observation.epoch !== processEpoch) {
+          // A dead process is not credited with work during downtime. The unobserved gap stays unknown.
+          if (previousAt > from)
+            observation.intervals.push({
+              status: observation.current.status,
+              from: observation.current.at,
+              to: observation.lastObservedAt,
+            });
+          observation.complete = false;
+          observation.epoch = processEpoch;
+          observation.current = { status: row.status, at };
+          for (const tool of observation.tools) if (tool.status === 'running') tool.status = 'unknown';
+        } else if (observation.current.status !== row.status) {
+          if (time > from) observation.intervals.push({ status: observation.current.status, from: observation.current.at, to: at });
+          observation.current = { status: row.status, at };
+          observation.lastActivityAt = at;
+        }
+        observation.lastObservedAt = at;
+      }
+      const latestEvent = row.events?.at(-1)?.at;
+      if (latestEvent && timestamp(latestEvent) > timestamp(observation.lastActivityAt) && timestamp(latestEvent) <= time)
+        observation.lastActivityAt = latestEvent;
+    }
+  }
+}
+
+/** The caller supplies only the trusted CLI lifecycle callback, never parsed stdout or display text. */
+export function recordHarnessToolObservation(result: HarnessStageResult, event: HarnessToolObservation, at: string): void {
+  const observation = (result as ObservedRow).observation;
+  if (!observation || !Number.isFinite(timestamp(at))) return;
+  if (!event.id || event.id.length > 200 || !['shell', 'file-change', 'web-search', 'mcp'].includes(event.operation)) return;
+  let tool = observation.tools.find((candidate) => candidate.id === event.id);
+  if (!tool) {
+    tool = { id: event.id, operation: event.operation, source: 'codex-lifecycle', status: 'unknown' };
+    observation.tools.push(tool);
+  }
+  if (tool.operation !== event.operation) return;
+  if (event.phase === 'started') {
+    // A replay cannot reopen a finished call or replace its earliest observed start.
+    tool.startedAt ??= at;
+    if (!tool.finishedAt) tool.status = 'running';
+  } else {
+    tool.finishedAt ??= at;
+    tool.status = event.ok === true ? 'passed' : event.ok === false ? 'failed' : 'unknown';
+  }
+  observation.lastActivityAt = at;
+}
+
+function intervals(row: ObservedRow, status: ObservedStatus, end: number): Interval[] {
+  const observation = row.observation;
+  if (!observation) return [];
+  const result = observation.intervals
+    .filter((entry) => entry.status === status)
+    .map((entry): Interval => [timestamp(entry.from), Math.min(timestamp(entry.to), end)]);
+  if (observation.current.status === status && !terminal(status)) result.push([timestamp(observation.current.at), end]);
+  return result;
+}
+
+export function projectHarnessRun(run: HarnessRun, now = Date.now()) {
+  const end = ['running', 'waiting'].includes(run.status) ? now : timestamp(run.updatedAt);
+  const active: Interval[] = [];
+  const waiting: Interval[] = [];
+  const scripted: Interval[] = [];
+  const rows = run.attempts.flatMap((attempt) =>
+    attempt.stages.map((result, index) => {
+      const row = result as ObservedRow;
+      const stage = run.workflow.stages.find((stage) => stage.id === row.stageId);
+      const work = intervals(row, 'running', end);
+      const wait = intervals(row, 'waiting', end);
+      active.push(...work);
+      waiting.push(...wait);
+      if (stage?.kind === 'program') scripted.push(...work);
+      const observed = observedTimes(work, wait);
+      const complete = row.observation?.complete === true;
+      const receipt = row.agentExecution?.backend === 'purpleflow-codex-v1' ? row.agentExecution : undefined;
+      const processMs = row.durationMs ?? receipt?.terminal.durationMs ?? null;
+      const tools = (row.observation?.tools ?? []).map((tool): HarnessToolCall & { durationMs: number | null } => ({
+        ...tool,
+        durationMs:
+          tool.startedAt && tool.finishedAt && timestamp(tool.finishedAt) >= timestamp(tool.startedAt)
+            ? timestamp(tool.finishedAt) - timestamp(tool.startedAt)
+            : null,
+      }));
+      // Program duration is a real host receipt. It is not inferred from a permission list or raw log.
+      if (stage?.kind === 'program' && row.tools.length > 0 && row.durationMs !== undefined) {
+        tools.push({
+          id: row.executionId ?? 'host-process',
+          operation: stage.adapterCall ? 'adapter' : 'program',
+          source: 'host-process',
+          startedAt: row.startedAt,
+          finishedAt: row.finishedAt,
+          status: row.unknown ? 'unknown' : row.status === 'passed' ? 'passed' : row.status === 'failed' ? 'failed' : 'unknown',
+          durationMs: row.durationMs,
+        });
+      }
+      return {
+        cycle: attempt.cycle,
+        index,
+        stageId: row.stageId,
+        executionId: row.executionId,
+        kind: stage?.kind ?? 'external',
+        status: row.status,
+        queuedAt: row.observation?.trackedAt,
+        startedAt: row.startedAt,
+        lastActivityAt: row.observation?.lastActivityAt,
+        finishedAt: row.finishedAt,
+        complete,
+        elapsedMs:
+          row.startedAt && Number.isFinite(timestamp(row.startedAt))
+            ? Math.max(0, (timestamp(row.finishedAt) || end) - timestamp(row.startedAt))
+            : null,
+        activeMs: complete ? observed.activeMs : null,
+        waitOnlyMs: complete ? observed.waitOnlyMs : null,
+        observedActiveMs: observed.activeMs,
+        processMs,
+        tools,
+        internalToolsKnown: tools.length > 0,
+        usage: receipt && receipt.usage.input + receipt.usage.output > 0 ? receipt.usage : null,
+        usageSource: receipt ? 'Codex CLI' : null,
+        modelCalls: null,
+        cost: null,
+      };
+    }),
+  );
+  const observed = observedTimes(active, waiting);
+  const complete = rows.every((row) => row.complete);
+  return {
+    rows,
+    elapsedMs: Number.isFinite(end) && Number.isFinite(timestamp(run.createdAt)) ? Math.max(0, end - timestamp(run.createdAt)) : null,
+    activeMs: complete ? observed.activeMs : null,
+    waitOnlyMs: complete ? observed.waitOnlyMs : null,
+    observedActiveMs: observed.activeMs,
+    scriptShare: complete && observed.activeMs > 0 ? length(union(scripted)) / observed.activeMs : null,
+    modelCalls: null,
+    cost: null,
+    knownToolCalls: rows.reduce((count, row) => count + row.tools.length, 0),
+  };
+}
+export type HarnessRunObservationView = ReturnType<typeof projectHarnessRun>;
+
+/** Closed, anonymized export: no request, free text, model config, paths, IDs, logs or artifact contents. */
+export function exportHarnessObservation(run: HarnessRun, now = Date.now()) {
+  const view = projectHarnessRun(run, now);
+  return {
+    version: 1,
+    status: run.status,
+    elapsedMs: view.elapsedMs,
+    activeMs: view.activeMs,
+    waitOnlyMs: view.waitOnlyMs,
+    scriptShare: view.scriptShare,
+    modelCalls: null,
+    cost: null,
+    rows: view.rows.map((row, index) => ({
+      stage: index + 1,
+      cycle: row.cycle,
+      kind: row.kind,
+      status: row.status,
+      complete: row.complete,
+      elapsedMs: row.elapsedMs,
+      activeMs: row.activeMs,
+      waitOnlyMs: row.waitOnlyMs,
+      processMs: row.processMs,
+      usage: row.usage,
+      usageSource: row.usageSource,
+      modelCalls: null,
+      cost: null,
+      tools: row.tools.map((tool, toolIndex) => ({
+        call: toolIndex + 1,
+        operation: tool.operation,
+        status: tool.status,
+        durationMs: tool.durationMs,
+      })),
+    })),
+  };
+}

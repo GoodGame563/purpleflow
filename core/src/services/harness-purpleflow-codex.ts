@@ -5,6 +5,7 @@ import type { CodexTerminalObservation } from '../agents/codex.js';
 import type { Kernel } from '../kernel.js';
 import type { Git } from '../git.js';
 import { killGroup } from '../proc.js';
+import { redactDiagnostics } from '../redact.js';
 import type { ProjectMembersService } from './project-members.js';
 import type { SnapshotsService } from './snapshots.js';
 import type { AgentExecutionRecord, HarnessCodex, HarnessCodexInput, PurpleFlowAgentExecutionRecord } from './harness-codex.js';
@@ -110,11 +111,26 @@ export function harnessPurpleFlowCodex(
           idleTimeoutMs: Math.max(1, settings.agentTimeoutMin) * 60000,
           group: `harness-${input.runId}`,
           proxy: settings.proxy?.baseUrl || settings.proxy?.codexBaseUrl ? settings.proxy : undefined,
-          onOutput: (text) => input.onEvent({ at: new Date().toISOString(), stream: 'stdout', text: text.slice(0, 10000) }),
+          onOutput: (text) =>
+            input.onEvent({ at: new Date().toISOString(), stream: 'stdout', text: redactDiagnostics(text, k.opts.env).slice(0, 10000) }),
           onSession: (id) => {
             sessionId = id;
           },
-          onStep: (step) => input.onEvent({ at: new Date().toISOString(), stream: 'stdout', text: JSON.stringify(step).slice(0, 10000) }),
+          onStep: (step) =>
+            input.onEvent({
+              at: new Date().toISOString(),
+              stream: 'stdout',
+              text: redactDiagnostics(JSON.stringify(step), k.opts.env).slice(0, 10000),
+            }),
+          onToolObservation: (toolObservation) => {
+            const event = {
+              at: new Date().toISOString(),
+              stream: 'stdout' as const,
+              text: `CLI ${toolObservation.operation} ${toolObservation.phase}`,
+              toolObservation,
+            };
+            input.onEvent(event);
+          },
           onTerminal: (o) => {
             terminal = o;
           },
