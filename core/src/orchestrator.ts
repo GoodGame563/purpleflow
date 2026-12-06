@@ -154,7 +154,7 @@ export class Orchestrator implements CoreApi {
           owner,
           binary: opts.background!.ownerBinary,
           onChange: opts.background!.onChange,
-          registeredProgram: (project, binding) => this.adaptersService().backgroundProgram(project, binding),
+          registeredProgram: (project, binding, scope) => this.adaptersService().backgroundProgram(project, binding, scope),
         });
       this.backgroundRuntime = background;
     } catch (error) {

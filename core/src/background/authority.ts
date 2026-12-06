@@ -4,9 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { validateHarnessWorkflow, type HarnessService } from '../harness.js';
 import type { BackgroundSchedulePreview, BackgroundProgramIdentity } from '../model/background.js';
-import type { HarnessAdapterBinding } from '../model/harness.js';
+import type { HarnessAdapterBinding, PageImport } from '../model/harness.js';
 
-export type BackgroundRegisteredProgram = (project: string, binding: HarnessAdapterBinding) => { interpreter: string; script: string };
+export type BackgroundRegisteredProgram = (
+  project: string,
+  binding: HarnessAdapterBinding,
+  pageImport?: PageImport,
+) => { interpreter: string; script: string };
 
 export function backgroundDigest(value: unknown): string {
   const canonical = (item: unknown): string => {
@@ -135,7 +139,7 @@ export class BackgroundAuthority {
         throw new Error('Background v1 supports trusted-host program graphs only');
       if (stage.adapterCall) {
         if (!this.registeredProgram) throw new Error('ADAPTER_BACKGROUND_UNAVAILABLE');
-        const selected = this.registeredProgram(project, stage.adapterCall);
+        const selected = this.registeredProgram(project, stage.adapterCall, stage.pageImport);
         programs.push({ stageId: stage.id, interpreter: measuredFile(selected.interpreter), script: measuredFile(selected.script) });
         continue;
       }

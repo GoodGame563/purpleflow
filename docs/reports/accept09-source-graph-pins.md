@@ -1,0 +1,7 @@
+# Source qualification references in the existing graph
+
+PageImport.job may optionally contain the exact JobSourceReadPins contract. Workflow validation rejects extra/self-asserted receipt fields. The pins participate in the existing immutable snapshot and graph grant digest through the canonical PageImport; changing a selected option changes the grant. References alone never confer qualification.
+
+BackgroundAuthority forwards the same PageImport to the registered read resolver at preview and every existing final claim reinspection. ProgramAdapters first checks the existing stage binding, automatic read policy and full installed package. Pinned job reads additionally require a synchronous trusted host assertion; absence or rejection is JOB_SOURCE_AUTHORITY_UNAVAILABLE. The production assertion is a following integration step. Old unpinned reads retain their behavior and cannot become qualification evidence retroactively.
+
+One scoped integration test PASS: actual installed local package, clean Git project, exact snapshot scope forwarding, changed option changes grant digest, late authority rejection, self-asserted receipt rejection and zero adapter journal operations. No child package process, model or network is launched. Core test TypeScript and scoped lint/format/diff checks PASS. Initial test setup attempted two simultaneous profile journals and got PROFILE_BUSY; it was corrected to close the first facade before opening its replacement.

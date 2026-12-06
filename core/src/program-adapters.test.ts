@@ -17,6 +17,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { AdapterJournal } from './adapters/journal.js';
 import type { AdapterSecretPort } from './model/adapter-secrets.js';
+import { BackgroundAuthority } from './background/authority.js';
+import { validateHarnessWorkflow } from './harness.js';
 
 async function fixture(t: test.TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'program-adapters-'));
@@ -43,7 +45,7 @@ async function fixture(t: test.TestContext) {
         })
       : undefined;
   const opened: ProgramAdapters[] = [];
-  const open = (secrets?: AdapterSecretPort) => {
+  const open = (secrets?: AdapterSecretPort, assertJobRead?: ConstructorParameters<typeof ProgramAdapters>[0]['assertJobRead']) => {
     const service = new ProgramAdapters({
       dataDir,
       authorizedHost: true,
@@ -51,6 +53,7 @@ async function fixture(t: test.TestContext) {
       members: () => members,
       gitHead: async () => git('rev-parse', 'HEAD'),
       secrets,
+      assertJobRead,
     });
     opened.push(service);
     return service;
@@ -243,6 +246,63 @@ const stageWorkflow = (connection: ProgramAdapterConnection): HarnessWorkflow =>
       },
     },
   ],
+});
+test('job qualification references are captured by graph authority and require a fresh host assertion', async (t) => {
+  const f = await fixture(t);
+  const connection = await f.register(f.packageDir('source-admission-package'));
+  const workflow = { ...stageWorkflow(connection), version: 2 as const, edges: [] };
+  const stage = workflow.stages[0];
+  if (stage.kind !== 'program') assert.fail();
+  stage.pageImport = {
+    version: 1,
+    sourceId: 'control-vacancies',
+    accountId: connection.record.accountId,
+    streamId: 'vacancies',
+    job: {
+      ruleVersion: 'v1',
+      rules: [],
+      qualification: {
+        version: 1,
+        projectId: connection.record.project,
+        source: { id: 'source', version: 1 },
+        optionId: 'option',
+        descriptorHash: 'a'.repeat(64),
+        proofContractId: 'job-read-control-v1',
+        contour: 'control',
+      },
+    },
+  };
+  assert.deepEqual(validateHarnessWorkflow(workflow), workflow);
+  assert.throws(() => f.service.backgroundProgram(f.repo, stage.adapterCall!, stage.pageImport), /JOB_SOURCE_AUTHORITY_UNAVAILABLE/);
+  let allowed = true;
+  let checks = 0;
+  await f.service.close();
+  const service = f.open(undefined, (root, binding, scope) => {
+    checks++;
+    assert.equal(root, fs.realpathSync.native(f.repo));
+    assert.deepEqual(binding, stage.adapterCall);
+    assert.equal(scope.job?.qualification?.source.id, 'source');
+    if (!allowed) throw new Error('JOB_SOURCE_AUTHORITY_UNAVAILABLE');
+  });
+  const host = coreFor(f);
+  try {
+    const authority = new BackgroundAuthority(host.core.harness, f.env, (...args) => service.backgroundProgram(...args));
+    const first = authority.inspect(f.repo, 'Read source', workflow);
+    const changed = structuredClone(workflow);
+    if (changed.stages[0].kind !== 'program') assert.fail();
+    changed.stages[0].pageImport!.job!.qualification!.optionId = 'different-option';
+    assert.notEqual(authority.inspect(f.repo, 'Read source', changed).grantDigest, first.grantDigest);
+    allowed = false;
+    assert.throws(() => authority.inspect(f.repo, 'Read source', workflow), /JOB_SOURCE_AUTHORITY_UNAVAILABLE/);
+    assert.equal(checks, 3, 'A saved selection does not bypass the current authority check');
+    const bad = structuredClone(workflow);
+    if (bad.stages[0].kind !== 'program') assert.fail();
+    Object.assign(bad.stages[0].pageImport!.job!.qualification!, { receipt: 'self-asserted' });
+    assert.throws(() => validateHarnessWorkflow(bad));
+    assert.deepEqual(await service.history(f.repo), [], 'Preview must not issue an adapter operation');
+  } finally {
+    await host.close();
+  }
 });
 function coreFor(f: Awaited<ReturnType<typeof fixture>>) {
   let modelCalls = 0;

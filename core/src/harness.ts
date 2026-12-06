@@ -6,6 +6,7 @@ import { canonical } from './adapters/schema.js';
 import { projectJobQueue } from './jobs/matching.js';
 import { HarnessJobSources, jobInvocationStage, normalizeAdapterJobPage } from './services/harness-job-sources.js';
 import { JobSourceResponseError } from './services/job-search-sources.js';
+import { parseJobSourceReadPins } from './services/job-source-descriptor.js';
 import { jobSourcePageToWire } from './job-search-sources/page.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -160,11 +161,12 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
           object(pageImport.job);
           if (
             !s.adapterCall ||
-            Object.keys(pageImport.job).sort().join(',') !== 'ruleVersion,rules' ||
+            !['ruleVersion,rules', 'qualification,ruleVersion,rules'].includes(Object.keys(pageImport.job).sort().join(',')) ||
             !Array.isArray(pageImport.job.rules)
           )
             throw new Error('Job pages require a registered adapter and an explicit normalization policy');
           text(pageImport.job.ruleVersion, 'job rule version', 512);
+          if (Object.hasOwn(pageImport.job, 'qualification')) parseJobSourceReadPins(pageImport.job.qualification);
           const call = s.adapterCall as Record<string, unknown>;
           if (
             call.accountId !== pageImport.accountId ||

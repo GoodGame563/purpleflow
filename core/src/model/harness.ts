@@ -5,6 +5,7 @@ import type { AgentExecutionRecord } from '../services/harness-codex.js';
 import type { Grants, Pins } from './snapshot.js';
 import type { AdapterBinding, AdapterOperationRow } from './adapters.js';
 import type { SiteRule } from './sites.js';
+import type { JobSourceReadPins } from './job-search-qualification.js';
 
 /** Pinned public facts, independently resolved by the host before each adapter dispatch. */
 export type HarnessAdapterBinding = AdapterBinding & {
@@ -66,7 +67,7 @@ export type PageImport = {
   accountId: string;
   streamId: string;
   /** Confirmed normalization policy in the same immutable graph snapshot. */
-  job?: { ruleVersion: string; rules: readonly SiteRule[] };
+  job?: { ruleVersion: string; rules: readonly SiteRule[]; qualification?: JobSourceReadPins };
 };
 
 export interface HarnessLinear {

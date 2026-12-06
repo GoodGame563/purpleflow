@@ -12,7 +12,7 @@ import type { LocalOwnerPort } from '../windows-receipts.js';
 import type { ProjectMembersService } from './project-members.js';
 import { writeAtomic } from '../store.js';
 import { killGroup } from '../proc.js';
-import type { HarnessAdapterBinding } from '../model/harness.js';
+import type { HarnessAdapterBinding, PageImport } from '../model/harness.js';
 import type { HarnessAdapterExecution, HarnessAdapterPort, HarnessOwnedAdapterResult } from './harness-adapters.js';
 import type { AdapterSecretInput, AdapterSecretPort, AdapterSecretScope, AdapterSecretView } from '../model/adapter-secrets.js';
 
@@ -57,6 +57,8 @@ export class ProgramAdapters {
       secrets?: AdapterSecretPort;
       /** Private host qualification mapping, shared by owner/agent/stage calls. Never renderer input. */
       jobTargets?: AdapterServicePorts['jobTargets'];
+      /** Synchronous current source/selection check; pins in a graph do not grant authority. */
+      assertJobRead?(projectPath: string, binding: HarnessAdapterBinding, scope: PageImport): void;
     },
   ) {
     this.connections = new AdapterConnectionStore(ports.dataDir);
@@ -349,13 +351,17 @@ export class ProgramAdapters {
     return operation;
   }
 
-  backgroundProgram(projectPath: string, binding: HarnessAdapterBinding) {
+  backgroundProgram(projectPath: string, binding: HarnessAdapterBinding, scope?: PageImport) {
     const ctx = this.context(projectPath);
     this.assertStageBinding(ctx, binding);
     // Schema/readiness and all current reference generations are checked before preview and again at issue.
     const connection = this.resolve(ctx, binding);
     this.operations.assertReadAccess(ctx, binding, connection);
     verifyInstalledPackage(connection.preview);
+    if (scope?.job?.qualification) {
+      if (!this.ports.assertJobRead) fail('JOB_SOURCE_AUTHORITY_UNAVAILABLE');
+      this.ports.assertJobRead!(projectPath, binding, scope);
+    }
     const preview = connection.preview;
     const script = path.join(preview.installedPath!, ...preview.manifest.entry.split(/[\\/]/));
     const interpreter = preview.manifest.runtime === 'native' ? script : preview.runtimePath;
