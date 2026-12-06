@@ -699,45 +699,87 @@
         "itemCount": 180,
         "nearestEndToEndOutcome": "ACCEPT-02: 9/9 current D-20 items accepted; 50/180 items and 3/19 parents accepted. This is a scoped acceptance and does not imply completion of other roadmap criteria. ACCEPT-19.10 remains blocked/deferred."
       }
+    },
+    {
+      "baselineCommit": "380a821543fe28ef4be2ae41b8735b90cc6fd3e1",
+      "path": "docs/reports/acceptance-progress.json",
+      "sha256": "f86e32f394d3a4cc0dec38302d8bf969f5d1a39c86e75201472e1a745a2d9252",
+      "previousLastAssessment": {
+        "assessedAt": "2026-12-06T14:14:46.110Z",
+        "assessedRevision": "43cb5353b4e238dca394f35257eeb20ad01f4bc8",
+        "codeRevision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+        "scope": "incremental-final-acceptance",
+        "decision": "ACCEPT-04 independent final audit PASS after Terra under D-18",
+        "updatedItems": [
+          "ACCEPT-04.01",
+          "ACCEPT-04.02",
+          "ACCEPT-04.03",
+          "ACCEPT-04.04",
+          "ACCEPT-04.05",
+          "ACCEPT-04.06",
+          "ACCEPT-04.07",
+          "ACCEPT-04.08",
+          "ACCEPT-04.09"
+        ],
+        "updatedParents": ["ACCEPT-04"],
+        "statusReconciliation": "Приняты .04.01–.09 и весь ACCEPT-04 на основании отдельного итогового аудита 10/10 и original joint; .04.10 и 170 остальных строк сохранены. 05/09 остаются открыты, этап19 не изменён.",
+        "carriedForward": {
+          "fromRegistryRevision": "43cb5353b4e238dca394f35257eeb20ad01f4bc8",
+          "fromRegistrySha256": "87672fd240b8065eb9e0d2304f39c383784b40824528e00d92b14d82dcc96dfb",
+          "itemCount": 171,
+          "unchanged": true
+        },
+        "counts": {
+          "unverified": 6,
+          "planned": 37,
+          "in_progress": 73,
+          "in_review": 0,
+          "accepted": 59,
+          "blocked": 5
+        },
+        "acceptedParents": 4,
+        "parentCount": 19,
+        "itemCount": 180,
+        "nearestEndToEndOutcome": "04 accepted: 59/180 items, 4/19 parents. Next: 05 GUI adapter registration/configuration/invocation/history on the qualified combined candidate; 09 profile/vacancy/CV workspace continues in parallel. Live account access remains separate."
+      }
     }
   ],
   "lastAssessment": {
-    "assessedAt": "2026-12-06T14:14:46.110Z",
-    "assessedRevision": "43cb5353b4e238dca394f35257eeb20ad01f4bc8",
+    "assessedAt": "2026-12-06T18:56:06.148Z",
+    "assessedRevision": "380a821543fe28ef4be2ae41b8735b90cc6fd3e1",
     "codeRevision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
     "scope": "incremental-final-acceptance",
-    "decision": "ACCEPT-04 independent final audit PASS after Terra under D-18",
+    "decision": "ACCEPT-05 independent final audit PASS after Terra whole-stage GUI",
     "updatedItems": [
-      "ACCEPT-04.01",
-      "ACCEPT-04.02",
-      "ACCEPT-04.03",
-      "ACCEPT-04.04",
-      "ACCEPT-04.05",
-      "ACCEPT-04.06",
-      "ACCEPT-04.07",
-      "ACCEPT-04.08",
-      "ACCEPT-04.09"
+      "ACCEPT-05.02",
+      "ACCEPT-05.03",
+      "ACCEPT-05.05",
+      "ACCEPT-05.06",
+      "ACCEPT-05.07",
+      "ACCEPT-05.08",
+      "ACCEPT-05.09",
+      "ACCEPT-05.10"
     ],
-    "updatedParents": ["ACCEPT-04"],
-    "statusReconciliation": "Приняты .04.01–.09 и весь ACCEPT-04 на основании отдельного итогового аудита 10/10 и original joint; .04.10 и 170 остальных строк сохранены. 05/09 остаются открыты, этап19 не изменён.",
+    "updatedParents": ["ACCEPT-05"],
+    "statusReconciliation": "Приняты .05.02/.03/.05–.10 и весь ACCEPT-05 по отдельному итоговому аудиту 10/10 и original joint. 172 остальные строки, включая ранее принятые .05.01/.04, сохранены; 09 открыт, этап19 не изменён.",
     "carriedForward": {
-      "fromRegistryRevision": "43cb5353b4e238dca394f35257eeb20ad01f4bc8",
-      "fromRegistrySha256": "87672fd240b8065eb9e0d2304f39c383784b40824528e00d92b14d82dcc96dfb",
-      "itemCount": 171,
+      "fromRegistryRevision": "380a821543fe28ef4be2ae41b8735b90cc6fd3e1",
+      "fromRegistrySha256": "f86e32f394d3a4cc0dec38302d8bf969f5d1a39c86e75201472e1a745a2d9252",
+      "itemCount": 172,
       "unchanged": true
     },
     "counts": {
       "unverified": 6,
-      "planned": 37,
-      "in_progress": 73,
+      "planned": 36,
+      "in_progress": 66,
       "in_review": 0,
-      "accepted": 59,
+      "accepted": 67,
       "blocked": 5
     },
-    "acceptedParents": 4,
+    "acceptedParents": 5,
     "parentCount": 19,
     "itemCount": 180,
-    "nearestEndToEndOutcome": "04 accepted: 59/180 items, 4/19 parents. Next: 05 GUI adapter registration/configuration/invocation/history on the qualified combined candidate; 09 profile/vacancy/CV workspace continues in parallel. Live account access remains separate."
+    "nearestEndToEndOutcome": "05 accepted: 67/180 items and 5/19 parents. Continue expanded09: qualified source read/draft, actual coding-task package handoff, agent entry and governed applications on existing PurpleFlow runtime. Live hh.ru/mail credentials and actual external sending remain separate."
   },
   "allowedItemStatuses": ["unverified", "planned", "in_progress", "in_review", "accepted", "blocked"],
   "criteria": [
@@ -2432,8 +2474,38 @@
     {
       "id": "ACCEPT-05",
       "title": "Подключение адаптеров",
-      "status": "open",
-      "jointEvidence": [],
+      "status": "accepted",
+      "jointEvidence": [
+        {
+          "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+          "scope": "ACCEPT-05 whole-stage GUI and independent final audit; local external Node/Python adapters",
+          "result": "GUI registration of previously unknown local third-party package and execution through a saved stage, with validated output, actionable diagnostics and persistent history.",
+          "checks": [
+            "D:/CodexAcceptance/h5-002015f6/checkpoints/node-first-pass/receipt.json",
+            "D:/CodexAcceptance/h5-002015f6/checkpoints/restart-comparison.json",
+            "D:/CodexAcceptance/h5-002015f6/checkpoints/node-unavailable-complete/receipt.json",
+            "D:/CodexAcceptance/h5-002015f6/checkpoints/python-invalid-output/receipt.json",
+            "D:/CodexTemp/accept05-secret-scoped-core.log",
+            "D:/codex-evidence/accept04-05-gui-final-6735b4e/build-receipt.json",
+            "D:/codex-evidence/accept04-05-gui-final-6735b4e/profile-receipt.json",
+            "D:/codex-evidence/accept04-05-gui-final-6735b4e/artifacts.json"
+          ],
+          "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+          "audit": [
+            "D:/codex-evidence/accept05-final-audit-6735b4e/report.md",
+            "D:/codex-evidence/accept05-final-audit-6735b4e/verdict.json"
+          ],
+          "visual": [
+            "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-report.md",
+            "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-index-v1.json"
+          ],
+          "partial": false,
+          "auditor": "Fresh separate Astra final audit after Terra whole-stage GUI",
+          "auditSha256": "cc6b8f3e9def986d867153e8631dcd2b8483b90636e3a97b951e03f5b4d7bcb6",
+          "verdictSha256": "81fdbff2f96d6af7cea6ffc8eb115362a84af24f8b432d27eeabb3789518ab34",
+          "relationToAssessment": "All 1105 artifacts, 17 screenshots plus Terra report, and 19 checkpoint copies checked. Negative config is API proof; bad-stage output is API proof combined with positive GUI stage and negative direct Python GUI operation. Owner personally granted trust/rights. Idle forced restart is not tray Exit. Stock FAIL/composed coverage and frozen native receipt limits preserved. No live external account or model."
+        }
+      ],
       "items": [
         {
           "id": "ACCEPT-05.01",
@@ -2460,7 +2532,7 @@
           "id": "ACCEPT-05.02",
           "requirement": "Через GUI сторонний пакет или каталог адаптера и его схемы регистрируются без правки исходников ядра.",
           "expectedEvidence": "Действия регистрации в UI, проверка diff ядра и фактическая регистрация.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "50c71694d7308995e4c8b2396c0daee4757b8145",
@@ -2472,19 +2544,78 @@
               "visual": [],
               "relationToAssessment": "git diff 50c7169..649a1cd: schema.ts и adapter-schema.test.ts идентичны; в manifest.ts только вынесен тот же regex secretNames. Последующие изменения транспорта исключают перенос общего PASS транспорта.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "ACCEPT-05.02 final acceptance on 6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "result": "Terra подготовила общую форму, владелец задал режим чтения и подтвердил доверие. Успешная запись Node и записи для второго режима Node и пакета Python содержат манифест и схемы. Снимок handoff показывает состояние до согласия владельца.",
+              "checks": [
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-first-pass/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/restart-comparison.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-unavailable-complete/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/python-invalid-output/receipt.json",
+                "D:/CodexTemp/accept05-secret-scoped-core.log",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/build-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/profile-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/artifacts.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept05-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept05-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-report.md",
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-index-v1.json"
+              ],
+              "partial": false,
+              "auditor": "Fresh separate Astra final audit after Terra whole-stage GUI",
+              "auditSha256": "cc6b8f3e9def986d867153e8631dcd2b8483b90636e3a97b951e03f5b4d7bcb6",
+              "verdictSha256": "81fdbff2f96d6af7cea6ffc8eb115362a84af24f8b432d27eeabb3789518ab34",
+              "relationToAssessment": "All 1105 artifacts, 17 screenshots plus Terra report, and 19 checkpoint copies checked. Negative config is API proof; bad-stage output is API proof combined with positive GUI stage and negative direct Python GUI operation. Owner personally granted trust/rights. Idle forced restart is not tray Exit. Stock FAIL/composed coverage and frozen native receipt limits preserved. No live external account or model."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Модуль установки проверен. Регистрация стороннего пакета из UI по ADAPT-02 ожидает интеграции."
+          "assessmentNote": "Независимый итоговый аудит после whole-stage GUI: PASS. Terra подготовила общую форму, владелец задал режим чтения и подтвердил доверие. Успешная запись Node и записи для второго режима Node и пакета Python содержат манифест и схемы. Снимок handoff показывает состояние до согласия владельца."
         },
         {
           "id": "ACCEPT-05.03",
           "requirement": "GUI строит доступную конфигурацию без изменения исходников renderer.",
           "expectedEvidence": "Проверка diff renderer и пользовательская настройка адаптера.",
-          "status": "planned",
-          "evidence": [],
+          "status": "accepted",
+          "evidence": [
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "ACCEPT-05.03 final acceptance on 6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "result": "SchemaForm получает preview.manifest.config. В GUI были доступны вложенные options, массив, enum, пустая строка, 0 и false. Они сохранены в исходном типе. Код core/app на той же ревизии для обоих пакетов.",
+              "checks": [
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-first-pass/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/restart-comparison.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-unavailable-complete/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/python-invalid-output/receipt.json",
+                "D:/CodexTemp/accept05-secret-scoped-core.log",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/build-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/profile-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/artifacts.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept05-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept05-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-report.md",
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-index-v1.json"
+              ],
+              "partial": false,
+              "auditor": "Fresh separate Astra final audit after Terra whole-stage GUI",
+              "auditSha256": "cc6b8f3e9def986d867153e8631dcd2b8483b90636e3a97b951e03f5b4d7bcb6",
+              "verdictSha256": "81fdbff2f96d6af7cea6ffc8eb115362a84af24f8b432d27eeabb3789518ab34",
+              "relationToAssessment": "All 1105 artifacts, 17 screenshots plus Terra report, and 19 checkpoint copies checked. Negative config is API proof; bad-stage output is API proof combined with positive GUI stage and negative direct Python GUI operation. Owner personally granted trust/rights. Idle forced restart is not tray Exit. Stock FAIL/composed coverage and frozen native receipt limits preserved. No live external account or model."
+            }
+          ],
           "blocker": null,
-          "assessmentNote": "Форма регистрации пакета через renderer запланирована в ADAPT-02; пользовательского прогона нет."
+          "assessmentNote": "Независимый итоговый аудит после whole-stage GUI: PASS. SchemaForm получает preview.manifest.config. В GUI были доступны вложенные options, массив, enum, пустая строка, 0 и false. Они сохранены в исходном типе. Код core/app на той же ревизии для обоих пакетов."
         },
         {
           "id": "ACCEPT-05.04",
@@ -2511,7 +2642,7 @@
           "id": "ACCEPT-05.05",
           "requirement": "Некорректная конфигурация отклоняется до внешнего исполнения.",
           "expectedEvidence": "Отрицательный контроль и отсутствие вызова адаптера.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "50c71694d7308995e4c8b2396c0daee4757b8145",
@@ -2523,16 +2654,45 @@
               "visual": [],
               "relationToAssessment": "git diff 50c7169..649a1cd: schema.ts и adapter-schema.test.ts идентичны; в manifest.ts только вынесен тот же regex secretNames. Последующие изменения транспорта исключают перенос общего PASS транспорта.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "ACCEPT-05.05 final acceptance on 6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "result": "В test ok 30 число подключений после ошибки ADAPTER_CONFIG_SCHEMA:/prefix равно нулю, рабочий каталог исполнения отсутствует. В register проверка стоит до install. Проверены неизменные тест, фасад и реализация схем. Наблюдавшийся в GUI отказ INPUT_SCHEMA относится к входу.",
+              "checks": [
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-first-pass/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/restart-comparison.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-unavailable-complete/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/python-invalid-output/receipt.json",
+                "D:/CodexTemp/accept05-secret-scoped-core.log",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/build-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/profile-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/artifacts.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept05-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept05-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-report.md",
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-index-v1.json"
+              ],
+              "partial": false,
+              "auditor": "Fresh separate Astra final audit after Terra whole-stage GUI",
+              "auditSha256": "cc6b8f3e9def986d867153e8631dcd2b8483b90636e3a97b951e03f5b4d7bcb6",
+              "verdictSha256": "81fdbff2f96d6af7cea6ffc8eb115362a84af24f8b432d27eeabb3789518ab34",
+              "relationToAssessment": "All 1105 artifacts, 17 screenshots plus Terra report, and 19 checkpoint copies checked. Negative config is API proof; bad-stage output is API proof combined with positive GUI stage and negative direct Python GUI operation. Owner personally granted trust/rights. Idle forced restart is not tray Exit. Stock FAIL/composed coverage and frozen native receipt limits preserved. No live external account or model."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Проверка SCHEMA есть до запуска в transport.ts. Отдельный отрицательный config с наблюдаемым нулём запусков не подтверждён."
+          "assessmentNote": "Независимый итоговый аудит после whole-stage GUI: PASS. В test ok 30 число подключений после ошибки ADAPTER_CONFIG_SCHEMA:/prefix равно нулю, рабочий каталог исполнения отсутствует. В register проверка стоит до install. Проверены неизменные тест, фасад и реализация схем. Наблюдавшийся в GUI отказ INPUT_SCHEMA относится к входу."
         },
         {
           "id": "ACCEPT-05.06",
           "requirement": "Preflight диагностирует доступность программы или подключения.",
           "expectedEvidence": "Успешный и неуспешный фактические preflight.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "50c71694d7308995e4c8b2396c0daee4757b8145",
@@ -2544,16 +2704,45 @@
               "visual": [],
               "relationToAssessment": "git diff 50c7169..649a1cd: schema.ts и adapter-schema.test.ts идентичны; в manifest.ts только вынесен тот же regex secretNames. Последующие изменения транспорта исключают перенос общего PASS транспорта.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "ACCEPT-05.06 final acceptance on 6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "result": "Node ready прошёл preflight перед execute. Для отдельного подключения 591b60fb-fb75-4cb9-87d1-9221c4b9330e GUI показал unsupported и предложил проверить доступ и зависимости. Счётчик содержит один preflight, execute и записи операций отсутствуют.",
+              "checks": [
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-first-pass/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/restart-comparison.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-unavailable-complete/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/python-invalid-output/receipt.json",
+                "D:/CodexTemp/accept05-secret-scoped-core.log",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/build-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/profile-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/artifacts.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept05-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept05-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-report.md",
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-index-v1.json"
+              ],
+              "partial": false,
+              "auditor": "Fresh separate Astra final audit after Terra whole-stage GUI",
+              "auditSha256": "cc6b8f3e9def986d867153e8631dcd2b8483b90636e3a97b951e03f5b4d7bcb6",
+              "verdictSha256": "81fdbff2f96d6af7cea6ffc8eb115362a84af24f8b432d27eeabb3789518ab34",
+              "relationToAssessment": "All 1105 artifacts, 17 screenshots plus Terra report, and 19 checkpoint copies checked. Negative config is API proof; bad-stage output is API proof combined with positive GUI stage and negative direct Python GUI operation. Owner personally granted trust/rights. Idle forced restart is not tray Exit. Stock FAIL/composed coverage and frozen native receipt limits preserved. No live external account or model."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Положительный preflight Node/Python проверен; нет пары с реально недоступным подключением/программой на ревизии сверки."
+          "assessmentNote": "Независимый итоговый аудит после whole-stage GUI: PASS. Node ready прошёл preflight перед execute. Для отдельного подключения 591b60fb-fb75-4cb9-87d1-9221c4b9330e GUI показал unsupported и предложил проверить доступ и зависимости. Счётчик содержит один preflight, execute и записи операций отсутствуют."
         },
         {
           "id": "ACCEPT-05.07",
           "requirement": "Зарегистрированный адаптер вызывается из этапа сценария.",
           "expectedEvidence": "Реальная цепочка GUI → runtime → адаптер.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "50c71694d7308995e4c8b2396c0daee4757b8145",
@@ -2580,16 +2769,45 @@
               "visual": [],
               "relationToAssessment": "git diff 1d8c5f4..649a1cd пуст для service.ts, journal.ts, repair-trust.ts, adapter-service.test.ts и adapter-crash.test.ts. В этом сценарии используется injected executor; ОС-транспорт и GUI в область проверки не входят.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "ACCEPT-05.07 final acceptance on 6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "result": "Владелец сохранил привязку, Terra запустила одноэтапный workflow. В журнале source=stage, run 344191d3-e692-4b95-afad-7f7bb77bfb59, execution dfce07b1-9c72-4314-9fec-ddd56f753f01. Этап passed, exit 0. Счётчик пакета содержит preflight регистрации, preflight этапа и execute.",
+              "checks": [
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-first-pass/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/restart-comparison.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-unavailable-complete/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/python-invalid-output/receipt.json",
+                "D:/CodexTemp/accept05-secret-scoped-core.log",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/build-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/profile-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/artifacts.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept05-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept05-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-report.md",
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-index-v1.json"
+              ],
+              "partial": false,
+              "auditor": "Fresh separate Astra final audit after Terra whole-stage GUI",
+              "auditSha256": "cc6b8f3e9def986d867153e8631dcd2b8483b90636e3a97b951e03f5b4d7bcb6",
+              "verdictSha256": "81fdbff2f96d6af7cea6ffc8eb115362a84af24f8b432d27eeabb3789518ab34",
+              "relationToAssessment": "All 1105 artifacts, 17 screenshots plus Terra report, and 19 checkpoint copies checked. Negative config is API proof; bad-stage output is API proof combined with positive GUI stage and negative direct Python GUI operation. Owner personally granted trust/rights. Idle forced restart is not tray Exit. Stock FAIL/composed coverage and frozen native receipt limits preserved. No live external account or model."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Исполнитель и сервис проверены отдельно. Цепочка пользовательского этапа через runtime и GUI отсутствует в отчётах."
+          "assessmentNote": "Независимый итоговый аудит после whole-stage GUI: PASS. Владелец сохранил привязку, Terra запустила одноэтапный workflow. В журнале source=stage, run 344191d3-e692-4b95-afad-7f7bb77bfb59, execution dfce07b1-9c72-4314-9fec-ddd56f753f01. Этап passed, exit 0. Счётчик пакета содержит preflight регистрации, preflight этапа и execute."
         },
         {
           "id": "ACCEPT-05.08",
           "requirement": "Результат адаптера проверяется и отображается в результате этапа.",
           "expectedEvidence": "Корректный ответ и отклонение ответа неверной схемы.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "50c71694d7308995e4c8b2396c0daee4757b8145",
@@ -2601,16 +2819,45 @@
               "visual": [],
               "relationToAssessment": "git diff 50c7169..649a1cd: schema.ts и adapter-schema.test.ts идентичны; в manifest.ts только вынесен тот же regex secretNames. Последующие изменения транспорта исключают перенос общего PASS транспорта.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "ACCEPT-05.08 final acceptance on 6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "result": "GUI вывел проверенные образцы sample-zero и sample-one. В API-тесте ok 33 реальный линейный этап badWorkflow завершился failed/SCHEMA со stdout undefined. В H5 неверный ответ Python дополнительно отвергнут прямой GUI-операцией, в её журнале output отсутствует. Проверка подтверждает обе ветви, с явно разными точками входа.",
+              "checks": [
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-first-pass/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/restart-comparison.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-unavailable-complete/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/python-invalid-output/receipt.json",
+                "D:/CodexTemp/accept05-secret-scoped-core.log",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/build-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/profile-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/artifacts.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept05-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept05-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-report.md",
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-index-v1.json"
+              ],
+              "partial": false,
+              "auditor": "Fresh separate Astra final audit after Terra whole-stage GUI",
+              "auditSha256": "cc6b8f3e9def986d867153e8631dcd2b8483b90636e3a97b951e03f5b4d7bcb6",
+              "verdictSha256": "81fdbff2f96d6af7cea6ffc8eb115362a84af24f8b432d27eeabb3789518ab34",
+              "relationToAssessment": "All 1105 artifacts, 17 screenshots plus Terra report, and 19 checkpoint copies checked. Negative config is API proof; bad-stage output is API proof combined with positive GUI stage and negative direct Python GUI operation. Owner personally granted trust/rights. Idle forced restart is not tray Exit. Stock FAIL/composed coverage and frozen native receipt limits preserved. No live external account or model."
             }
           ],
           "blocker": null,
-          "assessmentNote": "В транспорте проверены выход и отказы SCHEMA; отображение результата этапа ожидает GUI."
+          "assessmentNote": "Независимый итоговый аудит после whole-stage GUI: PASS. GUI вывел проверенные образцы sample-zero и sample-one. В API-тесте ok 33 реальный линейный этап badWorkflow завершился failed/SCHEMA со stdout undefined. В H5 неверный ответ Python дополнительно отвергнут прямой GUI-операцией, в её журнале output отсутствует. Проверка подтверждает обе ветви, с явно разными точками входа."
         },
         {
           "id": "ACCEPT-05.09",
           "requirement": "Ошибка адаптера сохраняет понятную причину и доступное следующее действие.",
           "expectedEvidence": "Ошибочный запуск и его отображение в GUI.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "50c71694d7308995e4c8b2396c0daee4757b8145",
@@ -2622,16 +2869,45 @@
               "visual": [],
               "relationToAssessment": "git diff 50c7169..649a1cd: schema.ts и adapter-schema.test.ts идентичны; в manifest.ts только вынесен тот же regex secretNames. Последующие изменения транспорта исключают перенос общего PASS транспорта.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "ACCEPT-05.09 final acceptance on 6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "result": "Видимая запись истории Python 8a00b34f-a7ad-4bb1-9b64-3651d15c8e49 содержит SCHEMA и совет исправить пакет и зарегистрировать новую версию. Ошибка сохранена, один preflight и один execute, ноль повторов.",
+              "checks": [
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-first-pass/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/restart-comparison.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-unavailable-complete/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/python-invalid-output/receipt.json",
+                "D:/CodexTemp/accept05-secret-scoped-core.log",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/build-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/profile-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/artifacts.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept05-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept05-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-report.md",
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-index-v1.json"
+              ],
+              "partial": false,
+              "auditor": "Fresh separate Astra final audit after Terra whole-stage GUI",
+              "auditSha256": "cc6b8f3e9def986d867153e8631dcd2b8483b90636e3a97b951e03f5b4d7bcb6",
+              "verdictSha256": "81fdbff2f96d6af7cea6ffc8eb115362a84af24f8b432d27eeabb3789518ab34",
+              "relationToAssessment": "All 1105 artifacts, 17 screenshots plus Terra report, and 19 checkpoint copies checked. Negative config is API proof; bad-stage output is API proof combined with positive GUI stage and negative direct Python GUI operation. Owner personally granted trust/rights. Idle forced restart is not tray Exit. Stock FAIL/composed coverage and frozen native receipt limits preserved. No live external account or model."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Коды запуска/выхода/схемы различимы на транспорте; отображение и действие из GUI не подтверждены."
+          "assessmentNote": "Независимый итоговый аудит после whole-stage GUI: PASS. Видимая запись истории Python 8a00b34f-a7ad-4bb1-9b64-3651d15c8e49 содержит SCHEMA и совет исправить пакет и зарегистрировать новую версию. Ошибка сохранена, один preflight и один execute, ноль повторов."
         },
         {
           "id": "ACCEPT-05.10",
           "requirement": "Подключение и результат доступны после перезапуска приложения.",
           "expectedEvidence": "Повторное открытие конфигурации и истории выполненного этапа.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "1d8c5f41750a4cabe5e43baac60fbb4ba5c1baae",
@@ -2647,10 +2923,39 @@
               "visual": [],
               "relationToAssessment": "git diff 1d8c5f4..649a1cd пуст для service.ts, journal.ts, repair-trust.ts, adapter-service.test.ts и adapter-crash.test.ts. В этом сценарии используется injected executor; ОС-транспорт и GUI в область проверки не входят.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "ACCEPT-05.10 final acceptance on 6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "result": "После завершения операции остановлено только дерево H5, затем тот же профиль открыт в новом PID 24816. В GUI восстановлены конфигурация, привязка, вход, история и результат того же run. Сверка Root подтвердила девять неизменных файлов, пять снимков и ноль новых запусков.",
+              "checks": [
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-first-pass/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/restart-comparison.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/node-unavailable-complete/receipt.json",
+                "D:/CodexAcceptance/h5-002015f6/checkpoints/python-invalid-output/receipt.json",
+                "D:/CodexTemp/accept05-secret-scoped-core.log",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/build-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/profile-receipt.json",
+                "D:/codex-evidence/accept04-05-gui-final-6735b4e/artifacts.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept05-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept05-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-report.md",
+                "D:/CodexAcceptance/h5-002015f6/terra-evidence/gui05-index-v1.json"
+              ],
+              "partial": false,
+              "auditor": "Fresh separate Astra final audit after Terra whole-stage GUI",
+              "auditSha256": "cc6b8f3e9def986d867153e8631dcd2b8483b90636e3a97b951e03f5b4d7bcb6",
+              "verdictSha256": "81fdbff2f96d6af7cea6ffc8eb115362a84af24f8b432d27eeabb3789518ab34",
+              "relationToAssessment": "All 1105 artifacts, 17 screenshots plus Terra report, and 19 checkpoint copies checked. Negative config is API proof; bad-stage output is API proof combined with positive GUI stage and negative direct Python GUI operation. Owner personally granted trust/rights. Idle forced restart is not tray Exit. Stock FAIL/composed coverage and frozen native receipt limits preserved. No live external account or model."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Перезапуск сохраняет локальную операцию и receipt; повторное открытие GUI и истории этапа не проверено."
+          "assessmentNote": "Независимый итоговый аудит после whole-stage GUI: PASS. После завершения операции остановлено только дерево H5, затем тот же профиль открыт в новом PID 24816. В GUI восстановлены конфигурация, привязка, вход, история и результат того же run. Сверка Root подтвердила девять неизменных файлов, пять снимков и ноль новых запусков."
         }
       ]
     },
