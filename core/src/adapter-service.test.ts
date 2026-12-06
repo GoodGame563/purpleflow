@@ -17,6 +17,7 @@ import { AdapterTransportError } from './adapters/transport.js';
 import { AdapterJournal, AdapterJournalError } from './adapters/journal.js';
 import type { AdapterJournalRecord } from './adapters/journal.js';
 import { canonical } from './adapters/schema.js';
+import type { AdapterControlProbe } from './adapters/control-probe.js';
 
 const id = '4f44fbc2-f6c4-48b5-a605-bda2a89a4403';
 const owner: AdapterContext = { project: 'project-a', source: 'owner', principalId: 'owner' };
@@ -247,6 +248,80 @@ function fixture(
     preview,
   };
 }
+
+test('host control probe association precedes intent dedup, stays private and survives Ask/restart without raw adoption', async (t) => {
+  const f = fixture(t, 'ask');
+  await f.service.close();
+  const probe: AdapterControlProbe = {
+    version: 1,
+    kind: 'job-control-apply',
+    sourceId: randomUUID(),
+    sourceVersion: 1,
+    optionId: 'a'.repeat(64),
+    pinsHash: 'b'.repeat(64),
+  };
+  let current = true;
+  const ports: NonNullable<AdapterServicePorts['jobTargets']> = {
+    entry: (ctx, _call, association) => {
+      if (!current || ctx.source !== 'owner' || canonical(association as never) !== canonical(probe as never))
+        throw new Error('PRIVATE_SOURCE_PATH');
+    },
+    resolve: () => 'c'.repeat(64),
+    legacy: () => null,
+  };
+  let service = f.createService({ jobTargets: ports });
+  const call = jobCall('reserved-control-probe');
+  await assert.rejects(service.submit(owner, call), { code: 'JOB_TARGET_UNAVAILABLE' });
+  assert.equal((await service.list(owner)).length, 0, 'Raw entry cannot occupy the reserved intent');
+  const row = await service.submitControlProbe(owner, call, probe);
+  assert.equal(row.state, 'ask');
+  assert.equal(JSON.stringify(row).includes('controlProbe'), false);
+  assert.equal(JSON.stringify(row).includes(probe.pinsHash), false);
+  assert.deepEqual(service.readNativeWriteProof(owner, row.key).controlProbe, probe);
+  await assert.rejects(service.submit(owner, call), { code: 'JOB_TARGET_UNAVAILABLE' });
+  assert.equal(f.effects(), 0);
+  await service.close();
+  service = f.createService({ jobTargets: ports });
+  t.after(() => service.close());
+  assert.equal((await service.submitControlProbe(owner, call, probe)).key, row.key);
+  await assert.rejects(service.submitControlProbe(owner, call, { ...probe, sourceVersion: 2 }), { code: 'JOB_TARGET_UNAVAILABLE' });
+  const journal = (service as unknown as { journal: AdapterJournal }).journal;
+  const saved = journal.get(row.key);
+  assert.deepEqual(saved.controlProbe, probe);
+  saved.controlProbe!.pinsHash = 'd'.repeat(64);
+  assert.throws(() => journal.save(saved), { code: 'JOURNAL_CORRUPT' });
+  current = false;
+  const denied = await service.decide(owner, row.key, row.seq, true);
+  assert.equal(denied.code, 'JOB_TARGET_UNAVAILABLE');
+  assert.equal(journal.get(row.key).consent?.consumed, false);
+  assert.equal(f.effects(), 0);
+});
+
+test('a generic row cannot be retrofitted with a probe and a probe cannot exist without a qualified target', async (t) => {
+  const f = fixture(t, 'ask');
+  const row = await f.service.submit(owner, jobCall('generic-probe-no-retrofit'));
+  const probe: AdapterControlProbe = {
+    version: 1,
+    kind: 'job-control-apply',
+    sourceId: randomUUID(),
+    sourceVersion: 1,
+    optionId: 'a'.repeat(64),
+    pinsHash: 'b'.repeat(64),
+  };
+  const journal = (f.service as unknown as { journal: AdapterJournal }).journal;
+  const record = journal.get(row.key);
+  record.controlProbe = probe;
+  assert.throws(() => journal.save(record), { code: 'JOURNAL_CORRUPT' });
+  await f.service.close();
+  const service = f.createService({ jobTargets: { entry: () => undefined, resolve: () => null, legacy: () => null } });
+  t.after(() => service.close());
+  await assert.rejects(
+    service.submitControlProbe(owner, { ...jobCall('unqualified-control'), input: { text: 'distinct control' } }, probe),
+    { code: 'JOB_TARGET_UNAVAILABLE' },
+  );
+  await assert.rejects(service.submitControlProbe(owner, jobCall('generic-probe-no-retrofit'), probe), { code: 'INTENT_CONFLICT' });
+  assert.equal((await service.list(owner)).length, 1);
+});
 
 test('owner Stop rejects a stale or concurrently superseded sequence without a second cancellation', async (t) => {
   const f = fixture(t, 'ask');

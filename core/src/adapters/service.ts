@@ -22,6 +22,7 @@ import { canonical, validate } from './schema.js';
 import { invoke as invokeTransport, type AdapterOwnedInvocation } from './transport.js';
 import { parseAdapterCall } from './validation.js';
 import type { StopRef } from '../windows-receipts.js';
+import { parseAdapterControlProbe, type AdapterControlProbe } from './control-probe.js';
 
 export type AdapterServiceErrorCode =
   | 'SERVICE_UNAVAILABLE'
@@ -95,7 +96,14 @@ export interface AdapterServicePorts {
   canResume?(context: AdapterContext): boolean;
   /** Trusted qualification lookup. Null is a known ordinary operation, never an unknown job identity. */
   jobTargets?: {
-    resolve(context: AdapterContext, binding: AdapterBinding, connection: AdapterServiceConnection): string | null;
+    /** Synchronous host entry association, checked even before an existing intent is returned. */
+    entry?(context: AdapterContext, call: AdapterCall, probe?: AdapterControlProbe): void;
+    resolve(
+      context: AdapterContext,
+      binding: AdapterCall,
+      connection: AdapterServiceConnection,
+      probe?: AdapterControlProbe,
+    ): string | null;
     /** Existing unresolved rows without a key must be explicitly classified, never silently skipped. */
     legacy(record: Readonly<AdapterJournalRecord>): string | null | 'unavailable';
   };
@@ -979,10 +987,26 @@ export class AdapterService implements AdapterOperations {
     if (conflict) throw new AdapterServiceError('CONFLICT');
   }
 
-  private jobTarget(context: AdapterContext, call: AdapterBinding, connection: AdapterServiceConnection): string | null {
+  private assertJobEntry(context: AdapterContext, call: AdapterCall, probe?: AdapterControlProbe): void {
+    try {
+      if (probe && (!this.ports.jobTargets?.entry || context.source !== 'owner')) throw new Error('UNAVAILABLE');
+      const result = this.ports.jobTargets?.entry?.(context, call, probe);
+      if ((result as unknown) !== undefined) throw new Error('UNAVAILABLE');
+    } catch {
+      throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
+    }
+  }
+
+  private jobTarget(
+    context: AdapterContext,
+    call: AdapterCall,
+    connection: AdapterServiceConnection,
+    probe?: AdapterControlProbe,
+  ): string | null {
     let key: string | null;
     try {
-      key = this.ports.jobTargets ? this.ports.jobTargets.resolve(context, call, connection) : null;
+      this.assertJobEntry(context, call, probe);
+      key = this.ports.jobTargets ? this.ports.jobTargets.resolve(context, call, connection, probe) : null;
     } catch {
       throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
     }
@@ -991,7 +1015,7 @@ export class AdapterService implements AdapterOperations {
   }
 
   private assertJobTarget(record: AdapterJournalRecord, connection: AdapterServiceConnection, creating = false): string | null {
-    const key = this.jobTarget(record.row.context, record.row.call, connection);
+    const key = this.jobTarget(record.row.context, record.row.call, connection, record.controlProbe);
     if (!creating && key !== (record.domainTargetKey ?? null)) throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
     if (key === null) return null;
     for (const candidate of this.journal.list()) {
@@ -1013,7 +1037,12 @@ export class AdapterService implements AdapterOperations {
     return key;
   }
 
-  private async begin(ctx: AdapterContext, call: AdapterCall): Promise<AdapterOperationRow> {
+  private async begin(ctx: AdapterContext, call: AdapterCall, controlProbe?: AdapterControlProbe): Promise<AdapterOperationRow> {
+    this.assertJobEntry(ctx, call, controlProbe);
+    const associated = (record: AdapterJournalRecord) => {
+      if (canonical((record.controlProbe ?? null) as never) !== canonical((controlProbe ?? null) as never))
+        throw new AdapterServiceError('INTENT_CONFLICT');
+    };
     const findIntent = () =>
       this.journal
         .list()
@@ -1026,13 +1055,16 @@ export class AdapterService implements AdapterOperations {
         );
     const previous = findIntent();
     if (previous) {
+      associated(previous);
       if (canonical(previous.row.call as unknown as Json) !== canonical(call as unknown as Json))
         throw new AdapterServiceError('INTENT_CONFLICT');
       return projectRow(previous);
     }
     const connection = await this.connection(ctx, call);
+    this.assertJobEntry(ctx, call, controlProbe);
     const raced = findIntent();
     if (raced) {
+      associated(raced);
       if (canonical(raced.row.call as unknown as Json) !== canonical(call as unknown as Json))
         throw new AdapterServiceError('INTENT_CONFLICT');
       return projectRow(raced);
@@ -1072,6 +1104,7 @@ export class AdapterService implements AdapterOperations {
         : {}),
       events: [],
       attempts: [],
+      ...(controlProbe ? { controlProbe } : {}),
       access,
       destination: connection.destination,
       capability: operation.capability,
@@ -1085,6 +1118,7 @@ export class AdapterService implements AdapterOperations {
     };
     if (access === 'write') {
       const target = this.assertJobTarget({ version: 1, ...candidate }, connection, true);
+      if (controlProbe && target === null) throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
       if (target !== null) candidate.domainTargetKey = target;
     }
     const record = this.journal.create(candidate);
@@ -1241,6 +1275,18 @@ export class AdapterService implements AdapterOperations {
   submit(ctx: AdapterContext, call: AdapterCall): Promise<AdapterOperationRow> {
     return this.track(() => this.begin(ctx, parseAdapterCall(call, true)));
   }
+  /** Private host-only bootstrap. An installed package or caller-provided field never enables it. */
+  submitControlProbe(ctx: AdapterContext, call: AdapterCall, association: AdapterControlProbe): Promise<AdapterOperationRow> {
+    return this.track(() => {
+      let probe: AdapterControlProbe;
+      try {
+        probe = parseAdapterControlProbe(association);
+      } catch {
+        throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
+      }
+      return this.begin(ctx, parseAdapterCall(call, true), probe);
+    });
+  }
 
   /** Private coordinator proof. An old intent with any execute attempt is never classified as unissued. */
   hasExecuteAttempt(ctx: AdapterContext, key: string): boolean {
@@ -1289,6 +1335,7 @@ export class AdapterService implements AdapterOperations {
       destination: record.destination,
       inputHash: record.inputHash,
       config: record.config,
+      controlProbe: record.controlProbe ? structuredClone(record.controlProbe) : null,
       quiet: !record.activeAttemptId && record.attempts.every((attempt) => !!attempt.endedAt && attempt.localStop !== 'unverified'),
       issuedCount: issued.length,
       certain: executes.every((attempt) => typeof attempt.mayHaveSent === 'boolean'),

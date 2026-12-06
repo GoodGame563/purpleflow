@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AdapterCall, AdapterContext, AdapterOperationRow, AdapterOperationState, AdapterEventKind } from '../model/adapters.js';
 import { canonical } from './schema.js';
 import type { StopRef } from '../windows-receipts.js';
+import { parseAdapterControlProbe, type AdapterControlProbe } from './control-probe.js';
 
 export type JournalErrorCode = 'SERVICE_UNAVAILABLE' | 'PROFILE_BUSY' | 'JOURNAL_CORRUPT' | 'OPERATION_NOT_FOUND';
 export class AdapterJournalError extends Error {
@@ -52,6 +53,8 @@ export interface AdapterJournalRecord {
   activeAttemptId?: string;
   /** Private host-qualified provider/account/vacancy hash; excludes project and material versions. */
   domainTargetKey?: string;
+  /** Immutable host-only association. Never projected to the public operation row. */
+  controlProbe?: AdapterControlProbe;
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -82,6 +85,7 @@ function parseRecord(value: unknown, key: string): AdapterJournalRecord {
     'retry',
     'activeAttemptId',
     'domainTargetKey',
+    'controlProbe',
   ]);
   const rowKeys = new Set(['key', 'seq', 'state', 'call', 'context', 'code', 'externalId', 'url', 'output', 'facts', 'artifactIds']);
   const callKeys = new Set(['connectionId', 'revision', 'operation', 'input', 'intent']);
@@ -218,6 +222,14 @@ function parseRecord(value: unknown, key: string): AdapterJournalRecord {
     )
       throw new AdapterJournalError('JOURNAL_CORRUPT');
     eventIds.add(event.id);
+  }
+  if (v.controlProbe !== undefined) {
+    try {
+      parseAdapterControlProbe(v.controlProbe);
+    } catch {
+      throw new AdapterJournalError('JOURNAL_CORRUPT');
+    }
+    if (v.access !== 'write' || row.context.source !== 'owner' || !v.domainTargetKey) throw new AdapterJournalError('JOURNAL_CORRUPT');
   }
   return value as AdapterJournalRecord;
 }
@@ -358,6 +370,8 @@ export class AdapterJournal {
     this.assertOpen();
     const previous = this.get(record.row.key);
     if (previous.domainTargetKey !== record.domainTargetKey) throw new AdapterJournalError('JOURNAL_CORRUPT');
+    if (canonical((previous.controlProbe ?? null) as never) !== canonical((record.controlProbe ?? null) as never))
+      throw new AdapterJournalError('JOURNAL_CORRUPT');
     for (let index = 0; index < previous.attempts.length; index++) {
       const old = previous.attempts[index],
         next = record.attempts[index];

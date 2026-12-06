@@ -16,6 +16,7 @@ import type { HarnessAdapterBinding, PageImport } from '../model/harness.js';
 import type { HarnessAdapterExecution, HarnessAdapterPort, HarnessOwnedAdapterResult } from './harness-adapters.js';
 import type { AdapterSecretInput, AdapterSecretPort, AdapterSecretScope, AdapterSecretView } from '../model/adapter-secrets.js';
 import { AdapterPolicyStore } from '../adapters/policy.js';
+import type { AdapterControlProbe } from '../adapters/control-probe.js';
 
 const hash = (value: Json) => createHash('sha256').update(canonical(value)).digest('hex');
 const samePath = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
@@ -622,6 +623,11 @@ export class ProgramAdapters {
   submit(projectPath: string, call: AdapterCall) {
     if (!this.accepting) fail('ADAPTER_SERVICE_CLOSING');
     return this.operations.submit(this.context(projectPath), call);
+  }
+  /** Private source qualification action; not part of CoreApi/IPC or generic raw submit. */
+  submitControlProbe(projectPath: string, call: AdapterCall, association: AdapterControlProbe) {
+    if (!this.accepting) fail('ADAPTER_SERVICE_CLOSING');
+    return this.operations.submitControlProbe(this.context(projectPath), call, association);
   }
   history(projectPath: string) {
     return this.operations.list(this.context(projectPath));
