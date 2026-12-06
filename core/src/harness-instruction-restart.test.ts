@@ -290,8 +290,13 @@ test('pending lock recovery rejects ambiguous headers, issued or unknown state, 
       fs.writeFileSync(f.lock, header);
       const before = fs.readFileSync(f.file),
         core = f.open();
-      const got = await core.getHarnessRun(run.id);
-      assert.ok(got?.quarantineReason);
+      if (name === 'adapter-stage') {
+        // The integrated 05 validator rejects this malformed binding before recovery can read it.
+        await assert.rejects(core.getHarnessRun(run.id), /Adapter operations require|Invalid adapter operation binding/);
+      } else {
+        const got = await core.getHarnessRun(run.id);
+        assert.ok(got?.quarantineReason);
+      }
       assert.deepEqual(fs.readFileSync(f.lock), header);
       assert.deepEqual(fs.readFileSync(f.file), before);
       assert.deepEqual(fs.readFileSync(f.registry), registry);
