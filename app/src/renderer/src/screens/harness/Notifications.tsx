@@ -38,38 +38,46 @@ export function Notifications({
   const reads = useRef(0);
   const pending = useRef<number | null>(null);
   const edited = useRef(false);
+  const mutationError = useRef(false);
   const currentProject = useRef(project);
   currentProject.current = project;
   useEffect(() => {
     const ticket = ++generation.current;
     let active = true;
     edited.current = false;
+    mutationError.current = false;
     pending.current = null;
     setView(null);
     setDraft(null);
     setError('');
     setBusy(false);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let refreshing = false;
     const refresh = async () => {
+      if (!active || refreshing || ticket !== generation.current || currentProject.current !== project) return;
+      refreshing = true;
       const read = ++reads.current;
       try {
         const next = await api.getHarnessNotifications(project);
         if (!active || ticket !== generation.current || currentProject.current !== project || read !== reads.current) return;
         setView(next);
-        setError('');
+        if (!mutationError.current) setError('');
         if (!edited.current) setDraft(next.config);
       } catch (cause) {
         if (active && ticket === generation.current && currentProject.current === project && read === reads.current) {
           setView(null);
-          setError(cleanErr(cause));
+          if (!mutationError.current) setError(cleanErr(cause));
         }
+      } finally {
+        refreshing = false;
+        if (active && ticket === generation.current && currentProject.current === project) timer = setTimeout(() => void refresh(), 2500);
       }
     };
     void refresh();
-    const timer = setInterval(() => void refresh(), 2500);
     return () => {
       active = false;
       generation.current = ticket + 1;
-      clearInterval(timer);
+      clearTimeout(timer);
     };
   }, [project, api]);
   const change = (patch: Partial<HarnessNotificationConfig>) => {
@@ -82,18 +90,30 @@ export function Notifications({
       selected = project;
     setBusy(true);
     pending.current = ticket;
+    ++reads.current;
+    mutationError.current = false;
     setError('');
     try {
       await action();
       if (ticket !== generation.current || currentProject.current !== selected) return;
       apply?.();
       const read = ++reads.current;
-      const next = await api.getHarnessNotifications(selected);
-      if (ticket !== generation.current || currentProject.current !== selected || read !== reads.current) return;
-      setView(next);
-      if (!edited.current) setDraft(next.config);
+      try {
+        const next = await api.getHarnessNotifications(selected);
+        if (ticket !== generation.current || currentProject.current !== selected || read !== reads.current) return;
+        setView(next);
+        if (!mutationError.current) setError('');
+        if (!edited.current) setDraft(next.config);
+      } catch (cause) {
+        if (ticket === generation.current && currentProject.current === selected && read === reads.current) {
+          setView(null);
+          if (!mutationError.current) setError(cleanErr(cause));
+        }
+      }
     } catch (cause) {
       if (ticket === generation.current && currentProject.current === selected) {
+        ++reads.current;
+        mutationError.current = true;
         setView(null);
         setError(cleanErr(cause));
       }
@@ -142,6 +162,7 @@ export function Notifications({
                 onClick={() => {
                   edited.current = true;
                   setDraft({ ...draft, revision: view.config.revision });
+                  mutationError.current = false;
                   setError('');
                 }}
               >
@@ -152,6 +173,7 @@ export function Notifications({
                 onClick={() => {
                   edited.current = false;
                   setDraft(view.config);
+                  mutationError.current = false;
                   setError('');
                 }}
               >

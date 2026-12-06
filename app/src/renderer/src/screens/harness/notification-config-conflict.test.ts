@@ -16,8 +16,15 @@ function nodes(value: unknown, predicate: (node: Node) => boolean, found: Node[]
   }
   return found;
 }
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
-test('real notification form preserves a dirty draft and recovers a revision conflict through explicit rebase or reload', async () => {
+function mount() {
   const source = fs.readFileSync(new URL('./Notifications.tsx', import.meta.url), 'utf8');
   const code = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 },
@@ -25,7 +32,9 @@ test('real notification form preserves a dirty draft and recovers a revision con
   let cursor = 0;
   const slots: unknown[] = [],
     effects: (() => unknown)[] = [],
-    timers: (() => unknown)[] = [];
+    timers = new Map<number, () => unknown>(),
+    cleanups = new Map<number, () => void>();
+  let nextTimer = 0;
   const react = {
     useState(initial: unknown) {
       const index = cursor++;
@@ -46,7 +55,11 @@ test('real notification form preserves a dirty draft and recovers a revision con
         old = slots[index] as unknown[] | undefined;
       if (!old || old.some((value, position) => value !== deps[position])) {
         slots[index] = deps;
-        effects.push(effect);
+        effects.push(() => {
+          cleanups.get(index)?.();
+          const cleanup = effect();
+          if (typeof cleanup === 'function') cleanups.set(index, cleanup as () => void);
+        });
       }
     },
   };
@@ -61,11 +74,14 @@ test('real notification form preserves a dirty draft and recovers a revision con
       if (id.endsWith('lib/api')) return { cleanErr: (error: Error) => error.message };
       throw new Error(`Unexpected dependency ${id}`);
     },
-    setInterval: (callback: () => unknown) => {
-      timers.push(callback);
-      return 1;
+    setTimeout: (callback: () => unknown, delay: number) => {
+      assert.equal(delay, 2500);
+      timers.set(++nextTimer, callback);
+      return nextTimer;
     },
-    clearInterval() {},
+    clearTimeout(id: number) {
+      timers.delete(id);
+    },
   });
   let server = { revision: 1, center: true, windows: false, telegramEnabled: false, telegramConnectionId: null };
   let available = true;
@@ -109,12 +125,66 @@ test('real notification form preserves a dirty draft and recovers a revision con
   const edit = (checked: boolean) =>
     (nodes(render(), (node) => node.type === 'input')[1].props.onChange as (event: unknown) => void)({ target: { checked } });
   const checked = () => nodes(render(), (node) => node.type === 'input')[1].props.checked;
-  render();
-  effects.splice(0).forEach((effect) => effect());
+  return {
+    render,
+    tick,
+    button,
+    click,
+    edit,
+    checked,
+    props,
+    api,
+    submissions,
+    start() {
+      render();
+      effects.splice(0).forEach((effect) => effect());
+    },
+    dispose() {
+      cleanups.forEach((cleanup) => cleanup());
+      cleanups.clear();
+    },
+    poll() {
+      const entry = timers.entries().next().value;
+      assert.ok(entry, 'one scheduled poll');
+      const [id, callback] = entry;
+      timers.delete(id);
+      callback();
+    },
+    scheduled: () => timers.size,
+    get server() {
+      return server;
+    },
+    set server(value: typeof server) {
+      server = value;
+    },
+    get available() {
+      return available;
+    },
+    set available(value: boolean) {
+      available = value;
+    },
+    get delayNext() {
+      return delayNext;
+    },
+    set delayNext(value: boolean) {
+      delayNext = value;
+    },
+    rejectDelayed() {
+      assert.ok(rejectDelayed);
+      rejectDelayed();
+    },
+  };
+}
+
+test('real notification form preserves a dirty draft and recovers a revision conflict through explicit rebase or reload', async (t) => {
+  const f = mount(),
+    { tick, edit, checked, button, click, submissions, render } = f;
+  t.after(() => f.dispose());
+  f.start();
   await tick();
   edit(true);
-  server = { ...server, revision: 2 };
-  timers[0]();
+  f.server = { ...f.server, revision: 2 };
+  f.poll();
   await tick();
   assert.equal(checked(), true);
   assert.equal(button('Сохранить каналы').props.disabled, true);
@@ -127,10 +197,10 @@ test('real notification form preserves a dirty draft and recovers a revision con
   click('Сохранить каналы');
   await tick();
   assert.deepEqual(submissions, [{ revision: 2, windows: true }]);
-  assert.equal(server.revision, 3);
+  assert.equal(f.server.revision, 3);
   edit(false);
-  server = { ...server, revision: 4 };
-  timers[0]();
+  f.server = { ...f.server, revision: 4 };
+  f.poll();
   await tick();
   assert.equal(checked(), false);
   click('Загрузить настройки сервера и заменить черновик');
@@ -138,22 +208,22 @@ test('real notification form preserves a dirty draft and recovers a revision con
   assert.equal(submissions.length, 1);
   // A new server race still goes through CAS; rebase is not an implicit permission to overwrite later revisions.
   edit(false);
-  server = { ...server, revision: 5 };
+  f.server = { ...f.server, revision: 5 };
   click('Сохранить каналы');
   await tick();
-  timers[0]();
+  f.poll();
   await tick();
   assert.deepEqual(submissions, [
     { revision: 2, windows: true },
     { revision: 4, windows: false },
   ]);
-  assert.equal(server.revision, 5);
+  assert.equal(f.server.revision, 5);
   assert.equal(button('Сохранить каналы').props.disabled, true);
   assert.ok(JSON.stringify(render()).includes('retained-request'));
   const dirtyBeforeFailure = checked(),
     submissionsBeforeFailure = submissions.length;
-  available = false;
-  timers[0]();
+  f.available = false;
+  f.poll();
   await tick();
   assert.equal(JSON.stringify(render()).includes('retained-request'), false);
   assert.equal(checked(), dirtyBeforeFailure);
@@ -161,17 +231,152 @@ test('real notification form preserves a dirty draft and recovers a revision con
   click('Сохранить каналы');
   await tick();
   assert.equal(submissions.length, submissionsBeforeFailure);
-  available = true;
-  timers[0]();
+  f.available = true;
+  f.poll();
   await tick();
   assert.ok(JSON.stringify(render()).includes('retained-request'));
   assert.equal(checked(), dirtyBeforeFailure);
-  delayNext = true;
-  timers[0]();
-  timers[0]();
+  f.delayNext = true;
+  f.poll();
+  click('Открыть точный запрос'); // A newer explicit read may overlap the single pending background read.
   await tick();
-  rejectDelayed!();
+  f.rejectDelayed();
   await tick();
   assert.ok(JSON.stringify(render()).includes('retained-request'));
   assert.equal(checked(), dirtyBeforeFailure);
+});
+
+test('a stale post-action GET failure preserves the newer poll snapshot; a current GET failure still clears it', async (t) => {
+  const f = mount();
+  t.after(() => f.dispose());
+  f.start();
+  await f.tick();
+  f.edit(true);
+  f.delayNext = true;
+  f.click('Открыть точный запрос');
+  await f.tick();
+  f.poll();
+  await f.tick();
+  assert.ok(JSON.stringify(f.render()).includes('retained-request'));
+  f.rejectDelayed();
+  await f.tick();
+  assert.ok(JSON.stringify(f.render()).includes('retained-request'));
+  assert.equal(JSON.stringify(f.render()).includes('Old failed read'), false);
+  assert.equal(f.checked(), true);
+  assert.equal(f.button('Сохранить каналы').props.busy, false);
+  f.delayNext = true;
+  f.click('Открыть точный запрос');
+  await f.tick();
+  f.rejectDelayed();
+  await f.tick();
+  assert.equal(JSON.stringify(f.render()).includes('retained-request'), false);
+  assert.ok(JSON.stringify(f.render()).includes('Old failed read'));
+  assert.equal(f.checked(), true);
+  assert.equal(f.button('Сохранить каналы').props.disabled, true);
+  f.poll();
+  await f.tick();
+  assert.ok(JSON.stringify(f.render()).includes('retained-request'));
+  assert.equal(JSON.stringify(f.render()).includes('Old failed read'), false);
+});
+
+test('slow background replies are displayed and only one poll is issued before the next completion', async (t) => {
+  const f = mount(),
+    fast = f.api.getHarnessNotifications,
+    replies: Array<ReturnType<typeof deferred>> = [];
+  t.after(() => f.dispose());
+  f.api.getHarnessNotifications = async () => {
+    const reply = deferred();
+    replies.push(reply);
+    await reply.promise;
+    return fast();
+  };
+  f.start();
+  let displayed = 0;
+  for (let i = 0; i < 5; i++) {
+    assert.equal(replies.length, i + 1);
+    assert.equal(f.scheduled(), 0, 'no next poll while the current response takes longer than its period');
+    await f.tick();
+    assert.equal(replies.length, i + 1);
+    replies[i].resolve();
+    await f.tick();
+    if (JSON.stringify(f.render()).includes('retained-request')) displayed++;
+    assert.equal(f.scheduled(), 1);
+    if (i < 4) f.poll();
+  }
+  assert.equal(displayed, 5);
+  assert.equal(replies.length, 5);
+  f.dispose();
+  assert.equal(f.scheduled(), 0);
+  console.log('SLOW_POLL', JSON.stringify({ successfulReplies: 5, totalIssued: replies.length, displayed }));
+});
+
+test('current mutation failure survives newer poll success and invalidates reads issued before the failure', async (t) => {
+  const f = mount(),
+    mutation = deferred(),
+    oldRead = deferred(),
+    fast = f.api.getHarnessNotifications;
+  t.after(() => f.dispose());
+  let delay = false;
+  f.api.getHarnessNotifications = async () => {
+    if (delay) {
+      delay = false;
+      await oldRead.promise;
+    }
+    return fast();
+  };
+  f.api.configureHarnessNotifications = async () => {
+    await mutation.promise;
+    throw new Error('Current CAS conflict');
+  };
+  f.start();
+  await f.tick();
+  f.edit(true);
+  f.click('Сохранить каналы');
+  await f.tick();
+  f.server = { ...f.server, revision: 2 };
+  f.poll();
+  await f.tick();
+  assert.ok(JSON.stringify(f.render()).includes('retained-request'));
+  delay = true;
+  f.poll();
+  await f.tick();
+  mutation.resolve();
+  await f.tick();
+  assert.equal(JSON.stringify(f.render()).includes('retained-request'), false);
+  assert.ok(JSON.stringify(f.render()).includes('Current CAS conflict'));
+  assert.equal(f.checked(), true);
+  oldRead.resolve();
+  await f.tick();
+  assert.equal(JSON.stringify(f.render()).includes('retained-request'), false, 'a pre-failure poll cannot restore a denied snapshot');
+  assert.ok(JSON.stringify(f.render()).includes('Current CAS conflict'));
+  f.poll();
+  await f.tick();
+  assert.ok(JSON.stringify(f.render()).includes('retained-request'));
+  assert.ok(JSON.stringify(f.render()).includes('Current CAS conflict'), 'a later successful poll cannot dismiss the mutation error');
+  assert.equal(f.checked(), true);
+  f.click('Использовать мои значения с версией 2');
+  assert.equal(JSON.stringify(f.render()).includes('Current CAS conflict'), false);
+  assert.equal(f.checked(), true);
+});
+
+test('a project generation change cancels its scheduled poll and ignores late action reads and failures', async (t) => {
+  const f = mount();
+  t.after(() => f.dispose());
+  f.start();
+  await f.tick();
+  f.delayNext = true;
+  f.click('Открыть точный запрос');
+  await f.tick();
+  f.props.project = 'next-project';
+  f.start();
+  await f.tick();
+  f.edit(true);
+  assert.equal(f.scheduled(), 1);
+  f.rejectDelayed();
+  await f.tick();
+  assert.ok(JSON.stringify(f.render()).includes('retained-request'));
+  assert.equal(JSON.stringify(f.render()).includes('Old failed read'), false);
+  assert.equal(f.checked(), true);
+  assert.equal(f.button('Сохранить каналы').props.busy, false);
+  assert.equal(f.scheduled(), 1);
 });
