@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,6 +38,23 @@ function pendingRecord(key: string): Omit<AdapterJournalRecord, 'version'> {
     retry: { intervalMs: 1000, limit: 3, status: true, idempotency: 'key' },
   };
 }
+
+test('journal rejects non-string external identity metadata before public projection', (t) => {
+  const dir = temp(t),
+    journal = new AdapterJournal(dir, true);
+  t.after(() => journal.close());
+  for (const field of ['code', 'externalId', 'url', 'event.externalId'] as const) {
+    const record = pendingRecord(randomUUID());
+    record.row.call.intent = record.row.key;
+    if (field === 'event.externalId')
+      record.events = [
+        { id: 'notice-1', kind: 'sent', canonical: '{}', at: new Date().toISOString(), externalId: { private: 'invalid' } as never },
+      ];
+    else record.row[field] = { private: 'invalid' } as never;
+    assert.throws(() => journal.create(record), { code: 'JOURNAL_CORRUPT' });
+  }
+  assert.equal(journal.list().length, 0);
+});
 
 test('adapter journal requires the authorized host and serializes profile writers', (t) => {
   const dir = temp(t);

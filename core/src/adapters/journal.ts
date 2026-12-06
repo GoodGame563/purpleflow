@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import type { AdapterCall, AdapterContext, AdapterOperationRow, AdapterOperationState } from '../model/adapters.js';
+import type { AdapterCall, AdapterContext, AdapterOperationRow, AdapterOperationState, AdapterEventKind } from '../model/adapters.js';
 import { canonical } from './schema.js';
 
 export type JournalErrorCode = 'SERVICE_UNAVAILABLE' | 'PROFILE_BUSY' | 'JOURNAL_CORRUPT' | 'OPERATION_NOT_FOUND';
@@ -99,6 +99,9 @@ function parseRecord(value: unknown, key: string): AdapterJournalRecord {
     Object.keys(row.context).some((field) => !contextKeys.has(field)) ||
     typeof row.context.project !== 'string' ||
     typeof row.context.principalId !== 'string' ||
+    (row.code !== undefined && typeof row.code !== 'string') ||
+    (row.externalId !== undefined && typeof row.externalId !== 'string') ||
+    (row.url !== undefined && typeof row.url !== 'string') ||
     !['owner', 'agent', 'stage', 'schedule'].includes(row.context.source) ||
     !Array.isArray(row.artifactIds) ||
     row.artifactIds.some((id) => typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(id)) ||
@@ -184,7 +187,8 @@ function parseRecord(value: unknown, key: string): AdapterJournalRecord {
       eventIds.has(event.id) ||
       typeof event.canonical !== 'string' ||
       typeof event.at !== 'string' ||
-      typeof event.kind !== 'string'
+      typeof event.kind !== 'string' ||
+      (event.externalId !== undefined && typeof event.externalId !== 'string')
     )
       throw new AdapterJournalError('JOURNAL_CORRUPT');
     eventIds.add(event.id);
@@ -400,5 +404,11 @@ export function projectRow(record: AdapterJournalRecord): AdapterOperationRow {
     const value = record.row[key];
     if (value !== undefined) (row as unknown as Record<string, unknown>)[key] = value;
   }
+  const events: { id: string; kind: AdapterEventKind; at: string; externalId?: string }[] = record.events.flatMap((event) => {
+    const kind = event.kind;
+    if (kind !== 'sent' && kind !== 'accepted' && kind !== 'started') return [];
+    return [{ id: event.id, kind, at: event.at, ...(event.externalId !== undefined ? { externalId: event.externalId } : {}) }];
+  });
+  Object.assign(row, { events });
   return row;
 }

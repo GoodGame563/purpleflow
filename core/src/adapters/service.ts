@@ -665,7 +665,7 @@ export class AdapterService implements AdapterOperations {
             // A newer synchronous gate decision already owns the row.
           } else if (latest.row.state === 'dispatching' || unresolvedWrite(latest)) {
             latest.row.state = 'unknown';
-            latest.row.code = attempt?.localStop === 'unverified' ? 'LOCAL_STOP_UNVERIFIED' : 'OUTCOME_UNKNOWN';
+            latest.row.code = hasUnverifiedStop(latest) ? 'LOCAL_STOP_UNVERIFIED' : 'OUTCOME_UNKNOWN';
           } else {
             latest.row.state = 'failed';
             latest.row.code = attempt?.code ?? 'TRANSPORT';
@@ -870,13 +870,16 @@ export class AdapterService implements AdapterOperations {
       record.row.output = reply.output;
       return;
     }
-    if (reply.state === 'pending') record.row.state = 'pending';
-    else if (reply.state === 'rejected') record.row.state = 'rejected';
-    else if (reply.state === 'absent') {
+    if (reply.state === 'pending' || reply.state === 'rejected') {
+      record.row.state = reply.state;
+      delete record.row.code;
+    } else if (reply.state === 'absent') {
       record.row.state = 'unknown';
       record.row.code = 'OUTCOME_UNKNOWN';
-    } else if (reply.state === 'unknown') record.row.state = 'unknown';
-    else if (reply.state === 'unavailable') {
+    } else if (reply.state === 'unknown') {
+      record.row.state = 'unknown';
+      record.row.code = 'OUTCOME_UNKNOWN';
+    } else if (reply.state === 'unavailable') {
       record.row.state = 'blocked';
       record.row.code = 'UNAVAILABLE';
     } else {
@@ -1252,7 +1255,9 @@ export class AdapterService implements AdapterOperations {
           throw new AdapterServiceError('ACCESS');
         if (!['pending', 'unknown', 'absent'].includes(record.row.state)) return projectRow(record);
         if (!record.retry.status) {
-          record.row.code = 'STATUS_UNAVAILABLE';
+          if (record.access === 'write' && ['pending', 'unknown'].includes(record.row.state) && mayHaveSent(record))
+            record.row.state = 'unknown';
+          if (!hasUnverifiedStop(record)) record.row.code = 'STATUS_UNAVAILABLE';
           this.journal.save(record);
           return projectRow(record);
         }
@@ -1274,6 +1279,8 @@ export class AdapterService implements AdapterOperations {
           ) {
             const lastCode = safeFailureCode(error);
             current.retryState!.status.lastCode = lastCode;
+            if (current.access === 'write' && ['pending', 'unknown'].includes(current.row.state) && mayHaveSent(current))
+              current.row.state = 'unknown';
             if (!hasUnverifiedStop(current)) current.row.code = `STATUS_${lastCode}`;
             this.journal.save(current);
             if (retryableFailureCodes.has(lastCode)) this.scheduleStatus(current);
@@ -1298,7 +1305,9 @@ export class AdapterService implements AdapterOperations {
           throw new AdapterServiceError('ACCESS');
         const op = connection.preview.manifest.operations.find((x) => x.id === current.row.call.operation)!;
         if (!op.status) {
-          current.row.code = 'STATUS_UNAVAILABLE';
+          if (current.access === 'write' && ['pending', 'unknown'].includes(current.row.state) && mayHaveSent(current))
+            current.row.state = 'unknown';
+          if (!hasUnverifiedStop(current)) current.row.code = 'STATUS_UNAVAILABLE';
           current.retryState!.status.lastCode = 'STATUS_UNAVAILABLE';
           this.journal.save(current);
           return projectRow(current);
@@ -1448,14 +1457,17 @@ export class AdapterService implements AdapterOperations {
     );
   }
 
-  stop(ctx: AdapterContext, key: string): Promise<AdapterOperationRow> {
+  stop(ctx: AdapterContext, key: string, expectedSeq?: number): Promise<AdapterOperationRow> {
     const initial = this.journal.get(key);
     if (initial.row.context.project !== ctx.project || (ctx.source !== 'owner' && !sameContext(initial.row.context, ctx)))
       return Promise.reject(new AdapterServiceError('ACCESS'));
+    if (expectedSeq !== undefined && (!Number.isSafeInteger(expectedSeq) || initial.row.seq !== expectedSeq))
+      return Promise.reject(new AdapterServiceError('SEQUENCE'));
     this.invalidate(key);
     this.clearTimers(key);
     return this.track(async () => {
       const record = this.journal.get(key);
+      if (expectedSeq !== undefined && record.row.seq !== expectedSeq) throw new AdapterServiceError('SEQUENCE');
       const attempt = record.attempts.find((item) => item.id === record.activeAttemptId);
       const issued = mayHaveSent(record);
       if (issued && !['succeeded', 'rejected', 'denied'].includes(record.row.state)) {
@@ -1474,22 +1486,66 @@ export class AdapterService implements AdapterOperations {
     });
   }
 
+  /** Called under recovery's key lock; metadata lookup is not an external retry. */
+  private async refreshStatusAvailability(record: AdapterJournalRecord, generation: number): Promise<AdapterJournalRecord | undefined> {
+    if (record.access !== 'write' || !['pending', 'unknown'].includes(record.row.state) || !mayHaveSent(record)) return record;
+    const key = record.row.key,
+      sequence = record.row.seq;
+    let code: string | undefined;
+    try {
+      const connection = await this.connection(record.row.context, record.row.call, true, 'status');
+      if (!connection.preview.manifest.operations.find((operation) => operation.id === record.row.call.operation)?.status)
+        code = 'STATUS_UNAVAILABLE';
+    } catch (error) {
+      code = `STATUS_${safeFailureCode(error)}`;
+    }
+    this.assertOpen();
+    const current = this.journal.get(key);
+    if (this.generation(key) !== generation || current.row.seq !== sequence || !['pending', 'unknown'].includes(current.row.state))
+      return undefined;
+    if (code || hasUnverifiedStop(current)) {
+      current.row.state = 'unknown';
+      current.row.code = hasUnverifiedStop(current) ? 'LOCAL_STOP_UNVERIFIED' : code;
+      this.journal.save(current);
+    }
+    return current;
+  }
+
   /** Rebuilds bounded status/read work from the already scanned durable journal. */
   recover(): Promise<void> {
     return this.track(async () => {
-      for (const record of this.journal.list()) {
-        if (record.access === 'write') {
-          if (!record.retry.status) {
-            if (['unknown', 'pending', 'absent'].includes(record.row.state)) {
-              record.row.code = 'STATUS_UNAVAILABLE';
-              this.journal.save(record);
+      const snapshots = this.journal.list().map((record) => ({
+        key: record.row.key,
+        sequence: record.row.seq,
+        generation: this.generation(record.row.key),
+      }));
+      for (const snapshot of snapshots) {
+        await this.serialize(snapshot.key, async () => {
+          this.assertOpen();
+          let record = this.journal.get(snapshot.key);
+          if (record.row.seq !== snapshot.sequence || this.generation(snapshot.key) !== snapshot.generation) return;
+          if (record.access === 'write') {
+            if (!record.retry.status) {
+              if (['unknown', 'pending', 'absent'].includes(record.row.state)) {
+                if (['pending', 'unknown'].includes(record.row.state) && mayHaveSent(record)) record.row.state = 'unknown';
+                if (!hasUnverifiedStop(record)) record.row.code = 'STATUS_UNAVAILABLE';
+                this.journal.save(record);
+              }
+              return;
             }
-            continue;
+            const count = record.retryState?.status.count ?? record.attempts.filter((attempt) => attempt.method === 'status').length;
+            // Ordinary retries still reserve before resolving. Exhausted work only checks local metadata.
+            if (count >= 1 + record.retry.limit) {
+              if (!(await this.refreshStatusAvailability(record, snapshot.generation))) return;
+              this.assertOpen();
+              record = this.journal.get(snapshot.key);
+              if (record.row.seq !== snapshot.sequence || this.generation(snapshot.key) !== snapshot.generation) return;
+            }
+            this.scheduleStatus(record);
+          } else {
+            this.scheduleRead(record);
           }
-          this.scheduleStatus(record);
-        } else {
-          this.scheduleRead(record);
-        }
+        });
       }
     });
   }

@@ -94,6 +94,8 @@ export interface AdapterOperationRow {
   output?: Json;
   facts?: AdapterFacts;
   artifactIds: string[];
+  /** Observed adapter notices, not authority to execute or proof of a final result. */
+  events?: Array<{ id: string; kind: AdapterEventKind; at: string; externalId?: string }>;
 }
 
 /** Trusted host port; callers must not construct Context from request JSON. */
