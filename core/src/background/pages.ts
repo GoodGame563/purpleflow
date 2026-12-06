@@ -32,6 +32,7 @@ type PageHooks = {
   validateStream: (stream: string) => void;
   requireCurrentClaim: (claim: BackgroundClaim) => string;
   requireReceiptClaim: (claim: BackgroundClaim) => string;
+  requireHistoricalReceiptClaim: (claim: BackgroundClaim) => string;
   beginImport: (claim: BackgroundClaim, stream: string) => BackgroundImportCheckpoint;
   beginJobImport: (claim: BackgroundClaim, stream: string, binding: JobPageBinding) => BackgroundImportCheckpoint;
   page: (
@@ -492,8 +493,8 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       return { outcome: 'abandoned' as const, cursor: binding.cursor };
     });
   }
-  return {
-    readPageReceipt(claim, executionId, pageNo, stream, passId, previous, wire) {
+  const pages = {
+    readPageReceipt(claim, executionId, pageNo, stream, passId, previous, wire, jobReceiptVerified = false) {
       if (
         typeof executionId !== 'string' ||
         !executionId ||
@@ -511,8 +512,8 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       validateWirePage(wire);
       const digest = digestWirePage(wire);
       return transaction(() => {
-        const currentGeneration = hooks.requireReceiptClaim(claim);
-        if (db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
+        const currentGeneration = jobReceiptVerified ? hooks.requireHistoricalReceiptClaim(claim) : hooks.requireReceiptClaim(claim);
+        if (!jobReceiptVerified && db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
           throw new Error('Job-bound pass requires its job receipt path');
         const binding = db
           .prepare(
@@ -951,7 +952,23 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       });
     },
 
-    commitJobPage(claim, executionId, pageNo, passId, previous, batch, manual = []) {
+    readJobPageReceipt(claim, executionId, pageNo, passId, previous, batch): PageCommitReceipt {
+      pages.commitJobPage(claim, executionId, pageNo, passId, previous, batch, [], true);
+      const wire: WirePage = {
+        records: batch.items.map((item) => ({
+          id: item.id,
+          version: item.revision,
+          value: { ...item.fields, kind: item.kind, confirmed: item.fields.confirmed ?? [], candidates: item.fields.candidates ?? [] },
+        })),
+        nextCursor: batch.next,
+        done: batch.next === null,
+      };
+      const result = pages.readPageReceipt(claim, executionId, pageNo, batch.stream, passId, previous, wire, true);
+      if (!result) throw new Error('Exact job page receipt is missing');
+      return result;
+    },
+
+    commitJobPage(claim, executionId, pageNo, passId, previous, batch, manual = [], replayOnly = false) {
       if (typeof executionId !== 'string' || !executionId || executionId.length > 512 || typeof passId !== 'string' || !passId)
         invalid('Invalid job page binding');
       if (!Number.isSafeInteger(pageNo) || pageNo < 1 || !batch || batch.seq !== pageNo - 1)
@@ -1010,7 +1027,8 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       const digest = createHash('sha256').update(canonicalJson(batch)).digest('hex');
       const wireDigest = digestWirePage(wire);
       return transaction(() => {
-        hooks.requireCurrentClaim(claim);
+        if (replayOnly) hooks.requireHistoricalReceiptClaim(claim);
+        else hooks.requireCurrentClaim(claim);
         const binding = db
           .prepare(
             `SELECT p.stream,p.pass_id,p.stage_id,p.project,p.scope_json,p.rule_version,p.rules_json,p.generation,c.generation AS claim_generation,
@@ -1154,6 +1172,7 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
             cursor: batch.next,
           } satisfies JobReceipt;
         }
+        if (replayOnly) throw new Error('Exact job page receipt is missing');
         if (binding.generation !== claim.generation) throw new Error('Historical job replay cannot authorize a new page');
         const prior = db
           .prepare('SELECT next_cursor,done FROM graph_page_receipts WHERE run_id=? AND execution_id=? AND page_no=?')
@@ -1408,7 +1427,8 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         return receipt(result, executionId, passId, pageNo);
       });
     },
-  };
+  } satisfies BackgroundPages & SitePageWriter;
+  return pages;
 }
 
 export function pageImportStream(project: string, scope: { sourceId: string; accountId: string; streamId: string }): string {

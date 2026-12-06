@@ -333,16 +333,20 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       });
       // Pages already hold the journal transaction. Reuse the exact claimState
       // verifier without opening a nested BEGIN IMMEDIATE; expose only its read.
-      const receiptClaimState = createBackgroundBindings(this.db, (work) => work(), this.assertCurrentGeneration.bind(this), {
+      const receiptBindings = createBackgroundBindings(this.db, (work) => work(), this.assertCurrentGeneration.bind(this), {
         insert: (schedule) => this.insertScheduleRow(schedule),
         update: (schedule, expectedRevision) => this.updateScheduleRow(schedule, expectedRevision),
         claim: (id, revision, now, trigger) => this.claimRow(id, revision, now, trigger),
-      }).claimState;
+      });
       this.pages = createBackgroundPages(this.db, this.transaction.bind(this), {
         validateStream: this.validateStream.bind(this),
         requireCurrentClaim: this.requireBoundCurrentClaim.bind(this),
         requireReceiptClaim: (claim) => {
-          receiptClaimState(claim);
+          receiptBindings.claimState(claim);
+          return this.currentGeneration;
+        },
+        requireHistoricalReceiptClaim: (claim) => {
+          receiptBindings.readReceiptClaim!(claim);
           return this.currentGeneration;
         },
         beginImport: (claim, stream) => this.beginImportInTransaction(claim, stream),

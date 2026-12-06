@@ -1,4 +1,4 @@
-import type { BackgroundClaim } from './background.js';
+import type { BackgroundClaim, PageCommitReceipt } from './background.js';
 import type { JobQueueProjection } from '../jobs/matching.js';
 
 /** Site result batches keep transport progress separate from completeness evidence. */
@@ -54,6 +54,15 @@ export type JobCoverageState = Readonly<{
 
 /** Private capability available only on the journal's real page writer. */
 export interface SitePageWriter {
+  /** Exact paired immutable receipt only. Never opens a pass or publishes a missing page. */
+  readJobPageReceipt(
+    claim: BackgroundClaim,
+    executionId: string,
+    pageNo: number,
+    passId: string,
+    previous: string | null,
+    batch: Batch,
+  ): PageCommitReceipt;
   openJobPass(claim: BackgroundClaim, stageId: string, executionId: string, job: JobPass): { passId: string; cursor: string | null };
   commitJobPage(
     claim: BackgroundClaim,

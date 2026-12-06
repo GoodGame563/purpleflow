@@ -1,0 +1,11 @@
+# ACCEPT-09 readonly job receipt integration seam
+
+This bounded change extends the existing SitePageWriter/pages path for historical verification. It is not the first-publication authorization hook, a new page journal, or product/GUI acceptance.
+
+`readJobPageReceipt` verifies the exact claim/snapshot, execution, pass, page, previous cursor and normalized batch digest against paired job and graph receipts. It reuses existing job replay validation and the generic graph/lower receipt checks. A missing or conflicting receipt cannot fall through to a new page write. The existing current-claim check remains required for first commit. A separate readonly `readReceiptClaim` capability can validate a coherent finished claim without adopting it, issuing it or depending on today's active run or stream head.
+
+The focused historical fixture checks a partial page before and after termination, a newer pass/cursor, host restart, forged coordinates/generation, changed coverage, conflicting graph digest and a deliberately missing paired job receipt. SQL total_changes and current_imports remain unchanged around every readonly success/failure. An archived claim still cannot issue or publish another page. The corruption fixture disables foreign keys only for its deliberate external-damage injection; production enforcement is unchanged.
+
+Checks: 23/23 PASS with the existing source collector suite in `D:/CodexTemp/accept09-readonly-job-receipt-final.log`, SHA-256 `8FCE0FEABA06D3E72540EAC31A2FD7D96FA63A80FF208EA9E388209667416BB6`. After expanding the negative controls, the historical fixture plus existing background page/binding suites pass 26/26 in `D:/CodexTemp/accept09-readonly-job-receipt-regression.log`, SHA-256 `2375DB51197A86E0F9A202BF05220530AD63A08CE4BC1FAF1468AD934D23E6AC`. Core test types, scoped lint/format and diff checks pass. Earlier development probes exposed an active-claim-only verifier and a foreign-key-protected corruption injection; those failed logs remain in `accept09-readonly-job-receipt*` rather than being relabeled.
+
+No SQL schema, cursor identity or process owner was added. No provider, send, model, full product build or GUI action was run. Native completed-page wiring, exact saved source response recovery, GUI route and independent review remain required.
