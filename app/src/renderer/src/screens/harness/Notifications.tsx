@@ -99,6 +99,10 @@ export function Notifications({
   };
   const save = () => {
     if (!draft) return;
+    if (view && draft.revision !== view.config.revision) {
+      setError('Настройки изменились. Сначала выберите, как согласовать черновик с текущей версией.');
+      return;
+    }
     const { revision, ...config } = draft;
     void act(
       () => api.configureHarnessNotifications(project, revision, config),
@@ -120,6 +124,34 @@ export function Notifications({
       )}
       {draft && (
         <section aria-label="Настройка каналов">
+          {view && draft.revision !== view.config.revision && (
+            <div role="alert" className="harness-notice">
+              <p>
+                Настройки изменились: на сервере версия {view.config.revision}, черновик основан на {draft.revision}. Ваши значения
+                сохранены в форме; отправка устаревшей версии заблокирована.
+              </p>
+              <Button
+                disabled={busy}
+                onClick={() => {
+                  edited.current = true;
+                  setDraft({ ...draft, revision: view.config.revision });
+                  setError('');
+                }}
+              >
+                Использовать мои значения с версией {view.config.revision}
+              </Button>
+              <Button
+                disabled={busy}
+                onClick={() => {
+                  edited.current = false;
+                  setDraft(view.config);
+                  setError('');
+                }}
+              >
+                Загрузить настройки сервера и заменить черновик
+              </Button>
+            </div>
+          )}
           <label className="field">
             <span>
               <input
@@ -177,7 +209,7 @@ export function Notifications({
             Включение внешнего канала разрешает только фиксированное уведомление «Harness: требуется ваше участие. Откройте центр
             запросов.». Задание, содержимое писем, пути и секреты в него не включаются. Не настроенный канал не считается подключённым.
           </p>
-          <Button busy={busy} onClick={save}>
+          <Button busy={busy} disabled={Boolean(view && draft.revision !== view.config.revision)} onClick={save}>
             Сохранить каналы
           </Button>
         </section>
