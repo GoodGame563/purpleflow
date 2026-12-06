@@ -63,7 +63,7 @@ export interface AdapterServiceConnection {
 export interface AdapterServicePorts {
   /** Must be granted only by the desktop host after Core host ownership is authorized. */
   authorizedHost: boolean;
-  resolve(ctx: AdapterContext, binding: AdapterBinding): Promise<AdapterServiceConnection>;
+  resolve(ctx: AdapterContext, binding: AdapterBinding, purpose?: 'execute' | 'status'): Promise<AdapterServiceConnection>;
   /** Synchronous host-side final authority check, invoked immediately before transport spawn. */
   authorizeSpawn(
     ctx: AdapterContext,
@@ -269,11 +269,16 @@ export class AdapterService implements AdapterOperations {
     this.resolveClose = undefined;
   }
 
-  private async connection(ctx: AdapterContext, call: AdapterBinding, allowRepairStatus = false): Promise<AdapterServiceConnection> {
+  private async connection(
+    ctx: AdapterContext,
+    call: AdapterBinding,
+    allowRepairStatus = false,
+    purpose: 'execute' | 'status' = 'execute',
+  ): Promise<AdapterServiceConnection> {
     this.assertOpen();
     if (!ctx.project || !ctx.principalId || !['owner', 'agent', 'stage', 'schedule'].includes(ctx.source))
       throw new AdapterServiceError('ACCESS');
-    const value = await this.ports.resolve(ctx, call);
+    const value = await this.ports.resolve(ctx, call, purpose);
     this.assertOpen();
     let active = value;
     if (value.repairPending) {
@@ -1258,7 +1263,7 @@ export class AdapterService implements AdapterOperations {
         const reserved = this.reserveRetry(record, 'status', automatic);
         let connection: AdapterServiceConnection;
         try {
-          connection = await this.connection(ctx, record.row.call, record.access === 'write' && mayHaveSent(record));
+          connection = await this.connection(ctx, record.row.call, record.access === 'write' && mayHaveSent(record), 'status');
         } catch (error) {
           this.assertOpen();
           const current = this.journal.get(key);

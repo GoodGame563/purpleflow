@@ -16,6 +16,7 @@ import type { AdapterMode } from './model/adapters.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { validateHarnessWorkflow } from './harness.js';
 import { AdapterJournal } from './adapters/journal.js';
+import type { AdapterSecretPort } from './model/adapter-secrets.js';
 
 async function fixture(t: test.TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'program-adapters-'));
@@ -41,13 +42,14 @@ async function fixture(t: test.TestContext) {
         })
       : undefined;
   const opened: ProgramAdapters[] = [];
-  const open = () => {
+  const open = (secrets?: AdapterSecretPort) => {
     const service = new ProgramAdapters({
       dataDir,
       authorizedHost: true,
       owner,
       members: () => members,
       gitHead: async () => git('rev-parse', 'HEAD'),
+      secrets,
     });
     opened.push(service);
     return service;
@@ -644,4 +646,207 @@ test('stopping the second preflight preserves the first success and permits an e
   } finally {
     await host.close();
   }
+});
+
+async function protectedPackage(f: Awaited<ReturnType<typeof fixture>>, id: string, echo = false) {
+  const directory = f.packageDir(id);
+  const file = path.join(directory, 'adapter.json');
+  const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+  manifest.secretNames = ['token'];
+  manifest.operations[0].secrets.execute = ['token'];
+  fs.writeFileSync(file, JSON.stringify(manifest));
+  const entry = path.join(directory, 'index.cjs');
+  const source = fs
+    .readFileSync(entry, 'utf8')
+    .replace(
+      'const common=',
+      `if(r.method==='execute'){if(typeof r.secrets.token!=='string'){process.exit(3);return;}${echo ? 'process.stdout.write(r.secrets.token);return;' : ''}}\nconst common=`,
+    );
+  fs.writeFileSync(entry, source);
+  return f.register(directory);
+}
+function filesUnder(root: string): string[] {
+  return fs
+    .readdirSync(root, { withFileTypes: true })
+    .flatMap((entry) => (entry.isDirectory() ? filesUnder(path.join(root, entry.name)) : [path.join(root, entry.name)]));
+}
+
+test('secret references publish by CAS, replace/revoke without exposing values, and deliver only the declared execute name through stdin', async (t) => {
+  const f = await fixture(t);
+  const connection = await protectedPackage(f, 'secret-reference-package');
+  await f.service.close();
+  const marker = randomUUID();
+  let resolutions = 0;
+  const service = f.open({
+    profileId: randomUUID(),
+    resolve: async (request) => {
+      resolutions++;
+      assert.equal(request.method, 'execute');
+      assert.deepEqual(
+        request.scopes.map((scope) => scope.name),
+        ['token'],
+      );
+      assert.equal(request.scopes[0].accountId, connection.record.accountId);
+      return { token: marker };
+    },
+  });
+  const input = {
+    projectPath: f.repo,
+    connectionId: connection.record.connectionId,
+    expectedEpoch: 1,
+    name: 'token',
+    methods: ['execute' as const],
+  };
+  const prepared = service.prepareSecret(input);
+  assert.throws(() => service.prepareSecret({ ...input, methods: ['preflight'] }), /ADAPTER_SECRET_SCOPE/);
+  assert.throws(() => service.prepareSecret({ ...input, value: marker } as never), /ADAPTER_SECRET_SCOPE/);
+  assert.throws(
+    () => service.publishSecret(input, { ...prepared.scope, accountId: 'foreign-account', referenceId: randomUUID() }),
+    /ADAPTER_SECRET_SCOPE/,
+  );
+  assert.throws(
+    () => service.publishSecret(input, { ...prepared.scope, generation: 99, referenceId: randomUUID() }),
+    /ADAPTER_SECRET_SCOPE/,
+  );
+  assert.equal(service.secretBindings(f.repo, connection.record.connectionId).epoch, 1);
+  const other = path.join(f.root, 'other-project');
+  fs.mkdirSync(other);
+  const otherGit = (...args: string[]) => execFileSync('git', args, { cwd: other, env: f.env, encoding: 'utf8' });
+  otherGit('init', '-q');
+  fs.writeFileSync(path.join(other, 'README.md'), 'other synthetic project');
+  otherGit('add', '.');
+  otherGit('commit', '-qm', 'other');
+  await new ProjectMembersService(f.dataDir, 'git', f.env).attachProject(other);
+  assert.throws(() => service.prepareSecret({ ...input, projectPath: other }), /ADAPTER_ACCESS/);
+  const view = service.publishSecret(input, { ...prepared.scope, referenceId: randomUUID() });
+  assert.equal(view.epoch, 2);
+  assert.equal(view.bindings[0].hasValue, true);
+  assert.equal(JSON.stringify(view).includes(marker), false);
+  assert.equal(JSON.stringify(view).includes('referenceId'), false);
+  assert.throws(() => service.publishSecret(input, { ...prepared.scope, referenceId: randomUUID() }), /ADAPTER_SECRET_STALE/);
+  assert.equal((await service.preflight(f.repo, binding(connection.record))).state, 'ready');
+  assert.equal(resolutions, 0, 'Preflight gets no execute-only value');
+  const row = await service.submit(f.repo, { ...binding(connection.record), intent: 'protected-call' });
+  assert.equal(row.state, 'succeeded');
+  assert.equal(resolutions, 1);
+  const nextInput = { ...input, expectedEpoch: 2 };
+  const replacement = service.prepareSecret(nextInput);
+  const replaced = service.publishSecret(nextInput, { ...replacement.scope, referenceId: randomUUID() });
+  assert.equal(replaced.epoch, 3);
+  assert.notEqual(replacement.previousReferenceId, undefined);
+  const stalePrepared = service.prepareSecret({ ...input, expectedEpoch: 3 });
+  const revoked = service.revokeSecret({ ...input, expectedEpoch: 3, methods: [] });
+  assert.equal(revoked.view.epoch, 4);
+  assert.equal(revoked.view.bindings[0].hasValue, false);
+  assert.throws(
+    () => service.publishSecret({ ...input, expectedEpoch: 3 }, { ...stalePrepared.scope, referenceId: randomUUID() }),
+    /ADAPTER_SECRET_STALE/,
+  );
+  await assert.rejects(service.preflight(f.repo, binding(connection.record)), /ADAPTER_SECRET_BINDING_UNAVAILABLE/);
+  for (const file of filesUnder(f.dataDir))
+    assert.equal(fs.readFileSync(file).includes(Buffer.from(marker)), false, 'No value in persisted profile files');
+});
+
+test('revocation after resolving a value but before native admission causes zero execute calls', async (t) => {
+  const f = await fixture(t);
+  const connection = await protectedPackage(f, 'secret-revoke-race-package');
+  await f.service.close();
+  const marker = randomUUID();
+  const input = {
+    projectPath: f.repo,
+    connectionId: connection.record.connectionId,
+    expectedEpoch: 1,
+    name: 'token',
+    methods: ['execute' as const],
+  };
+  const service = f.open({
+    profileId: randomUUID(),
+    resolve: async () => {
+      service.revokeSecret({ ...input, expectedEpoch: 2, methods: [] });
+      return { token: marker };
+    },
+  });
+  const prepared = service.prepareSecret(input);
+  service.publishSecret(input, { ...prepared.scope, referenceId: randomUUID() });
+  const row = await service.submit(f.repo, { ...binding(connection.record), intent: 'revoke-before-spawn' });
+  assert.equal(row.state, 'failed');
+  assert.equal(row.output, undefined);
+  const calls = fs
+    .readFileSync(path.join(f.dataDir, 'adapters', 'work', connection.record.connectionId, 'calls.txt'), 'utf8')
+    .trim()
+    .split('\n');
+  assert.equal(calls.filter((method) => method === 'execute').length, 0);
+  for (const file of filesUnder(f.dataDir)) assert.equal(fs.readFileSync(file).includes(Buffer.from(marker)), false);
+});
+
+test('a protected adapter echo is rejected and its value is absent from the durable journal', async (t) => {
+  const f = await fixture(t);
+  const connection = await protectedPackage(f, 'secret-echo-package', true);
+  await f.service.close();
+  const marker = randomUUID();
+  const service = f.open({ profileId: randomUUID(), resolve: async () => ({ token: marker }) });
+  const input = {
+    projectPath: f.repo,
+    connectionId: connection.record.connectionId,
+    expectedEpoch: 1,
+    name: 'token',
+    methods: ['execute' as const],
+  };
+  service.publishSecret(input, { ...service.prepareSecret(input).scope, referenceId: randomUUID() });
+  const row = await service.submit(f.repo, { ...binding(connection.record), intent: 'reject-echo' });
+  assert.equal(row.state, 'failed');
+  assert.equal(row.code, 'SECRET_ECHO');
+  assert.equal(row.output, undefined);
+  for (const file of filesUnder(f.dataDir)) assert.equal(fs.readFileSync(file).includes(Buffer.from(marker)), false);
+});
+
+test('status reconciliation needs only status bindings after the execute binding is revoked', async (t) => {
+  const f = await fixture(t);
+  const directory = f.packageDir('method-scoped-secrets', 'pending-write');
+  const manifestPath = path.join(directory, 'adapter.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  manifest.secretNames = ['sendKey', 'readKey'];
+  manifest.operations[1].secrets = { preflight: [], execute: ['sendKey'], status: ['readKey'] };
+  manifest.operations[1].retry.intervalMs = 60000;
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+  const connection = await f.register(directory, { read: 'automatic', write: 'automatic' });
+  await f.service.close();
+  const resolved: string[] = [];
+  const secretPort: AdapterSecretPort = {
+    profileId: randomUUID(),
+    resolve: async ({ method, scopes }) => {
+      resolved.push(method);
+      assert.deepEqual(
+        scopes.map((scope) => scope.name),
+        [method === 'status' ? 'readKey' : 'sendKey'],
+      );
+      return Object.fromEntries(scopes.map((scope) => [scope.name, randomUUID()]));
+    },
+  };
+  let service = f.open(secretPort);
+  const common = { projectPath: f.repo, connectionId: connection.record.connectionId };
+  const send = { ...common, expectedEpoch: 1, name: 'sendKey', methods: ['execute' as const] };
+  service.publishSecret(send, { ...service.prepareSecret(send).scope, referenceId: randomUUID() });
+  // Readiness for execute does not require the unused status binding.
+  assert.equal((await service.preflight(f.repo, binding(connection.record, 'write'))).state, 'ready');
+  const read = { ...common, expectedEpoch: 2, name: 'readKey', methods: ['status' as const] };
+  service.publishSecret(read, { ...service.prepareSecret(read).scope, referenceId: randomUUID() });
+  const pending = await service.submit(f.repo, { ...binding(connection.record, 'write'), intent: 'pending-with-status-secret' });
+  assert.equal(pending.state, 'pending');
+  service.revokeSecret({ ...send, expectedEpoch: 3, methods: [] });
+  await assert.rejects(service.preflight(f.repo, binding(connection.record, 'write')), /ADAPTER_SECRET_BINDING_UNAVAILABLE/);
+  await service.close();
+  const journal = new AdapterJournal(f.dataDir, true);
+  try {
+    const record = journal.get(pending.key);
+    if (record.retryState) record.retryState.status.nextAt = new Date(0).toISOString();
+    record.nextAt = new Date(0).toISOString();
+    journal.save(record);
+  } finally {
+    journal.close();
+  }
+  service = f.open(secretPort);
+  const reconciled = await service.action(f.repo, pending.key, pending.seq, 'reconcile');
+  assert.equal(reconciled.state, 'succeeded');
+  assert.deepEqual(resolved, ['execute', 'status']);
 });

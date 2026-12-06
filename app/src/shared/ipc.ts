@@ -3,6 +3,7 @@ import type { WindowTheme } from './themes';
 import type { BackgroundDesktopStatus } from './background';
 export type { BackgroundDesktopStatus, BackgroundLoginStatus } from './background';
 import type { CoreApi, AgentKind, Efforts, Models, CoreEvent, Role, ToolName } from '@purpleflow/core';
+import type { AdapterSecretOwnerApi, AdapterSecretOwnerCommand, AdapterSecretResolve } from '@purpleflow/core';
 import type { UpdateState } from './update';
 import type { ProxyModels } from './models';
 import type { Release } from './releases';
@@ -333,6 +334,7 @@ export interface PurpleFlowBridge {
   /** В этой сборке окно подключает отчёты об ошибках; отправку всё равно решает main. */
   reportsErrors: boolean;
   core: CoreApi;
+  adapterSecrets: AdapterSecretOwnerApi;
   onEvent(fn: (e: CoreEvent) => void): () => void;
   account: AccountApi;
   settings: {
@@ -503,6 +505,11 @@ export type HostRequest =
   | { kind: 'settings'; settings: unknown }
   | { kind: 'call'; id: number; method: CoreMethod; args: unknown[] }
   | { kind: 'shutdown'; id: number };
+// These messages exist only on the current main/utility process connection.
+export type AdapterSecretHostRequest =
+  | { kind: 'adapter-secret-owner'; id: number; command: AdapterSecretOwnerCommand }
+  | { kind: 'adapter-secret-reply'; id: number; ok: true; values: Record<string, string> }
+  | { kind: 'adapter-secret-reply'; id: number; ok: false; code: string };
 
 export type HostMessage =
   | { kind: 'background-status'; error: string | null }
@@ -511,6 +518,7 @@ export type HostMessage =
   | { kind: 'event'; event: CoreEvent }
   | { kind: 'reply'; id: number; ok: true; result: unknown }
   | { kind: 'reply'; id: number; ok: false; error: string };
+export type AdapterSecretHostMessage = { kind: 'adapter-secret-resolve'; id: number; request: AdapterSecretResolve };
 
 /** Исходник .pen и операции над ним — как в design/src/ops.ts (здесь без зависимости от пакета). */
 export type DesignRaw = { children: unknown[]; [k: string]: unknown };

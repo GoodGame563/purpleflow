@@ -23,6 +23,10 @@ import {
   type UtilityProcess,
 } from 'electron';
 import type { CoreEvent } from '@purpleflow/core';
+import type { AdapterSecretInput, AdapterSecretOwnerCommand, AdapterSecretPreparation, AdapterSecretView } from '@purpleflow/core';
+import type { AdapterSecretHostMessage, AdapterSecretHostRequest } from '../shared/ipc';
+import { randomUUID } from 'node:crypto';
+import { AdapterSecretBindings, AdapterSecretError } from './adapter-secret-bindings';
 import type { BackgroundDesktopStatus, CoreMethod, HostMessage, HostRequest, SettingsPatch } from '../shared/ipc';
 import { themeOf } from '../shared/themes';
 import { coreSettings, publicSettings, seenVersion, setSeenVersion, settingsReadable, updateSettings } from './settings';
@@ -58,6 +62,7 @@ interface CoreHost {
   pending: Map<number, PendingCall>;
   stopping?: Promise<void>;
   background: boolean;
+  secretSequence: number;
 }
 
 let win: BrowserWindow | null = null;
@@ -229,7 +234,7 @@ function startHost(): CoreHost {
     markReady = resolve;
     failStart = reject;
   });
-  const current: CoreHost = { process: proc, ready, pending: new Map(), background: Boolean(backgroundStartup) };
+  const current: CoreHost = { process: proc, ready, pending: new Map(), background: Boolean(backgroundStartup), secretSequence: 0 };
   host = current;
   startupError = null;
   let startupFailed = false;
@@ -253,8 +258,45 @@ function startHost(): CoreHost {
     () => failInit(`Ядро не запустилось за ${STARTUP_TIMEOUT_MS / 1000} секунд. Перезапустите приложение.`),
     STARTUP_TIMEOUT_MS,
   );
-  proc.on('message', (m: HostMessage) => {
+  proc.on('message', (m: HostMessage | AdapterSecretHostMessage) => {
     if (host !== current) return;
+    if (m.kind === 'adapter-secret-resolve') {
+      let reply: AdapterSecretHostRequest;
+      try {
+        if (
+          startupFailed ||
+          current.stopping ||
+          !current.background ||
+          !Number.isSafeInteger(m.id) ||
+          m.id <= current.secretSequence ||
+          !m.request ||
+          !['preflight', 'execute', 'status'].includes(m.request.method) ||
+          !Array.isArray(m.request.scopes) ||
+          m.request.scopes.length > 200
+        )
+          throw new AdapterSecretError('ADAPTER_SECRET_HOST_UNAVAILABLE');
+        current.secretSequence = m.id;
+        const values: Record<string, string> = Object.create(null);
+        for (const scope of m.request.scopes) {
+          if (Object.hasOwn(values, scope.name)) throw new AdapterSecretError('ADAPTER_SECRET_SCOPE');
+          values[scope.name] = secretBindings().resolve(scope, m.request.method);
+        }
+        reply = { kind: 'adapter-secret-reply', id: m.id, ok: true, values };
+      } catch (error) {
+        reply = {
+          kind: 'adapter-secret-reply',
+          id: m.id,
+          ok: false,
+          code: error instanceof AdapterSecretError ? error.code : 'ADAPTER_SECRET_RESOLVE',
+        };
+      }
+      try {
+        if (host === current && !current.stopping) proc.postMessage(reply);
+      } catch {
+        /* The exited host receives no secret reply. */
+      }
+      return;
+    }
     if (m.kind === 'ready') {
       if (!finishStartup()) return;
       restartDelay = 0;
@@ -343,6 +385,29 @@ async function callHost(method: CoreMethod, args: unknown[]): Promise<unknown> {
     } catch (error) {
       current.pending.delete(id);
       reject(error);
+    }
+  });
+}
+
+let adapterSecretBindings: AdapterSecretBindings | undefined;
+function secretBindings() {
+  if (!backgroundStartup) throw new AdapterSecretError('ADAPTER_SECRET_HOST_UNAVAILABLE');
+  return (adapterSecretBindings ??= new AdapterSecretBindings(app.getPath('userData'), backgroundStartup.profileId, safeStorage));
+}
+async function callSecretHost(command: AdapterSecretOwnerCommand): Promise<unknown> {
+  if (startupError || installAttempt || quitting || host?.stopping) throw new AdapterSecretError('ADAPTER_SECRET_HOST_UNAVAILABLE');
+  if (!host && restartWait) await restartWait;
+  const current = host ?? startHost();
+  await current.ready;
+  if (host !== current || current.stopping || quitting) throw new AdapterSecretError('ADAPTER_SECRET_HOST_UNAVAILABLE');
+  const id = ++seq;
+  return new Promise((resolve, reject) => {
+    current.pending.set(id, { resolve, reject });
+    try {
+      current.process.postMessage({ kind: 'adapter-secret-owner', id, command } satisfies AdapterSecretHostRequest);
+    } catch {
+      current.pending.delete(id);
+      reject(new AdapterSecretError('ADAPTER_SECRET_HOST_UNAVAILABLE'));
     }
   });
 }
@@ -479,6 +544,35 @@ const handle = (channel: string, fn: (e: IpcMainInvokeEvent, ...args: never[]) =
   });
 
 handle('core:call', (_e, method: CoreMethod, args: unknown[]) => callHost(method, args));
+handle('adapter-secrets:list', async (_e, projectPath: string, connectionId: string) =>
+  callSecretHost({ action: 'list', projectPath, connectionId }),
+);
+handle('adapter-secrets:save', async (_e, input: AdapterSecretInput, value: string) => {
+  if (typeof value !== 'string' || !value || Buffer.byteLength(value) > 65536) throw new AdapterSecretError('ADAPTER_SECRET_SCOPE');
+  const prepared = (await callSecretHost({ action: 'prepare', input })) as AdapterSecretPreparation;
+  const scope = { ...prepared.scope, referenceId: randomUUID() };
+  secretBindings().save(scope, value);
+  const view = (await callSecretHost({ action: 'publish', input, scope })) as AdapterSecretView;
+  if (prepared.previousReferenceId) {
+    try {
+      secretBindings().remove(prepared.previousReferenceId);
+    } catch {
+      /* An unreachable encrypted blob cannot restore the old reference. */
+    }
+  }
+  return view;
+});
+handle('adapter-secrets:revoke', async (_e, input: AdapterSecretInput) => {
+  const result = (await callSecretHost({ action: 'revoke', input })) as { view: AdapterSecretView; previousReferenceId?: string };
+  if (result.previousReferenceId) {
+    try {
+      secretBindings().remove(result.previousReferenceId);
+    } catch {
+      /* Revocation remains committed if ciphertext cleanup fails. */
+    }
+  }
+  return result.view;
+});
 handle('settings:get', () => publicSettings());
 ipcMain.on('app:error-reports:get', (e) => {
   e.returnValue = false;
