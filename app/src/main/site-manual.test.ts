@@ -63,7 +63,7 @@ function fixture() {
         JSON.stringify({ state: 'verified', challenge, accountRef: this.account, proofId: 'control-proof-0000000001', ...responsePatch }),
         { headers: { 'content-type': 'application/json' } },
       );
-      Object.defineProperty(response, 'url', { value: url });
+      assert.equal(response.url, '', 'Electron Session.fetch constructs Response without a URL');
       return response;
     }
   }

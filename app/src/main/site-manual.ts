@@ -401,7 +401,8 @@ export class SiteManualSessions {
         this.retire(entry);
         return unavailable('GRANT_UNAVAILABLE');
       }
-      const response = await entry.session.fetch(entry.grant.origin + VERIFY, {
+      const verifierUrl = entry.grant.origin + VERIFY;
+      const response = await entry.session.fetch(verifierUrl, {
         method: 'POST',
         redirect: 'error',
         credentials: 'include',
@@ -421,13 +422,14 @@ export class SiteManualSessions {
       if (
         response.status !== 200 ||
         response.redirected ||
-        response.url !== entry.grant.origin + VERIFY ||
         response.headers.get('content-type')?.split(';')[0] !== 'application/json' ||
         !response.body
       ) {
         this.retire(entry);
         return unknown('VERIFIER_UNAVAILABLE');
       }
+      // Electron Session.fetch does not populate Response.url. The fixed request,
+      // redirect:error and Session request guard bind transport; account/challenge bind its reply.
       const reader = response.body.getReader(),
         chunks: Uint8Array[] = [];
       let size = 0;
