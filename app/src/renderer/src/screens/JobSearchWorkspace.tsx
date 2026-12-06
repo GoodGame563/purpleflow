@@ -20,6 +20,7 @@ export function JobSearchWorkspaceScreen({ initialProjectId = '' }: { initialPro
       .then((items) => {
         if (!active) return;
         setProjects(items);
+        setOpenedProjects((opened) => opened.filter((id) => items.some((item) => item.projectId === id)));
         setProjectId((current) => (items.some((item) => item.projectId === current) ? current : ''));
       })
       .catch((error) => {
