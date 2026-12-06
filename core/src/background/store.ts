@@ -10,9 +10,10 @@ import type {
   BackgroundPages,
   BackgroundSchedule,
   ParticipationStore,
+  ParticipationRequestRef,
 } from '../model/background.js';
 import type { SitePageWriter } from '../model/sites.js';
-import { assertStoredParticipationBlocker, createParticipationStore } from './participation.js';
+import { assertStoredParticipationBlocker, createParticipationStore, readParticipationRequest } from './participation.js';
 import { createBackgroundBindings } from './bindings.js';
 import { createBackgroundPages } from './pages.js';
 import { dueSlot } from './schedule.js';
@@ -400,6 +401,15 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       }
       throw error;
     }
+  }
+
+  /** Private notification dispatcher read, using the same generation, expiry and DTO as ParticipationStore. */
+  notificationRequest(project: string, ref: ParticipationRequestRef, now: number) {
+    if (ref?.project !== project) throw new Error('Notification request scope changed');
+    return this.transaction(() => {
+      this.assertCurrentGeneration();
+      return readParticipationRequest(this.db, ref, now);
+    });
   }
 
   private transaction<T>(work: () => T): T {

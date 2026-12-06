@@ -171,3 +171,57 @@ test('real Harness saves capture row creation and a projection failure cannot er
   assert.equal(saved.status, 'waiting');
   assert.equal(saved.attempts[0].stages[0].observation.queuedAt, row.observation.queuedAt);
 });
+
+test('notification point reads use exact project/ref and native expiry without scans, decisions or reservations', (t) => {
+  const root = temp(),
+    journal = new SqliteBackgroundJournal(root);
+  t.after(() => {
+    journal.close();
+    cleanup(root);
+  });
+  const first = journal.participation.observe({ project: 'point-project', kind: 'graph', id: 'point-run' }, 1, blocker, 1000)!;
+  journal.participation.observe({ project: 'other-project', kind: 'graph', id: 'other-run' }, 1, blocker, 1000);
+  const db = (journal as unknown as { db: DatabaseSync }).db,
+    prepare = db.prepare.bind(db),
+    queries: string[] = [];
+  db.prepare = (sql: string) => {
+    queries.push(sql);
+    return prepare(sql);
+  };
+  assert.deepEqual(journal.notificationRequest('point-project', first.ref, 1000), first);
+  const delivery = journal.notifications.delivery('point-project', first.ref, 'windows');
+  assert.equal(delivery?.attempt, 0);
+  assert.equal(delivery?.state, 'queued');
+  assert.deepEqual(Object.keys(delivery!).sort(), [
+    'attempt',
+    'channel',
+    'code',
+    'configRevision',
+    'requestId',
+    'requestVersion',
+    'state',
+    'updatedAt',
+  ]);
+  assert.equal(journal.notificationRequest('point-project', { ...first.ref, version: 2 }, 1000), null);
+  assert.equal(journal.notificationRequest('other-project', { ...first.ref, project: 'other-project' }, 1000), null);
+  assert.equal(journal.notifications.delivery('other-project', { ...first.ref, project: 'other-project' }, 'windows'), null);
+  assert.throws(() => journal.notificationRequest('other-project', first.ref, 1000), /scope/);
+  assert.throws(() => journal.notifications.delivery('other-project', first.ref, 'windows'), /scope/);
+  assert.ok(
+    queries.filter((sql) => sql.includes('SELECT * FROM participation_requests')).every((sql) => sql.includes('WHERE id=? AND project=?')),
+  );
+  db.prepare = prepare;
+  const expiring = journal.participation.observe(
+    { project: 'point-project', kind: 'graph', id: 'expiring-run' },
+    1,
+    { ...blocker, expiresAt: 1001 },
+    1000,
+  )!;
+  assert.ok(journal.notificationRequest('point-project', expiring.ref, 1000));
+  assert.equal(journal.notificationRequest('point-project', expiring.ref, 1001), null);
+  const expired = journal.participation.list('point-project', 1001).find((row) => row.ref.id === expiring.ref.id)!;
+  assert.equal(expired.state, 'expired');
+  assert.equal(expired.ref.version, expiring.ref.version + 1);
+  assert.deepEqual(expired.decisions, []);
+  assert.ok(journal.notifications.list('point-project').every((row) => row.attempt === 0));
+});

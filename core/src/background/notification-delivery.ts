@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { ParticipationBlocker, ParticipationChannel, ParticipationRequestRef, ParticipationSource } from '../model/background.js';
 import { canonical } from '../adapters/schema.js';
-import { assertStoredParticipationBlocker } from './participation.js';
+import { assertStoredParticipationBlocker, assertParticipationRequestRef } from './participation.js';
 
 export type NotificationDeliveryState = 'queued' | 'disabled' | 'unconfigured' | 'sending' | 'delivered' | 'failed' | 'unknown';
 export type NotificationDeliveryCode = 'CHANNEL_DISABLED' | 'CHANNEL_UNCONFIGURED' | 'DELIVERY_FAILED' | 'DELIVERY_INTERRUPTED' | null;
@@ -181,6 +181,26 @@ export function createHarnessNotificationStore(db: DatabaseSync, transaction: Tr
         JOIN participation_requests r ON r.id=d.request_id WHERE r.project=? ORDER BY d.request_id,d.channel`,
         )
         .all(project) as HarnessNotificationDelivery[];
+    },
+    /** Closed point projection for the existing dispatcher; no scan, reservation or delivery. */
+    delivery(project: string, ref: ParticipationRequestRef, channel: ParticipationChannel): HarnessNotificationDelivery | null {
+      validateProject(project);
+      assertParticipationRequestRef(ref);
+      if (ref.project !== project || !channels.includes(channel)) throw new Error('Invalid notification delivery scope');
+      return transaction(() => {
+        assertGeneration();
+        return (
+          (db
+            .prepare(
+              `SELECT d.request_id AS requestId,d.channel,d.state,d.attempt,d.request_version AS requestVersion,
+          d.config_revision AS configRevision,d.updated_at AS updatedAt,d.code FROM participation_deliveries d
+          JOIN participation_requests r ON r.id=d.request_id WHERE r.project=? AND r.id=? AND r.version=?
+          AND r.source_seq=? AND r.binding_digest=? AND d.channel=?`,
+            )
+            .get(project, ref.id, ref.version, ref.sourceSeq, ref.bindingDigest, channel) as HarnessNotificationDelivery | undefined) ??
+          null
+        );
+      });
     },
     markUnavailable(
       ref: ParticipationRequestRef,
