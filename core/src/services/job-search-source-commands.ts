@@ -1,11 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import type { JobCommandResult, JobWorkspaceData } from '../model/job-search.js';
-import type { JobSourceLink, JobSourceTaskLink, JobSourceWorkspaceDependencies } from '../model/job-search-source-workspace.js';
+import type {
+  JobSourceLink,
+  JobSourceTaskLink,
+  JobSourceWorkspaceDependencies,
+  JobSourceQualificationAuthority,
+} from '../model/job-search-source-workspace.js';
 import { JOB_SOURCE_OPERATIONS } from '../model/job-search-source-workspace.js';
 import { JobRevisionConflict, type JobSearchStore } from './job-search-store.js';
 import { JobSourceWorkspaceService, validateJobSourceInput } from './job-search-source-workspace.js';
 import { hashJobValue } from './job-search-documents.js';
 import { object, oneOf, ref, text } from './job-search-values.js';
+import { jobSourceAuthority } from './job-search-source-authority.js';
+import { assertQualificationCurrent, captureQualificationAuthority } from './job-search-qualification-authority.js';
 
 /** CAS owner for source preferences and reference links. Host tasks and receipts keep their existing owners. */
 export class JobSourceCommands {
@@ -21,7 +28,15 @@ export class JobSourceCommands {
     data.sourceWorkspace = { ...data.sourceWorkspace, links: [...data.sourceWorkspace.links, link] };
     data.history.push({ id: randomUUID(), at: this.now(), kind, reference: link.source });
   }
-  async command(projectId: string, expectedRevision: number, raw: Record<string, unknown>): Promise<JobCommandResult> {
+  captureQualificationAuthority(projectId: string): JobSourceQualificationAuthority {
+    return captureQualificationAuthority(this.deps, projectId);
+  }
+  async command(
+    projectId: string,
+    expectedRevision: number,
+    raw: Record<string, unknown>,
+    authority?: JobSourceQualificationAuthority,
+  ): Promise<JobCommandResult> {
     await this.deps.assertProject(projectId);
     const snapshot = this.store.read(projectId);
     if (snapshot.revision !== expectedRevision) throw new JobRevisionConflict('Рабочее пространство изменилось. Обновите источники.');
@@ -62,6 +77,30 @@ export class JobSourceCommands {
     if (raw.kind === 'prepareSourcePackage')
       return this.package(projectId, expectedRevision, snapshot.data, source, text(raw.reason, 'Причина подготовки'));
     const data = snapshot.data.sourceWorkspace;
+    let currentQualification: JobSourceQualificationAuthority | undefined;
+    if (raw.kind === 'qualifySource') {
+      const lease = authority ?? this.captureQualificationAuthority(projectId);
+      const request = {
+        kind: 'selection' as const,
+        source,
+        optionId: text(raw.optionId, 'Операция подключения'),
+        operation: oneOf(raw.operation, JOB_SOURCE_OPERATIONS),
+      };
+      const initial = jobSourceAuthority(projectId, snapshot, request);
+      currentQualification = {
+        assertCurrent: () => {
+          assertQualificationCurrent(lease);
+          const current = this.store.read(projectId);
+          if (current.revision !== expectedRevision) throw new JobRevisionConflict('Рабочее пространство изменилось. Обновите источники.');
+          const latest = jobSourceAuthority(projectId, current, request);
+          if (
+            hashJobValue(latest.source) !== hashJobValue(initial.source) ||
+            hashJobValue(latest.selection) !== hashJobValue(initial.selection)
+          )
+            throw new JobRevisionConflict('Выбор источника изменился. Обновите источники.');
+        },
+      };
+    }
     const link =
       raw.kind === 'selectSourceConnection'
         ? await this.service.selectOption(projectId, data, source, text(raw.optionId, 'Операция подключения'))
@@ -72,10 +111,14 @@ export class JobSourceCommands {
               source,
               text(raw.optionId, 'Операция подключения'),
               oneOf(raw.operation, JOB_SOURCE_OPERATIONS),
+              currentQualification!,
             )
           : await this.service.linkSourceProposal(projectId, data, source, text(raw.analysisKey, 'Предложение'));
     await this.deps.assertProject(projectId);
-    const saved = this.store.update(projectId, expectedRevision, (current) => this.append(current, link, String(raw.kind)));
+    const saved = this.store.update(projectId, expectedRevision, (current) => {
+      if (currentQualification) assertQualificationCurrent(currentQualification);
+      this.append(current, link, String(raw.kind));
+    });
     return { ok: true, revision: saved.revision, reference: source };
   }
   private async package(

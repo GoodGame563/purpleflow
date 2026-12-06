@@ -43,6 +43,11 @@ import {
 } from './job-search-source-read.js';
 import type { JobPreparedApplicationAuthority, JobPreparedApplicationRequest } from '../model/job-search-prepared-application.js';
 import { storedPreparedJobApplication } from './job-search-prepared-application.js';
+import {
+  assertQualificationCurrent,
+  JobQualificationAccessChanged,
+  JobQualificationUnavailable,
+} from './job-search-qualification-authority.js';
 
 function next<T extends JobVersionRef>(items: T[], input: Record<string, unknown>): JobVersionRef {
   if (input.id === undefined) return { id: randomUUID(), version: 1 };
@@ -92,6 +97,9 @@ export class JobSearchService implements JobSearchApi {
         getQualifiedJobOperation: async (...args) =>
           deps.sources?.getQualifiedJobOperation ? deps.sources.getQualifiedJobOperation(...args) : unavailable,
         ...(deps.sources?.qualifyJobOperation ? { qualifyJobOperation: deps.sources.qualifyJobOperation.bind(deps.sources) } : {}),
+        ...(deps.sources?.captureQualificationAuthority
+          ? { captureQualificationAuthority: deps.sources.captureQualificationAuthority.bind(deps.sources) }
+          : {}),
         prepareSourcePackage: async (id, request) => {
           await deps.assertProject(id);
           const current = this.store.read(id).data.sourceWorkspace;
@@ -289,6 +297,12 @@ export class JobSearchService implements JobSearchApi {
       if (
         ['saveSource', 'selectSourceConnection', 'qualifySource', 'linkSourceProposal', 'prepareSourcePackage'].includes(String(row.kind))
       ) {
+        if (row.kind === 'qualifySource') {
+          const authority = this.sources.captureQualificationAuthority(projectId);
+          const result = await this.sources.command(projectId, expectedRevision, row, authority);
+          assertQualificationCurrent(authority);
+          return result;
+        }
         if (
           row.kind === 'prepareSourcePackage' &&
           (!this.deps.sources?.prepareSourcePackage || !this.deps.sources.lookupSourcePackageTask)
@@ -335,7 +349,7 @@ export class JobSearchService implements JobSearchApi {
       });
       return { ok: true, revision, ...result };
     } catch (error) {
-      if (error instanceof JobSourceReadAccessChanged)
+      if (error instanceof JobSourceReadAccessChanged || error instanceof JobQualificationAccessChanged)
         return { ok: false, revision: 0, code: 'forbidden', message: error.message, refreshRequired: true };
       try {
         await this.deps.assertProject(projectId);
@@ -355,6 +369,7 @@ export class JobSearchService implements JobSearchApi {
           error instanceof JobRevisionConflict || (error instanceof JobSourceWorkspaceError && error.code === 'stale')
             ? 'conflict'
             : error instanceof JobFeatureUnavailable ||
+                error instanceof JobQualificationUnavailable ||
                 error instanceof JobApplicationUnavailable ||
                 (error instanceof JobSourceWorkspaceError && error.code === 'unavailable')
               ? 'unavailable'

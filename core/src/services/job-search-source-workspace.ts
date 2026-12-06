@@ -17,8 +17,10 @@ import type {
   JobSourceWorkspaceView,
   JobSourceOperationView,
   JobSourceWorkspaceDependencies,
+  JobSourceQualificationAuthority,
 } from '../model/job-search-source-workspace.js';
 import { JOB_SOURCE_OPERATIONS } from '../model/job-search-source-workspace.js';
+import { assertQualificationCurrent } from './job-search-qualification-authority.js';
 
 export class JobSourceWorkspaceError extends Error {
   constructor(
@@ -410,9 +412,12 @@ export class JobSourceWorkspaceService {
     sourceRef: JobSourceRef,
     optionId: string,
     operation: JobSourceOperation,
+    authority: JobSourceQualificationAuthority,
   ): Promise<JobSourceQualificationLink> {
     const qualify = this.deps.qualifyJobOperation ?? this.deps.getQualifiedJobOperation;
-    return this.qualification(projectId, value, sourceRef, optionId, operation, qualify.bind(this.deps));
+    return this.qualification(projectId, value, sourceRef, optionId, operation, qualify.bind(this.deps), () =>
+      assertQualificationCurrent(authority),
+    );
   }
 
   private async qualification(
@@ -422,6 +427,7 @@ export class JobSourceWorkspaceService {
     optionId: string,
     operation: JobSourceOperation,
     lookup: JobSourceWorkspaceDependencies['getQualifiedJobOperation'],
+    beforeLookup?: () => void,
   ): Promise<JobSourceQualificationLink> {
     const data = validateJobSourceWorkspaceData(value);
     const source = current(data, ref(sourceRef));
@@ -442,6 +448,7 @@ export class JobSourceWorkspaceService {
       canonical(option.identity) !== canonical(selected.identity)
     )
       return unavailable('Выбранной операции требуется действие владельца или повторная проверка');
+    beforeLookup?.();
     let response: Awaited<ReturnType<typeof lookup>>;
     try {
       response = await lookup(projectId, freeze(recordRef(source)), option.identity.connectionId, operation, optionId);

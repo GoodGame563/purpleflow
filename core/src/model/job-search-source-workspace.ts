@@ -132,6 +132,11 @@ export type JobSourceWorkspaceCommand =
   | Readonly<{ kind: 'linkSourceProposal'; source: JobSourceRef; analysisKey: string }>
   | Readonly<{ kind: 'prepareSourcePackage'; source: JobSourceRef; reason: string }>;
 
+/** Host-only current project scope. Return synchronous undefined on success or throw to deny. */
+export interface JobSourceQualificationAuthority {
+  assertCurrent(): void;
+}
+
 export type JobSourceWorkspaceDependencies = Readonly<{
   assertProject(projectId: string): void | Promise<void>;
   listSourceOptions(projectId: string, source: JobSourceRecord): Promise<JobSourceOptionsResult>;
@@ -145,6 +150,7 @@ export type JobSourceWorkspaceDependencies = Readonly<{
   ): Promise<JobSourceQualificationResult>;
   /** Explicit qualifySource action only. Missing preserves the existing read-only lookup path. */
   qualifyJobOperation?: JobSourceWorkspaceDependencies['getQualifiedJobOperation'];
+  captureQualificationAuthority?(projectId: string): JobSourceQualificationAuthority;
   getSourceProposal(
     projectId: string,
     analysisKey: string,
