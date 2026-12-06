@@ -1,11 +1,17 @@
 import { canonicalStreamKey } from '../background/import.js';
 import { MAX_WIRE_CURSOR_BYTES, validateWirePage } from '../background/pages.js';
 import { projectJobQueue, type Event } from '../jobs/matching.js';
-import type { JobSourceContext, JobSourcePage, JobSourcePorts, JobVacancyReadPort } from '../model/job-search-sources.js';
+import type {
+  JobSourceContext,
+  JobSourcePage,
+  JobSourcePageHandle,
+  JobSourcePorts,
+  JobVacancyReadPort,
+} from '../model/job-search-sources.js';
 import type { JobAnalysisVacancy, JobVacancyRef } from '../model/job-search-vacancy.js';
 import type { Batch, Item, JobReceipt, SitePageWriter } from '../model/sites.js';
 
-export type PreparedJobSourcePage = Readonly<{ passId: string; pageNo: number; previous: string | null }>;
+export type PreparedJobSourcePage = JobSourcePageHandle;
 const strings = ['url', 'title', 'text', 'company', 'location', 'employment', 'contact', 'updatedAt'];
 const fields = new Set([...strings, 'direction', 'confirmed', 'candidates']);
 
@@ -46,6 +52,16 @@ function validateFilters(context: JobSourceContext): void {
   }
 }
 
+function validateProofs(value: unknown): void {
+  if (!Array.isArray(value)) throw new TypeError('Source proofs must be arrays');
+  for (const proof of value) {
+    exact(proof, ['kind', 'evidenceId', 'target'], 'Source proof');
+    exact(proof.target, ['scope', 'id'], 'Source proof target');
+    exact(proof.target.scope, ['projectId', 'sourceId', 'accountId', 'streamId'], 'Source proof scope');
+    // The existing queue validator checks the field values and proof semantics below.
+  }
+}
+
 function normalizePage(response: unknown, context: JobSourceContext, prepared: PreparedJobSourcePage, ports: JobSourcePorts): Batch {
   exact(response, ['items', 'next', 'coverage'], 'Source page');
   const page = response as unknown as JobSourcePage;
@@ -76,6 +92,9 @@ function normalizePage(response: unknown, context: JobSourceContext, prepared: P
       if (item.fields[key] !== undefined && item.fields[key] !== null && typeof item.fields[key] !== 'string')
         throw new TypeError(`Source item ${key} must be a string or unknown`);
     }
+    for (const key of ['confirmed', 'candidates']) {
+      if (item.fields[key] !== undefined) validateProofs(item.fields[key]);
+    }
     if (ids.has(item.id)) throw new TypeError('Source page contains duplicate item identities');
     ids.add(item.id);
     return {
@@ -98,7 +117,14 @@ function normalizePage(response: unknown, context: JobSourceContext, prepared: P
   projectJobQueue({ projectId: context.job.projectId, events, ruleVersion: context.job.ruleVersion, rules: context.job.rules, manual: [] });
   for (const event of events) {
     for (const proof of event.record.value.confirmed) {
-      if (!ports.verifyReference(context, proof)) throw new Error('Source reference lacks permitted-source evidence');
+      const source = freeze({
+        scope: { ...event.scope },
+        kind: event.record.value.kind,
+        id: event.record.id,
+        revision: event.record.version,
+      });
+      if (!ports.verifyReference(context, source, proof))
+        throw new Error('Source reference lacks permitted-source evidence for this exact record');
     }
   }
   return {
@@ -114,6 +140,7 @@ function normalizePage(response: unknown, context: JobSourceContext, prepared: P
  * an agent, resolve an adapter, authorize an effect, or own a second vacancy store. */
 export class JobSearchSourcesService implements JobVacancyReadPort {
   private readonly prepared = new WeakMap<PreparedJobSourcePage, JobSourceContext>();
+  private readonly reads = new Map<string, Promise<JobReceipt>>();
 
   constructor(
     private readonly writer: Pick<SitePageWriter, 'openJobPass' | 'commitJobPage'>,
@@ -150,9 +177,22 @@ export class JobSearchSourcesService implements JobVacancyReadPort {
 
   async collectPage(prepared: PreparedJobSourcePage): Promise<JobReceipt> {
     const context = this.context(prepared);
-    this.ports.assertReadable(context);
-    const response = await this.ports.readPage(context, { filters: context.filters, cursor: prepared.previous });
-    return this.commitPage(prepared, response);
+    this.assertNextRead(context, prepared);
+    const key = JSON.stringify([context.claim.runId, context.claim.generation, context.executionId, prepared.passId, prepared.pageNo]);
+    const active = this.reads.get(key);
+    if (active) return active;
+    // Register the in-flight read before entering provider code, including synchronous re-entry.
+    const work = Promise.resolve().then(async () => {
+      this.assertNextRead(context, prepared);
+      const response = await this.ports.readPage(context, { filters: context.filters, cursor: prepared.previous });
+      return this.commitPage(prepared, response);
+    });
+    this.reads.set(key, work);
+    try {
+      return await work;
+    } finally {
+      if (this.reads.get(key) === work) this.reads.delete(key);
+    }
   }
 
   /** Private Core replay seam: reuse the exact prepared issued page and retained response.
@@ -168,5 +208,16 @@ export class JobSearchSourcesService implements JobVacancyReadPort {
     const context = this.prepared.get(prepared);
     if (!context) throw new Error('Source page handle was not prepared by this Core owner');
     return context;
+  }
+
+  private assertNextRead(context: JobSourceContext, prepared: PreparedJobSourcePage): void {
+    this.ports.assertReadable(context);
+    if (this.ports.readState(context, prepared) !== 'next')
+      throw new Error('Job page is already committed; use exact commit-only replay without source collection');
+    // Reuse the journal's complete snapshot/stage/rules/lineage validation as well as
+    // its pre-read state projection. This only reopens the existing execution's pass.
+    const opened = this.writer.openJobPass(context.claim, context.stageId, context.executionId, context.job);
+    if (opened.passId !== prepared.passId || opened.cursor !== prepared.previous) throw new Error('Source page changed after preparation');
+    this.ports.assertIssuedPage(context, prepared);
   }
 }

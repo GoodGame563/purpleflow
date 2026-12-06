@@ -1,7 +1,7 @@
 import type { BackgroundClaim } from './background.js';
 import type { JobAnalysisVacancy, JobVacancyRef } from './job-search-vacancy.js';
 import type { Batch, JobPass } from './sites.js';
-import type { Proof } from '../jobs/matching.js';
+import type { Kind, Proof, Scope } from '../jobs/matching.js';
 
 /** Values already confirmed in the profile and validated against the bound operation's input schema.
  * Free notes and provider/permission resolvers are deliberately absent. */
@@ -14,6 +14,8 @@ export type JobSourceContext = Readonly<{
   filters: JobSourceFilters;
 }>;
 export type JobSourcePosition = Readonly<{ pageNo: number; previous: string | null }>;
+export type JobSourcePageHandle = JobSourcePosition & Readonly<{ passId: string }>;
+export type JobSourceRecordRef = Readonly<{ scope: Scope; kind: Kind; id: string; revision: string }>;
 export type JobSourcePageRequest = Readonly<{ filters: JobSourceFilters; cursor: string | null }>;
 
 /** Private Core capabilities, injected by the existing journal owner and the 05 broker.
@@ -23,8 +25,12 @@ export interface JobSourcePorts {
   assertReadable(context: JobSourceContext): void;
   /** issuedPageNo is a private recovery hint from 02's durable issuance, never provider authority. */
   position(context: JobSourceContext, passId: string, cursor: string | null, issuedPageNo?: number): JobSourcePosition;
+  /** Current SQLite claim/pass/checkpoint and receipt state, independent of adapter rights. */
+  readState(context: JobSourceContext, page: JobSourcePageHandle): 'next' | 'committed';
+  /** Existing 02 graph owner must verify the exact persisted issued command, stop and unknown state. */
+  assertIssuedPage(context: JobSourceContext, page: JobSourcePageHandle): void;
   readPage(context: JobSourceContext, request: JobSourcePageRequest): Promise<unknown>;
-  verifyReference(context: JobSourceContext, proof: Proof): boolean;
+  verifyReference(context: JobSourceContext, source: JobSourceRecordRef, proof: Proof): boolean;
 }
 export interface JobVacancyReadPort {
   listVacancies(projectId: string): Promise<JobAnalysisVacancy[]>;
