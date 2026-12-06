@@ -1,0 +1,113 @@
+/** Owner-facing JSON DTOs. This view must not be forwarded wholesale to agents. */
+export interface JobVersionRef {
+  id: string;
+  version: number;
+}
+export interface JobConstraint {
+  field: 'title' | 'company' | 'location' | 'employment';
+  operator: 'contains' | 'equals' | 'excludes';
+  value: string;
+}
+export interface JobProfileInput {
+  id?: string;
+  name: string;
+  directions: string[];
+  constraints: JobConstraint[];
+  preferences: string[];
+  notes: string;
+}
+export interface JobProfile extends Omit<JobProfileInput, 'id'>, JobVersionRef {
+  createdAt: string;
+}
+export interface JobFactInput {
+  id?: string;
+  kind: 'experience' | 'project' | 'achievement' | 'skill' | 'link';
+  title: string;
+  text: string;
+  source: string;
+  confirmed: boolean;
+}
+export interface JobFact extends Omit<JobFactInput, 'id'>, JobVersionRef {
+  createdAt: string;
+}
+export interface JobDocumentSection {
+  heading: string;
+  text: string;
+  facts: JobVersionRef[];
+  /** Explicit confirmation in the owner GUI; never inferred from imported/model text. */
+  confirmedByOwner: boolean;
+}
+export interface JobVacancyRef {
+  sourceId: string;
+  accountId: string;
+  id: string;
+  version: string;
+}
+export interface JobDocumentInput {
+  id?: string;
+  kind: 'base-resume' | 'resume-variant' | 'cover-letter';
+  title: string;
+  source: 'owner' | 'import';
+  base: JobVersionRef | null;
+  profile: JobVersionRef | null;
+  vacancy: JobVacancyRef | null;
+  platform: string;
+  sections: JobDocumentSection[];
+}
+export interface JobDocument extends Omit<JobDocumentInput, 'id'>, JobVersionRef {
+  createdAt: string;
+}
+export interface JobExportTemplateInput {
+  id?: string;
+  name: string;
+  fields: { key: string; label: string; heading: string; required: boolean }[];
+}
+export interface JobExportTemplate extends Omit<JobExportTemplateInput, 'id'>, JobVersionRef {
+  createdAt: string;
+}
+export interface JobDocumentPreview {
+  document: JobDocument;
+  ready: boolean;
+  issues: string[];
+  changedSections: number[];
+  outdatedFacts: JobVersionRef[];
+}
+export interface JobHistoryEntry {
+  id: string;
+  at: string;
+  kind: string;
+  reference: JobVersionRef | null;
+}
+export interface JobWorkspaceData {
+  profiles: JobProfile[];
+  facts: JobFact[];
+  documents: JobDocument[];
+  templates: JobExportTemplate[];
+  history: JobHistoryEntry[];
+}
+export interface JobWorkspaceView extends JobWorkspaceData {
+  projectId: string;
+  revision: number;
+  previews: JobDocumentPreview[];
+  /** An unavailable connection is not an empty or successful import. */
+  connections: { state: 'unavailable'; reason: string };
+}
+type JobMutation =
+  | { kind: 'saveProfile'; input: JobProfileInput }
+  | { kind: 'saveFact'; input: JobFactInput }
+  | { kind: 'saveDocument'; input: JobDocumentInput }
+  | { kind: 'saveExportTemplate'; input: JobExportTemplateInput }
+  | { kind: 'exportDocument'; reference: JobVersionRef; format: 'markdown' | 'json'; template: JobVersionRef | null };
+export type JobCommand = JobMutation & { expectedRevision: number };
+export interface JobExport {
+  filename: string;
+  mime: string;
+  text: string;
+}
+export type JobCommandResult =
+  | { ok: true; revision: number; reference: JobVersionRef | null; exported?: JobExport }
+  | { ok: false; revision: number; code: 'conflict' | 'invalid' | 'forbidden' | 'unavailable'; message: string };
+export interface JobSearchApi {
+  getJobSearchWorkspace(projectId: string): Promise<JobWorkspaceView>;
+  applyJobSearchCommand(projectId: string, command: JobCommand): Promise<JobCommandResult>;
+}
