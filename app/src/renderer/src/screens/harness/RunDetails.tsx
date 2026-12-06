@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { projectHarnessRun, type HarnessEvidence, type HarnessRun, type HarnessStageResult } from '@purpleflow/core';
+import { harnessExecutionRef, projectHarnessRun, type HarnessEvidence, type HarnessRun, type HarnessStageResult } from '@purpleflow/core';
 import { RotateCcw } from 'lucide-react';
 import { Button, Field, TextArea } from '../../components/ui';
 import { cleanErr } from '../../lib/api';
@@ -302,6 +302,7 @@ export function RunDetails({
             {attempt.stages.map((result, resultIndex) => {
               const stage = run.workflow.stages.find((s) => s.id === result.stageId);
               const rowId = result.executionId ?? result.stageId;
+              const artifactExecution = harnessExecutionRef(run, attempt.cycle, resultIndex);
               const pass = attempt.stages.slice(0, resultIndex + 1).filter((row) => row.stageId === result.stageId).length;
               const awaitingExternal =
                 attempt.cycle === run.cycle &&
@@ -446,11 +447,11 @@ export function RunDetails({
                           <li className="mono" key={i}>
                             {artifact}
                             <Button
-                              disabled={!openArtifact || !result.executionId || !selectionReady || busy}
+                              disabled={!openArtifact || !artifactExecution || !selectionReady || busy}
                               onClick={() => {
                                 setArtifactError('');
-                                if (openArtifact && result.executionId)
-                                  void openArtifact(attempt.cycle, result.executionId, i).catch((error) => {
+                                if (openArtifact && artifactExecution)
+                                  void openArtifact(attempt.cycle, artifactExecution, i).catch((error) => {
                                     if (currentRun.current === run.id) setArtifactError(cleanErr(error));
                                   });
                               }}
@@ -460,6 +461,7 @@ export function RunDetails({
                             {!openArtifact && (
                               <span className="harness-meta"> Открытие недоступно: проверка области артефакта не подключена.</span>
                             )}
+                            {!artifactExecution && <span className="harness-meta"> Точная попытка отсутствует или неоднозначна.</span>}
                           </li>
                         ))}
                       </ul>
