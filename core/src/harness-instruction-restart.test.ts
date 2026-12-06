@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test, type TestContext } from 'node:test';
 import { Orchestrator } from './orchestrator.js';
+import { ProjectMembersService } from './services/project-members.js';
 import type { HarnessRun, CoreSettings } from './types.js';
 
 const repository = fileURLToPath(new URL('../../', import.meta.url));
@@ -141,8 +142,29 @@ test('killed pending inspection reopens its exact question without effects and o
     },
     configurable: true,
   });
+  const mkdir = fs.mkdirSync,
+    open = fs.openSync,
+    write = fs.writeFileSync;
+  const protectedWrite = (p: unknown) =>
+    typeof p === 'string' && (p.includes('project-members.json') || p.startsWith(f.registry) || p.startsWith(f.file));
+  t.mock.method(fs, 'mkdirSync', (...args: unknown[]) => {
+    assert.ok(typeof args[0] !== 'string' || !args[0].endsWith('.lock'), 'GUI polling must not create a directory lock');
+    return Reflect.apply(mkdir, fs, args);
+  });
+  t.mock.method(fs, 'openSync', (...args: unknown[]) => {
+    assert.ok(!protectedWrite(args[0]) || !/[wa+]/.test(String(args[1])), 'GUI polling must not open a run/registry writer');
+    return Reflect.apply(open, fs, args);
+  });
+  t.mock.method(fs, 'writeFileSync', (...args: unknown[]) => {
+    assert.ok(!protectedWrite(args[0]), 'GUI polling must not write run or registry state');
+    return Reflect.apply(write, fs, args);
+  });
   assert.equal((await core.getHarnessRun(f.run.id))?.quarantineReason, undefined);
   assert.equal((await core.listHarnessRuns(f.project))[0]?.quarantineReason, undefined);
+  assert.equal((await core.getHarnessInstructionQuestions(f.project, f.run.id, 1)).questions[0]?.status, 'pending');
+  t.mock.restoreAll();
+  assert.deepEqual(fs.readFileSync(f.file), runBytes);
+  assert.deepEqual(fs.readFileSync(f.registry), registry);
   assert.equal(fs.existsSync(f.lock), false);
   assert.equal(fs.existsSync(f.marker('route')), false);
   assert.equal(fs.existsSync(f.marker('join')), false);
@@ -389,4 +411,122 @@ test('negative PID cannot recover a pending graph through get or the owner mutat
   assert.deepEqual(fs.readFileSync(f.file), runBytes);
   assert.deepEqual(fs.readFileSync(f.registry), registry);
   assert.equal(fs.existsSync(f.marker('route')), false);
+});
+
+test('missing initialized instruction data is not recreated by get list or questions', async (t) => {
+  const f = await fixture(t),
+    registry = fs.readFileSync(f.registry),
+    header = fs.readFileSync(f.lock);
+  const instructions = path.dirname(f.registry),
+    backup = path.join(f.dir, 'saved-instructions');
+  for (const mode of ['directory', 'marker', 'snapshot'] as const)
+    await t.test(mode, async () => {
+      const core = f.open();
+      core.kernel.closeMemoryServices();
+      const marker = path.join(instructions, '.initialized'),
+        markerBytes = fs.readFileSync(marker);
+      if (mode === 'directory') fs.renameSync(instructions, backup);
+      else if (mode === 'marker') fs.unlinkSync(marker);
+      else {
+        const state = JSON.parse(registry.toString());
+        state.snapshots = [];
+        fs.writeFileSync(f.registry, JSON.stringify(state));
+      }
+      let factoryCalls = 0;
+      Object.defineProperty(core.kernel, 'getMemoryServices', {
+        value: () => {
+          factoryCalls++;
+          throw Error('Missing data invoked lazy writer');
+        },
+      });
+      assert.ok((await core.getHarnessRun(f.run.id))?.quarantineReason);
+      assert.ok((await core.listHarnessRuns(f.project))[0]?.quarantineReason);
+      await assert.rejects(() => core.getHarnessInstructionQuestions(f.project, f.run.id, 1), /Existing instruction registry/);
+      assert.equal(factoryCalls, 0);
+      assert.deepEqual(fs.readFileSync(f.lock), header);
+      assert.equal(fs.existsSync(f.marker('route')), false);
+      if (mode === 'directory') {
+        assert.equal(fs.existsSync(instructions), false);
+        fs.renameSync(backup, instructions);
+      } else if (mode === 'marker') {
+        assert.equal(fs.existsSync(marker), false);
+        fs.writeFileSync(marker, markerBytes);
+      } else fs.writeFileSync(f.registry, registry);
+    });
+});
+
+test('readonly polling rejects concurrent member changes ambiguity and physical identity rewrite', async (t) => {
+  const f = await fixture(t),
+    registry = fs.readFileSync(f.registry),
+    header = fs.readFileSync(f.lock);
+  const memberFile = path.join(f.data, 'project-members.json'),
+    original = fs.readFileSync(memberFile);
+  for (const mode of ['during-read', 'ambiguous', 'identity'] as const)
+    await t.test(mode, async (sub) => {
+      fs.writeFileSync(memberFile, original);
+      fs.writeFileSync(f.lock, header);
+      const core = f.open();
+      if (mode === 'during-read') {
+        const verify = ProjectMembersService.prototype.verifyMember;
+        let changed = false;
+        sub.mock.method(
+          ProjectMembersService.prototype,
+          'verifyMember',
+          function (this: ProjectMembersService, ...args: Parameters<typeof verify>) {
+            const result = Reflect.apply(verify, this, args);
+            if (!changed) {
+              changed = true;
+              const state = JSON.parse(original.toString());
+              state.projects[0].version++;
+              fs.writeFileSync(memberFile, JSON.stringify(state));
+            }
+            return result;
+          },
+        );
+        assert.ok((await core.getHarnessRun(f.run.id))?.quarantineReason);
+        assert.ok(changed);
+        sub.mock.restoreAll();
+        fs.writeFileSync(memberFile, original);
+        // Isolate the questions read from recovery: its public facade first
+        // performs a stable get (two verifies), then reads the question itself.
+        fs.unlinkSync(f.lock);
+        let secondChanged = false,
+          verifies = 0;
+        sub.mock.method(
+          ProjectMembersService.prototype,
+          'verifyMember',
+          function (this: ProjectMembersService, ...args: Parameters<typeof verify>) {
+            const result = Reflect.apply(verify, this, args);
+            if (++verifies === 3) {
+              secondChanged = true;
+              const state = JSON.parse(original.toString());
+              state.projects[0].version++;
+              fs.writeFileSync(memberFile, JSON.stringify(state));
+            }
+            return result;
+          },
+        );
+        await assert.rejects(() => core.getHarnessInstructionQuestions(f.project, f.run.id, 1), /changed/);
+        assert.ok(secondChanged);
+        assert.equal(fs.existsSync(f.lock), false);
+        sub.mock.restoreAll();
+        fs.writeFileSync(f.lock, header);
+      } else {
+        const state = JSON.parse(original.toString());
+        if (mode === 'identity') state.projects[0].members[0].identity = '0'.repeat(64);
+        else {
+          const duplicate = structuredClone(state.projects[0]);
+          const { randomUUID } = await import('node:crypto');
+          duplicate.projectId = randomUUID();
+          state.projects.push(duplicate);
+        }
+        fs.writeFileSync(memberFile, JSON.stringify(state));
+        assert.ok((await core.getHarnessRun(f.run.id))?.quarantineReason);
+        await assert.rejects(() => core.getHarnessInstructionQuestions(f.project, f.run.id, 1));
+      }
+      assert.deepEqual(fs.readFileSync(f.registry), registry);
+      assert.deepEqual(fs.readFileSync(f.lock), header);
+      assert.equal(fs.existsSync(f.marker('route')), false);
+    });
+  fs.writeFileSync(memberFile, original);
 });
