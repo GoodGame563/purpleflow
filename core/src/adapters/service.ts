@@ -1486,54 +1486,66 @@ export class AdapterService implements AdapterOperations {
     });
   }
 
-  /** Local connection/status availability is not an external retry and must not consume its budget. */
-  private refreshStatusAvailability(key: string): Promise<AdapterJournalRecord> {
-    return this.serialize(key, async () => {
-      const record = this.journal.get(key);
-      if (record.access !== 'write' || !['pending', 'unknown'].includes(record.row.state) || !mayHaveSent(record)) return record;
-      const generation = this.generation(key),
-        sequence = record.row.seq;
-      let code: string | undefined;
-      try {
-        const connection = await this.connection(record.row.context, record.row.call, true, 'status');
-        if (!connection.preview.manifest.operations.find((operation) => operation.id === record.row.call.operation)?.status)
-          code = 'STATUS_UNAVAILABLE';
-      } catch (error) {
-        code = `STATUS_${safeFailureCode(error)}`;
-      }
-      this.assertOpen();
-      const current = this.journal.get(key);
-      if (this.generation(key) !== generation || current.row.seq !== sequence || !['pending', 'unknown'].includes(current.row.state))
-        return current;
-      if (code || hasUnverifiedStop(current)) {
-        current.row.state = 'unknown';
-        current.row.code = hasUnverifiedStop(current) ? 'LOCAL_STOP_UNVERIFIED' : code;
-        this.journal.save(current);
-      }
-      return current;
-    });
+  /** Called under recovery's key lock; metadata lookup is not an external retry. */
+  private async refreshStatusAvailability(record: AdapterJournalRecord, generation: number): Promise<AdapterJournalRecord | undefined> {
+    if (record.access !== 'write' || !['pending', 'unknown'].includes(record.row.state) || !mayHaveSent(record)) return record;
+    const key = record.row.key,
+      sequence = record.row.seq;
+    let code: string | undefined;
+    try {
+      const connection = await this.connection(record.row.context, record.row.call, true, 'status');
+      if (!connection.preview.manifest.operations.find((operation) => operation.id === record.row.call.operation)?.status)
+        code = 'STATUS_UNAVAILABLE';
+    } catch (error) {
+      code = `STATUS_${safeFailureCode(error)}`;
+    }
+    this.assertOpen();
+    const current = this.journal.get(key);
+    if (this.generation(key) !== generation || current.row.seq !== sequence || !['pending', 'unknown'].includes(current.row.state))
+      return undefined;
+    if (code || hasUnverifiedStop(current)) {
+      current.row.state = 'unknown';
+      current.row.code = hasUnverifiedStop(current) ? 'LOCAL_STOP_UNVERIFIED' : code;
+      this.journal.save(current);
+    }
+    return current;
   }
 
   /** Rebuilds bounded status/read work from the already scanned durable journal. */
   recover(): Promise<void> {
     return this.track(async () => {
-      for (const record of this.journal.list()) {
-        if (record.access === 'write') {
-          if (!record.retry.status) {
-            if (['unknown', 'pending', 'absent'].includes(record.row.state)) {
-              if (['pending', 'unknown'].includes(record.row.state) && mayHaveSent(record)) record.row.state = 'unknown';
-              if (!hasUnverifiedStop(record)) record.row.code = 'STATUS_UNAVAILABLE';
-              this.journal.save(record);
+      const snapshots = this.journal.list().map((record) => ({
+        key: record.row.key,
+        sequence: record.row.seq,
+        generation: this.generation(record.row.key),
+      }));
+      for (const snapshot of snapshots) {
+        await this.serialize(snapshot.key, async () => {
+          this.assertOpen();
+          let record = this.journal.get(snapshot.key);
+          if (record.row.seq !== snapshot.sequence || this.generation(snapshot.key) !== snapshot.generation) return;
+          if (record.access === 'write') {
+            if (!record.retry.status) {
+              if (['unknown', 'pending', 'absent'].includes(record.row.state)) {
+                if (['pending', 'unknown'].includes(record.row.state) && mayHaveSent(record)) record.row.state = 'unknown';
+                if (!hasUnverifiedStop(record)) record.row.code = 'STATUS_UNAVAILABLE';
+                this.journal.save(record);
+              }
+              return;
             }
-            continue;
+            const count = record.retryState?.status.count ?? record.attempts.filter((attempt) => attempt.method === 'status').length;
+            // Ordinary retries still reserve before resolving. Exhausted work only checks local metadata.
+            if (count >= 1 + record.retry.limit) {
+              if (!(await this.refreshStatusAvailability(record, snapshot.generation))) return;
+              this.assertOpen();
+              record = this.journal.get(snapshot.key);
+              if (record.row.seq !== snapshot.sequence || this.generation(snapshot.key) !== snapshot.generation) return;
+            }
+            this.scheduleStatus(record);
+          } else {
+            this.scheduleRead(record);
           }
-          const count = record.retryState?.status.count ?? record.attempts.filter((attempt) => attempt.method === 'status').length;
-          // Ordinary queued retries reserve their budget before resolving. Once exhausted,
-          // still inspect local revocation/status metadata without issuing another attempt.
-          this.scheduleStatus(count >= 1 + record.retry.limit ? await this.refreshStatusAvailability(record.row.key) : record);
-        } else {
-          this.scheduleRead(record);
-        }
+        });
       }
     });
   }
