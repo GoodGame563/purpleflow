@@ -49,3 +49,9 @@ Core test TypeScript, renderer TypeScript, scoped ESLint/Prettier и diff-check 
 Фоновый ответ возвращается через существующий publicBackgroundRun, как get/list: закрытые backgroundProgram/commands/wire/receipt и page output не проходят в GUI, измеренная backgroundSummary сохраняется. Приватный run journal не меняется этой проекцией.
 
 Новый public-facade regression после первой страницы и до ответа второй: 1/1 PASS, `D:/CodexTemp/accept04-scheduled-answer-dto.log`. Настоящие Harness/InstructionService/Git/SQLite, инертный synthetic owner; после ответа две страницы имеют по одному эффекту, private journal содержит исходный canary, ответ API — нет. Ноль analyzer calls, без native/Python/model/GUI. Scoped core test types/lint/format/diff-check PASS. Lifecycle ожидания scheduler исправляется отдельно.
+
+## Source correction: unrelated registry revision during a check
+
+Controller больше не держит глобальную ревизию реестра через await модели. После результата заново проверяются текущие authority/run, exact action, snapshot/order/plan/effect; уже появившиеся receipt/question/answer/consume сохраняют приоритет. Только отсутствие решения для того же неизменного действия позволяет синхронно записать новую receipt по актуальной ревизии. Store CAS и отказ от повторной записи receipt не ослаблены.
+
+Новый named контроль с двумя subcases: 3/3 node:test PASS (группа + 2 cases), `D:/CodexTemp/accept04-checker-revision-rebase.log`. Изменение документа другого stage во время одного synthetic check даёт один actor и PASS; отзыв grant во время того же ожидания даёт BLOCKED и ноль actor. Несвязанная новая запись не попадает в frozen snapshot. Scoped core test types/lint/format/diff-check PASS. Старые owner-once input проверки не повторялись.

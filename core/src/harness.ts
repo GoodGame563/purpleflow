@@ -2901,7 +2901,25 @@ export class HarnessService {
               if (this.instructions) {
                 const gate = await this.instructions.check(run, stage, result, {
                   cwd: leases[0].path,
-                  current: () => !this.stopRequests.has(run.id),
+                  current: () => {
+                    if (this.stopRequests.has(run.id)) return false;
+                    const active = this.load(run.id);
+                    const row = active?.attempts.at(-1)?.stages.find((row) => row.executionId === result.executionId);
+                    return Boolean(
+                      active &&
+                      active.status === 'running' &&
+                      !active.stop &&
+                      active.cycle === run.cycle &&
+                      active.ownerPid === process.pid &&
+                      active.request === run.request &&
+                      active.attempts.at(-1)?.instructionSnapshot === run.attempts.at(-1)?.instructionSnapshot &&
+                      JSON.stringify(active.workflow) === JSON.stringify(run.workflow) &&
+                      row &&
+                      ['pending', 'running'].includes(row.status) &&
+                      row.launchState !== 'issued' &&
+                      JSON.stringify(row.assignment) === JSON.stringify(result.assignment),
+                    );
+                  },
                   authorize: async () => {
                     const current = await this.assignments!.capture(target);
                     if (JSON.stringify(current) !== JSON.stringify(result.assignment))

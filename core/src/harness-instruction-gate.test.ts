@@ -543,3 +543,96 @@ test('agent receives the exact scoped owner exception while permanent instructio
     'the ordinary runner keeps the change in its assigned lease',
   );
 });
+
+test('checker receipt tolerates an unrelated document edit but rejects authority changed during that check', async (t) => {
+  for (const edit of ['unrelated-document', 'revoke-grant'] as const)
+    await t.test(edit, async (sub) => {
+      let checks = 0,
+        actors = 0;
+      let concurrentEdit = async () => {};
+      const f = await fixture(sub, async (options) => {
+        const semantic = options.systemPrompt?.startsWith('Проверь только соответствие');
+        if (semantic) {
+          checks++;
+          await concurrentEdit();
+        } else {
+          actors++;
+          fs.writeFileSync(path.join(options.cwd, 'revision-proof.txt'), 'permitted synthetic actor');
+        }
+        options.onSession?.(semantic ? 'synthetic-revision-check' : 'synthetic-revision-actor');
+        options.onTerminal?.({
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          durationMs: 1,
+          code: 0,
+          signal: null,
+          timedOut: false,
+          killed: false,
+          turnCompleted: true,
+          turnFailed: false,
+        });
+        return {
+          ok: true,
+          usage: emptyUsage(),
+          text: semantic ? JSON.stringify({ status: 'checked', conflicts: [] }) : 'Synthetic actor done.',
+        };
+      });
+      const project = await f.core.attachProject(f.project);
+      const member = project.members[0]!;
+      await f.core.saveProjectAccess(project.projectId, project.version, 1, { executor: { [member.repoId]: 'write' } });
+      const invocation = path.join(f.dir, 'SYNTHETIC-only.cmd');
+      fs.writeFileSync(invocation, 'Synthetic fixture; never executed.');
+      f.core.kernel.tools = async () => ({ codex: invocation, git: 'git', claude: '', opencode: '', agy: '', openspec: '' });
+      concurrentEdit =
+        edit === 'unrelated-document'
+          ? async () => {
+              const before = await f.core.getHarnessInstructionDocuments(f.project);
+              await f.core.saveHarnessInstructionDocument(f.project, before.revision, {
+                id: 'other-note',
+                level: 'stage',
+                stage: 'other-stage',
+                text: 'Not part of this frozen attempt.',
+                rules: [],
+              });
+            }
+          : async () => {
+              const access = await f.core.getProjectAccess(project.projectId);
+              await f.core.saveProjectAccess(project.projectId, project.version, access.accessVersion, {
+                executor: { [member.repoId]: 'read' },
+              });
+            };
+      const workflow: HarnessWorkflow = {
+        version: 1,
+        name: 'Concurrent checker state',
+        stages: [
+          {
+            id: 'executor',
+            title: 'Executor',
+            role: 'executor',
+            kind: 'agent',
+            adapter: 'codex',
+            isolation: 'project-only',
+            timeoutMs: 10000,
+            profile: { model: 'gpt-6.1-sol', effort: 'high', instructions: '', skills: [], tools: [] },
+            runtime: {
+              kind: 'purpleflow',
+              model: 'gpt-6.1-sol',
+              effort: 'high',
+              instructions: 'Preserve existing tests.',
+              access: 'builtin-workspace-write',
+            },
+          },
+        ],
+      };
+      await f.core.saveHarnessWorkflow(f.project, workflow);
+      const run = await f.core.harness.start(f.project, 'Write revision-proof.txt', workflow);
+      assert.equal(checks, 1);
+      assert.equal(run.status, edit === 'unrelated-document' ? 'passed' : 'blocked');
+      assert.equal(actors, edit === 'unrelated-document' ? 1 : 0);
+      const snapshot = await f.core.getHarnessRunInstructions(f.project, run.id, 1);
+      assert.equal(
+        snapshot!.stages[0]!.activeDocs.some((doc) => doc.id === 'other-note'),
+        false,
+      );
+    });
+});

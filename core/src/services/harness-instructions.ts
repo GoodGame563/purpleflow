@@ -187,8 +187,8 @@ export class HarnessInstructions implements HarnessInstructionPort {
       await context.authorize();
       const admitted = store.guardedDisclosure(disclosure, () => true);
       if (admitted.state !== 'ready') return admitted;
-      const revision = store.revision;
-      const result = await this.analyze(store.analysisInput(action), stage, {
+      const capturedInput = store.analysisInput(action);
+      const result = await this.analyze(capturedInput, stage, {
         ...context,
         dispatch: async <T>(start: () => Promise<T>) => {
           const scope = row.assignment;
@@ -212,7 +212,23 @@ export class HarnessInstructions implements HarnessInstructionPort {
       });
       if (result.analysis.status === 'unavailable') return { state: 'unavailable', reason: result.analysis.reason };
       if (!result.checker) return { state: 'unavailable', reason: 'instruction-check-receipt-unavailable' };
-      store.recordAnalysis(revision, action, result.analysis, result.checker);
+      await context.authorize();
+      if (context.current && !context.current()) return { state: 'unavailable', reason: 'instruction-run-changed-during-analysis' };
+      await this.snapshot(run.projectPath, run, run.cycle);
+      const currentAction = this.action(run, stage, row);
+      const currentInput = store.analysisInput(currentAction);
+      if (
+        JSON.stringify(currentAction) !== JSON.stringify(action) ||
+        currentInput.effectHash !== capturedInput.effectHash ||
+        currentInput.orderHash !== capturedInput.orderHash ||
+        currentInput.planHash !== capturedInput.planHash
+      )
+        return { state: 'unavailable', reason: 'instruction-action-changed-during-analysis' };
+      const existing = store.gate(action);
+      if (existing.state !== 'unavailable' || existing.reason !== 'strict-instruction-analyzer-unavailable') return existing;
+      // Rebase only this immutable action's new receipt. Do not retain a global
+      // registry revision across model latency or overwrite an answer/consume.
+      store.recordAnalysis(store.revision, action, result.analysis, result.checker);
       return store.gate(action);
     } catch (error) {
       return { state: 'unavailable', reason: `instruction-preflight-failed: ${(error as Error).message}` };
