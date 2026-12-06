@@ -40,6 +40,15 @@ export function jobReadPublicSchema(operation: AdapterOperation): ValueSchema {
     additionalProperties: false,
   };
 }
+/** One canonical transformation from public filters to the initial host-owned page input. */
+export function jobReadActualInput(operation: AdapterOperation, input: Json): Json {
+  if (validate(jobReadPublicSchema(operation), input) || !input || typeof input !== 'object' || Array.isArray(input)) return unavailable();
+  const actual = structuredClone(input);
+  if (operation.input.type !== 'object') return unavailable();
+  if (Object.hasOwn(operation.input.properties, 'firstPageOfPass')) actual.firstPageOfPass = true;
+  if (validate(operation.input, actual)) return unavailable();
+  return actual;
+}
 export function jobReadDraft(
   operation: AdapterOperation,
   identity: JobSourceOperationIdentity,
@@ -47,11 +56,7 @@ export function jobReadDraft(
   pins: JobSourceReadPins,
   input: Json,
 ): HarnessGraph {
-  if (validate(jobReadPublicSchema(operation), input) || !input || typeof input !== 'object' || Array.isArray(input)) return unavailable();
-  const actual = structuredClone(input);
-  if (operation.input.type !== 'object') return unavailable();
-  if (Object.hasOwn(operation.input.properties, 'firstPageOfPass')) actual.firstPageOfPass = true;
-  if (validate(operation.input, actual)) return unavailable();
+  const actual = jobReadActualInput(operation, input);
   const kind =
     identity.operation === 'search'
       ? 'vacancy'

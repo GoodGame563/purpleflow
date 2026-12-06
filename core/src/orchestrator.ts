@@ -504,7 +504,7 @@ export class Orchestrator implements CoreApi {
       for (const lease of leases) lease.assertCurrent();
       for (const stage of pinned) {
         if (stage.kind !== 'program') throw new Error('JOB_SOURCE_AUTHORITY_UNAVAILABLE');
-        this.jobSourceHost().assertRead(projectPath, stage.adapterCall!, stage.pageImport!);
+        this.adaptersService().backgroundProgram(projectPath, stage.adapterCall!, stage.pageImport!);
       }
     };
     assertPinned();

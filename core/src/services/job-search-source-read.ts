@@ -14,6 +14,7 @@ import { JobRevisionConflict, type JobSearchStore } from './job-search-store.js'
 import { JobSourceWorkspaceError } from './job-search-source-workspace.js';
 import { jobSourceAuthority } from './job-search-source-authority.js';
 import { ref, text } from './job-search-values.js';
+import { hashJobValue } from './job-search-documents.js';
 
 const readOperations = ['search', 'read-recruiter-messages', 'read-mail'];
 const privateKeys = new Set(['cursor', 'firstPageOfPass', 'proof', 'claim', '__proto__', 'prototype', 'constructor']);
@@ -98,7 +99,7 @@ function schemaResult(result: JobSourceReadResult): ValueSchema {
 }
 
 /** Execution validation deliberately preserves extensions. Public drafts cannot publish them. */
-function publicGraph(value: unknown): HarnessGraph {
+function publicGraph(value: unknown, schema: ValueSchema, input: Json): HarnessGraph {
   // Host-created binding inputs include firstPageOfPass. It remains forbidden in public filters/schema.
   const workflow = validateHarnessWorkflow(json(value, 1_000_000, true));
   if (workflow.version !== 2) return unavailable();
@@ -110,6 +111,18 @@ function publicGraph(value: unknown): HarnessGraph {
     const shared = ['id', 'title', 'role', 'timeoutMs', 'kind', 'instructionChoice'];
     if (stage.kind === 'program') {
       closed(stage, [...shared, 'command', 'args', 'isolation', 'pageImport', 'adapterCall']);
+      if (stage.adapterCall) {
+        const actual = stage.adapterCall.input;
+        if (!actual || typeof actual !== 'object' || Array.isArray(actual)) return unavailable();
+        const filters = structuredClone(actual);
+        if (Object.hasOwn(filters, 'firstPageOfPass')) {
+          if (filters.firstPageOfPass !== true) return unavailable();
+          delete filters.firstPageOfPass;
+        }
+        // Only this one top-level host flag is excluded. Nested cursor/proof/claim and undeclared fields remain forbidden.
+        const supplied = json(filters, 100_000);
+        if (validate(schema, supplied) || hashJobValue(supplied) !== hashJobValue(input)) return unavailable();
+      }
       // The execution validator checks the exact adapter binding and qualification fields.
       if (stage.pageImport) {
         closed(stage.pageImport, ['version', 'sourceId', 'accountId', 'streamId', 'job']);
@@ -186,7 +199,7 @@ export async function prepareJobSourceRead(
   try {
     if (result.state !== 'draft') return unavailable();
     const projectPath = text(result.projectPath, 'Папка проекта');
-    const workflow = publicGraph(result.workflow);
+    const workflow = publicGraph(result.workflow, schema, input);
     draft = { state: 'draft', projectPath, workflow };
   } catch {
     return unavailable();

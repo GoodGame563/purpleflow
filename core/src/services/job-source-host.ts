@@ -19,7 +19,7 @@ import {
   JobSourceQualificationError,
 } from './job-source-descriptor.js';
 import { hashJobValue } from './job-search-documents.js';
-import { jobReadPublicSchema, jobReadDraft } from './job-source-read-draft.js';
+import { jobReadPublicSchema, jobReadDraft, jobReadActualInput } from './job-source-read-draft.js';
 import type { Json } from '../model/adapters.js';
 
 type Candidate = {
@@ -248,6 +248,11 @@ export class JobSourceHost {
       binding.epoch !== identity.epoch
     )
       return unavailable();
+    const operation = snapshot.preview.manifest.operations.find((row) => row.id === binding.operation);
+    if (!operation || !binding.input || typeof binding.input !== 'object' || Array.isArray(binding.input)) return unavailable();
+    const publicInput = structuredClone(binding.input);
+    delete publicInput.firstPageOfPass;
+    if (!same(binding.input, jobReadActualInput(operation, publicInput))) return unavailable();
   }
   /** Introspection/draft only. The owner separately saves, grants and starts through existing 02 GUI. */
   prepareRead(projectId: string, source: JobSourceRef, optionId: string, input?: Json) {

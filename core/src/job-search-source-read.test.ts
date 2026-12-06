@@ -417,12 +417,31 @@ test('registered read draft retains declared binding/job pins while rejecting ne
   assert.ok(result.ok && result.sourceRead?.state === 'draft');
   assert.deepEqual(result.sourceRead.workflow, workflow);
   const before = f.snapshot();
+  const callInput = (value: typeof stage) => value.adapterCall!.input as { filters: Record<string, Json>; firstPageOfPass?: Json };
   for (const mutate of [
     (value: typeof stage) => Object.assign(value.adapterCall!, { authority: true }),
     (value: typeof stage) => Object.assign(value.pageImport!.job!, { authority: true }),
     (value: typeof stage) => Object.assign(value.pageImport!.job!.rules[0], { authority: true }),
     (value: typeof stage) => Object.assign(value.pageImport!.job!.qualification!, { authority: true }),
     (value: typeof stage) => Object.assign(value.pageImport!.job!.qualification!.source, { authority: true }),
+    (value: typeof stage) => {
+      callInput(value).filters.cursor = 'nested-private-cursor';
+    },
+    (value: typeof stage) => {
+      callInput(value).filters.localNote = 'undeclared';
+    },
+    (value: typeof stage) => {
+      callInput(value).filters.query = 'Changed confirmed query';
+    },
+    (value: typeof stage) => {
+      callInput(value).filters.query = 7;
+    },
+    (value: typeof stage) => {
+      callInput(value).firstPageOfPass = 'true';
+    },
+    (value: typeof stage) => {
+      callInput(value).firstPageOfPass = false;
+    },
   ]) {
     const changed = structuredClone(workflow);
     const row = changed.stages[0];
