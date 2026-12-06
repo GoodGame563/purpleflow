@@ -1,6 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const { pathToFileURL } = require('node:url');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -8,7 +9,8 @@ const { TEXT } = require('./main.cjs');
 test('existing PackageInspector accepts the actual closed manifest and source outside Git', async () => {
   const root = path.resolve(__dirname, '../../..');
   const { inspect } = await import(pathToFileURL(path.join(root, 'core/src/adapters/packages.ts')).href);
-  const temporary = fs.mkdtempSync('D:/CodexTemp/telegram-package-');
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'telegram-package-'));
+  assert.equal(path.dirname(temporary), path.resolve(os.tmpdir()));
   const source = path.join(temporary, 'source');
   fs.mkdirSync(source);
   for (const name of ['adapter.json', 'main.cjs']) fs.copyFileSync(path.join(__dirname, name), path.join(source, name));

@@ -152,6 +152,50 @@ test('known API rejections are bounded and never repeat or expose description, r
     assert.ok(!JSON.stringify(result).includes(CHAT));
   }
 });
+test('message ID and error code integrality is proven from exact response lexemes before JSON rounding', async () => {
+  const ids = [
+    ['1', '1'],
+    ['1.0', '1'],
+    ['1e0', '1'],
+    ['10e-1', '1'],
+    ['1.10e1', '11'],
+    ['9007199254740991', '9007199254740991'],
+    ['9.007199254740991e15', '9007199254740991'],
+    ['1.0000000000000001', null],
+    ['9007199254740991.1', null],
+    ['9007199254740993', null],
+    ['1e309', null],
+    ['1e-309', null],
+    ['0e99999999999999999999999', null],
+  ];
+  for (const [lexeme, id] of ids) {
+    let calls = 0;
+    const result = await capture(request(), async () => {
+      calls++;
+      return { statusCode: 200, complete: true, body: Buffer.from('{"ok":true,"result":{"message_id":' + lexeme + '}}') };
+    });
+    const reply = JSON.parse(result.stdout);
+    assert.equal(calls, 1);
+    assert.equal(reply.state, id === null ? 'unknown' : 'succeeded', lexeme);
+    assert.equal(reply.externalId, id === null ? undefined : id);
+  }
+  for (const [lexeme, state] of [
+    ['400', 'rejected'],
+    ['400.0', 'rejected'],
+    ['4e2', 'rejected'],
+    ['400.00000000000001', 'unknown'],
+    ['4.0000000000000001e2', 'unknown'],
+    ['399.99999999999999', 'unknown'],
+  ]) {
+    let calls = 0;
+    const result = await capture(request(), async () => {
+      calls++;
+      return { statusCode: 400, complete: true, body: Buffer.from('{"ok":false,"error_code":' + lexeme + '}') };
+    });
+    assert.equal(calls, 1);
+    assert.equal(JSON.parse(result.stdout).state, state, lexeme);
+  }
+});
 test('ambiguous status, malformed success, unsafe identifiers, duplicate keys and partial bodies stay unknown', async () => {
   const variants = [
     ...[301, 302, 307, 408, 500, 503].map((statusCode) => ({ ...ack(), statusCode })),

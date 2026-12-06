@@ -121,7 +121,29 @@ function sealed(value, reply, diagnostic) {
   if (contains(reply)) return { reply: null, diagnostic: 'TELEGRAM_UNKNOWN' };
   return { reply, diagnostic };
 }
-/** Detect duplicate keys before JSON.parse loses them. Telegram JSON need not be canonical. */
+/** Prove mathematical integrality and range from the decimal lexeme, before binary rounding. */
+function exactSafeInteger(source) {
+  const match = /^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:[eE]([+-]?[0-9]+))?$/.exec(source);
+  if (!match) return null;
+  let digits = (match[2] + (match[3] ?? '')).replace(/^0+/, '');
+  if (!digits) return 0;
+  const exponent = Number(match[4] ?? '0');
+  if (!Number.isSafeInteger(exponent)) return null;
+  const scale = exponent - (match[3]?.length ?? 0);
+  if (scale < 0) {
+    const count = -scale;
+    if (count > digits.length || !/^0+$/.test(digits.slice(-count))) return null;
+    digits = digits.slice(0, -count);
+  } else {
+    if (digits.length + scale > 16) return null;
+    digits += '0'.repeat(scale);
+  }
+  if (digits.length > 16) return null;
+  const integer = BigInt((match[1] || '') + digits);
+  if (integer > 9007199254740991n || integer < -9007199254740991n) return null;
+  return Number(integer);
+}
+/** Detect duplicate keys and invalid critical numbers before JSON.parse loses either. */
 function responseJson(text) {
   let at = 0;
   const whitespace = () => {
@@ -138,7 +160,7 @@ function responseJson(text) {
     }
     return invalid();
   }
-  function visit(depth) {
+  function visit(depth, field) {
     if (depth > 16) invalid();
     whitespace();
     if (text[at] === '{') {
@@ -156,7 +178,7 @@ function responseJson(text) {
         keys.add(key);
         whitespace();
         if (text[at++] !== ':') invalid();
-        visit(depth + 1);
+        visit(depth + 1, key);
         whitespace();
         const delimiter = text[at++];
         if (delimiter === '}') return;
@@ -183,6 +205,7 @@ function responseJson(text) {
     else {
       const token = /^(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/.exec(text.slice(at));
       if (!token) invalid();
+      if ((field === 'message_id' || field === 'error_code') && exactSafeInteger(token[0]) === null) invalid();
       at += token[0].length;
     }
   }
