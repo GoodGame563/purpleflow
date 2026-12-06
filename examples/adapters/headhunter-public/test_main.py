@@ -33,7 +33,10 @@ def vacancy(vacancy_id="101", description="<p>Build <b>Python</b> tools.</p>"):
 
 
 def listing(page=0, pages=1, found=1, items=None, per_page=100):
-    return {"page": page, "pages": pages, "found": found, "per_page": per_page, "items": [vacancy()] if items is None else items}
+    if items is None:
+        count = min(per_page, max(0, found - page * per_page))
+        items = [vacancy(str(101 + page * per_page + index)) for index in range(count)]
+    return {"page": page, "pages": pages, "found": found, "per_page": per_page, "items": items}
 
 
 def search_input(**extra):
@@ -118,7 +121,7 @@ class PackageTests(unittest.TestCase):
         self.error("HH_BAD_REQUEST", lambda: hh.get_vacancy(hh.Client(Opener()), {"id": "../other", "firstPageOfPass": True}))
 
     def test_search_restart_page_cursor_watermark_terminal_and_new_pass(self):
-        opener = Opener(listing(pages=2, found=101), listing(page=1, pages=2, found=101, items=[vacancy("102")]), listing(items=[] , found=0, pages=0))
+        opener = Opener(listing(pages=2, found=101), listing(page=1, pages=2, found=101, items=[vacancy("201")]), listing(items=[], found=0, pages=0))
         initial = search_input()
         first = hh.search(hh.Client(opener), initial, NOW)
         saved = json.loads(first["next"])
@@ -145,7 +148,7 @@ class PackageTests(unittest.TestCase):
         self.error("HH_BAD_REQUEST", lambda: hh.validate_input("search", search_input(per_page=101)))
 
     def test_truncation_stays_partial_and_cannot_advance_terminal_watermark(self):
-        responses = [listing(page=i, pages=20, found=2501, items=[]) for i in range(20)]
+        responses = [listing(page=i, pages=20, found=2501) for i in range(20)]
         opener = Opener(*responses)
         value = search_input()
         for _ in range(20):
@@ -158,7 +161,7 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(len(opener.requests), 20)
 
     def test_prior_truncation_is_not_erased_by_a_later_shrinking_result(self):
-        opener = Opener(listing(pages=20, found=2501), listing(page=1, pages=2, found=101, items=[]))
+        opener = Opener(listing(pages=20, found=2501), listing(page=1, pages=2, found=101, items=[vacancy("201")]))
         first = hh.search(hh.Client(opener), search_input(), NOW)
         second = hh.search(hh.Client(opener), search_input(cursor=first["next"], firstPageOfPass=False), NOW)
         self.assertEqual(json.loads(second["next"])["phase"], "blocked")
@@ -172,6 +175,62 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(first["items"], second["items"])
         self.assertNotEqual(first["next"], second["next"])
         self.assertEqual(len(opener.requests), 2)
+
+    def test_r2_inconsistent_metadata_never_issues_watermark_and_valid_live_slices_work(self):
+        for body in [
+            listing(found=1, pages=1, per_page=2, items=[]),
+            listing(found=5, pages=1, per_page=2, items=[vacancy()]),
+            listing(found=5, pages=3, per_page=2, items=[vacancy()]),
+            listing(found=0, pages=2, per_page=2, items=[]),
+        ]:
+            opener = Opener(body)
+            reply, diagnostic = self.execute(request(input_value=search_input(per_page=2)), opener)
+            self.assertEqual(reply["state"], "rejected")
+            self.assertNotIn("output", reply, "no new cursor or terminal may escape a rejected slice")
+            self.assertIn("HH_SCHEMA", diagnostic)
+            self.assertEqual(len(opener.requests), 1)
+        # Metadata is checked within each response; a smaller later consistent
+        # live snapshot is allowed, without treating earlier counts as immutable.
+        opener = Opener(listing(found=5, pages=3, per_page=2), listing(page=1, found=3, pages=2, per_page=2))
+        first = hh.search(hh.Client(opener), search_input(per_page=2), NOW)
+        second = hh.search(hh.Client(opener), search_input(per_page=2, cursor=first["next"], firstPageOfPass=False), NOW)
+        self.assertEqual(json.loads(second["next"])["phase"], "watermark")
+        self.assertEqual(len(second["items"]), 1)
+        empty = hh.search(hh.Client(Opener(listing(found=0, pages=0, items=[]))), search_input(), NOW)
+        self.assertEqual(json.loads(empty["next"])["phase"], "watermark")
+
+    def test_r2_closed_window_bounds_and_canonical_rounding_are_checked_before_http(self):
+        value = search_input(date_to="2026-12-05T10:03:00Z", per_page=2)
+        first = hh.search(hh.Client(Opener(listing(found=3, pages=2, per_page=2))), value, NOW)
+        original = json.loads(first["next"])
+        alterations = [
+            {"to": "2026-12-06T10:00:00Z"},  # beyond explicit bound but before now
+            {"to": "2026-12-04T10:00:00Z"},  # cannot shrink the saved explicit bound either
+            {"to": "2026-12-05T10:01:00Z"},
+            {"to": "2026-12-05T10:00:01Z"},
+            {"to": "2026-12-05T10:00:00+00:00"},
+            {"from": "2026-11-30T10:00:00Z"},  # before requested lower bound
+            {"from": "2026-12-01T10:01:00Z"},
+            {"from": "2026-12-01T10:00:00+00:00"},
+            {"from": "2026-12-01T10:05:00Z"},  # cycle zero begins at base_from
+            {"from": original["to"]},
+        ]
+        for change in alterations:
+            opener = Opener()
+            corrupted = hh.canonical({**original, **change})
+            self.error("HH_BAD_REQUEST", lambda: hh.search(hh.Client(opener), {**value, "cursor": corrupted, "firstPageOfPass": False}, NOW))
+            self.assertEqual(len(opener.requests), 0)
+        # A dynamic window may keep its earlier end across a restart, but not a
+        # future or non-rounded end. Neither case may reach HTTP.
+        dynamic = hh.search(hh.Client(Opener(listing(found=3, pages=2, per_page=2))), search_input(per_page=2), NOW)
+        saved = json.loads(dynamic["next"])
+        for change in [{"to": "2026-12-06T12:05:00Z"}, {"to": "2026-12-06T12:00:01Z"}]:
+            opener = Opener()
+            self.error("HH_BAD_REQUEST", lambda: hh.search(hh.Client(opener), search_input(per_page=2, cursor=hh.canonical({**saved, **change}), firstPageOfPass=False), NOW))
+            self.assertEqual(opener.requests, [])
+        opener = Opener(listing(page=1, found=3, pages=2, per_page=2))
+        continued = hh.search(hh.Client(opener), search_input(per_page=2, cursor=dynamic["next"], firstPageOfPass=False), NOW + dt.timedelta(hours=1))
+        self.assertEqual(json.loads(continued["next"])["to"], saved["to"])
 
     def test_captcha_access_rate_not_found_and_schema_stop_without_success(self):
         cases = [(403, b'{"errors":[{"value":"captcha_required"}]}', "HH_CAPTCHA"), (403, b'{}', "HH_ACCESS"), (429, b'private response must not leak', "HH_LIMIT"), (404, b'{}', "HH_NOT_FOUND"), (400, b'{}', "HH_BAD_REQUEST"), (503, b'{}', "HH_UNAVAILABLE")]

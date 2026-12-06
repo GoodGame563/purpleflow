@@ -309,7 +309,13 @@ def search(client, value, now):
         limited = prior["limited"]
         integer(prior["page"], 1, 2000, "HH_BAD_REQUEST")
         old_from, old_to = timestamp(prior["from"]), timestamp(prior["to"])
-        if old_from < base_from or old_from >= old_to or old_to > floor_time(now):
+        if (
+            prior["from"] != iso(old_from) or prior["to"] != iso(old_to)
+            or floor_time(old_from) != old_from or floor_time(old_to) != old_to
+            or old_from < base_from or old_from >= old_to or old_to > floor_time(now)
+            or ("date_to" in value and old_to != end)
+            or (prior["cycle"] == 0 and old_from != base_from)
+        ):
             fail("HH_BAD_REQUEST")
         cycle = prior["cycle"]
         if prior["phase"] == "blocked":
@@ -343,7 +349,17 @@ def search(client, value, now):
         integer(body.get(field))
     if body["page"] != page_no or body["per_page"] != per_page or len(body["items"]) > per_page:
         fail()
-    if body["found"] < len(body["items"]) or (body["pages"] == 0 and body["found"] != 0) or (body["pages"] > 0 and body["page"] >= body["pages"]):
+    # Validate this response's own slice, not counts from a previous request:
+    # live results may shrink/reorder between pages. A contradictory slice cannot
+    # establish an end-of-window checkpoint. HH may cap pages at its depth limit.
+    expected_pages = (body["found"] + per_page - 1) // per_page
+    allowed_pages = {expected_pages}
+    if body["found"] == 0:
+        allowed_pages.add(1)
+    elif body["found"] > 2000:
+        allowed_pages.add((2000 + per_page - 1) // per_page)
+    expected_items = min(per_page, max(0, body["found"] - page_no * per_page))
+    if body["pages"] not in allowed_pages or len(body["items"]) != expected_items:
         fail()
     items = [normalize(item, "search-snippet") for item in body["items"]]
     if len({item["id"] for item in items}) != len(items):

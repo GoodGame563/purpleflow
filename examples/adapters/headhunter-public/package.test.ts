@@ -120,6 +120,23 @@ test('real HH package passes Core inspector/install and installed CLI emits sche
     {},
   );
   assert.deepEqual(terminal.reply.output, { items: [], coverage: 'partial' });
+  const inconsistent = cli(preview, request, { page: 0, pages: 1, per_page: 100, found: 1, items: [] });
+  assert.equal(inconsistent.reply.state, 'rejected');
+  assert.equal(Object.hasOwn(inconsistent.reply, 'output'), false);
+  assert.match(inconsistent.diagnostic, /^HH_SCHEMA\r?\n$/);
+  const damagedWindow = JSON.parse(output.next) as Record<string, unknown>;
+  damagedWindow.to = '2020-01-03T00:00:00Z';
+  const outsideWindow = cli(
+    preview,
+    { ...request, input: { ...(request.input as Record<string, Json>), cursor: JSON.stringify(damagedWindow), firstPageOfPass: false } },
+    {},
+  );
+  assert.equal(outsideWindow.reply.state, 'rejected');
+  assert.equal(Object.hasOwn(outsideWindow.reply, 'output'), false);
+  assert.match(outsideWindow.diagnostic, /^HH_BAD_REQUEST\r?\n$/);
+  const knownEmpty = cli(preview, request, { page: 0, pages: 0, per_page: 100, found: 0, items: [] });
+  assert.equal(knownEmpty.reply.state, 'succeeded');
+  assert.equal((knownEmpty.reply.output as { items: unknown[] }).items.length, 0);
   const detailRequest = { ...request, key: 'hh-fixture-detail', operation: 'get', input: { id: '101', firstPageOfPass: true } };
   const detail = cli(preview, detailRequest, { id: '101', name: 'Инженер', description: '<p>Разработка инструментов</p>' });
   assert.equal(detail.reply.state, 'succeeded');
