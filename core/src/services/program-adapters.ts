@@ -6,7 +6,7 @@ import type { ProgramAdapterConnection, ProgramAdapterRegistration } from '../mo
 import { AdapterConnectionStore } from '../adapters/connections.js';
 import { inspect, install, verifyInstalledPackage } from '../adapters/packages.js';
 import { canonical, validate } from '../adapters/schema.js';
-import { AdapterService, type AdapterServiceConnection } from '../adapters/service.js';
+import { AdapterService, type AdapterServiceConnection, type AdapterServicePorts } from '../adapters/service.js';
 import { invoke, type AdapterOwnedInvocation } from '../adapters/transport.js';
 import type { LocalOwnerPort } from '../windows-receipts.js';
 import type { ProjectMembersService } from './project-members.js';
@@ -55,6 +55,8 @@ export class ProgramAdapters {
       members(): ProjectMembersService;
       gitHead(root: string): Promise<string>;
       secrets?: AdapterSecretPort;
+      /** Private host qualification mapping, shared by owner/agent/stage calls. Never renderer input. */
+      jobTargets?: AdapterServicePorts['jobTargets'];
     },
   ) {
     this.connections = new AdapterConnectionStore(ports.dataDir);
@@ -63,6 +65,7 @@ export class ProgramAdapters {
       invoke(preview, request, group, events, admission, ports.owner, ownedInvocation);
     this.operations = new AdapterService(ports.dataDir, {
       authorizedHost: ports.authorizedHost,
+      jobTargets: ports.jobTargets,
       resolve: async (ctx, binding, purpose) => this.resolve(ctx, binding, purpose),
       authorizeSpawn: (ctx, binding, snapshot, dispatch) => {
         if (!this.accepting && dispatch?.method !== 'status') fail('ADAPTER_SERVICE_CLOSING');

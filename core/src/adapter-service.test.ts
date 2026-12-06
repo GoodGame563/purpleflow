@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1582,4 +1582,122 @@ test('trade submit checks the scenario, amount ceiling, currency, verified facts
   });
   assert.equal(foreignCancel.state, 'blocked');
   assert.equal(effects, 4);
+});
+
+const jobTarget = createHash('sha256').update('verified-provider/canonical-account/vacancy-1').digest('hex');
+const jobCall = (intent: string, text = 'resume-v1') => ({ connectionId: id, revision: 'r1', operation: 'reply', input: { text }, intent });
+const jobResolver: NonNullable<AdapterServicePorts['jobTargets']> = {
+  resolve: () => jobTarget,
+  legacy: () => 'unavailable',
+};
+
+test('qualified job target holds across resume versions, connection aliases, projects and journal restart without public disclosure', async (t) => {
+  const f = fixture(t, 'automatic', false, true, false, true);
+  await f.service.close();
+  let service = f.createService({ jobTargets: jobResolver });
+  const first = await service.submit(owner, jobCall('job-first'));
+  assert.equal(first.state, 'unknown');
+  assert.equal('domainTargetKey' in first, false);
+  assert.equal(f.effects(), 1);
+  await service.close();
+  service = f.createService({ jobTargets: jobResolver });
+  t.after(() => service.close());
+  const alias = randomUUID();
+  f.connection.rights.push({ ...f.connection.rights[0], connectionId: alias });
+  new AdapterPolicyStore(f.profile).write('project-b', { version: 1, epoch: 1, git: {}, trade: [] });
+  await assert.rejects(
+    service.submit({ ...owner, project: 'project-b' }, { ...jobCall('job-second', 'resume-v2'), connectionId: alias }),
+    (error) => error instanceof AdapterServiceError && error.code === 'JOB_TARGET_CONFLICT' && !String(error).includes(owner.project),
+  );
+  assert.equal(f.effects(), 1);
+  assert.equal((await service.list(owner)).length, 1);
+});
+
+test('known job success permits a new material version and the private target key is immutable', async (t) => {
+  const f = fixture(t, 'automatic');
+  await f.service.close();
+  const service = f.createService({ jobTargets: jobResolver });
+  t.after(() => service.close());
+  const first = await service.submit(owner, jobCall('job-success'));
+  assert.equal(first.state, 'succeeded');
+  assert.equal((await service.submit(owner, jobCall('job-new-material', 'resume-v2'))).state, 'succeeded');
+  const journal = (service as unknown as { journal: AdapterJournal }).journal;
+  const record = journal.get(first.key);
+  assert.equal(record.domainTargetKey, jobTarget);
+  record.domainTargetKey = 'a'.repeat(64);
+  assert.throws(
+    () => journal.save(record),
+    (error) => error instanceof AdapterJournalError && error.code === 'JOURNAL_CORRUPT',
+  );
+  assert.equal(journal.get(first.key).domainTargetKey, jobTarget);
+});
+
+test('legacy unresolved job identity cannot be skipped when a new qualified intent changes materials', async (t) => {
+  const f = fixture(t, 'automatic', false, true, false, true);
+  const legacy = await f.service.submit(owner, jobCall('legacy-job'));
+  assert.equal(legacy.state, 'unknown');
+  await f.service.close();
+  const resolver = { ...jobResolver };
+  const service = f.createService({ jobTargets: resolver });
+  t.after(() => service.close());
+  await assert.rejects(
+    service.submit(owner, jobCall('after-legacy', 'resume-v2')),
+    (error) => error instanceof AdapterServiceError && error.code === 'JOB_TARGET_UNAVAILABLE',
+  );
+  assert.equal(f.effects(), 1);
+  resolver.legacy = () => {
+    throw new Error('FOREIGN_PROFILE_PATH_AND_ACCOUNT');
+  };
+  await assert.rejects(
+    service.submit(owner, jobCall('legacy-lookup-failure', 'resume-v3')),
+    (error) => error instanceof AdapterServiceError && error.code === 'JOB_TARGET_UNAVAILABLE' && !String(error).includes('FOREIGN_'),
+  );
+  assert.equal((await service.reconcile(owner, legacy.key)).state, 'unknown', 'Existing read-only status remains available');
+  assert.equal(f.effects(), 1);
+  resolver.legacy = () => null; // Trusted resolver has now proved that this old row is an ordinary non-job operation.
+  assert.equal((await service.submit(owner, jobCall('after-ordinary-classification', 'resume-v4'))).state, 'succeeded');
+  assert.equal(f.effects(), 2);
+});
+
+test('a late qualified job hold is checked after secret resolution and before one-use consent or spawn', async (t) => {
+  const f = fixture(t, 'ask');
+  await f.service.close();
+  const service = f.createService({ jobTargets: jobResolver });
+  t.after(() => service.close());
+  const asked = await service.submit(owner, jobCall('job-ask'));
+  assert.equal(asked.state, 'ask');
+  let release!: () => void;
+  let entered!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  f.connection.secrets = async (method) => {
+    if (method === 'execute') {
+      entered();
+      await gate;
+    }
+    return {};
+  };
+  const approval = service.decide(owner, asked.key, asked.seq, true);
+  await started;
+  const journal = (service as unknown as { journal: AdapterJournal }).journal;
+  const held = journal.get(asked.key);
+  held.row.key = randomUUID();
+  held.row.context.project = 'project-b';
+  held.row.call.intent = 'foreign-pending';
+  held.row.call.input = { text: 'different-resume' };
+  held.inputHash = createHash('sha256').update(canonical(held.row.call.input)).digest('hex');
+  held.row.state = 'unknown';
+  held.attempts = [];
+  delete held.activeAttemptId;
+  journal.create(held);
+  release();
+  await approval;
+  assert.equal(f.effects(), 0);
+  const current = journal.get(asked.key);
+  assert.equal(current.row.code, 'JOB_TARGET_CONFLICT');
+  assert.equal(current.consent?.consumed, false);
 });

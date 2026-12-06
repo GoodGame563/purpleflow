@@ -45,6 +45,8 @@ export interface AdapterJournalRecord {
   packageId: string;
   retry: { intervalMs: number; limit: number; status: boolean; idempotency: 'none' | 'key' };
   activeAttemptId?: string;
+  /** Private host-qualified provider/account/vacancy hash; excludes project and material versions. */
+  domainTargetKey?: string;
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -74,6 +76,7 @@ function parseRecord(value: unknown, key: string): AdapterJournalRecord {
     'packageId',
     'retry',
     'activeAttemptId',
+    'domainTargetKey',
   ]);
   const rowKeys = new Set(['key', 'seq', 'state', 'call', 'context', 'code', 'externalId', 'url', 'output', 'facts', 'artifactIds']);
   const callKeys = new Set(['connectionId', 'revision', 'operation', 'input', 'intent']);
@@ -106,6 +109,7 @@ function parseRecord(value: unknown, key: string): AdapterJournalRecord {
     !Array.isArray(v.attempts) ||
     !Array.isArray(v.policyEpoch) ||
     v.policyEpoch.some((epoch) => typeof epoch !== 'string') ||
+    (v.domainTargetKey !== undefined && (typeof v.domainTargetKey !== 'string' || !/^[a-f0-9]{64}$/.test(v.domainTargetKey))) ||
     !['read', 'write'].includes(v.access ?? '') ||
     typeof v.inputHash !== 'string' ||
     !/^[0-9a-f]{64}$/.test(v.inputHash) ||
@@ -326,7 +330,8 @@ export class AdapterJournal {
 
   save(record: AdapterJournalRecord): void {
     this.assertOpen();
-    this.get(record.row.key);
+    const previous = this.get(record.row.key);
+    if (previous.domainTargetKey !== record.domainTargetKey) throw new AdapterJournalError('JOURNAL_CORRUPT');
     const contents = JSON.stringify(record);
     parseRecord(JSON.parse(contents), record.row.key);
     this.writeRecord(this.recordPath(record.row.key), contents);

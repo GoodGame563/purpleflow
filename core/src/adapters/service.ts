@@ -33,6 +33,8 @@ export type AdapterServiceErrorCode =
   | 'POLICY_FORBIDDEN'
   | 'INPUT_NOT_ALLOWED'
   | 'OUTCOME_UNKNOWN'
+  | 'JOB_TARGET_UNAVAILABLE'
+  | 'JOB_TARGET_CONFLICT'
   | 'RETRY_UNSAFE'
   | 'OPERATION_NOT_FOUND'
   | 'SEQUENCE';
@@ -90,6 +92,12 @@ export interface AdapterServicePorts {
   cancel?(key: string): Promise<void>;
   /** Unsupported coordinators must never resume behind their run authority. */
   canResume?(context: AdapterContext): boolean;
+  /** Trusted qualification lookup. Null is a known ordinary operation, never an unknown job identity. */
+  jobTargets?: {
+    resolve(context: AdapterContext, binding: AdapterBinding, connection: AdapterServiceConnection): string | null;
+    /** Existing unresolved rows without a key must be explicitly classified, never silently skipped. */
+    legacy(record: Readonly<AdapterJournalRecord>): string | null | 'unavailable';
+  };
   clock?: AdapterServiceClock;
 }
 export interface AdapterTrustedRetryDetails {
@@ -546,6 +554,7 @@ export class AdapterService implements AdapterOperations {
                     current.row.call.input,
                   );
                   const facts = current.row.facts;
+                  this.assertJobTarget(current, connection);
                   if (mayHaveSent(current)) {
                     const contract = this.ports.trustedRetry;
                     if (
@@ -930,6 +939,32 @@ export class AdapterService implements AdapterOperations {
     if (conflict) throw new AdapterServiceError('CONFLICT');
   }
 
+  private jobTarget(context: AdapterContext, call: AdapterBinding, connection: AdapterServiceConnection): string | null {
+    const key = this.ports.jobTargets ? this.ports.jobTargets.resolve(context, call, connection) : null;
+    if (key !== null && (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key))) throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
+    return key;
+  }
+
+  private assertJobTarget(record: AdapterJournalRecord, connection: AdapterServiceConnection, creating = false): string | null {
+    const key = this.jobTarget(record.row.context, record.row.call, connection);
+    if (!creating && key !== (record.domainTargetKey ?? null)) throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
+    if (key === null) return null;
+    for (const candidate of this.journal.list()) {
+      if (candidate.row.key === record.row.key || !holdsEquivalent(candidate)) continue;
+      let target: string | null;
+      try {
+        target = candidate.domainTargetKey ?? this.ports.jobTargets!.legacy(candidate);
+      } catch {
+        throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
+      }
+      if (target === 'unavailable' || (target !== null && (typeof target !== 'string' || !/^[a-f0-9]{64}$/.test(target))))
+        throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
+      // Only a safe global code leaves this profile-wide scan. Never foreign context, paths or materials.
+      if (target === key) throw new AdapterServiceError('JOB_TARGET_CONFLICT');
+    }
+    return key;
+  }
+
   private async begin(ctx: AdapterContext, call: AdapterCall): Promise<AdapterOperationRow> {
     const findIntent = () =>
       this.journal
@@ -978,7 +1013,7 @@ export class AdapterService implements AdapterOperations {
       context: { ...ctx },
       artifactIds: [],
     };
-    const record = this.journal.create({
+    const candidate: Omit<AdapterJournalRecord, 'version'> = {
       row,
       inputHash: hash(call.input),
       config: connection.config,
@@ -999,7 +1034,12 @@ export class AdapterService implements AdapterOperations {
         status: operation.status,
         idempotency: operation.idempotency,
       },
-    });
+    };
+    if (access === 'write') {
+      const target = this.assertJobTarget({ version: 1, ...candidate }, connection, true);
+      if (target !== null) candidate.domainTargetKey = target;
+    }
+    const record = this.journal.create(candidate);
     if (access === 'write' && !this.ports.invokeVerified) {
       record.row.state = 'blocked';
       record.row.code = 'STOP_UNVERIFIED';
