@@ -21,6 +21,7 @@ import { GraphEditor } from './GraphEditor';
 import { RunDetails, STATUS, runStatus } from './RunDetails';
 import { InstructionDocuments, InstructionSelection, InstructionView } from './Instructions';
 import { Schedules } from './Schedules';
+import { ProgramAdapters } from './ProgramAdapters';
 import { prepareScheduleNavigation } from './schedule-navigation';
 import { HarnessOperations, hasUnlimitedCycles, isOrdinaryRun, type HarnessOperation, type HarnessRequest } from './operations';
 
@@ -817,6 +818,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
               </>
             )
           )}
+          {project && <ProgramAdapters key={project} projectPath={project} api={bridge.core} />}
           {project && (
             <Schedules
               project={project}
