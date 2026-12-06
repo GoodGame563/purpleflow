@@ -725,7 +725,14 @@ export class HarnessService {
           await new Promise((resolve) => setTimeout(resolve, 25));
           continue;
         }
-        if (!strictLegacy) {
+        const pendingBytes =
+          graphLock && savedRun && ownerText === `${owner}\nHARNESS_GRAPH_V2` ? fs.readFileSync(this.file(id), 'utf8') : undefined;
+        const pendingRecovery =
+          pendingBytes !== undefined &&
+          savedRun &&
+          JSON.stringify(JSON.parse(pendingBytes)) === JSON.stringify(savedRun) &&
+          (await this.pendingInstructionWait(savedRun));
+        if (!strictLegacy && !pendingRecovery) {
           throw new Error(
             knownV2 || !Number.isSafeInteger(owner) || owner <= 0
               ? 'Harness graph lock is quarantined; manual verification required'
@@ -743,8 +750,15 @@ export class HarnessService {
         }
         try {
           fs.writeFileSync(recoveryFd, String(process.pid));
+          if (
+            pendingRecovery &&
+            (!(await this.pendingInstructionWait(this.load(id)!)) ||
+              fs.readFileSync(this.file(id), 'utf8') !== pendingBytes ||
+              this.graphFenceFault(id))
+          )
+            throw new Error('Pending instruction wait changed during lock recovery; manual verification required', { cause: error });
           const current = fs.readFileSync(lock, 'utf8');
-          if (current !== ownerText || alive(Number(current)))
+          if (current !== ownerText || alive(owner) || (pendingRecovery && fs.readFileSync(this.file(id), 'utf8') !== pendingBytes))
             throw new Error('Harness lock owner changed during recovery; manual verification required', { cause: error });
           fs.unlinkSync(lock);
         } finally {
@@ -948,6 +962,77 @@ export class HarnessService {
     return snapshot;
   }
 
+  private async pendingInstructionWait(run: HarnessRun): Promise<boolean> {
+    try {
+      if (
+        !run ||
+        run.workflow.version !== 2 ||
+        run.cycle !== 1 ||
+        run.attempts.length !== 1 ||
+        run.status !== 'waiting' ||
+        run.ownerPid !== undefined ||
+        run.stop ||
+        run.background ||
+        run.joint ||
+        run.selection ||
+        run.candidateSha ||
+        run.quarantineReason ||
+        run.storageFault ||
+        this.graphFenceFault(run.id) ||
+        this.graphFaults.has(run.id) ||
+        Boolean(this.pendingGraphLaunches.get(run.id)?.size) ||
+        Boolean(this.graphSettlements.get(run.id)?.size) ||
+        Boolean(this.graphNoSpawn.get(run.id)?.size) ||
+        this.uncertainLocks.has(run.id) ||
+        this.retainedLocks.has(run.id) ||
+        !this.instructions?.pendingWait ||
+        run.workflow.stages.some((stage) => stage.kind !== 'program' || stage.pageImport)
+      )
+        return false;
+      const rows = this.stages(run);
+      if (
+        rows.length !== run.workflow.stages.length ||
+        !run.attempts[0].instructionSnapshot ||
+        !rows.some((row) => row.status === 'waiting')
+      )
+        return false;
+      for (const row of rows) {
+        if (
+          !['pending', 'waiting'].includes(row.status) ||
+          row.ownerPid !== undefined ||
+          row.launchState !== undefined ||
+          row.agentExecution ||
+          row.backgroundProgram ||
+          row.assignment ||
+          row.jointCheck ||
+          row.unknown !== undefined ||
+          row.evidence ||
+          row.finishedAt ||
+          row.returned !== undefined ||
+          row.stdout !== undefined ||
+          row.stderr !== undefined ||
+          row.exitCode !== undefined ||
+          row.durationMs !== undefined ||
+          row.events !== undefined ||
+          row.tools.length ||
+          row.artifacts.length ||
+          (row.sha !== undefined && row.sha !== run.baseSha)
+        )
+          return false;
+        if (row.status === 'waiting') {
+          const stage = run.workflow.stages.find((stage) => stage.id === row.stageId)!;
+          if (run.workflow.edges.some((edge) => edge.to === row.stageId) || !(await this.instructions.pendingWait(run, stage, row)))
+            return false;
+        } else if (row.instructionGate !== undefined || row.startedAt !== undefined) return false;
+      }
+      this.checkProgramTrust(run.projectPath, run.workflow);
+      const revision = await this.revision(run.projectPath);
+      return revision.clean && revision.sha === run.baseSha;
+    } catch {
+      return false;
+    }
+  }
+
   async get(id: string): Promise<HarnessRun | null> {
     const run = this.load(id);
     // Read active process snapshots without racing its writer. Waiting/finished inspection uses the same lock as mutations.
@@ -977,6 +1062,27 @@ export class HarnessService {
         waited += 25;
       }
       if (fs.existsSync(lock)) {
+        let header = '';
+        try {
+          header = fs.readFileSync(lock, 'utf8');
+        } catch {
+          /* Ordinary quarantine diagnostics handle unreadable headers below. */
+        }
+        const pendingOwner = Number(header.split('\n')[0]);
+        if (
+          Number.isSafeInteger(pendingOwner) &&
+          pendingOwner > 0 &&
+          header === `${pendingOwner}\nHARNESS_GRAPH_V2` &&
+          !alive(pendingOwner) &&
+          (await this.pendingInstructionWait(run))
+        ) {
+          try {
+            await this.locked(id, async () => {}, true);
+            return this.get(id);
+          } catch {
+            /* Preserve the ordinary read-only quarantine below. */
+          }
+        }
         const reason = (() => {
           try {
             const ownerText = fs.readFileSync(lock, 'utf8');
@@ -997,6 +1103,17 @@ export class HarnessService {
         this.graphFaults.has(id) || Boolean(this.graphSettlements.get(id)?.size) || Boolean(this.graphNoSpawn.get(id)?.size);
       const fenceFault = this.graphFenceFault(id);
       if (fenceFault && !localRecovery) return this.quarantineGraphSnapshot(run, fenceFault);
+      // Stable zero-issued instruction waits are read-only. Polling should not
+      // create a write lock that an ordinary host restart could strand.
+      if (
+        !fs.existsSync(`${lock}.recovery`) &&
+        (await this.pendingInstructionWait(run)) &&
+        !fs.existsSync(lock) &&
+        !fs.existsSync(`${lock}.recovery`) &&
+        !this.graphFenceFault(id) &&
+        JSON.stringify(this.load(id)) === JSON.stringify(run)
+      )
+        return run;
     }
     const graphNeedsInspection =
       run.workflow.version === 2 &&

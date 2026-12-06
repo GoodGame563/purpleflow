@@ -31,6 +31,8 @@ export interface HarnessInstructionPort {
   ): Promise<InstructionGate>;
   guard(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult, finalize: () => boolean): InstructionGate;
   executionText(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult): string;
+  /** Existing, exact pending formal question only; no capture, analysis or consume. */
+  pendingWait?(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult): Promise<boolean>;
   answer(
     projectPath: string,
     run: HarnessRun,
@@ -298,6 +300,37 @@ export class HarnessInstructions implements HarnessInstructionPort {
     const snapshot = await this.snapshot(projectPath, run, cycle);
     if (!snapshot) return { revision: this.store().revision, order: run.request, questions: [] };
     return { ...this.store().questions(snapshot.id), order: snapshot.order };
+  }
+
+  async pendingWait(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult): Promise<boolean> {
+    try {
+      const snapshot = await this.snapshot(run.projectPath, run, run.cycle);
+      if (!snapshot || stage.kind !== 'program' || row.instructionGate?.state !== 'waiting') return false;
+      const action = this.action(run, stage, row);
+      const store = this.store();
+      const input = store.analysisInput(action);
+      const question = store.questions(snapshot.id).questions.find((entry) => entry.id === row.instructionGate!.question);
+      if (
+        !question ||
+        question.status !== 'pending' ||
+        question.mode !== 'formal' ||
+        question.snapshot !== snapshot.id ||
+        question.attempt !== action.attempt ||
+        question.stage !== action.stage ||
+        question.actionId !== action.actionId ||
+        question.scope !== action.scope ||
+        question.effectHash !== input.effectHash ||
+        question.orderHash !== input.orderHash ||
+        question.planHash !== input.planHash
+      )
+        return false;
+      // The pure evaluation also detects consume and a forged/stale question ID
+      // without creating the question that would match a different action key.
+      const gate = store.peekFormal?.(action);
+      return gate?.state === 'waiting' && gate.question.id === question.id;
+    } catch {
+      return false;
+    }
   }
 
   async answer(

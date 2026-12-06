@@ -178,6 +178,8 @@ export interface InstructionService {
   gate(action: InstructionAction): InstructionGate;
   /** Deterministic known-operation path; never invokes the semantic checker. */
   gateFormal(action: InstructionAction): InstructionGate;
+  /** Read-only formal evaluation; never persists a question or consumes an action. */
+  peekFormal?(action: InstructionAction): InstructionGate;
   guardedFormal(action: InstructionAction, finalize: () => boolean): InstructionGate;
   /** Checks only owner-annotated transmission facts, not arbitrary document semantics. */
   gateDisclosure(action: InstructionAction): InstructionGate;
@@ -963,6 +965,13 @@ export function createInstructionService(options: InstructionServiceOptions): In
         return evaluation.gate;
       } catch (error) {
         return { state: 'unavailable', reason: `instruction-disclosure-gate-failed: ${(error as Error).message}` };
+      }
+    },
+    peekFormal(action) {
+      try {
+        return evaluate(action, 'formal').gate;
+      } catch (error) {
+        return { state: 'unavailable', reason: `instruction-formal-gate-failed: ${(error as Error).message}` };
       }
     },
     gateFormal(action) {

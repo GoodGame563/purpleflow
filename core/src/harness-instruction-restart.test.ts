@@ -1,0 +1,357 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test, type TestContext } from 'node:test';
+import { Orchestrator } from './orchestrator.js';
+import type { HarnessRun, CoreSettings } from './types.js';
+
+const repository = fileURLToPath(new URL('../../', import.meta.url));
+async function fixture(t: TestContext) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hir-'));
+  const project = path.join(dir, 'p'),
+    data = path.join(dir, 'd');
+  fs.mkdirSync(project);
+  const config = path.join(dir, 'gitconfig');
+  fs.writeFileSync(config, '[user]\nname = Restart Test\nemail = test@example.invalid\n');
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1' };
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: project, env, windowsHide: true });
+  git('init', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(project, 'base.txt'), 'base');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  const script = path.join(dir, 'hold.mts');
+  fs.writeFileSync(
+    script,
+    `
+import fs from 'node:fs';
+import { Orchestrator } from ${JSON.stringify(new URL('./orchestrator.ts', import.meta.url).href)};
+const core = new Orchestrator({ dataDir:${JSON.stringify(data)}, promptsDir:${JSON.stringify(path.join(repository, 'core/prompts'))}, env:process.env,
+  getSettings:()=>({toolPaths:{git:'git'}}), runners:{codex:async()=>{throw Error('No model');}} });
+const p=${JSON.stringify(project)};
+await core.attachProject(p);
+await core.saveHarnessInstructionDocument(p,0,{id:'rule',level:'global',text:'Use another command.',
+  rules:[{key:'command',scope:'route',value:'another-command',quote:'Use another command.'}]});
+const program=id=>({id,title:id,role:'checks',kind:'program',command:process.execPath,
+  args:['-e',"require('fs').appendFileSync('.harness/"+id+"','x')"],timeoutMs:10000,isolation:'trusted-host'});
+const graph={version:2,name:'Pending restart',stages:[program('route'),program('join')],edges:[{from:'route',to:'join',on:'pass'}]};
+await core.saveHarnessWorkflow(p,graph);
+const run=await core.harness.start(p,'Write each marker once',graph);
+if(run.status!=='waiting')throw Error('Expected owner question');
+// Hold the actual existing inspection/transition lock, then let the parent kill
+// this process. No synthetic PID or fake command/native receipt is used.
+await core.harness['graphLocked'](run.id,async()=>{
+  console.log(JSON.stringify(run));
+  setInterval(()=>{},1000);
+  await new Promise(()=>{});
+});
+`,
+  );
+  const child = spawn(process.execPath, ['--import', 'tsx', script], {
+    cwd: repository,
+    env,
+    windowsHide: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '',
+    stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (text: string) => {
+    stderr += text;
+  });
+  const ready = new Promise<HarnessRun>((resolve, reject) => {
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (text: string) => {
+      output += text;
+      if (output.includes('\n')) {
+        try {
+          resolve(JSON.parse(output.trim()) as HarnessRun);
+        } catch (error) {
+          reject(error);
+        }
+      }
+    });
+    child.on('error', reject);
+    child.on('exit', () => {
+      if (!output) reject(new Error('Child exited before locked wait: ' + stderr));
+    });
+  });
+  const timeout = setTimeout(() => child.kill('SIGKILL'), 30000);
+  let core: Orchestrator | undefined;
+  t.after(() => {
+    clearTimeout(timeout);
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    core?.kernel.closeMemoryServices();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const run = await ready;
+  const file = path.join(data, 'harness', 'runs', run.id + '.json'),
+    lock = file + '.lock';
+  assert.equal(fs.readFileSync(lock, 'utf8'), child.pid + '\nHARNESS_GRAPH_V2');
+  const ended = once(child, 'close');
+  child.kill('SIGKILL');
+  await ended;
+  clearTimeout(timeout);
+  const open = () => {
+    core?.kernel.closeMemoryServices();
+    core = new Orchestrator({
+      dataDir: data,
+      promptsDir: path.join(repository, 'core/prompts'),
+      env,
+      getSettings: () => ({ toolPaths: { git: 'git' } }) as CoreSettings,
+      runners: {
+        codex: async () => {
+          throw Error('No model');
+        },
+      },
+    });
+    return core;
+  };
+  return {
+    dir,
+    project,
+    data,
+    file,
+    lock,
+    run,
+    open,
+    registry: path.join(data, 'instructions', 'v1.json'),
+    marker: (stage: string) => path.join(project, '.harness', stage),
+  };
+}
+
+test('killed pending inspection reopens its exact question without effects and owner allow issues each marker once', async (t) => {
+  const f = await fixture(t),
+    runBytes = fs.readFileSync(f.file),
+    registry = fs.readFileSync(f.registry);
+  const core = f.open();
+  const waiting = await core.getHarnessRun(f.run.id);
+  assert.equal(waiting?.status, 'waiting');
+  assert.equal(waiting.quarantineReason, undefined);
+  assert.equal(fs.existsSync(f.lock), false);
+  assert.deepEqual(fs.readFileSync(f.file), runBytes);
+  assert.deepEqual(fs.readFileSync(f.registry), registry);
+  // Repeated stable reads must not write even a transient polling lock.
+  Object.defineProperty(core.harness, 'writeLockHeader', {
+    value: () => {
+      throw Error('readonly polling acquired a write lock');
+    },
+    configurable: true,
+  });
+  assert.equal((await core.getHarnessRun(f.run.id))?.quarantineReason, undefined);
+  assert.equal((await core.listHarnessRuns(f.project))[0]?.quarantineReason, undefined);
+  assert.equal(fs.existsSync(f.lock), false);
+  assert.equal(fs.existsSync(f.marker('route')), false);
+  assert.equal(fs.existsSync(f.marker('join')), false);
+  const next = f.open();
+  const questions = await next.getHarnessInstructionQuestions(f.project, f.run.id, 1),
+    question = questions.questions[0]!;
+  assert.equal(question.status, 'pending');
+  await next.answerHarnessInstructionQuestion(
+    f.project,
+    f.run.id,
+    1,
+    f.run.attempts[0]!.stages[0]!.executionId!,
+    question.id,
+    questions.revision,
+    true,
+  );
+  let done = await next.getHarnessRun(f.run.id);
+  const deadline = Date.now() + 15000;
+  while (done?.status === 'running' && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    done = await next.getHarnessRun(f.run.id);
+  }
+  assert.equal(done?.status, 'passed');
+  assert.equal(fs.readFileSync(f.marker('route'), 'utf8'), 'x');
+  assert.equal(fs.readFileSync(f.marker('join'), 'utf8'), 'x');
+  await assert.rejects(() =>
+    next.answerHarnessInstructionQuestion(
+      f.project,
+      f.run.id,
+      1,
+      f.run.attempts[0]!.stages[0]!.executionId!,
+      question.id,
+      questions.revision,
+      true,
+    ),
+  );
+});
+
+test('pending lock recovery rejects ambiguous headers, issued or unknown state, stale action and non-open proof without changing registry', async (t) => {
+  const f = await fixture(t),
+    raw = fs.readFileSync(f.file),
+    header = fs.readFileSync(f.lock),
+    registry = fs.readFileSync(f.registry);
+  const mutations: [string, (run: HarnessRun) => void][] = [
+    [
+      'issued',
+      (run) => {
+        run.attempts[0]!.stages[0]!.launchState = 'issued';
+      },
+    ],
+    [
+      'unknown',
+      (run) => {
+        run.attempts[0]!.stages[0]!.unknown = true;
+      },
+    ],
+    [
+      'agent-record',
+      (run) => {
+        Object.assign(run.attempts[0]!.stages[0]!, { agentExecution: { backend: 'unknown' } });
+      },
+    ],
+    [
+      'changed-action',
+      (run) => {
+        run.workflow.stages[0]!.timeoutMs++;
+      },
+    ],
+    [
+      'changed-question',
+      (run) => {
+        run.attempts[0]!.stages[0]!.instructionGate!.question = 'missing-question';
+      },
+    ],
+    [
+      'stale-owner',
+      (run) => {
+        run.ownerPid = 123;
+      },
+    ],
+    [
+      'external',
+      (run) => {
+        const stage = run.workflow.stages[0]!;
+        run.workflow.stages[0] = {
+          id: stage.id,
+          title: stage.title,
+          role: 'checks',
+          kind: 'external',
+          timeoutMs: stage.timeoutMs,
+          profile: { model: 'gpt-6.1-sol', effort: 'high', instructions: '', skills: [], tools: [] },
+        };
+      },
+    ],
+  ];
+  for (const [name, mutate] of mutations)
+    await t.test(name, async () => {
+      const run = JSON.parse(raw.toString()) as HarnessRun;
+      mutate(run);
+      fs.writeFileSync(f.file, JSON.stringify(run));
+      fs.writeFileSync(f.lock, header);
+      const before = fs.readFileSync(f.file),
+        core = f.open();
+      const got = await core.getHarnessRun(run.id);
+      assert.ok(got?.quarantineReason);
+      assert.deepEqual(fs.readFileSync(f.lock), header);
+      assert.deepEqual(fs.readFileSync(f.file), before);
+      assert.deepEqual(fs.readFileSync(f.registry), registry);
+      assert.equal(fs.existsSync(f.marker('route')), false);
+    });
+  fs.writeFileSync(f.file, raw);
+  for (const suffix of ['', '\nGRAPH_WRITE_PENDING', '\nHARNESS_GRAPH_V2\nextra']) {
+    const bad = header.toString().split('\n')[0] + suffix;
+    fs.writeFileSync(f.lock, bad);
+    assert.ok((await f.open().getHarnessRun(f.run.id))?.quarantineReason);
+    assert.equal(fs.readFileSync(f.lock, 'utf8'), bad);
+    assert.deepEqual(fs.readFileSync(f.registry), registry);
+  }
+  fs.writeFileSync(f.lock, header);
+  fs.writeFileSync(f.file + '.dirty', 'unresolved write');
+  assert.ok((await f.open().getHarnessRun(f.run.id))?.quarantineReason);
+  assert.deepEqual(fs.readFileSync(f.lock), header);
+  fs.unlinkSync(f.file + '.dirty');
+  for (const status of ['allowed-once', 'follow-rule', 'forged-id', 'consumed'] as const)
+    await t.test(status, async () => {
+      const core = f.open();
+      core.kernel.closeMemoryServices();
+      const state = JSON.parse(registry.toString());
+      if (status === 'forged-id') {
+        state.questions[0].id = 'altered-question-id';
+        const run = JSON.parse(raw.toString());
+        run.attempts[0].stages[0].instructionGate.question = 'altered-question-id';
+        fs.writeFileSync(f.file, JSON.stringify(run));
+      } else if (status === 'consumed') {
+        // Preserve pending question while simulating the crash window after consumption.
+        const q = state.questions[0];
+        const fields = {
+          attempt: q.attempt,
+          snapshot: q.snapshot,
+          orderHash: q.orderHash,
+          planHash: q.planHash,
+          stage: q.stage,
+          actionId: q.actionId,
+          scope: q.scope,
+          effectHash: q.effectHash,
+        };
+        const canonical = JSON.stringify(Object.fromEntries(Object.entries(fields).sort(([a], [b]) => a.localeCompare(b))));
+        const { createHash } = await import('node:crypto');
+        state.consumed.push(createHash('sha256').update(canonical).digest('hex'));
+      } else state.questions[0].status = status;
+      fs.writeFileSync(f.registry, JSON.stringify(state));
+      fs.writeFileSync(f.lock, header);
+      const before = fs.readFileSync(f.registry),
+        reopened = f.open(),
+        got = await reopened.getHarnessRun(f.run.id);
+      assert.ok(got?.quarantineReason);
+      assert.deepEqual(fs.readFileSync(f.registry), before);
+      assert.equal(reopened.kernel.getMemoryServices().instructions.revision, JSON.parse(before.toString()).rev);
+      assert.deepEqual(fs.readFileSync(f.lock), header);
+      assert.equal(fs.existsSync(f.marker('route')), false);
+      f.open().kernel.closeMemoryServices();
+      fs.writeFileSync(f.registry, registry);
+      fs.writeFileSync(f.file, raw);
+    });
+});
+
+test('recovery election refuses an owner or run change without deleting the changed lock or executing', async (t) => {
+  const f = await fixture(t),
+    raw = fs.readFileSync(f.file),
+    header = fs.readFileSync(f.lock),
+    registry = fs.readFileSync(f.registry);
+  for (const mode of ['owner', 'run'] as const)
+    await t.test(mode, async (sub) => {
+      fs.writeFileSync(f.file, raw);
+      fs.writeFileSync(f.lock, header);
+      const core = f.open();
+      let changed = false;
+      if (mode === 'owner') {
+        const read = fs.readFileSync;
+        sub.mock.method(fs, 'readFileSync', (...args: unknown[]) => {
+          if (args[0] === f.lock && fs.existsSync(f.lock + '.recovery') && !changed) {
+            changed = true;
+            fs.writeFileSync(f.lock, process.pid + '\nHARNESS_GRAPH_V2');
+          }
+          return Reflect.apply(read, fs, args);
+        });
+      } else {
+        const revision = Reflect.get(core.harness, 'revision').bind(core.harness) as (
+          p: string,
+        ) => Promise<{ sha: string; clean: boolean }>;
+        Object.defineProperty(core.harness, 'revision', {
+          value: async (p: string) => {
+            if (fs.existsSync(f.lock + '.recovery') && !changed) {
+              changed = true;
+              const run = JSON.parse(raw.toString());
+              run.attempts[0].stages[0].unknown = true;
+              fs.writeFileSync(f.file, JSON.stringify(run));
+            }
+            return revision(p);
+          },
+        });
+      }
+      const got = await core.getHarnessRun(f.run.id);
+      assert.ok(changed);
+      assert.ok(got?.quarantineReason);
+      sub.mock.restoreAll();
+      assert.equal(fs.existsSync(f.lock + '.recovery'), false);
+      assert.equal(fs.readFileSync(f.lock, 'utf8'), mode === 'owner' ? process.pid + '\nHARNESS_GRAPH_V2' : header.toString());
+      assert.deepEqual(fs.readFileSync(f.registry), registry);
+      assert.equal(fs.existsSync(f.marker('route')), false);
+    });
+});
