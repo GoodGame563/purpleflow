@@ -14,7 +14,7 @@ import type {
 import { parseUniqueJson } from './manifest.js';
 import { canonical, validate } from './schema.js';
 import { verifyInstalledPackage } from './packages.js';
-import type { LocalOwnerPort } from '../windows-receipts.js';
+import type { LocalOwnerPort, StopRef } from '../windows-receipts.js';
 
 /** Private capability supplied by the existing graph owner for one reserved read execution. */
 export interface AdapterOwnedInvocation {
@@ -312,6 +312,7 @@ export async function invoke(
   beforeSpawn: () => void,
   localOwner?: LocalOwnerPort,
   ownedInvocation?: AdapterOwnedInvocation,
+  onWritePrepared?: (ref: StopRef) => void,
 ): Promise<AdapterReply> {
   if (
     !preview.installedPath ||
@@ -329,6 +330,11 @@ export async function invoke(
   if (!op || !['preflight', 'execute', 'status'].includes(request.method)) fail('ACCESS');
   const operation = op!;
   if (ownedInvocation && (process.platform !== 'win32' || request.method !== 'execute' || operation.access !== 'read')) fail('ACCESS');
+  if (
+    onWritePrepared !== undefined &&
+    (typeof onWritePrepared !== 'function' || process.platform !== 'win32' || request.method !== 'execute' || operation.access !== 'write')
+  )
+    fail('ACCESS');
   if (request.method === 'status' && !operation.status) fail('ACCESS');
   const secretNames = operation.secrets[request.method];
   if (
@@ -471,6 +477,18 @@ export async function invoke(
       prepared = ownedInvocation?.prepared ?? localOwner!.prepare();
     } catch {
       fail('OWNER_UNAVAILABLE');
+    }
+    if (onWritePrepared) {
+      try {
+        const observed = onWritePrepared(Object.freeze({ ...prepared!.target.ref })) as unknown;
+        if (observed !== undefined) {
+          if (observed && typeof (observed as { then?: unknown }).then === 'function')
+            void Promise.resolve(observed).catch(() => undefined);
+          fail('ACCESS');
+        }
+      } catch {
+        fail('ACCESS');
+      }
     }
   } else admission();
   const owned = prepared

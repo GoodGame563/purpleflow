@@ -248,6 +248,61 @@ function fixture(
   };
 }
 
+test('ordinary write preparation is bound to the exact active attempt before final admission and remains private', async (t) => {
+  const f = fixture(t, 'automatic');
+  await f.service.close();
+  const ref = { profileId: randomUUID(), attemptId: randomUUID(), ownerId: randomUUID() };
+  let observed = 0;
+  const service = f.createService({
+    invokeVerified: async (preview, request, group, events, admission, _owner, _owned, prepared) => {
+      if (request.method === 'execute') {
+        assert.ok(prepared);
+        prepared(ref);
+        observed++;
+        const current = JSON.parse(fs.readFileSync(path.join(f.profile, 'adapters', 'operations', `${request.key}.json`), 'utf8'));
+        const attempt = current.attempts.find((item: { id: string }) => item.id === current.activeAttemptId);
+        assert.deepEqual(attempt.nativeWriteRef, ref);
+        assert.equal(attempt.mayHaveSent, false);
+      } else assert.equal(prepared, undefined);
+      return f.invoke(preview, request, group, events, admission);
+    },
+  });
+  t.after(() => service.close());
+  const row = await service.submit(owner, {
+    connectionId: id,
+    revision: 'r1',
+    operation: 'reply',
+    input: { text: 'hello' },
+    intent: 'native-ref',
+  });
+  assert.equal(row.state, 'succeeded');
+  assert.equal(observed, 1);
+  assert.equal(JSON.stringify(row).includes('nativeWriteRef'), false);
+  assert.equal(JSON.stringify(row).includes(ref.attemptId), false);
+  const proof = service.readNativeWriteProof(owner, row.key);
+  assert.equal(proof.issuedCount, 1);
+  assert.equal(proof.certain, true);
+  assert.equal(proof.quiet, true);
+  assert.deepEqual(proof.executedRef, ref);
+  assert.ok(proof.executedAt);
+  assert.throws(() => service.readQuiescence(owner, row.key), /ACCESS/);
+  assert.throws(() => service.readNativeWriteProof({ ...owner, principalId: 'other' }, row.key), /ACCESS/);
+  await service.close();
+  const journal = new AdapterJournal(f.profile, true);
+  t.after(() => journal.close());
+  for (const change of ['swap', 'remove', 'id'] as const) {
+    const current = journal.get(row.key),
+      attempt = current.attempts.find((item) => item.method === 'execute')!;
+    if (change === 'swap') attempt.nativeWriteRef = { ...ref, ownerId: randomUUID() };
+    else if (change === 'remove') delete attempt.nativeWriteRef;
+    else attempt.id = randomUUID();
+    assert.throws(
+      () => journal.save(current),
+      (error) => error instanceof AdapterJournalError && error.code === 'JOURNAL_CORRUPT',
+    );
+  }
+});
+
 test('service deduplicates owner intent and consumes one Ask before one effect', async (t) => {
   const f = fixture(t, 'ask');
   const call = { connectionId: id, revision: 'r1', operation: 'reply', input: { text: 'hello' }, intent: 'daily-reply' };

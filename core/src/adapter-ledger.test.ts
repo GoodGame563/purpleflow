@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,6 +38,38 @@ function pendingRecord(key: string): Omit<AdapterJournalRecord, 'version'> {
     retry: { intervalMs: 1000, limit: 3, status: true, idempotency: 'key' },
   };
 }
+
+test('native WRITE ref can be attached only to a currently active explicitly unissued write attempt', (t) => {
+  const dir = temp(t),
+    journal = new AdapterJournal(dir, true);
+  t.after(() => journal.close());
+  for (const mode of ['active', 'legacy', 'issued', 'finished', 'inactive', 'read'] as const) {
+    const key = randomUUID(),
+      record = pendingRecord(key),
+      attemptId = randomUUID();
+    record.row.call.intent = key;
+    record.attempts = [
+      {
+        id: attemptId,
+        method: 'execute',
+        startedAt: new Date().toISOString(),
+        ...(mode === 'legacy' ? {} : { mayHaveSent: mode === 'issued' }),
+      },
+    ];
+    if (mode !== 'inactive') record.activeAttemptId = attemptId;
+    if (mode === 'finished') record.attempts[0].endedAt = new Date().toISOString();
+    if (mode === 'read') record.access = 'read';
+    journal.create(record);
+    const current = journal.get(key);
+    current.attempts[0].nativeWriteRef = { profileId: randomUUID(), attemptId: randomUUID(), ownerId: randomUUID() };
+    if (mode === 'active') journal.save(current);
+    else
+      assert.throws(
+        () => journal.save(current),
+        (error) => error instanceof AdapterJournalError && error.code === 'JOURNAL_CORRUPT',
+      );
+  }
+});
 
 test('adapter journal requires the authorized host and serializes profile writers', (t) => {
   const dir = temp(t);

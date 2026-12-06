@@ -20,6 +20,129 @@ function localOwner(preview: { dataDir: string }) {
 }
 
 test(
+  'ordinary native write reports its own prepared ref before admission without a graph-owned invocation',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t, 'node', 'normal', { access: 'write' });
+    const { invoke } = await import('./adapters/transport.js');
+    const owner = localOwner(f.preview)!;
+    let observed: Parameters<typeof owner.lookup>[0] | undefined;
+    let preparations = 0,
+      admissions = 0;
+    const reply = await invoke(
+      f.preview,
+      {
+        protocol: 1,
+        method: 'execute',
+        key: 'ordinary-native-write',
+        operation: 'add',
+        connectionId: '4f44fbc2-f6c4-48b5-a605-bda2a89a4403',
+        destination: 'local-fixture',
+        config: {},
+        input: { x: 2, y: 3 },
+        secrets: { token: 'synthetic-write-ref-token' },
+        facts: { destination: 'local-fixture', capability: 'generic.add' },
+      },
+      'write-ref-control',
+      () => {},
+      () => {
+        assert.ok(observed);
+        admissions++;
+      },
+      {
+        prepare() {
+          preparations++;
+          return owner.prepare();
+        },
+        lookup: (ref) => owner.lookup(ref),
+      },
+      undefined,
+      (ref) => {
+        assert.equal(admissions, 0);
+        assert.equal(Object.isFrozen(ref), true);
+        observed = ref;
+      },
+    );
+    assert.equal(reply.state, 'succeeded');
+    assert.equal(preparations, 1);
+    assert.equal(admissions, 1);
+    assert.equal(owner.lookup(observed!), 'verified');
+    assert.deepEqual(reply.state === 'succeeded' && reply.output, { sum: 5 });
+  },
+);
+
+test(
+  'write preparation observer must be synchronous and cannot be supplied on a read or as a graph-owned write',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const { invoke } = await import('./adapters/transport.js');
+    const f = await fixture(t, 'node', 'normal', { access: 'write' });
+    const owner = localOwner(f.preview)!;
+    const request: AdapterRequest = {
+      protocol: 1,
+      method: 'execute',
+      key: 'ref-observer-denied',
+      operation: 'add',
+      connectionId: '4f44fbc2-f6c4-48b5-a605-bda2a89a4403',
+      destination: 'local-fixture',
+      config: {},
+      input: { x: 2, y: 3 },
+      secrets: { token: 'synthetic-token' },
+      facts: { destination: 'local-fixture', capability: 'generic.add' },
+    };
+    let admissions = 0;
+    for (const result of [false, Promise.resolve()])
+      await assert.rejects(
+        invoke(
+          f.preview,
+          request,
+          'observer-invalid',
+          () => {},
+          () => {
+            admissions++;
+          },
+          owner,
+          undefined,
+          () => result,
+        ),
+        (error) => (error as { code?: string }).code === 'ACCESS',
+      );
+    const prepared = owner.prepare();
+    await assert.rejects(
+      invoke(
+        f.preview,
+        request,
+        'owned-write-forbidden',
+        () => {},
+        () => {
+          admissions++;
+        },
+        owner,
+        { prepared, completed() {} },
+      ),
+      (error) => (error as { code?: string }).code === 'ACCESS',
+    );
+    const read = await fixture(t, 'node');
+    await assert.rejects(
+      invoke(
+        read.preview,
+        request,
+        'read-observer-forbidden',
+        () => {},
+        () => {
+          admissions++;
+        },
+        localOwner(read.preview),
+        undefined,
+        () => {},
+      ),
+      (error) => (error as { code?: string }).code === 'ACCESS',
+    );
+    assert.equal(admissions, 0);
+  },
+);
+
+test(
   'a registered read reuses the reserved owner target and exposes only sanitized proof plus validated reply',
   { skip: process.platform !== 'win32' },
   async (t) => {

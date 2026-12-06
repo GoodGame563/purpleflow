@@ -64,8 +64,8 @@ export class ProgramAdapters {
   ) {
     this.connections = new AdapterConnectionStore(ports.dataDir);
     this.registrations = path.join(ports.dataDir, 'adapters', 'registrations');
-    const transport: typeof invoke = (preview, request, group, events, admission, _owner, ownedInvocation) =>
-      invoke(preview, request, group, events, admission, ports.owner, ownedInvocation);
+    const transport: typeof invoke = (preview, request, group, events, admission, _owner, ownedInvocation, onWritePrepared) =>
+      invoke(preview, request, group, events, admission, ports.owner, ownedInvocation, onWritePrepared);
     this.operations = new AdapterService(ports.dataDir, {
       authorizedHost: ports.authorizedHost,
       jobTargets: ports.jobTargets,
@@ -625,6 +625,16 @@ export class ProgramAdapters {
   }
   history(projectPath: string) {
     return this.operations.list(this.context(projectPath));
+  }
+  /** Main-only local process evidence. External ACK and current qualification are separate checks. */
+  readNativeWriteProof(projectPath: string, intent: string) {
+    const proof = this.operations.readIntentNativeWriteProof(this.context(projectPath), intent);
+    if (!proof) return null;
+    return {
+      ...proof,
+      localStop:
+        proof.executedRef && this.ports.owner?.lookup(proof.executedRef) === 'verified' ? ('verified' as const) : ('unverified' as const),
+    };
   }
   async action(projectPath: string, key: string, seq: number, action: 'approve' | 'deny' | 'reconcile' | 'retry' | 'stop') {
     if (!this.accepting && action !== 'stop' && action !== 'reconcile') fail('ADAPTER_SERVICE_CLOSING');

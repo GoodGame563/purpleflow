@@ -21,6 +21,8 @@ export interface AdapterAttempt {
   mayHaveSent?: boolean;
   /** Exact trusted prepared target for a graph-owned execute, fixed before transport begins. */
   ownedRef?: StopRef;
+  /** Observed from the existing transport's own prepared WRITE, before final admission. Never package input. */
+  nativeWriteRef?: StopRef;
   sendOrdinal?: number;
   endedAt?: string;
   code?: string;
@@ -186,6 +188,16 @@ function parseRecord(value: unknown, key: string): AdapterJournalRecord {
             Array.isArray(attempt.ownedRef) ||
             Object.keys(attempt.ownedRef).sort().join(',') !== 'attemptId,ownerId,profileId' ||
             Object.values(attempt.ownedRef).some((value) => typeof value !== 'string' || !uuid.test(value)))) ||
+        (attempt.nativeWriteRef !== undefined &&
+          (v.access !== 'write' ||
+            attempt.method !== 'execute' ||
+            typeof attempt.id !== 'string' ||
+            !uuid.test(attempt.id) ||
+            !attempt.nativeWriteRef ||
+            typeof attempt.nativeWriteRef !== 'object' ||
+            Array.isArray(attempt.nativeWriteRef) ||
+            Object.keys(attempt.nativeWriteRef).sort().join(',') !== 'attemptId,ownerId,profileId' ||
+            Object.values(attempt.nativeWriteRef).some((value) => typeof value !== 'string' || !uuid.test(value)))) ||
         (attempt.sendOrdinal !== undefined && (!Number.isSafeInteger(attempt.sendOrdinal) || attempt.sendOrdinal < 1)),
     )
   )
@@ -349,9 +361,33 @@ export class AdapterJournal {
       if (
         !next ||
         ((old.ownedRef || next.ownedRef) && old.id !== next.id) ||
+        ((old.nativeWriteRef || next.nativeWriteRef) && old.id !== next.id) ||
         canonical((old.ownedRef ?? null) as never) !== canonical((next.ownedRef ?? null) as never)
       )
         throw new AdapterJournalError('JOURNAL_CORRUPT');
+      if (canonical((old.nativeWriteRef ?? null) as never) !== canonical((next.nativeWriteRef ?? null) as never)) {
+        const preparing =
+          previous.access === 'write' &&
+          record.access === 'write' &&
+          old.method === 'execute' &&
+          next.method === 'execute' &&
+          old.id &&
+          old.id === next.id &&
+          previous.activeAttemptId === old.id &&
+          record.activeAttemptId === old.id &&
+          old.mayHaveSent === false &&
+          next.mayHaveSent === false &&
+          old.startedAt === next.startedAt &&
+          !old.endedAt &&
+          !old.code &&
+          !old.result &&
+          !next.endedAt &&
+          !next.code &&
+          !next.result &&
+          !old.nativeWriteRef &&
+          !!next.nativeWriteRef;
+        if (!preparing) throw new AdapterJournalError('JOURNAL_CORRUPT');
+      }
     }
     const contents = JSON.stringify(record);
     parseRecord(JSON.parse(contents), record.row.key);

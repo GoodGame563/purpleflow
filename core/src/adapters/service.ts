@@ -21,6 +21,7 @@ import { unavailableRepairTrust, type RepairTrust } from './repair-trust.js';
 import { canonical, validate } from './schema.js';
 import { invoke as invokeTransport, type AdapterOwnedInvocation } from './transport.js';
 import { parseAdapterCall } from './validation.js';
+import type { StopRef } from '../windows-receipts.js';
 
 export type AdapterServiceErrorCode =
   | 'SERVICE_UNAVAILABLE'
@@ -479,6 +480,7 @@ export class AdapterService implements AdapterOperations {
     const attemptId = randomUUID();
     // Capture once: the exact same private capability is journaled and passed to transport.
     const ownedInvocation = this.ports.ownedInvocation?.(record.row.context, record.row.call, method);
+    let preparedWriteRef: StopRef | undefined;
     const attempt = {
       id: attemptId,
       method,
@@ -541,6 +543,11 @@ export class AdapterService implements AdapterOperations {
               if (
                 ownedInvocation &&
                 canonical(currentAttempt.ownedRef as unknown as Json) !== canonical(ownedInvocation.prepared.target.ref as unknown as Json)
+              )
+                throw new AdapterServiceError('STALE');
+              if (
+                preparedWriteRef &&
+                canonical(currentAttempt.nativeWriteRef as unknown as Json) !== canonical(preparedWriteRef as unknown as Json)
               )
                 throw new AdapterServiceError('STALE');
               if (connection.repairPending && !connection.repairStatusOnly) throw new AdapterServiceError('ACCESS');
@@ -649,6 +656,28 @@ export class AdapterService implements AdapterOperations {
             },
             undefined,
             ownedInvocation,
+            method === 'execute' && record.access === 'write'
+              ? (ref) => {
+                  this.assertOpen();
+                  const current = this.journal.get(record.row.key);
+                  const currentAttempt = current.attempts.find((item) => item.id === attemptId);
+                  if (
+                    this.generation(record.row.key) !== generation ||
+                    current.row.seq !== startedSeq ||
+                    current.activeAttemptId !== attemptId ||
+                    !currentAttempt ||
+                    currentAttempt.mayHaveSent !== false ||
+                    currentAttempt.endedAt ||
+                    currentAttempt.code ||
+                    (currentAttempt.nativeWriteRef &&
+                      canonical(currentAttempt.nativeWriteRef as unknown as Json) !== canonical(ref as unknown as Json))
+                  )
+                    throw new AdapterServiceError('STALE');
+                  preparedWriteRef = structuredClone(ref);
+                  currentAttempt.nativeWriteRef = structuredClone(ref);
+                  this.journal.save(current);
+                }
+              : undefined,
           );
         return this.ports.withInvocation ? this.ports.withInvocation(record.row.context, record.row.call, method, dispatch) : dispatch();
       })
@@ -1242,6 +1271,38 @@ export class AdapterService implements AdapterOperations {
     this.assertOpen();
     const record = this.journal.list().find((record) => sameContext(record.row.context, ctx) && record.row.call.intent === intent);
     return record ? this.readQuiescence(ctx, record.row.key) : null;
+  }
+  /** Private WRITE evidence only. It does not certify external acceptance, account identity or retry safety. */
+  readNativeWriteProof(ctx: AdapterContext, key: string) {
+    this.assertOpen();
+    const record = this.journal.get(key);
+    if (canonical(record.row.context as unknown as Json) !== canonical(ctx as unknown as Json) || record.access !== 'write')
+      throw new AdapterServiceError('ACCESS');
+    const executes = record.attempts.filter((attempt) => attempt.method === 'execute');
+    const issued = executes.filter((attempt) => attempt.mayHaveSent === true);
+    const last = issued.at(-1);
+    return {
+      row: projectRow(record),
+      digest: record.digest,
+      destination: record.destination,
+      inputHash: record.inputHash,
+      config: record.config,
+      quiet: !record.activeAttemptId && record.attempts.every((attempt) => !!attempt.endedAt && attempt.localStop !== 'unverified'),
+      issuedCount: issued.length,
+      certain: executes.every((attempt) => typeof attempt.mayHaveSent === 'boolean'),
+      executedAt: last?.endedAt ?? null,
+      executedRef: last?.nativeWriteRef ? structuredClone(last.nativeWriteRef) : null,
+    };
+  }
+  readIntentNativeWriteProof(ctx: AdapterContext, intent: string) {
+    this.assertOpen();
+    const record = this.journal
+      .list()
+      .find(
+        (record) =>
+          canonical(record.row.context as unknown as Json) === canonical(ctx as unknown as Json) && record.row.call.intent === intent,
+      );
+    return record ? this.readNativeWriteProof(ctx, record.row.key) : null;
   }
   /** Same policy evaluator as dispatch; this readonly host check never runs an adapter. */
   assertReadAccess(ctx: AdapterContext, binding: AdapterBinding, connection: AdapterServiceConnection): void {

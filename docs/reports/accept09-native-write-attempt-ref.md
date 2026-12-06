@@ -1,0 +1,13 @@
+# ACCEPT-09: exact native WRITE attempt reference
+
+This bounded delta supplies local-process evidence required by control-apply contract `20B715`. It does not implement or qualify the ApplicationPort, reserved bootstrap action, account identity or recipient ACK.
+
+- The existing native transport may notify the trusted service of the target returned by its own `LocalOwner.prepare` for a WRITE execute. This callback is synchronous, returns only undefined, receives a frozen copy of the exact ref, and runs before final admission. It supplies no prepared launch or alternate executor. `ownedInvocation` remains read-only and cannot launch a write.
+- The existing attempt stores `nativeWriteRef` while that exact attempt is active and explicitly unissued. Completed, legacy, already-issued, inactive and read attempts cannot acquire it retrospectively. Its ref and attempt ID are immutable once bound. Final admission compares the same observed ref before setting `mayHaveSent` and consuming any consent.
+- Private `readNativeWriteProof` returns exact intent/context evidence, original execute time/ref, certainty/count and local quiescence. The facade independently checks the ref through its existing LocalOwner. These methods are absent from CoreApi/IPC; public operation rows do not contain the ref. A verified local stop alone is not external acceptance or write qualification.
+
+Checks: four targeted controls passed (`D:/CodexTemp/accept09-native-write-ref-r2.log`): actual Windows arithmetic WRITE reports one target before one admission and receives its matching stop receipt; async/predicate observers and graph-owned writes are refused; the real service binds the ref before the issued marker; journal transition/immutability and private-context negatives pass. Four unchanged read-owner/proof controls also passed (`accept09-native-write-ref-read-regression.log`), including secret-echo refusal. Core test TypeScript, selected lint, formatting and diff checks passed.
+
+Initial author tests had two fixture errors (missing mandatory write facts and an invalid pre-existing active-attempt reference); those failures remain in `accept09-native-write-ref-r1.log`. Corrected controls exercise the intended boundaries. No new control-apply package was executed, no recipient/account was qualified, and no model, live provider or external network was used. The existing arithmetic fixture is the only actual native WRITE exercised here.
+
+Independent SOURCE, host-only bootstrap association, exact installed control-package pins and independent recipient readback remain required before any application option becomes usable.

@@ -124,7 +124,11 @@ export async function fixture(
   t: TestContext,
   runtime: 'python' | 'node',
   mode: FixtureMode = 'normal',
-  options: { localOwner?: LocalOwnerPort | ((preview: AdapterPreview) => LocalOwnerPort); status?: boolean } = {},
+  options: {
+    localOwner?: LocalOwnerPort | ((preview: AdapterPreview) => LocalOwnerPort);
+    status?: boolean;
+    access?: 'read' | 'write';
+  } = {},
 ) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `adapter-${runtime}-`));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -134,10 +138,12 @@ export async function fixture(
   const entry = runtime === 'python' ? 'sum.py' : 'sum.cjs';
   if (mode === 'import-helper') fs.writeFileSync(path.join(sourceDir, 'helper.py'), 'VALUE = 1\n');
   fs.writeFileSync(path.join(sourceDir, entry), source(runtime, mode));
-  fs.writeFileSync(
-    path.join(sourceDir, 'adapter.json'),
-    JSON.stringify(manifest(runtime, entry, mode === 'import-helper' ? ['helper.py'] : [], mode === 'timeout', options.status)),
-  );
+  const declared = manifest(runtime, entry, mode === 'import-helper' ? ['helper.py'] : [], mode === 'timeout', options.status);
+  if (options.access === 'write') {
+    declared.operations[0].access = 'write';
+    declared.operations[0].capability = 'generic.add';
+  }
+  fs.writeFileSync(path.join(sourceDir, 'adapter.json'), JSON.stringify(declared));
   const preview: AdapterPreview = await inspect(sourceDir, runtime === 'node' ? process.execPath : pythonPath(), dataDir);
   await install(preview);
   preview.workDirectory = path.join(dataDir, 'adapters', 'work', '4f44fbc2-f6c4-48b5-a605-bda2a89a4403');
