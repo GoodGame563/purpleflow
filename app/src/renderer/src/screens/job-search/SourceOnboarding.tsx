@@ -365,7 +365,8 @@ function OperationCard({
   onOpenRead?: (source: JobSourceRef, optionId: string) => void;
 }) {
   const selectedOption = item.options.find((option) => option.optionId === item.selectedOptionId && option.operation === item.operation);
-  const availableRead = selectedOption?.state === 'available' && selectedOption.identity?.access === 'read';
+  const ownerStep = item.state === 'needs_owner' || Boolean(item.manualStep || selectedOption?.manualStep);
+  const availableRead = selectedOption?.state === 'available' && selectedOption.identity?.access === 'read' && !ownerStep;
   const qualifiedRead =
     item.state === 'qualified' &&
     item.receipt?.identity.access === 'read' &&
@@ -446,7 +447,9 @@ function OperationCard({
           <Button
             type="button"
             disabled={!onOpenRead || busy || !availableRead}
-            onClick={() => selectedOption && onOpenRead?.({ id: source.id, version: source.version }, selectedOption.optionId)}
+            onClick={() =>
+              !busy && availableRead && selectedOption && onOpenRead?.({ id: source.id, version: source.version }, selectedOption.optionId)
+            }
           >
             {qualifiedRead ? 'Открыть разрешённое чтение' : 'Открыть проверочное чтение'}
           </Button>
