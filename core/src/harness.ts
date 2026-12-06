@@ -362,6 +362,7 @@ export class HarnessService {
         load: (id) => this.load(id),
         assertClaim: (run) => background.assertClaim(run.background!.claim, this.backgroundSnapshot(run)),
         assertRead: (project, stage) => adapters.assertRead!(project, stage.adapterCall!),
+        quiescent: adapters.quiescent,
       });
   }
 
@@ -1572,6 +1573,13 @@ export class HarnessService {
             if (row.unknown) return 'quarantined' as const;
             const execution = row.backgroundProgram;
             if (!execution) continue;
+            const stage = run.workflow.stages.find((stage) => stage.id === row.stageId);
+            if (stage?.kind === 'program' && stage.pageImport?.job && !['finished', 'abandoned'].includes(execution.phase)) {
+              // A crash after the existing SQLite release but before the graph save
+              // can acknowledge only that exact page/prefix receipt. No new release
+              // or adoption is permitted by this read-only recovery step.
+              if (this.jobSources?.abandon(run, stage, row, !!run.stop, true)) this.save(run);
+            }
             for (const command of execution.commands) {
               // A stopped process without its trustworthy result is still an
               // unknown effect. Neither absence nor PID reuse permits replay.
@@ -2335,6 +2343,9 @@ export class HarnessService {
   private abandonBackgroundProgram(run: HarnessRun, result: HarnessStageResult, stopping = false): boolean {
     const execution = result.backgroundProgram;
     if (!execution || execution.phase === 'finished' || execution.phase === 'abandoned') return true;
+    const stage = run.workflow.stages.find((stage) => stage.id === result.stageId);
+    if (stage?.kind === 'program' && stage.pageImport?.job)
+      return this.jobSources?.abandon(run, stage, result, stopping || !!run.stop) ?? false;
     const command = execution.commands.at(-1);
     if (!command) {
       if (result.launchState === 'issued' || result.unknown || execution.phase !== 'between' || execution.nextPage !== 1) return false;
@@ -2630,7 +2641,7 @@ export class HarnessService {
           if (
             !row ||
             !execution ||
-            execution.stream !== null ||
+            (execution.stream !== null && !task.stage.pageImport?.job) ||
             !command ||
             command.state !== 'reserved' ||
             row.launchState !== 'reserved' ||
@@ -2643,10 +2654,15 @@ export class HarnessService {
             throw new Error('Unissued adapter reservation cannot be finalized');
           // The existing adapter journal has no execute attempt at all. Retain its
           // failure in stage history; an unused native target is not a stop proof.
-          execution.commands.pop();
-          execution.phase = 'abandoned';
           row.adapterOperationKey = adapterResult!.operation.key;
           row.adapterOperation = structuredClone(adapterResult!.operation);
+          if (task.stage.pageImport?.job) {
+            this.save(run);
+            if (!this.abandonBackgroundProgram(run, row)) throw new Error('Unissued job page requires reconciliation');
+          } else {
+            execution.commands.pop();
+            execution.phase = 'abandoned';
+          }
           row.status = 'blocked';
           row.message = `ADAPTER_NOT_ISSUED: ${adapterResult!.operation.code ?? adapterResult!.operation.state}`;
           row.finishedAt = now();

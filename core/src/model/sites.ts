@@ -1,4 +1,5 @@
 import type { BackgroundClaim, PageCommitReceipt } from './background.js';
+import type { LocalOwnerPort, StopRef } from '../windows-receipts.js';
 import type { JobQueueProjection } from '../jobs/matching.js';
 
 /** Site result batches keep transport progress separate from completeness evidence. */
@@ -51,9 +52,43 @@ export type JobCoverageState = Readonly<{
   confirmedCursor: string | null;
   confirmation: 'unknown';
 }>;
+export interface JobPassRelease {
+  pageNo: number;
+  previous: string | null;
+  prefixDigest: string;
+  operationKey: string | null;
+  outcome: 'unissued' | 'stopped';
+  ref: StopRef | null;
+}
 
 /** Private capability available only on the journal's real page writer. */
 export interface SitePageWriter {
+  /** Historical acknowledgement only; never releases today's pass or adopts a claim. */
+  readJobPassRelease(
+    claim: BackgroundClaim,
+    stageId: string,
+    executionId: string,
+    job: JobPass,
+    passId: string,
+    prefix: readonly { batch: Batch; receipt: PageCommitReceipt }[],
+  ): JobPassRelease | null;
+  /** Private coordinator release. A page-scoped unissued proof never relabels an issued prefix. */
+  abandonJobPass(
+    claim: BackgroundClaim,
+    stageId: string,
+    executionId: string,
+    job: JobPass,
+    passId: string,
+    proof: {
+      pageNo: number;
+      previous: string | null;
+      operationKey: string | null;
+      ref: StopRef | null;
+      prefix: readonly { batch: Batch; receipt: PageCommitReceipt }[];
+      stop?: { ref: StopRef; owner: LocalOwnerPort };
+      verify(): boolean;
+    },
+  ): { outcome: 'abandoned'; cursor: string | null };
   /** Exact paired immutable receipt only. Never opens a pass or publishes a missing page. */
   readJobPageReceipt(
     claim: BackgroundClaim,

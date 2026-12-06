@@ -364,6 +364,31 @@ export class ProgramAdapters {
     this.assertStageBinding(ctx, binding);
     this.operations.assertReadAccess(ctx, binding, this.resolve(ctx, binding));
   }
+  quiescentStage(
+    projectPath: string,
+    binding: HarnessAdapterBinding,
+    execution: HarnessAdapterExecution,
+    pageNo: number,
+    key: string | null,
+  ) {
+    const ctx: AdapterContext = { ...this.context(projectPath), source: 'stage', principalId: 'harness', ...execution };
+    const intent = `${execution.runId}:${execution.attempt}:${execution.executionId}:page:${pageNo}`;
+    const active = this.stageCalls.has(`${ctx.runId}:${ctx.executionId}`);
+    const proof = key ? this.operations.readQuiescence(ctx, key) : this.operations.readIntentQuiescence(ctx, intent);
+    if (!proof) return { quiet: !active, unissued: true, key: null };
+    if (
+      proof.row.call.intent !== `${execution.runId}:${execution.attempt}:${execution.executionId}:page:${pageNo}` ||
+      canonical(proof.row.call.input) !== canonical(binding.input) ||
+      proof.row.call.connectionId !== binding.connectionId ||
+      proof.row.call.revision !== binding.revision ||
+      proof.row.call.operation !== binding.operation ||
+      proof.digest !== binding.digest ||
+      proof.destination !== binding.destination ||
+      hash(proof.config as Json) !== binding.configHash
+    )
+      fail('ADAPTER_STAGE_QUIESCENCE_CHANGED');
+    return { quiet: proof.quiet && !active, unissued: proof.unissued, key: proof.row.key };
+  }
 
   async executeStage(
     projectPath: string,

@@ -1161,6 +1161,25 @@ export class AdapterService implements AdapterOperations {
     if (!sameContext(record.row.context, ctx)) throw new AdapterServiceError('ACCESS');
     return record.attempts.some((attempt) => attempt.method === 'execute');
   }
+  /** Private local lifecycle observation, distinct from an external outcome or retry grant. */
+  readQuiescence(ctx: AdapterContext, key: string) {
+    this.assertOpen();
+    const record = this.journal.get(key);
+    if (!sameContext(record.row.context, ctx) || record.access !== 'read') throw new AdapterServiceError('ACCESS');
+    return {
+      row: projectRow(record),
+      digest: record.digest,
+      destination: record.destination,
+      config: record.config,
+      unissued: !record.attempts.some((attempt) => attempt.method === 'execute'),
+      quiet: !record.activeAttemptId && record.attempts.every((attempt) => Boolean(attempt.endedAt) && attempt.localStop !== 'unverified'),
+    };
+  }
+  readIntentQuiescence(ctx: AdapterContext, intent: string) {
+    this.assertOpen();
+    const record = this.journal.list().find((record) => sameContext(record.row.context, ctx) && record.row.call.intent === intent);
+    return record ? this.readQuiescence(ctx, record.row.key) : null;
+  }
   /** Same policy evaluator as dispatch; this readonly host check never runs an adapter. */
   assertReadAccess(ctx: AdapterContext, binding: AdapterBinding, connection: AdapterServiceConnection): void {
     this.assertOpen();

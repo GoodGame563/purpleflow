@@ -12,6 +12,7 @@ import { canonicalStreamKey } from './import.js';
 import type { Batch, JobPass, JobReceipt, SiteManual, SitePageWriter } from '../model/sites.js';
 import { digestManualCommands, latestQueueRules, persistQueue, projectStoredQueue, readProjectEvents } from '../sites/queue.js';
 import { projectJobQueue } from '../jobs/matching.js';
+import { jobReleaseJson, jobReleasePrefix, readJobRelease, type JobReleaseStamp } from './job-release.js';
 
 export const MAX_WIRE_PAGE_BYTES = 1024 * 1024;
 export const MAX_WIRE_CURSOR_BYTES = 16 * 1024;
@@ -86,6 +87,7 @@ function assertJobCheckpointLineage(
   stream: string,
   job: JobPass,
   replayPassId?: string,
+  allowUnfinishedReplay = false,
 ): string | null {
   const state = db.prepare('SELECT cursor,done FROM streams WHERE stream=?').get(stream) as
     { cursor: string | null; done: number } | undefined;
@@ -115,6 +117,7 @@ function assertJobCheckpointLineage(
   let checkpoint: string | null = null;
   let replayStart: string | null = null;
   let latestPass: JobCheckpointPass | undefined;
+  let latestReleased = false;
   for (let index = 0; index < prefix.length; index++) {
     const pass = prefix[index]!;
     latestPass = pass;
@@ -140,6 +143,13 @@ function assertJobCheckpointLineage(
       throw new Error('Job checkpoint lineage has a missing or different registered stage');
     }
     if (pass.pass_id === replayPassId) replayStart = checkpoint;
+    const releaseRow = db
+      .prepare('SELECT cursor FROM graph_pass_abandonments WHERE run_id=? AND execution_id=?')
+      .get(pass.run_id, pass.execution_id) as { cursor: string | null } | undefined;
+    const release = releaseRow
+      ? readJobRelease(db, pass.run_id, pass.execution_id, pass.pass_id, pass.bound_generation, stream, releaseRow.cursor)
+      : null;
+    latestReleased = Boolean(release);
 
     const receipts = db
       .prepare(
@@ -169,6 +179,11 @@ function assertJobCheckpointLineage(
     if (jobReceiptCount !== receipts.length) throw new Error('Job checkpoint receipt history is incomplete');
 
     if (receipts.length === 0) {
+      if (release) {
+        if (pass.done !== 0 || release.previous !== checkpoint || current?.pass_id === pass.pass_id)
+          throw new Error('Empty released job pass conflicts with its confirmed checkpoint');
+        continue;
+      }
       const active = db
         .prepare('SELECT pass_id,done FROM current_imports JOIN import_passes USING(stream,pass_id) WHERE stream=?')
         .get(stream) as { pass_id: string; done: number } | undefined;
@@ -204,12 +219,26 @@ function assertJobCheckpointLineage(
       checkpoint = receipt.next_cursor ?? receipt.previous_cursor;
       lastDone = receipt.done;
     }
-    if (pass.done !== lastDone || ((replayPassId || index < prefix.length - 1) && lastDone !== 1)) {
+    if (release && (pass.done !== 0 || lastDone !== 0 || release.previous !== checkpoint || current?.pass_id === pass.pass_id))
+      throw new Error('Released job pass changed its confirmed prefix or remained current');
+    if (
+      pass.done !== lastDone ||
+      ((replayPassId || index < prefix.length - 1) &&
+        lastDone !== 1 &&
+        !release &&
+        !(allowUnfinishedReplay && pass.pass_id === replayPassId))
+    ) {
       throw new Error('Job checkpoint pass termination does not match its receipts');
     }
   }
 
   if (replayPassId) return replayStart;
+  if (latestReleased && latestPass && !current) {
+    const head = db.prepare('SELECT pass_id FROM background_stream_heads WHERE stream=?').get(stream) as { pass_id: string } | undefined;
+    if (state?.cursor !== checkpoint || state.done !== 0 || head?.pass_id !== latestPass.pass_id)
+      throw new Error('Released job stream lost its exact checkpoint or head');
+    return checkpoint;
+  }
   if (!latestPass || current?.pass_id !== latestPass.pass_id || state?.cursor !== checkpoint || state.done !== latestPass.done) {
     throw new Error('Shared import cursor does not match the admitted job receipt chain');
   }
@@ -393,6 +422,8 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
     stream: string,
     passId: string,
     proof: { stop: Parameters<BackgroundPages['abandonPass']>[4] } | { unissued: () => boolean },
+    jobRelease?: { json: string; verify(): void },
+    transact: Transaction = transaction,
   ) {
     const stop = 'stop' in proof ? proof.stop : undefined;
     if (
@@ -417,9 +448,9 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         ))
     )
       invalid('Invalid owned stop reference');
-    return transaction(() => {
+    return transact(() => {
       hooks.requireCurrentClaim(claim);
-      if (db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
+      if (!jobRelease && db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
         throw new Error('Job-bound pass cannot be abandoned through generic path');
       const binding = db
         .prepare(
@@ -443,9 +474,11 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       const old = db
         .prepare('SELECT stop_ref_json,cursor,generation FROM graph_pass_abandonments WHERE run_id=? AND execution_id=?')
         .get(claim.runId, executionId) as { stop_ref_json: string; cursor: string | null; generation: string } | undefined;
-      const ref = stop
-        ? JSON.stringify({ profileId: stop.ref.profileId, attemptId: stop.ref.attemptId, ownerId: stop.ref.ownerId })
-        : JSON.stringify({ unissued: true });
+      const ref =
+        jobRelease?.json ??
+        (stop
+          ? JSON.stringify({ profileId: stop.ref.profileId, attemptId: stop.ref.attemptId, ownerId: stop.ref.ownerId })
+          : JSON.stringify({ unissued: true }));
       const verify = () => {
         if (stop) {
           if (stop.owner.lookup(stop.ref) !== 'verified') throw new Error('Owned stop is unverified');
@@ -454,10 +487,11 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
             !('unissued' in proof) ||
             typeof proof.unissued !== 'function' ||
             proof.unissued() !== true ||
-            db.prepare('SELECT 1 FROM graph_page_receipts WHERE run_id=? AND execution_id=?').get(claim.runId, executionId)
+            (!jobRelease && db.prepare('SELECT 1 FROM graph_page_receipts WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
           )
             throw new Error('Pass is not proven unissued');
         }
+        jobRelease?.verify();
       };
       const head = db.prepare('SELECT pass_id FROM background_stream_heads WHERE stream=?').get(stream) as { pass_id: string } | undefined;
       if (!head || head.pass_id !== passId) throw new Error('Abandoned pass changed or a newer pass owns the stream');
@@ -502,6 +536,7 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
     previous: string | null,
     wire: WirePage,
     jobReceiptVerified = false,
+    transact: Transaction = transaction,
   ): PageCommitReceipt | null {
     if (
       typeof executionId !== 'string' ||
@@ -519,7 +554,7 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
     hooks.validateStream(stream);
     validateWirePage(wire);
     const digest = digestWirePage(wire);
-    return transaction(() => {
+    return transact(() => {
       const currentGeneration = jobReceiptVerified ? hooks.requireHistoricalReceiptClaim(claim) : hooks.requireReceiptClaim(claim);
       if (!jobReceiptVerified && db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(claim.runId, executionId))
         throw new Error('Job-bound pass requires its job receipt path');
@@ -697,6 +732,7 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
     batch: Batch,
     manual: readonly SiteManual[] = [],
     replayOnly = false,
+    transact: Transaction = transaction,
   ): JobReceipt {
     if (typeof executionId !== 'string' || !executionId || executionId.length > 512 || typeof passId !== 'string' || !passId)
       invalid('Invalid job page binding');
@@ -755,7 +791,7 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       throw new BackgroundPageError('PAGE_RESPONSE_TOO_LARGE', 'Job batch exceeds the supported size');
     const digest = createHash('sha256').update(canonicalJson(batch)).digest('hex');
     const wireDigest = digestWirePage(wire);
-    return transaction(() => {
+    return transact(() => {
       if (replayOnly) hooks.requireHistoricalReceiptClaim(claim);
       else hooks.requireCurrentClaim(claim);
       const binding = db
@@ -792,7 +828,7 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         binding.generation !== binding.claim_generation ||
         binding.owner_generation !== binding.generation ||
         binding.owner_run_id !== claim.runId ||
-        (binding.pass_done !== 1 && binding.generation !== claim.generation) ||
+        (!replayOnly && binding.pass_done !== 1 && binding.generation !== claim.generation) ||
         binding.snapshot_project !== binding.project
       )
         throw new Error('Job pass is not owned by this current claim');
@@ -832,12 +868,28 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
         if (rules && rules.rules_json !== binding.rules_json) throw new Error('Active job rules are inconsistent');
         // Integrity is checked once for both active routes. An older exact
         // retry still compares its original receipt cursor, not today's head.
-        assertJobCheckpointLineage(db, claim, executionId, binding.stage_id, binding.stream, {
-          projectId: binding.project,
-          scope: JSON.parse(binding.scope_json),
-          ruleVersion: binding.rule_version,
-          rules: JSON.parse(binding.rules_json),
-        });
+        const historical =
+          replayOnly &&
+          Boolean(
+            db
+              .prepare('SELECT 1 FROM job_batch_receipts WHERE run_id=? AND execution_id=? AND page_no=?')
+              .get(claim.runId, executionId, pageNo),
+          );
+        assertJobCheckpointLineage(
+          db,
+          claim,
+          executionId,
+          binding.stage_id,
+          binding.stream,
+          {
+            projectId: binding.project,
+            scope: JSON.parse(binding.scope_json),
+            ruleVersion: binding.rule_version,
+            rules: JSON.parse(binding.rules_json),
+          },
+          historical ? passId : undefined,
+          historical,
+        );
       }
       const existing = db
         .prepare(
@@ -1005,7 +1057,172 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
     });
   }
 
+  function jobPageReceipt(
+    claim: BackgroundClaim,
+    executionId: string,
+    pageNo: number,
+    passId: string,
+    previous: string | null,
+    batch: Batch,
+    transact: Transaction = transaction,
+  ): PageCommitReceipt {
+    commitJobPage(claim, executionId, pageNo, passId, previous, batch, [], true, transact);
+    const wire: WirePage = {
+      records: batch.items.map((item) => ({
+        id: item.id,
+        version: item.revision,
+        value: { ...item.fields, kind: item.kind, confirmed: item.fields.confirmed ?? [], candidates: item.fields.candidates ?? [] },
+      })),
+      nextCursor: batch.next,
+      done: batch.next === null,
+    };
+    const result = readPageReceipt(claim, executionId, pageNo, batch.stream, passId, previous, wire, true, transact);
+    if (!result) throw new Error('Exact job page receipt is missing');
+    return result;
+  }
+
+  function jobReleaseBinding(claim: BackgroundClaim, stageId: string, executionId: string, job: JobPass, passId: string, current: boolean) {
+    if (current) hooks.requireCurrentClaim(claim);
+    else hooks.requireHistoricalReceiptClaim(claim);
+    const bound = db
+      .prepare(
+        `SELECT j.stream,j.pass_id,j.stage_id,j.project,j.scope_json,j.rule_version,j.rules_json,j.generation,
+          s.project AS snapshot_project,s.workflow_json,c.generation AS bound_generation,
+          p.owner_run_id,p.owner_generation,p.done AS pass_done FROM job_passes j JOIN claim_bindings b ON b.run_id=j.run_id
+          JOIN claim_import_passes c ON c.run_id=j.run_id AND c.execution_id=j.execution_id AND c.stream=j.stream AND c.pass_id=j.pass_id
+          JOIN import_passes p ON p.stream=j.stream AND p.pass_id=j.pass_id
+          JOIN schedule_snapshots s ON s.schedule_id=b.schedule_id AND s.revision=b.revision
+          WHERE j.run_id=? AND j.execution_id=?`,
+      )
+      .get(claim.runId, executionId) as
+      | {
+          stream: string;
+          pass_id: string;
+          stage_id: string;
+          project: string;
+          scope_json: string;
+          rule_version: string;
+          rules_json: string;
+          generation: string;
+          snapshot_project: string;
+          workflow_json: string;
+          bound_generation: string;
+          owner_run_id: string;
+          owner_generation: string;
+          pass_done: number;
+        }
+      | undefined;
+    const workflow =
+      bound &&
+      (JSON.parse(bound.workflow_json) as {
+        stages?: {
+          id: string;
+          pageImport?: { sourceId: string; accountId: string; streamId: string; job?: { ruleVersion: string; rules: unknown } };
+        }[];
+      });
+    const source = workflow?.stages?.find((stage) => stage.id === stageId)?.pageImport;
+    if (
+      !bound ||
+      bound.pass_id !== passId ||
+      bound.stage_id !== stageId ||
+      bound.project !== job.projectId ||
+      bound.snapshot_project !== job.projectId ||
+      bound.bound_generation !== bound.generation ||
+      bound.owner_generation !== bound.generation ||
+      bound.owner_run_id !== claim.runId ||
+      bound.pass_done !== 0 ||
+      (current && bound.generation !== claim.generation) ||
+      bound.scope_json !== canonicalJson(job.scope) ||
+      bound.rule_version !== job.ruleVersion ||
+      bound.rules_json !== canonicalJson(job.rules) ||
+      !source?.job ||
+      source.sourceId !== job.scope.sourceId ||
+      source.accountId !== job.scope.accountId ||
+      source.streamId !== job.scope.streamId ||
+      source.job.ruleVersion !== job.ruleVersion ||
+      canonicalJson(source.job.rules) !== bound.rules_json
+    )
+      throw new Error('Job release scope does not match the immutable current pass');
+    return bound;
+  }
+
   const pages = {
+    readJobPassRelease(claim, stageId, executionId, job, passId, prefix) {
+      return transaction(() => {
+        const bound = jobReleaseBinding(claim, stageId, executionId, job, passId, false);
+        const row = db
+          .prepare('SELECT cursor FROM graph_pass_abandonments WHERE run_id=? AND execution_id=?')
+          .get(claim.runId, executionId) as { cursor: string | null } | undefined;
+        if (!row) return null;
+        const stamp = readJobRelease(db, claim.runId, executionId, passId, bound.generation, bound.stream, row.cursor);
+        if (!stamp || !Array.isArray(prefix) || prefix.length !== stamp.pageNo - 1)
+          throw new Error('Job release acknowledgement prefix differs from its stored proof');
+        const rows = jobReleasePrefix(db, claim.runId, executionId, passId).rows;
+        for (let index = 0; index < prefix.length; index++) {
+          const item = prefix[index];
+          const receipt = jobPageReceipt(claim, executionId, index + 1, passId, rows[index].previous, item.batch, (work) => work());
+          if (receipt.done || canonicalJson(receipt) !== canonicalJson(item.receipt))
+            throw new Error('Job release acknowledgement lacks exact paired prefix receipts');
+        }
+        return stamp;
+      });
+    },
+    abandonJobPass(claim, stageId, executionId, job, passId, proof) {
+      return transaction(() => {
+        const bound = jobReleaseBinding(claim, stageId, executionId, job, passId, true);
+        if (typeof proof.verify !== 'function') throw new Error('Job release verification is unavailable');
+        const prefix = jobReleasePrefix(db, claim.runId, executionId, passId);
+        if (!Array.isArray(proof.prefix) || proof.prefix.length !== prefix.rows.length || proof.pageNo !== prefix.rows.length + 1)
+          throw new Error('Job release page does not follow its exact confirmed prefix');
+        for (let index = 0; index < proof.prefix.length; index++) {
+          const item = proof.prefix[index];
+          const actual = jobPageReceipt(claim, executionId, index + 1, passId, prefix.rows[index].previous, item.batch, (work) => work());
+          if (canonicalJson(actual) !== canonicalJson(item.receipt) || actual.done)
+            throw new Error('Job release prefix receipt conflicts with its existing paired evidence');
+        }
+        const stamp: JobReleaseStamp = {
+          pageNo: proof.pageNo,
+          previous: proof.previous,
+          prefixDigest: prefix.digest,
+          operationKey: proof.operationKey,
+          outcome: proof.stop ? 'stopped' : 'unissued',
+          ref: proof.ref,
+        };
+        const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+        if (
+          (proof.previous !== null && (typeof proof.previous !== 'string' || Buffer.byteLength(proof.previous) > MAX_WIRE_CURSOR_BYTES)) ||
+          (proof.operationKey !== null && (typeof proof.operationKey !== 'string' || !uuid.test(proof.operationKey))) ||
+          (proof.ref !== null &&
+            (!proof.ref ||
+              Object.keys(proof.ref).sort().join(',') !== 'attemptId,ownerId,profileId' ||
+              Object.values(proof.ref).some((value) => typeof value !== 'string' || !uuid.test(value)))) ||
+          (proof.stop && (!proof.operationKey || canonicalJson(proof.stop.ref) !== canonicalJson(proof.ref)))
+        )
+          throw new Error('Job release current-page proof is invalid');
+        const verify = () => {
+          hooks.requireCurrentClaim(claim);
+          if (proof.verify() !== true || jobReleasePrefix(db, claim.runId, executionId, passId).digest !== prefix.digest)
+            throw new Error('Job release changed before publication');
+          const current = db
+            .prepare(
+              `SELECT s.cursor,c.pass_id AS current_pass,h.pass_id AS head_pass FROM streams s
+            LEFT JOIN current_imports c ON c.stream=s.stream LEFT JOIN background_stream_heads h ON h.stream=s.stream WHERE s.stream=?`,
+            )
+            .get(bound.stream) as { cursor: string | null; current_pass: string | null; head_pass: string } | undefined;
+          if (!current || current.cursor !== proof.previous || current.current_pass !== passId || current.head_pass !== passId)
+            throw new Error('Job release cannot change a different head or confirmed cursor');
+        };
+        return abandon(
+          claim,
+          executionId,
+          bound.stream,
+          passId,
+          proof.stop ? { stop: proof.stop } : { unissued: () => true },
+          { json: jobReleaseJson(stamp), verify },
+          (work) => work(),
+        );
+      });
+    },
     readPageReceipt(claim, executionId, pageNo, stream, passId, previous, wire) {
       return readPageReceipt(claim, executionId, pageNo, stream, passId, previous, wire);
     },
@@ -1283,20 +1500,8 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
       });
     },
 
-    readJobPageReceipt(claim, executionId, pageNo, passId, previous, batch): PageCommitReceipt {
-      commitJobPage(claim, executionId, pageNo, passId, previous, batch, [], true);
-      const wire: WirePage = {
-        records: batch.items.map((item) => ({
-          id: item.id,
-          version: item.revision,
-          value: { ...item.fields, kind: item.kind, confirmed: item.fields.confirmed ?? [], candidates: item.fields.candidates ?? [] },
-        })),
-        nextCursor: batch.next,
-        done: batch.next === null,
-      };
-      const result = readPageReceipt(claim, executionId, pageNo, batch.stream, passId, previous, wire, true);
-      if (!result) throw new Error('Exact job page receipt is missing');
-      return result;
+    readJobPageReceipt(claim, executionId, pageNo, passId, previous, batch) {
+      return jobPageReceipt(claim, executionId, pageNo, passId, previous, batch);
     },
 
     commitJobPage(claim, executionId, pageNo, passId, previous, batch, manual = []) {

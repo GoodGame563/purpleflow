@@ -11,6 +11,7 @@ import { canonicalStreamKey } from '../background/import.js';
 import { BackgroundPageError } from '../background/pages.js';
 import { backgroundDigest } from '../background/authority.js';
 import { cleanOwnedOutcome, ownedCommandStopped, sameBackgroundClaim } from '../harness-background.js';
+import type { HarnessAdapterPort } from './harness-adapters.js';
 
 type Program = Extract<HarnessStage, { kind: 'program' }>;
 export interface HarnessJobSourceAccess {
@@ -61,6 +62,7 @@ export class HarnessJobSources {
       load(id: string): HarnessRun | null;
       assertClaim(run: HarnessRun): void;
       assertRead(project: string, stage: Program): void;
+      quiescent?: HarnessAdapterPort['quiescent'];
     },
   ) {
     this.collector = new JobSearchSourcesService(deps.access.writer, deps.access.reader, {
@@ -148,6 +150,102 @@ export class HarnessJobSources {
   }
   prepare(run: HarnessRun, stage: Program, row: HarnessStageResult) {
     return this.collector.preparePage(this.context(run, stage, row));
+  }
+  /** Release only the current page; already committed pages retain their paired receipts and queue effects. */
+  abandon(run: HarnessRun, stage: Program, row: HarnessStageResult, stopping: boolean, acknowledgeOnly = false): boolean {
+    const execution = row.backgroundProgram;
+    if (!execution?.passId || !row.executionId || !this.deps.quiescent || !stage.adapterCall || !run.background || row.unknown)
+      return false;
+    const context = this.context(run, stage, row);
+    const currentCommand = execution.commands.find((command) => command.pageNo === execution.nextPage);
+    const prefixCommands = execution.commands.filter((command) => command.pageNo < execution.nextPage);
+    if (
+      prefixCommands.length !== execution.nextPage - 1 ||
+      execution.commands.length !== prefixCommands.length + Number(!!currentCommand) ||
+      prefixCommands.some((command, index) => command.pageNo !== index + 1 || command.state !== 'committed') ||
+      (currentCommand && currentCommand.previousCursor !== execution.cursor)
+    )
+      return false;
+    const prefix = prefixCommands.map((command) => {
+      if (
+        !command.receipt ||
+        !command.jobPage ||
+        !command.outcome ||
+        !cleanOwnedOutcome(command.outcome) ||
+        !ownedCommandStopped(command, this.deps.owner)
+      )
+        throw new Error('JOB_SOURCE_PREFIX_PROOF_UNAVAILABLE');
+      return { batch: this.batch(run, stage, row, command), receipt: command.receipt };
+    });
+    const expectedIntent = `${run.id}:${run.cycle}:${row.executionId}:page:${execution.nextPage}`;
+    const key = row.adapterOperation?.call.intent === expectedIntent ? (row.adapterOperationKey ?? null) : null;
+    const binding = jobInvocationStage(stage, execution.cursor).adapterCall!;
+    const executionRef = { runId: run.id, stageId: stage.id, executionId: row.executionId, attempt: run.cycle };
+    const quiet = () => this.deps.quiescent!(run.projectPath, binding, executionRef, execution.nextPage, key);
+    const proof = quiet();
+    if (!proof.quiet) return false;
+    const stopped = !!currentCommand && currentCommand.state === 'proved' && ownedCommandStopped(currentCommand, this.deps.owner);
+    if (!proof.unissued && !stopped) return false;
+    if (proof.unissued && currentCommand && currentCommand.state !== 'reserved') return false;
+    if (!currentCommand && !(stopping || (row.status === 'waiting' && row.instructionGate?.state === 'waiting' && !row.ownerPid)))
+      return false;
+    const ref = currentCommand?.ref ?? null;
+    const outcome = stopped ? 'stopped' : 'unissued';
+    const expectedExecution = backgroundDigest(execution);
+    const expectedRow = backgroundDigest(row);
+    const verify = () => {
+      const current = this.deps.load(run.id);
+      const currentRow = current?.attempts.at(-1)?.stages.find((item) => item.executionId === row.executionId);
+      if (
+        !current?.background ||
+        !currentRow ||
+        current.cycle !== run.cycle ||
+        current.storageFault ||
+        current.quarantineReason ||
+        current.background.snapshotDigest !== run.background!.snapshotDigest ||
+        !sameBackgroundClaim(current.background.claim, run.background!.claim) ||
+        backgroundDigest(current.workflow) !== backgroundDigest(run.workflow) ||
+        backgroundDigest(currentRow.backgroundProgram) !== expectedExecution ||
+        backgroundDigest(currentRow) !== expectedRow ||
+        currentRow.unknown ||
+        (stopping ? !current.stop || current.stop !== run.stop : current.stop !== run.stop)
+      )
+        return false;
+      const fresh = quiet();
+      return (
+        fresh.quiet &&
+        fresh.unissued === proof.unissued &&
+        fresh.key === proof.key &&
+        (!stopped || ownedCommandStopped(currentCommand!, this.deps.owner))
+      );
+    };
+    if (!verify()) return false;
+    const writer = this.deps.access.writer;
+    const old = writer.readJobPassRelease(context.claim, stage.id, row.executionId, context.job, execution.passId, prefix);
+    if (old) {
+      if (
+        old.pageNo !== execution.nextPage ||
+        old.previous !== execution.cursor ||
+        old.operationKey !== proof.key ||
+        old.outcome !== outcome ||
+        backgroundDigest(old.ref) !== backgroundDigest(ref)
+      )
+        throw new Error('JOB_SOURCE_RELEASE_ACK_CONFLICT');
+    } else {
+      if (acknowledgeOnly) return false;
+      writer.abandonJobPass(context.claim, stage.id, row.executionId, context.job, execution.passId, {
+        pageNo: execution.nextPage,
+        previous: execution.cursor,
+        operationKey: proof.key,
+        ref,
+        prefix,
+        verify,
+        ...(stopped ? { stop: { ref: currentCommand!.ref, owner: this.deps.owner } } : {}),
+      });
+    }
+    if (currentCommand?.state === 'reserved') execution.commands.pop();
+    execution.phase = 'abandoned';
+    return true;
   }
   private batch(run: HarnessRun, stage: Program, row: HarnessStageResult, command: BackgroundOwnedCommand): Batch {
     const context = this.context(run, stage, row);

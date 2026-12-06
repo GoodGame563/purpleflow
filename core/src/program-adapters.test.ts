@@ -14,6 +14,7 @@ import { Orchestrator } from './orchestrator.js';
 import type { CoreSettings, HarnessRun, HarnessWorkflow, ProgramAdapterConnection } from './types.js';
 import type { AdapterMode } from './model/adapters.js';
 import { setTimeout as delay } from 'node:timers/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { AdapterJournal } from './adapters/journal.js';
 import type { AdapterSecretPort } from './model/adapter-secrets.js';
 
@@ -33,9 +34,10 @@ async function fixture(t: test.TestContext) {
   const members = new ProjectMembersService(dataDir, 'git', env);
   await members.attachProject(repo);
   const exe = fileURLToPath(new URL('../../app/native-bin/win32-x64/ProcessOwner.exe', import.meta.url));
+  const profileId = randomUUID();
   const owner =
     process.platform === 'win32'
-      ? createLocalOwnerPort(dataDir, randomUUID(), {
+      ? createLocalOwnerPort(dataDir, profileId, {
           exe,
           sha256: createHash('sha256').update(fs.readFileSync(exe)).digest('hex'),
         })
@@ -142,7 +144,7 @@ let raw='';process.stdin.setEncoding('utf8');process.stdin.on('data',x=>raw+=x);
       modes,
     });
   };
-  return { root, dataDir, repo, service, open, packageDir, inspect, register, env, exe, owner };
+  return { root, dataDir, repo, service, open, packageDir, inspect, register, env, exe, owner, profileId };
 }
 const binding = (record: { connectionId: string; revision: string }, operation = 'read'): AdapterBinding => ({
   connectionId: record.connectionId,
@@ -250,7 +252,7 @@ function coreFor(f: Awaited<ReturnType<typeof fixture>>) {
     env: f.env,
     getSettings: () => ({ toolPaths: { git: 'git' }, enabledAgents: ['codex'], agentTimeoutMin: 1 }) as CoreSettings,
     background: {
-      profileId: randomUUID(),
+      profileId: f.profileId,
       ownerBinary: { exe: f.exe, sha256: createHash('sha256').update(fs.readFileSync(f.exe)).digest('hex') },
     },
     runners: {
@@ -1045,64 +1047,69 @@ async function waitForMarker(file: string) {
   }
 }
 
-test(
-  'existing scheduler imports registered job pages into the retained workspace and reopens without another read',
-  { skip: process.platform !== 'win32' },
-  async (t) => {
-    const f = await fixture(t);
-    const directory = f.packageDir('registered-job-pages');
-    const file = path.join(directory, 'adapter.json');
-    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
-    const string = { type: 'string' };
-    const fields = {
-      type: 'object',
-      properties: { title: string, text: string, company: string, location: string, employment: string },
-      required: ['title', 'text', 'company', 'location', 'employment'],
-      additionalProperties: false,
-    };
-    const operation = manifest.operations[0];
-    operation.capability = 'site.read';
-    operation.input = {
-      type: 'object',
-      properties: {
-        filters: { type: 'object', properties: { query: string }, required: ['query'], additionalProperties: false },
-        cursor: string,
-      },
-      required: ['filters'],
-      additionalProperties: false,
-    };
-    operation.output = {
-      type: 'object',
-      properties: {
+function registeredJobPackage(f: Awaited<ReturnType<typeof fixture>>, mode: 'normal' | 'slow-next-preflight' = 'normal') {
+  const directory = f.packageDir('registered-job-pages');
+  const file = path.join(directory, 'adapter.json');
+  const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const string = { type: 'string' };
+  const fields = {
+    type: 'object',
+    properties: { title: string, text: string, company: string, location: string, employment: string },
+    required: ['title', 'text', 'company', 'location', 'employment'],
+    additionalProperties: false,
+  };
+  const operation = manifest.operations[0];
+  operation.capability = 'site.read';
+  operation.input = {
+    type: 'object',
+    properties: {
+      filters: { type: 'object', properties: { query: string }, required: ['query'], additionalProperties: false },
+      cursor: string,
+    },
+    required: ['filters'],
+    additionalProperties: false,
+  };
+  operation.output = {
+    type: 'object',
+    properties: {
+      items: {
+        type: 'array',
         items: {
-          type: 'array',
-          items: {
-            type: 'object',
-            properties: { kind: { type: 'string', enum: ['vacancy'] }, id: string, revision: string, fields },
-            required: ['kind', 'id', 'revision', 'fields'],
-            additionalProperties: false,
-          },
+          type: 'object',
+          properties: { kind: { type: 'string', enum: ['vacancy'] }, id: string, revision: string, fields },
+          required: ['kind', 'id', 'revision', 'fields'],
+          additionalProperties: false,
         },
-        next: string,
-        coverage: { type: 'string', enum: ['partial', 'complete'] },
       },
-      required: ['items', 'coverage'],
-      additionalProperties: false,
-    };
-    fs.writeFileSync(file, JSON.stringify(manifest));
-    fs.writeFileSync(
-      path.join(directory, 'index.cjs'),
-      `
+      next: string,
+      coverage: { type: 'string', enum: ['partial', 'complete'] },
+    },
+    required: ['items', 'coverage'],
+    additionalProperties: false,
+  };
+  fs.writeFileSync(file, JSON.stringify(manifest));
+  fs.writeFileSync(
+    path.join(directory, 'index.cjs'),
+    `
 const fs=require('node:fs'); let raw=''; process.stdin.setEncoding('utf8'); process.stdin.on('data',x=>raw+=x); process.stdin.on('end',()=>{
  const r=JSON.parse(raw); fs.appendFileSync('calls.txt',r.method+'\\n');
  const common={protocol:1,method:r.method,key:r.key,operation:r.operation};
+ ${mode === 'slow-next-preflight' ? "if(r.method==='preflight'&&r.input.cursor&&!fs.existsSync('preflight-next-started')){fs.writeFileSync('preflight-next-started','x');setTimeout(()=>{fs.writeFileSync('preflight-next-finished','x');process.stdout.write(JSON.stringify({...common,state:'ready',checked:['runtime','config','connection']}));},6000);return;}" : ''}
  if(r.method==='preflight'){process.stdout.write(JSON.stringify({...common,state:'ready',checked:['runtime','config','connection']}));return;}
  fs.appendFileSync('inputs.txt',JSON.stringify(r.input)+'\\n');
  const output=r.input.cursor===undefined?{items:[{kind:'vacancy',id:'vacancy-1',revision:'r1',fields:{title:'Engineer',text:'Local fixture vacancy',company:'Example',location:'Remote',employment:'full-time'}}],next:'watermark-1',coverage:'partial'}:{items:[],coverage:'partial'};
  process.stdout.write(JSON.stringify({...common,state:'succeeded',output,artifacts:{}}));
 });`,
-    );
-    const connection = await f.register(directory);
+  );
+  return directory;
+}
+
+test(
+  'existing scheduler imports registered job pages into the retained workspace and reopens without another read',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t);
+    const connection = await f.register(registeredJobPackage(f));
     await f.service.close();
     let host = coreFor(f);
     const projectId = (await host.core.listProjectMembers())[0].projectId;
@@ -1174,6 +1181,112 @@ const fs=require('node:fs'); let raw=''; process.stdin.setEncoding('utf8'); proc
       assert.equal(host.modelCalls(), 0);
     } finally {
       await host.close();
+    }
+  },
+);
+
+test(
+  'job Stop during next-page preflight preserves the committed prefix and a new pass continues its checkpoint',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t);
+    const connection = await f.register(registeredJobPackage(f, 'slow-next-preflight'));
+    await f.service.close();
+    let host = coreFor(f);
+    const projectId = (await host.core.listProjectMembers())[0].projectId;
+    const scheduleId = randomUUID();
+    let runId: string;
+    let reservedPage: NonNullable<HarnessRun['attempts'][number]['stages'][number]['backgroundProgram']>;
+    try {
+      await host.core.recoverBackground();
+      const graph = { ...stageWorkflow(connection), version: 2 as const, edges: [] };
+      const stage = graph.stages[0];
+      if (stage.kind !== 'program') assert.fail();
+      stage.adapterCall!.input = { filters: { query: 'Engineer' } };
+      stage.pageImport = {
+        version: 1,
+        sourceId: 'local-source',
+        accountId: connection.record.accountId,
+        streamId: 'vacancies',
+        job: { ruleVersion: 'v1', rules: [{ id: 'open', kind: 'vacancy', category: 'open', status: 'new' }] },
+      };
+      await host.core.saveHarnessWorkflow(f.repo, graph);
+      const preview = await host.core.previewBackgroundSchedule(f.repo, 'Stop only the next unissued job page');
+      await host.core.saveBackgroundSchedule(
+        f.repo,
+        { id: scheduleId, revision: 1, enabled: true, firstDue: 0, periodMs: 60000, timeZone: 'UTC' },
+        null,
+        preview,
+        'allowExact',
+      );
+      runId = (await host.core.runBackgroundSchedule(f.repo, scheduleId, 1)).runId;
+      const work = path.join(f.dataDir, 'adapters', 'work', connection.record.connectionId);
+      const deadline = Date.now() + 90000;
+      while (!fs.existsSync(path.join(work, 'preflight-next-started'))) {
+        assert.ok(Date.now() < deadline, 'Second-page preflight must really start after the first commit');
+        await delay(20);
+      }
+      reservedPage = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'harness', 'runs', `${runId}.json`), 'utf8')).attempts[0].stages[0]
+        .backgroundProgram;
+      await host.core.stopBackgroundScheduleRun(f.repo, scheduleId, runId);
+      const saved = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'harness', 'runs', `${runId}.json`), 'utf8')) as HarnessRun;
+      const row = saved.attempts[0].stages[0];
+      assert.equal(row.backgroundProgram?.phase, 'abandoned', JSON.stringify(row));
+      assert.equal(row.unknown, false);
+      assert.equal(row.backgroundProgram.commands.length, 1);
+      assert.equal(row.backgroundProgram.commands[0].state, 'committed');
+      assert.equal(row.backgroundProgram.cursor, 'watermark-1');
+      assert.equal((await host.core.getJobSearchWorkspace(projectId)).vacancies.length, 1);
+      await delay(6200);
+      assert.equal(fs.existsSync(path.join(work, 'preflight-next-finished')), false);
+      assert.equal(fs.readFileSync(path.join(work, 'inputs.txt'), 'utf8').trim().split('\n').length, 1);
+      assert.equal(host.modelCalls(), 0);
+    } finally {
+      await host.close();
+    }
+    // Crash fixture: retain the real paired SQL release, but restore the graph's
+    // last pre-release page reservation and the still-active pre-finalizer claim.
+    const savedFile = path.join(f.dataDir, 'harness', 'runs', `${runId!}.json`);
+    const beforeGraphSave = JSON.parse(fs.readFileSync(savedFile, 'utf8')) as HarnessRun;
+    beforeGraphSave.attempts[0].stages[0].backgroundProgram = reservedPage!;
+    fs.writeFileSync(savedFile, JSON.stringify(beforeGraphSave));
+    const recoveryDb = new DatabaseSync(path.join(f.dataDir, 'background.sqlite'));
+    try {
+      recoveryDb.exec('BEGIN IMMEDIATE');
+      recoveryDb.prepare('UPDATE claims SET outcome=NULL WHERE run_id=?').run(runId!);
+      recoveryDb.prepare("UPDATE claim_bindings SET state='issued' WHERE run_id=?").run(runId!);
+      recoveryDb.prepare('UPDATE schedules SET paused=0,active_run_id=? WHERE id=?').run(runId!, scheduleId);
+      recoveryDb.exec('COMMIT');
+    } finally {
+      recoveryDb.close();
+    }
+    host = coreFor(f);
+    try {
+      await host.core.recoverBackground();
+      const acknowledged = JSON.parse(fs.readFileSync(savedFile, 'utf8')) as HarnessRun;
+      t.diagnostic(
+        JSON.stringify({
+          recovery: acknowledged.status,
+          quarantine: acknowledged.quarantineReason,
+          phase: acknowledged.attempts[0].stages[0].backgroundProgram?.phase,
+        }),
+      );
+      assert.equal(acknowledged.attempts[0].stages[0].backgroundProgram?.phase, 'abandoned', JSON.stringify(acknowledged));
+      assert.equal(acknowledged.attempts[0].stages[0].backgroundProgram?.commands.length, 1);
+      await host.core.resumeBackgroundSchedule(f.repo, scheduleId, 1);
+      const next = await host.core.runBackgroundSchedule(f.repo, scheduleId, 1);
+      assert.notEqual(next.runId, runId);
+      const run = await settled(host.core, next.runId, 90000);
+      assert.equal(run.status, 'passed', JSON.stringify(run));
+      const saved = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'harness', 'runs', `${next.runId}.json`), 'utf8')) as HarnessRun;
+      assert.equal(saved.attempts[0].stages[0].backgroundProgram?.commands[0].previousCursor, 'watermark-1');
+      assert.equal((await host.core.getJobSearchWorkspace(projectId)).vacancies.length, 1);
+      assert.equal(host.modelCalls(), 0);
+    } finally {
+      await host.close().catch((error) => {
+        t.diagnostic(String(error));
+        throw error;
+      });
     }
   },
 );

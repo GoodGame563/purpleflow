@@ -136,6 +136,7 @@ export class Orchestrator implements CoreApi {
           execute: (...args) => this.adaptersService().executeStage(...args),
           executeOwned: (...args) => this.adaptersService().executeOwnedStage(...args),
           assertRead: (...args) => this.adaptersService().assertBackgroundRead(...args),
+          quiescent: (...args) => this.adaptersService().quiescentStage(...args),
           stop: (...args) => this.adaptersService().stopStage(...args),
         },
       );

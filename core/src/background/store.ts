@@ -21,6 +21,7 @@ import { ensureJobQueueSchema, migrateJobQueueSchema5 } from '../sites/queue.js'
 import { createSqliteJobSourcePositionReader, createSqliteJobSourceReadGuard } from '../job-search-sources/journal.js';
 import { createSqliteJobVacancyReader } from '../job-search-sources/retained.js';
 import type { HarnessJobSourceAccess } from '../services/harness-job-sources.js';
+import { readJobRelease } from './job-release.js';
 
 const MINUTE = 60_000;
 const SCHEMA_VERSION = 7;
@@ -591,8 +592,15 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       } catch {
         throw new Error('Abandoned stop reference is corrupt');
       }
-      const unissued = !!ref && row.stop_ref_json === '{"unissued":true}';
+      const job = this.db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(row.run_id, row.execution_id);
+      const jobStamp =
+        ref && Object.keys(ref).join(',') === 'jobPage'
+          ? readJobRelease(this.db, row.run_id, row.execution_id, row.pass_id, row.generation, row.stream, row.cursor)
+          : null;
+      if (Boolean(job) !== Boolean(jobStamp)) throw new Error('Job release lacks its exact page and paired prefix proof');
+      const unissued = !jobStamp && !!ref && row.stop_ref_json === '{"unissued":true}';
       if (
+        !jobStamp &&
         !unissued &&
         (!ref ||
           Object.keys(ref).sort().join(',') !== 'attemptId,ownerId,profileId' ||
@@ -624,8 +632,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         (last && last.next_cursor !== row.cursor) ||
         !this.db
           .prepare('SELECT 1 FROM cursor_history WHERE stream=? AND pass_id=? AND cursor_key=?')
-          .get(row.stream, row.pass_id, cursorKey) ||
-        this.db.prepare('SELECT 1 FROM job_passes WHERE run_id=? AND execution_id=?').get(row.run_id, row.execution_id)
+          .get(row.stream, row.pass_id, cursorKey)
       )
         throw new Error('Abandoned unfinished pass binding or cursor is corrupt');
       this.validateStream(row.stream);
