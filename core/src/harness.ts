@@ -3,6 +3,9 @@ import type { InstructionGate } from './services/instructions.js';
 import type { HarnessAdapterPort, HarnessOwnedAdapterResult } from './services/harness-adapters.js';
 import type { AdapterReply, Json } from './model/adapters.js';
 import { canonical } from './adapters/schema.js';
+import { projectJobQueue } from './jobs/matching.js';
+import { HarnessJobSources, jobInvocationStage, normalizeAdapterJobPage } from './services/harness-job-sources.js';
+import { jobSourcePageToWire } from './job-search-sources/page.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -123,12 +126,7 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
       if (s.adapterCall !== undefined) {
         object(s.adapterCall);
         const call = s.adapterCall;
-        if (
-          s.command !== '@harness/adapter-operation' ||
-          (s.args as string[]).length ||
-          s.isolation !== 'trusted-host' ||
-          s.pageImport !== undefined
-        )
+        if (s.command !== '@harness/adapter-operation' || (s.args as string[]).length || s.isolation !== 'trusted-host')
           throw new Error('Adapter operations require a trusted-host stage with the fixed non-executable command and no arguments');
         if (Object.keys(call).sort().join(',') !== 'accountId,configHash,connectionId,destination,digest,epoch,input,operation,revision')
           throw new Error('Invalid adapter operation binding');
@@ -147,7 +145,8 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
           throw new Error('Page import is available only on v2 graph programs');
         const pageImport = s.pageImport as Record<string, unknown>;
         const keys = Object.keys(pageImport).sort();
-        if (keys.join(',') !== 'accountId,sourceId,streamId,version') throw new Error('Invalid page import fields');
+        if (!['accountId,sourceId,streamId,version', 'accountId,job,sourceId,streamId,version'].includes(keys.join(',')))
+          throw new Error('Invalid page import fields');
         if (
           pageImport.version !== 1 ||
           [pageImport.sourceId, pageImport.accountId, pageImport.streamId].some(
@@ -156,6 +155,32 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
         ) {
           throw new Error('Invalid page import scope');
         }
+        if (pageImport.job !== undefined) {
+          object(pageImport.job);
+          if (
+            !s.adapterCall ||
+            Object.keys(pageImport.job).sort().join(',') !== 'ruleVersion,rules' ||
+            !Array.isArray(pageImport.job.rules)
+          )
+            throw new Error('Job pages require a registered adapter and an explicit normalization policy');
+          text(pageImport.job.ruleVersion, 'job rule version', 512);
+          const call = s.adapterCall as Record<string, unknown>;
+          if (
+            call.accountId !== pageImport.accountId ||
+            !call.input ||
+            typeof call.input !== 'object' ||
+            Array.isArray(call.input) ||
+            Object.hasOwn(call.input, 'cursor')
+          )
+            throw new Error('Job page input must pin the account and omit the host-owned cursor');
+          projectJobQueue({
+            projectId: 'validation',
+            events: [],
+            ruleVersion: pageImport.job.ruleVersion,
+            rules: pageImport.job.rules,
+            manual: [],
+          });
+        } else if (s.adapterCall) throw new Error('Registered page reads require the job page contract');
       }
     } else if (s.kind === 'external' || s.kind === 'agent') {
       if (Object.hasOwn(s, 'pageImport')) throw new Error('Page import is available only on graph programs');
@@ -270,7 +295,14 @@ export function graphGrant(g: HarnessGraph): string {
       s.kind,
       s.kind === 'program'
         ? s.adapterCall
-          ? [s.command, s.args, s.isolation, s.timeoutMs, canonical(s.adapterCall as unknown as Json)]
+          ? [
+              s.command,
+              s.args,
+              s.isolation,
+              s.timeoutMs,
+              canonical(s.adapterCall as unknown as Json),
+              ...(s.pageImport ? [canonical(s.pageImport as unknown as Json)] : []),
+            ]
           : s.pageImport
             ? [
                 s.command,
@@ -311,6 +343,7 @@ export class HarnessService {
   private readonly uncertainLocks = new Set<string>();
   private readonly backgroundStops = new Set<string>();
   private readonly backgroundTasks = new Map<string, Set<Promise<void>>>();
+  private readonly jobSources?: HarnessJobSources;
   constructor(
     dataDir: string,
     private readonly env: NodeJS.ProcessEnv = process.env,
@@ -322,6 +355,14 @@ export class HarnessService {
   ) {
     this.dir = path.join(dataDir, 'harness', 'runs');
     fs.mkdirSync(this.dir, { recursive: true });
+    if (background?.jobSources && adapters?.assertRead)
+      this.jobSources = new HarnessJobSources({
+        access: background.jobSources,
+        owner: background.owner,
+        load: (id) => this.load(id),
+        assertClaim: (run) => background.assertClaim(run.background!.claim, this.backgroundSnapshot(run)),
+        assertRead: (project, stage) => adapters.assertRead!(project, stage.adapterCall!),
+      });
   }
 
   private file(id: string): string {
@@ -1370,17 +1411,21 @@ export class HarnessService {
       for (const row of run.attempts.flatMap((attempt) => attempt.stages)) {
         const execution = row.backgroundProgram;
         if (!execution || execution.stream === null || execution.passId === null) continue;
+        const stage = run.workflow.stages.find((stage) => stage.id === row.stageId);
         for (const command of execution.commands) {
           if (command.state !== 'committed') continue;
-          const actual = this.background!.journal.pages.readPageReceipt(
-            claim,
-            row.executionId!,
-            command.pageNo,
-            execution.stream,
-            execution.passId,
-            command.previousCursor,
-            command.wire!,
-          );
+          const actual =
+            stage?.kind === 'program' && stage.pageImport?.job
+              ? this.jobSources?.readReceipt(run, stage, row, command, claim)
+              : this.background!.journal.pages.readPageReceipt(
+                  claim,
+                  row.executionId!,
+                  command.pageNo,
+                  execution.stream,
+                  execution.passId,
+                  command.previousCursor,
+                  command.wire!,
+                );
           if (!actual || backgroundDigest(actual) !== backgroundDigest(command.receipt))
             return 'Background graph receipt conflicts with its exact SQLite proof';
         }
@@ -1546,25 +1591,31 @@ export class HarnessService {
             if (execution && command?.state === 'proved' && cleanOwnedOutcome(command.outcome!)) {
               if (stage.pageImport) {
                 if (!command.wire) return 'quarantined' as const;
-                command.receipt =
-                  this.background!.journal.pages.readPageReceipt(
-                    adopted,
-                    row.executionId!,
-                    command.pageNo,
-                    execution.stream!,
-                    execution.passId!,
-                    command.previousCursor,
-                    command.wire,
-                  ) ??
-                  this.background!.journal.pages.commitPage(
-                    adopted,
-                    row.executionId!,
-                    command.pageNo,
-                    execution.stream!,
-                    execution.passId!,
-                    command.previousCursor,
-                    command.wire,
-                  );
+                if (stage.pageImport.job) {
+                  if (!this.jobSources) return 'quarantined' as const;
+                  // Adoption is durable before the completed-result hook reads the exact tuple.
+                  this.save(run);
+                  command.receipt = this.jobSources.commit(run, stage, row, command);
+                } else
+                  command.receipt =
+                    this.background!.journal.pages.readPageReceipt(
+                      adopted,
+                      row.executionId!,
+                      command.pageNo,
+                      execution.stream!,
+                      execution.passId!,
+                      command.previousCursor,
+                      command.wire,
+                    ) ??
+                    this.background!.journal.pages.commitPage(
+                      adopted,
+                      row.executionId!,
+                      command.pageNo,
+                      execution.stream!,
+                      execution.passId!,
+                      command.previousCursor,
+                      command.wire,
+                    );
                 command.state = 'committed';
                 execution.cursor = command.wire.nextCursor ?? execution.cursor;
                 execution.nextPage = command.pageNo + 1;
@@ -2376,7 +2427,13 @@ export class HarnessService {
           this.background!.assertClaim(run.background.claim, snapshot);
           if (!row.backgroundProgram) {
             const stream = task.stage.pageImport ? pageImportStream(run.projectPath, task.stage.pageImport) : null;
-            const pass = stream === null ? null : this.background!.journal.pages.openPass(run.background.claim, task.executionId, stream);
+            const preparedJob = task.stage.pageImport?.job ? this.jobSources?.prepare(run, task.stage, row) : undefined;
+            if (task.stage.pageImport?.job && !preparedJob) throw new Error('JOB_SOURCE_BINDING_UNAVAILABLE');
+            const pass = preparedJob
+              ? { passId: preparedJob.passId, cursor: preparedJob.previous }
+              : stream === null
+                ? null
+                : this.background!.journal.pages.openPass(run.background.claim, task.executionId, stream);
             row.backgroundProgram = {
               stream,
               passId: pass?.passId ?? null,
@@ -2387,10 +2444,11 @@ export class HarnessService {
             };
           }
           const execution = row.backgroundProgram;
+          const invocationStage = jobInvocationStage(task.stage, execution.cursor);
           if (execution.phase !== 'between' || execution.commands.at(-1)?.state === 'reserved')
             throw new Error('Background command reservation is unresolved');
           if (this.instructions) {
-            const gate = await this.instructions.check(run, task.stage, row);
+            const gate = await this.instructions.check(run, invocationStage, row);
             if (!this.instructionDecision(run, row, gate)) {
               this.updateGraphAggregate(run);
               this.save(run);
@@ -2442,8 +2500,16 @@ export class HarnessService {
             this.checkProgramTrust(current.projectPath, current.workflow);
             this.background!.assertClaim(current.background.claim, currentSnapshot);
             if (adapterKey) {
-              if (currentRow.adapterOperationKey && currentRow.adapterOperationKey !== adapterKey)
-                throw new Error('Scheduled adapter operation changed');
+              if (currentRow.adapterOperationKey && currentRow.adapterOperationKey !== adapterKey) {
+                const prior = currentExecution!.commands.at(-2);
+                if (
+                  !task.stage.pageImport?.job ||
+                  prior?.state !== 'committed' ||
+                  currentRow.adapterOperation?.state !== 'succeeded' ||
+                  currentRow.adapterOperation.key !== currentRow.adapterOperationKey
+                )
+                  throw new Error('Scheduled adapter operation changed');
+              }
               currentRow.adapterOperationKey = adapterKey;
               if (method !== 'execute') {
                 this.save(current);
@@ -2452,7 +2518,7 @@ export class HarnessService {
               }
             }
             if (this.instructions) {
-              const gate = this.instructions.guard(current, task.stage, currentRow, () => {
+              const gate = this.instructions.guard(current, invocationStage, currentRow, () => {
                 this.checkProgramTrust(current.projectPath, current.workflow);
                 this.background!.assertClaim(current.background!.claim, currentSnapshot);
                 return !current.stop && !this.backgroundStops.has(id);
@@ -2496,7 +2562,7 @@ export class HarnessService {
             startAdapter = () =>
               executeOwned(
                 run.projectPath,
-                task.stage.adapterCall!,
+                invocationStage.adapterCall!,
                 task.stage.timeoutMs,
                 { runId: run.id, stageId: task.stageId, executionId: task.executionId, attempt: task.cycle },
                 execution.nextPage,
@@ -2629,7 +2695,11 @@ export class HarnessService {
             : 'Background command did not complete successfully';
         if (!failure && task.stage.pageImport) {
           try {
-            command.wire = parseWirePage(output.stdout);
+            if (task.stage.pageImport.job) {
+              if (adapterResult?.reply?.state !== 'succeeded') throw new Error('JOB_SOURCE_OUTPUT_INVALID');
+              command.jobPage = normalizeAdapterJobPage(adapterResult.reply.output);
+              command.wire = jobSourcePageToWire(command.jobPage);
+            } else command.wire = parseWirePage(output.stdout);
           } catch {
             failure = 'PAGE_RESPONSE_INVALID: background page was rejected';
           }
@@ -2642,15 +2712,19 @@ export class HarnessService {
         // Persist the exact bounded result/ref/page before committing data.
         this.save(run);
         if (!failure && command.wire) {
-          command.receipt = this.background!.journal.pages.commitPage(
-            run.background!.claim,
-            task.executionId,
-            command.pageNo,
-            execution.stream!,
-            execution.passId!,
-            command.previousCursor,
-            command.wire,
-          );
+          if (task.stage.pageImport?.job) {
+            if (!this.jobSources) throw new Error('JOB_SOURCE_BINDING_UNAVAILABLE');
+            command.receipt = this.jobSources.commit(run, task.stage, result, command);
+          } else
+            command.receipt = this.background!.journal.pages.commitPage(
+              run.background!.claim,
+              task.executionId,
+              command.pageNo,
+              execution.stream!,
+              execution.passId!,
+              command.previousCursor,
+              command.wire,
+            );
           command.state = 'committed';
           execution.cursor = command.wire.nextCursor ?? execution.cursor;
           execution.nextPage = command.pageNo + 1;

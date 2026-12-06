@@ -9,6 +9,8 @@ import type {
 } from '../model/background.js';
 import type { RunResult } from '../proc.js';
 import type { LocalOwnerPort, StopRef } from '../windows-receipts.js';
+import type { JobSourcePage } from '../model/job-search-sources.js';
+import type { HarnessJobSourceAccess } from '../services/harness-job-sources.js';
 
 /** Private durable graph metadata. Never accepted as renderer authority. */
 export type BackgroundOwnedCommand = {
@@ -21,6 +23,8 @@ export type BackgroundOwnedCommand = {
   outcome?: RunResult;
   wire?: WirePage;
   receipt?: PageCommitReceipt;
+  /** Validated adapter content, separate from sanitized native streams, retained before first commit. */
+  jobPage?: JobSourcePage;
 };
 
 export type BackgroundProgramExecution = {
@@ -48,6 +52,7 @@ export type HarnessBackgroundSupport = {
   owner: LocalOwnerPort;
   /** Synchronous: actual claim generation/snapshot, current exact grant, stop, HEAD and program hashes. */
   assertClaim: (claim: BackgroundClaim, snapshot: BackgroundSnapshot) => void;
+  jobSources?: HarnessJobSourceAccess;
 };
 
 export interface BackgroundGraphPort {

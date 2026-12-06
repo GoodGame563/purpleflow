@@ -18,7 +18,7 @@ export const MAX_WIRE_CURSOR_BYTES = 16 * 1024;
 
 export class BackgroundPageError extends Error {
   constructor(
-    readonly code: 'PAGE_RESPONSE_INVALID' | 'PAGE_RESPONSE_TOO_LARGE' | 'PAGE_CURSOR_TOO_LARGE',
+    readonly code: 'PAGE_RESPONSE_INVALID' | 'PAGE_RESPONSE_TOO_LARGE' | 'PAGE_CURSOR_TOO_LARGE' | 'PAGE_RECEIPT_MISSING',
     message: string,
   ) {
     super(message);
@@ -901,7 +901,7 @@ export function createBackgroundPages(db: DatabaseSync, transaction: Transaction
           cursor: batch.next,
         } satisfies JobReceipt;
       }
-      if (replayOnly) throw new Error('Exact job page receipt is missing');
+      if (replayOnly) throw new BackgroundPageError('PAGE_RECEIPT_MISSING', 'Exact job page receipt is missing');
       if (binding.generation !== claim.generation) throw new Error('Historical job replay cannot authorize a new page');
       const prior = db
         .prepare('SELECT next_cursor,done FROM graph_page_receipts WHERE run_id=? AND execution_id=? AND page_no=?')

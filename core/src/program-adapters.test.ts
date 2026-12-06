@@ -269,8 +269,8 @@ function coreFor(f: Awaited<ReturnType<typeof fixture>>) {
     },
   };
 }
-async function settled(core: Orchestrator, id: string): Promise<HarnessRun> {
-  const deadline = Date.now() + 20000;
+async function settled(core: Orchestrator, id: string, timeoutMs = 20000): Promise<HarnessRun> {
+  const deadline = Date.now() + timeoutMs;
   for (;;) {
     const run = await core.getHarnessRun(id);
     assert.ok(run);
@@ -1044,6 +1044,139 @@ async function waitForMarker(file: string) {
     await delay(20);
   }
 }
+
+test(
+  'existing scheduler imports registered job pages into the retained workspace and reopens without another read',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t);
+    const directory = f.packageDir('registered-job-pages');
+    const file = path.join(directory, 'adapter.json');
+    const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const string = { type: 'string' };
+    const fields = {
+      type: 'object',
+      properties: { title: string, text: string, company: string, location: string, employment: string },
+      required: ['title', 'text', 'company', 'location', 'employment'],
+      additionalProperties: false,
+    };
+    const operation = manifest.operations[0];
+    operation.capability = 'site.read';
+    operation.input = {
+      type: 'object',
+      properties: {
+        filters: { type: 'object', properties: { query: string }, required: ['query'], additionalProperties: false },
+        cursor: string,
+      },
+      required: ['filters'],
+      additionalProperties: false,
+    };
+    operation.output = {
+      type: 'object',
+      properties: {
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: { kind: { type: 'string', enum: ['vacancy'] }, id: string, revision: string, fields },
+            required: ['kind', 'id', 'revision', 'fields'],
+            additionalProperties: false,
+          },
+        },
+        next: string,
+        coverage: { type: 'string', enum: ['partial', 'complete'] },
+      },
+      required: ['items', 'coverage'],
+      additionalProperties: false,
+    };
+    fs.writeFileSync(file, JSON.stringify(manifest));
+    fs.writeFileSync(
+      path.join(directory, 'index.cjs'),
+      `
+const fs=require('node:fs'); let raw=''; process.stdin.setEncoding('utf8'); process.stdin.on('data',x=>raw+=x); process.stdin.on('end',()=>{
+ const r=JSON.parse(raw); fs.appendFileSync('calls.txt',r.method+'\\n');
+ const common={protocol:1,method:r.method,key:r.key,operation:r.operation};
+ if(r.method==='preflight'){process.stdout.write(JSON.stringify({...common,state:'ready',checked:['runtime','config','connection']}));return;}
+ fs.appendFileSync('inputs.txt',JSON.stringify(r.input)+'\\n');
+ const output=r.input.cursor===undefined?{items:[{kind:'vacancy',id:'vacancy-1',revision:'r1',fields:{title:'Engineer',text:'Local fixture vacancy',company:'Example',location:'Remote',employment:'full-time'}}],next:'watermark-1',coverage:'partial'}:{items:[],coverage:'partial'};
+ process.stdout.write(JSON.stringify({...common,state:'succeeded',output,artifacts:{}}));
+});`,
+    );
+    const connection = await f.register(directory);
+    await f.service.close();
+    let host = coreFor(f);
+    const projectId = (await host.core.listProjectMembers())[0].projectId;
+    let runId: string;
+    try {
+      await host.core.recoverBackground();
+      const graph = { ...stageWorkflow(connection), version: 2 as const, edges: [] };
+      const stage = graph.stages[0];
+      if (stage.kind !== 'program') assert.fail();
+      stage.adapterCall!.input = { filters: { query: 'Engineer' } };
+      stage.pageImport = {
+        version: 1,
+        sourceId: 'local-source',
+        accountId: connection.record.accountId,
+        streamId: 'vacancies',
+        job: { ruleVersion: 'v1', rules: [{ id: 'open', kind: 'vacancy', category: 'open', status: 'new' }] },
+      };
+      await host.core.saveHarnessWorkflow(f.repo, graph);
+      const preview = await host.core.previewBackgroundSchedule(f.repo, 'Collect only the local registered fixture');
+      const scheduleId = randomUUID();
+      await host.core.saveBackgroundSchedule(
+        f.repo,
+        { id: scheduleId, revision: 1, enabled: true, firstDue: 0, periodMs: 60000, timeZone: 'UTC' },
+        null,
+        preview,
+        'allowExact',
+      );
+      runId = (await host.core.runBackgroundSchedule(f.repo, scheduleId, 1)).runId;
+      const run = await settled(host.core, runId, 90000);
+      assert.equal(run.status, 'passed', JSON.stringify(run));
+      assert.equal(run.attempts[0].stages[0].backgroundSummary?.pages, 2);
+      const workspace = await host.core.getJobSearchWorkspace(projectId);
+      assert.equal(workspace.connections.state, 'available');
+      assert.equal(workspace.vacancies.length, 1);
+      assert.equal(workspace.vacancies[0].title, 'Engineer');
+      const saved = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'harness', 'runs', `${runId}.json`), 'utf8')) as HarnessRun;
+      const commands = saved.attempts[0].stages[0].backgroundProgram!.commands;
+      assert.equal(commands.length, 2);
+      for (const command of commands) {
+        assert.equal(command.state, 'committed');
+        assert.equal(command.outcome?.stdout, '');
+        assert.equal(command.outcome?.stderr, '');
+        assert.ok(command.jobPage);
+      }
+      assert.equal(host.modelCalls(), 0);
+    } finally {
+      await host.close();
+    }
+    host = coreFor(f);
+    try {
+      await host.core.recoverBackground();
+      assert.equal((await host.core.getHarnessRun(runId))?.status, 'passed');
+      assert.equal((await host.core.getJobSearchWorkspace(projectId)).vacancies.length, 1);
+      const work = path.join(f.dataDir, 'adapters', 'work', connection.record.connectionId);
+      assert.equal(
+        fs
+          .readFileSync(path.join(work, 'calls.txt'), 'utf8')
+          .trim()
+          .split('\n')
+          .filter((method) => method === 'execute').length,
+        2,
+      );
+      const inputs = fs
+        .readFileSync(path.join(work, 'inputs.txt'), 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      assert.deepEqual(inputs, [{ filters: { query: 'Engineer' } }, { filters: { query: 'Engineer' }, cursor: 'watermark-1' }]);
+      assert.equal(host.modelCalls(), 0);
+    } finally {
+      await host.close();
+    }
+  },
+);
 
 test(
   'scheduled slow preflight releases the graph lock so Stop cancels it before execute',

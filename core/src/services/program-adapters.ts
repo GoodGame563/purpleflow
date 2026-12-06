@@ -351,12 +351,18 @@ export class ProgramAdapters {
     this.assertStageBinding(ctx, binding);
     // Schema/readiness and all current reference generations are checked before preview and again at issue.
     const connection = this.resolve(ctx, binding);
+    this.operations.assertReadAccess(ctx, binding, connection);
     verifyInstalledPackage(connection.preview);
     const preview = connection.preview;
     const script = path.join(preview.installedPath!, ...preview.manifest.entry.split(/[\\/]/));
     const interpreter = preview.manifest.runtime === 'native' ? script : preview.runtimePath;
     if (!interpreter) return fail('ADAPTER_RUNTIME_UNAVAILABLE');
     return { interpreter, script };
+  }
+  assertBackgroundRead(projectPath: string, binding: HarnessAdapterBinding) {
+    const ctx = this.context(projectPath);
+    this.assertStageBinding(ctx, binding);
+    this.operations.assertReadAccess(ctx, binding, this.resolve(ctx, binding));
   }
 
   async executeStage(

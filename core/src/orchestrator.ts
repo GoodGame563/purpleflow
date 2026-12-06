@@ -2,6 +2,7 @@ import { HarnessInstructions, type HarnessDocumentInput } from './services/harne
 import { ProgramAdapters } from './services/program-adapters.js';
 import { JobSearchService } from './services/job-search.js';
 import type { JobCommand } from './model/job-search.js';
+import type { JobVacancyReadPort } from './model/job-search-sources.js';
 import type { AdapterBinding, AdapterCall } from './model/adapters.js';
 import type { ProgramAdapterRegistration } from './model/program-adapters.js';
 import type { AdapterSecretOwnerCommand } from './model/adapter-secrets.js';
@@ -91,6 +92,7 @@ export class Orchestrator implements CoreApi {
   private programAdapters?: ProgramAdapters;
   private closingBackground = false;
   private jobSearch?: JobSearchService;
+  private readonly jobVacancies?: JobVacancyReadPort;
 
   constructor(opts: CoreOptions) {
     // Acquire the existing exclusive profile writer before Kernel changes trackers/trace.
@@ -102,6 +104,8 @@ export class Orchestrator implements CoreApi {
       const k = new Kernel(opts);
       k.engine = { drive: (run) => engine.drive(k, run), halt: (id) => engine.halt(k, id) };
       this.kernel = k;
+      const jobSources = journal?.jobSourceAccess();
+      this.jobVacancies = jobSources?.reader;
       let background: CoreBackgroundRuntime | undefined;
       this.harness = new HarnessService(
         opts.dataDir,
@@ -120,6 +124,7 @@ export class Orchestrator implements CoreApi {
           ? {
               journal,
               owner,
+              jobSources,
               assertClaim: (claim, snapshot) => {
                 if (!background) throw new Error('Background runtime initialization is incomplete');
                 background.assertClaim(claim, snapshot);
@@ -130,6 +135,7 @@ export class Orchestrator implements CoreApi {
         {
           execute: (...args) => this.adaptersService().executeStage(...args),
           executeOwned: (...args) => this.adaptersService().executeOwnedStage(...args),
+          assertRead: (...args) => this.adaptersService().assertBackgroundRead(...args),
           stop: (...args) => this.adaptersService().stopStage(...args),
         },
       );
@@ -221,6 +227,39 @@ export class Orchestrator implements CoreApi {
         if (!project.members.length) throw new Error('JOB_SEARCH_PROJECT_UNAVAILABLE');
         for (const member of project.members) members.verifyMember(member);
       },
+      ...(this.jobVacancies
+        ? {
+            listVacancies: async (projectId: string) => {
+              const project = this.projectMembersService().getMembers(projectId);
+              const pages = await Promise.all(project.members.map((member) => this.jobVacancies!.listVacancies(member.root)));
+              const values = pages.flat();
+              const identities = new Set<string>();
+              for (const value of values) {
+                const key = JSON.stringify([value.reference.sourceId, value.reference.accountId, value.reference.id]);
+                if (identities.has(key)) throw new Error('JOB_SOURCE_REFERENCE_AMBIGUOUS');
+                identities.add(key);
+              }
+              return values;
+            },
+            getVacancy: async (projectId: string, reference: Parameters<JobVacancyReadPort['getVacancy']>[1]) => {
+              const project = this.projectMembersService().getMembers(projectId);
+              const results = await Promise.allSettled(
+                project.members.map((member) => this.jobVacancies!.getVacancy(member.root, reference)),
+              );
+              const found: Awaited<ReturnType<JobVacancyReadPort['getVacancy']>>[] = [];
+              for (const result of results) {
+                if (result.status === 'fulfilled') found.push(result.value);
+                else if (
+                  !(result.reason instanceof Error) ||
+                  result.reason.message !== 'Exact admitted vacancy version is unavailable in this project'
+                )
+                  throw result.reason;
+              }
+              if (found.length !== 1) throw new Error('JOB_SOURCE_REFERENCE_UNAVAILABLE_OR_AMBIGUOUS');
+              return found[0];
+            },
+          }
+        : {}),
     });
     return this.jobSearch;
   }

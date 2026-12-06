@@ -19,6 +19,7 @@ export interface HarnessOwnedAdapterResult {
 }
 /** Trusted host-only port. The renderer cannot supply execution context or admission callbacks. */
 export interface HarnessAdapterPort {
+  assertRead?(projectPath: string, binding: HarnessAdapterBinding): void;
   execute(
     projectPath: string,
     binding: HarnessAdapterBinding,

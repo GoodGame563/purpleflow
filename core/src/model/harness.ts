@@ -4,6 +4,7 @@ import type { BackgroundProgramExecution } from '../background/graph-port.js';
 import type { AgentExecutionRecord } from '../services/harness-codex.js';
 import type { Grants, Pins } from './snapshot.js';
 import type { AdapterBinding, AdapterOperationRow } from './adapters.js';
+import type { SiteRule } from './sites.js';
 
 /** Pinned public facts, independently resolved by the host before each adapter dispatch. */
 export type HarnessAdapterBinding = AdapterBinding & {
@@ -59,7 +60,14 @@ export type HarnessStage = {
   | { kind: 'external'; profile: HarnessProfile }
 );
 
-export type PageImport = { version: 1; sourceId: string; accountId: string; streamId: string };
+export type PageImport = {
+  version: 1;
+  sourceId: string;
+  accountId: string;
+  streamId: string;
+  /** Confirmed normalization policy in the same immutable graph snapshot. */
+  job?: { ruleVersion: string; rules: readonly SiteRule[] };
+};
 
 export interface HarnessLinear {
   version: 1;

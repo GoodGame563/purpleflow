@@ -18,6 +18,9 @@ import { createBackgroundPages } from './pages.js';
 import { dueSlot } from './schedule.js';
 import { validatePage } from './import.js';
 import { ensureJobQueueSchema, migrateJobQueueSchema5 } from '../sites/queue.js';
+import { createSqliteJobSourcePositionReader, createSqliteJobSourceReadGuard } from '../job-search-sources/journal.js';
+import { createSqliteJobVacancyReader } from '../job-search-sources/retained.js';
+import type { HarnessJobSourceAccess } from '../services/harness-job-sources.js';
 
 const MINUTE = 60_000;
 const SCHEMA_VERSION = 7;
@@ -418,6 +421,39 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     const stored = this.db.prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string } | undefined;
     if (!stored || stored.value !== this.currentGeneration) throw new Error('Stale background journal generation');
     return this.currentGeneration;
+  }
+
+  /** Private narrow readers over this same owned database; no DB handle crosses Core. */
+  jobSourceAccess(): HarnessJobSourceAccess {
+    this.assertCurrentGeneration();
+    const position = createSqliteJobSourcePositionReader(this.db);
+    const readState = createSqliteJobSourceReadGuard(this.db);
+    const reader = createSqliteJobVacancyReader(this.db);
+    return {
+      writer: this.pages,
+      position: (...args) => {
+        this.assertCurrentGeneration();
+        return position(...args);
+      },
+      readState: (...args) => {
+        this.assertCurrentGeneration();
+        return readState(...args);
+      },
+      reader: {
+        listVacancies: async (...args) => {
+          this.assertCurrentGeneration();
+          const value = await reader.listVacancies(...args);
+          this.assertCurrentGeneration();
+          return value;
+        },
+        getVacancy: async (...args) => {
+          this.assertCurrentGeneration();
+          const value = await reader.getVacancy(...args);
+          this.assertCurrentGeneration();
+          return value;
+        },
+      },
+    };
   }
 
   private hasTable(table: string): boolean {

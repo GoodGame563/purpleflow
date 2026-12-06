@@ -6,6 +6,7 @@ import type { HarnessRun } from './model/harness.js';
 import type { RunResult } from './proc.js';
 import type { LocalOwnerPort, StopRef } from './windows-receipts.js';
 import { compileGraph } from './harness-graph.js';
+import { jobSourcePageToWire } from './job-search-sources/page.js';
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const hash = /^[a-f0-9]{64}$/;
@@ -213,9 +214,15 @@ export function validateBackgroundRun(run: HarnessRun, expected?: BackgroundClai
           command.wire &&
           (!command.outcome ||
             !cleanOwnedOutcome(command.outcome) ||
-            backgroundDigest(parseWirePage(command.outcome.stdout)) !== backgroundDigest(command.wire))
+            (stage.pageImport?.job
+              ? !command.jobPage ||
+                command.outcome.stdout !== '' ||
+                command.outcome.stderr !== '' ||
+                backgroundDigest(jobSourcePageToWire(command.jobPage)) !== backgroundDigest(command.wire)
+              : backgroundDigest(parseWirePage(command.outcome.stdout)) !== backgroundDigest(command.wire)))
         )
           throw new Error('Background page proof changed');
+        if (command.jobPage && !stage.pageImport?.job) throw new Error('Ordinary background command has a job page');
         if (command.receipt) {
           const receipt = command.receipt;
           if (

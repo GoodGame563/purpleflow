@@ -1161,6 +1161,14 @@ export class AdapterService implements AdapterOperations {
     if (!sameContext(record.row.context, ctx)) throw new AdapterServiceError('ACCESS');
     return record.attempts.some((attempt) => attempt.method === 'execute');
   }
+  /** Same policy evaluator as dispatch; this readonly host check never runs an adapter. */
+  assertReadAccess(ctx: AdapterContext, binding: AdapterBinding, connection: AdapterServiceConnection): void {
+    this.assertOpen();
+    const operation = connection.preview.manifest.operations.find((operation) => operation.id === binding.operation);
+    if (!operation || operation.access !== 'read') throw new AdapterServiceError('ACCESS');
+    if (this.decision(ctx, connection, binding.connectionId, binding.operation, binding.input).mode !== 'automatic')
+      throw new AdapterServiceError('POLICY_FORBIDDEN');
+  }
 
   /** Readiness never executes the operation and never grants write authority. */
   preflight(ctx: AdapterContext, binding: AdapterBinding): Promise<AdapterReply> {
