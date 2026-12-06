@@ -1,4 +1,8 @@
-import type { HarnessNotificationConfig, HarnessNotificationStore } from '../background/notification-delivery.js';
+import type {
+  HarnessNotificationConfig,
+  HarnessNotificationDelivery,
+  HarnessNotificationStore,
+} from '../background/notification-delivery.js';
 import type { NeedsParticipation, ParticipationChannel, ParticipationRequestRef, ParticipationStore } from '../model/background.js';
 import { HarnessNotifications, type HarnessNotificationTransport, type HarnessNotificationView } from './harness-notifications.js';
 
@@ -7,7 +11,9 @@ export interface HarnessNotificationCoordinatorPorts {
   store: HarnessNotificationStore;
   authority(project: string): { assertCurrent(): void };
   projects(): readonly string[];
-  transport(project: string): HarnessNotificationTransport;
+  currentRequest(project: string, ref: ParticipationRequestRef, now: number): NeedsParticipation | null;
+  currentDelivery(project: string, ref: ParticipationRequestRef, channel: ParticipationChannel): HarnessNotificationDelivery | null;
+  transport(project: string, ref: ParticipationRequestRef): HarnessNotificationTransport;
   now?: () => number;
 }
 type Failure = 'NOTIFICATION_COORDINATOR_CLOSED' | 'NOTIFICATION_COORDINATOR_AUTHORITY' | 'NOTIFICATION_COORDINATOR_UNAVAILABLE';
@@ -16,6 +22,20 @@ class CoordinatorError extends Error {
     super(code);
   }
 }
+/** Host-proven project denial only. Infrastructure failures must never be classified as this denial. */
+export class HarnessNotificationAuthorityDenied extends Error {
+  constructor() {
+    super('NOTIFICATION_PROJECT_DENIED');
+  }
+}
+class AuthorityDenied extends CoordinatorError {
+  constructor() {
+    super('NOTIFICATION_COORDINATOR_AUTHORITY');
+  }
+}
+const authorityFailure = (error: unknown) => (error instanceof HarnessNotificationAuthorityDenied ? new AuthorityDenied() : safe(error));
+const isThenable = (value: unknown) =>
+  value !== null && (typeof value === 'object' || typeof value === 'function') && typeof (value as { then?: unknown }).then === 'function';
 /** Only explicit successful current-state reads may identify a harmless pre-send admission race. */
 class StaleAdmission extends CoordinatorError {
   constructor() {
@@ -47,17 +67,17 @@ export class HarnessNotificationCoordinator {
     if (this.closing) throw new CoordinatorError('NOTIFICATION_COORDINATOR_CLOSED');
   }
 
-  private service(project: string) {
+  private service(project: string, effect?: { ref: ParticipationRequestRef; channel?: ParticipationChannel }) {
     this.assertAccepting();
     let lease: ReturnType<HarnessNotificationCoordinatorPorts['authority']>;
     try {
       lease = this.ports.authority(project);
-      if (!lease || typeof lease.assertCurrent !== 'function') {
+      if (isThenable(lease) || !lease || typeof lease.assertCurrent !== 'function') {
         void Promise.resolve(lease).catch(() => undefined);
-        throw new CoordinatorError('NOTIFICATION_COORDINATOR_AUTHORITY');
+        throw new CoordinatorError('NOTIFICATION_COORDINATOR_UNAVAILABLE');
       }
-    } catch {
-      throw new CoordinatorError('NOTIFICATION_COORDINATOR_AUTHORITY');
+    } catch (error) {
+      throw authorityFailure(error);
     }
     const authority = () => {
       try {
@@ -65,10 +85,10 @@ export class HarnessNotificationCoordinator {
         if (result !== undefined) {
           // A void callback may still return an asynchronous/boolean value at runtime. Never await it as permission.
           void Promise.resolve(result).catch(() => undefined);
-          throw new CoordinatorError('NOTIFICATION_COORDINATOR_AUTHORITY');
+          throw new CoordinatorError('NOTIFICATION_COORDINATOR_UNAVAILABLE');
         }
-      } catch {
-        throw new CoordinatorError('NOTIFICATION_COORDINATOR_AUTHORITY');
+      } catch (error) {
+        throw authorityFailure(error);
       }
     };
     const admit = () => {
@@ -84,12 +104,20 @@ export class HarnessNotificationCoordinator {
     let reserved: { ref: ParticipationRequestRef; revision: number } | undefined;
     let preSendFailure: CoordinatorError | undefined;
     let passedTransport: HarnessNotificationTransport | undefined;
-    const transport = () => (passedTransport ??= this.ports.transport(project));
+    const transport = () => {
+      if (!effect) throw new CoordinatorError('NOTIFICATION_COORDINATOR_UNAVAILABLE');
+      return (passedTransport ??= this.ports.transport(project, { ...effect.ref }));
+    };
+    const currentRequest = (ref: ParticipationRequestRef, now: number) => {
+      const request = this.ports.currentRequest(project, { ...ref }, now);
+      if (request && !sameRef(request.ref, ref)) throw new CoordinatorError('NOTIFICATION_COORDINATOR_UNAVAILABLE');
+      return request;
+    };
     const admission = (ref: ParticipationRequestRef, revision: number, now: number) => {
       scope(ref.project);
       const config = this.ports.store.settings(project);
       authority();
-      const request = this.ports.requests.list(project, now).find((row) => sameRef(row.ref, ref));
+      const request = currentRequest(ref, now);
       authority();
       if (config.revision !== revision || !request || request.state !== 'open') throw new StaleAdmission();
       admit();
@@ -104,7 +132,13 @@ export class HarnessNotificationCoordinator {
       },
       list: (selected) => {
         scope(selected);
-        const value = this.ports.store.list(selected);
+        let value: HarnessNotificationDelivery[];
+        if (effect?.channel) {
+          const delivery = this.ports.currentDelivery(project, { ...effect.ref }, effect.channel);
+          if (delivery && (delivery.requestId !== effect.ref.id || delivery.channel !== effect.channel))
+            throw new CoordinatorError('NOTIFICATION_COORDINATOR_UNAVAILABLE');
+          value = delivery ? [delivery] : [];
+        } else value = this.ports.store.list(selected);
         authority();
         return value;
       },
@@ -170,7 +204,8 @@ export class HarnessNotificationCoordinator {
     const requests: Pick<ParticipationStore, 'list'> = {
       list: (selected, now) => {
         scope(selected);
-        const value = this.ports.requests.list(selected, now);
+        const request = effect ? currentRequest(effect.ref, now) : null;
+        const value = effect ? (request ? [request] : []) : this.ports.requests.list(selected, now);
         authority();
         return value;
       },
@@ -185,9 +220,9 @@ export class HarnessNotificationCoordinator {
     };
   }
 
-  private read<T>(project: string, work: (service: HarnessNotifications) => T): T {
+  private read<T>(project: string, work: (service: HarnessNotifications) => T, ref?: ParticipationRequestRef): T {
     try {
-      const context = this.service(project),
+      const context = this.service(project, ref ? { ref: { ...ref } } : undefined),
         value = work(context.service);
       context.authority();
       return value;
@@ -203,7 +238,7 @@ export class HarnessNotificationCoordinator {
   }
   open(project: string, ref: ParticipationRequestRef): NeedsParticipation {
     if (!ref || ref.project !== project) throw new CoordinatorError('NOTIFICATION_COORDINATOR_AUTHORITY');
-    return this.read(project, (service) => service.open(ref));
+    return this.read(project, (service) => service.open(ref), ref);
   }
 
   private dispatch(project: string, ref: ParticipationRequestRef, channel: ParticipationChannel, retry: boolean): Promise<void> {
@@ -211,10 +246,11 @@ export class HarnessNotificationCoordinator {
       this.assertAccepting();
       if (!ref || ref.project !== project || !channels.includes(channel)) throw new CoordinatorError('NOTIFICATION_COORDINATOR_AUTHORITY');
       ref = { project: ref.project, id: ref.id, version: ref.version, sourceSeq: ref.sourceSeq, bindingDigest: ref.bindingDigest };
+      // Every caller must prove its own lease, even when joining already admitted work.
+      const context = this.service(project, { ref, channel });
       const identity = key(project, ref, channel),
         existing = this.inFlight.get(identity);
       if (existing) return existing;
-      const context = this.service(project);
       const task = Promise.resolve()
         .then(() => {
           this.assertAccepting();
@@ -264,7 +300,13 @@ export class HarnessNotificationCoordinator {
   nextDue(): number | null {
     if (this.closing || this.ticking) return null;
     try {
-      for (const project of new Set(this.ports.projects())) if (this.eligible(project, this.view(project)).length) return this.now();
+      for (const project of new Set(this.ports.projects())) {
+        try {
+          if (this.eligible(project, this.view(project)).length) return this.now();
+        } catch (error) {
+          if (!(error instanceof AuthorityDenied)) throw error;
+        }
+      }
       return null;
     } catch (error) {
       throw safe(error);
@@ -297,6 +339,7 @@ export class HarnessNotificationCoordinator {
             (error) =>
               !(
                 error instanceof StaleAdmission ||
+                error instanceof AuthorityDenied ||
                 (this.closing && error instanceof CoordinatorError && error.message === 'NOTIFICATION_COORDINATOR_CLOSED')
               ),
           )
