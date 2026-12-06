@@ -106,6 +106,7 @@ export async function start(k: Kernel, input: StartRunInput, source?: JobSourceR
     if (input.mode !== 'task' || input.workspace !== 'worktree') throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
     const previous = k.store.readProfileRun(sourceStart.id);
     if (previous.state === 'corrupt') throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+    if (previous.state === 'missing' && k.store.hasKnownRun(sourceStart.id)) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
     if (previous.state === 'found') {
       if (!sameJobSourceRun(previous.run, sourceStart, input.projectPath)) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
       // Discovery never restarts a previously assigned task, even if its status is stopped.
@@ -258,6 +259,7 @@ export async function start(k: Kernel, input: StartRunInput, source?: JobSourceR
     // Another same-ID call may have completed its first save during the tool/Git awaits.
     const previous = k.store.readProfileRun(sourceStart.id);
     if (previous.state === 'corrupt') throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+    if (previous.state === 'missing' && k.store.hasKnownRun(sourceStart.id)) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
     if (previous.state === 'found') {
       if (!sameJobSourceRun(previous.run, sourceStart, repo)) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
       return sourceStart.id;

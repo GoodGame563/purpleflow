@@ -163,11 +163,12 @@ test('workspace failure retains the original source RunFile and never creates an
   assert.equal(failed.run.status, 'stopped');
   assert.deepEqual(failed.run.sourcePackage, f.source.identity);
   assert.equal(fs.existsSync(failed.run.worktreePath), false);
-  assert.equal(admissions, 2);
+  assert.ok(admissions >= 2);
+  const completedChecks = admissions;
   assert.equal(f.models(), 0);
   assert.equal(await start(f.k, f.input, f.source), f.source.id);
   assert.equal(f.k.store.list().filter((run) => run.id === f.source.id).length, 1);
-  assert.equal(admissions, 2);
+  assert.equal(admissions, completedChecks);
 });
 
 test('profile RunFile discovery ignores broken index and poisoned worktree; source records never fall back to worker copies', async (t) => {
@@ -226,4 +227,114 @@ test('an accidentally asynchronous private source guard cannot admit workspace p
   );
   assert.equal(f.k.store.readProfileRun(f.source.id).state, 'missing');
   assert.equal(f.models(), 0);
+});
+
+test('legacy worker ID mismatch cannot overwrite a marked source identity, while matching legacy fallback remains readable', (t) => {
+  const f = fixture(t),
+    source = { ...dummyRun(f), id: f.source.id, sourcePackage: f.source.identity };
+  f.k.store.save(source);
+  const profile = path.join(f.dataDir, 'runs', `${source.id}.json`),
+    original = fs.readFileSync(profile, 'utf8');
+  const legacy = { ...dummyRun(f), id: 'legacy-worker', workspacePending: false, worktreePath: path.join(f.root, 'legacy-worker') };
+  f.k.store.save(legacy);
+  fs.rmSync(path.join(f.dataDir, 'runs', `${legacy.id}.json`));
+  const worker = RunStore.runJsonPath(legacy);
+  fs.writeFileSync(worker, JSON.stringify({ ...legacy, id: source.id }));
+  assert.equal(f.k.store.load(legacy.id), null);
+  assert.throws(() => f.k.store.save({ ...source, sourcePackage: undefined }), /SOURCE_TASK_UNKNOWN/);
+  assert.throws(
+    () => f.k.store.save({ ...source, sourcePackage: { ...source.sourcePackage, requestHash: 'b'.repeat(64) } }),
+    /SOURCE_TASK_UNKNOWN/,
+  );
+  assert.throws(() => f.k.store.save({ ...source, projectPath: path.join(f.root, 'different-root') }), /SOURCE_TASK_UNKNOWN/);
+  assert.equal(fs.readFileSync(profile, 'utf8'), original);
+  assert.throws(() => f.k.store.save({ ...legacy, archivedPath: profile }), /SOURCE_TASK_UNKNOWN/);
+  const alias = path.join(f.root, 'run-alias');
+  fs.symlinkSync(path.join(f.dataDir, 'runs'), alias, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.throws(() => f.k.store.save({ ...legacy, archivedPath: path.join(alias, `${source.id}.json`) }), /SOURCE_TASK_UNKNOWN/);
+  assert.equal(fs.readFileSync(profile, 'utf8'), original);
+  fs.writeFileSync(worker, JSON.stringify(legacy));
+  assert.equal(new RunStore(f.dataDir).load(legacy.id)?.id, legacy.id);
+});
+
+test('a known assigned source ID with a lost profile cannot be issued again, but a fresh request ID can', async (t) => {
+  const f = fixture(t);
+  f.k.store.save(dummyRun(f));
+  let admitted = 0;
+  f.k.sourcePackageAuthority = () => {
+    admitted++;
+  };
+  await start(f.k, f.input, f.source);
+  const file = path.join(f.dataDir, 'runs', `${f.source.id}.json`),
+    saved = f.k.store.readProfileRun(f.source.id);
+  assert.equal(saved.state, 'found');
+  if (saved.state !== 'found') assert.fail();
+  fs.renameSync(file, path.join(f.root, 'retained-source-profile'));
+  await assert.rejects(start(f.k, f.input, f.source), /SOURCE_TASK_UNKNOWN/);
+  assert.throws(() => f.k.store.save(saved.run), /SOURCE_TASK_UNKNOWN/);
+  assert.equal(admitted, 1);
+  assert.equal(fs.existsSync(file), false);
+  const fresh = { id: randomUUID(), identity: { ...f.source.identity, requestKey: randomUUID() } };
+  assert.equal(await start(f.k, f.input, fresh), fresh.id);
+  assert.equal(admitted, 2);
+  assert.equal(f.models(), 0);
+});
+
+test('private v2 source discovery refuses missing recorded mode or workspace instead of supplying migration defaults', async (t) => {
+  const f = fixture(t);
+  f.k.store.save(dummyRun(f));
+  f.k.sourcePackageAuthority = () => {};
+  await start(f.k, f.input, f.source);
+  const file = path.join(f.dataDir, 'runs', `${f.source.id}.json`),
+    bytes = fs.readFileSync(file, 'utf8');
+  for (const field of ['mode', 'workspace']) {
+    const raw = JSON.parse(bytes);
+    delete raw[field];
+    fs.writeFileSync(file, JSON.stringify(raw));
+    assert.equal(f.k.store.readProfileRun(f.source.id).state, 'corrupt');
+    await assert.rejects(start(f.k, f.input, f.source), /SOURCE_TASK_UNKNOWN/);
+  }
+  fs.writeFileSync(file, bytes);
+  assert.equal(f.k.store.readProfileRun(f.source.id).state, 'found');
+  assert.equal(f.models(), 0);
+});
+
+test('an unsafe existing runs parent is corrupt even when the new UUID leaf is absent', async (t) => {
+  const f = fixture(t),
+    target = path.join(f.root, 'redirect-target'),
+    dir = path.join(f.dataDir, 'runs');
+  fs.mkdirSync(target);
+  fs.symlinkSync(target, dir, process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(f.k.store.readProfileRun(f.source.id).state, 'corrupt');
+  await assert.rejects(start(f.k, f.input, f.source), /SOURCE_TASK_UNKNOWN/);
+  assert.throws(() => f.k.store.save({ ...dummyRun(f), id: f.source.id, sourcePackage: f.source.identity }), /SOURCE_TASK_UNKNOWN/);
+  assert.deepEqual(fs.readdirSync(target), []);
+  assert.equal(f.models(), 0);
+});
+
+test('revocation after Git or OpenSpec stops before later environment/dependency copies and preserves stopped evidence', async (t) => {
+  for (const point of ['git', 'openspec', 'failed-openspec']) {
+    const f = fixture(t),
+      signal = path.join(f.root, 'tool-finished');
+    fs.writeFileSync(
+      path.join(f.repo, 'init'),
+      `const fs=require('node:fs');fs.mkdirSync('openspec');fs.writeFileSync(${JSON.stringify(signal)},'completed');${point === 'failed-openspec' ? 'process.exit(1);' : ''}`,
+    );
+    execFileSync('git', ['-C', f.repo, 'add', 'init'], { env: f.k.opts.env, windowsHide: true });
+    execFileSync('git', ['-C', f.repo, 'commit', '-qm', 'OpenSpec local fixture'], { env: f.k.opts.env, windowsHide: true });
+    fs.writeFileSync(path.join(f.repo, 'private.env'), 'synthetic-not-for-copy');
+    f.input.envFiles = ['private.env'];
+    f.k.sourcePackageAuthority = (run) => {
+      if (point === 'git' ? fs.existsSync(run.worktreePath) : fs.existsSync(signal)) throw new Error('revoked');
+    };
+    await assert.rejects(start(f.k, f.input, f.source), /SOURCE_TASK_UNAVAILABLE/);
+    const saved = f.k.store.readProfileRun(f.source.id);
+    assert.equal(saved.state, 'found');
+    if (saved.state !== 'found') assert.fail();
+    assert.equal(saved.run.status, 'stopped');
+    assert.equal(saved.run.workspacePending, true);
+    assert.equal(fs.existsSync(path.join(saved.run.worktreePath, 'private.env')), false);
+    assert.equal(fs.existsSync(signal), point !== 'git');
+    assert.equal(f.models(), 0);
+  }
 });

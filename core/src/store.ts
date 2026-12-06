@@ -4,6 +4,7 @@ import { migrateRun } from './migrate.js';
 import { trace } from './trace.js';
 import type { ManagerMessage, ProjectConfig, RunFile, RunSummary } from './types.js';
 import { runProcessGroups } from './run-processes.js';
+import { JobSourceRunError, parseJobSourceRunIdentity } from './services/job-source-run.js';
 
 interface IndexEntry {
   id: string;
@@ -88,14 +89,49 @@ export class RunStore {
   }
 
   save(run: RunFile): void {
+    const index = this.readIndex(),
+      entry = index.find((item) => item.id === run.id);
+    const previous = this.readProfileRun(run.id);
+    const protectedSource = entry?.sourcePackage || (previous.state === 'found' && previous.run.sourcePackage);
+    if (run.sourcePackage || protectedSource) {
+      try {
+        const identity = parseJobSourceRunIdentity(run.sourcePackage);
+        if (run.mode !== 'task' || run.workspace !== 'worktree' || !path.isAbsolute(run.projectPath) || !path.isAbsolute(run.worktreePath))
+          throw new Error('invalid');
+        if (previous.state === 'corrupt' || (protectedSource && previous.state !== 'found') || (entry && previous.state === 'missing'))
+          throw new Error('unknown');
+        if (previous.state === 'found') {
+          const old = previous.run;
+          const normalized = (value: string) => (process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value));
+          if (
+            !old.sourcePackage ||
+            JSON.stringify(parseJobSourceRunIdentity(old.sourcePackage)) !== JSON.stringify(identity) ||
+            old.mode !== run.mode ||
+            old.workspace !== run.workspace ||
+            normalized(old.projectPath) !== normalized(run.projectPath) ||
+            normalized(old.worktreePath) !== normalized(run.worktreePath)
+          )
+            throw new Error('changed');
+        }
+      } catch {
+        throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+      }
+    }
+    const file = RunStore.inProject(run) ? RunStore.runJsonPath(run) : this.backupPath(run.id);
+    if (file !== this.backupPath(run.id)) {
+      // A legacy worker path is never a route into the host's authoritative run namespace.
+      const destination = this.physicalDestination(file),
+        reserved = path.dirname(this.physicalDestination(path.join(this.dataDir, 'runs', 'reserved')));
+      const relative = path.relative(reserved, destination);
+      if (relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative)))
+        throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+    }
     run.updatedAt = new Date().toISOString();
     const json = JSON.stringify(run, null, 2) + '\n';
     fs.mkdirSync(path.join(this.dataDir, 'runs'), { recursive: true });
+    if (run.sourcePackage) this.physicalDirectory(path.join(this.dataDir, 'runs'));
     writeAtomic(this.backupPath(run.id), json, { flush: Boolean(run.sourcePackage) });
-    const file = RunStore.inProject(run) ? RunStore.runJsonPath(run) : this.backupPath(run.id);
     if (file !== this.backupPath(run.id)) writeAtomic(file, json);
-    const index = this.readIndex();
-    const entry = index.find((e) => e.id === run.id);
     if (entry) {
       entry.runJsonPath = file;
       if (run.sourcePackage) entry.sourcePackage = true;
@@ -114,6 +150,10 @@ export class RunStore {
     if (!entry) return null;
     return this.readOf(entry);
   }
+  /** Existing index evidence prevents assigning an already known ID again when its profile copy is lost. */
+  hasKnownRun(id: string): boolean {
+    return this.readIndex().some((entry) => entry.id === id);
+  }
 
   /**
    * Сперва копия в данных приложения: save пишет её всегда, а файл в рабочей копии может править агент,
@@ -124,7 +164,27 @@ export class RunStore {
       const read = this.readProfileRun(e.id);
       return read.state === 'found' && read.run.sourcePackage ? read.run : null;
     }
-    return this.readFile(this.backupPath(e.id)) ?? this.readFile(e.runJsonPath);
+    const run = this.readFile(this.backupPath(e.id)) ?? this.readFile(e.runJsonPath);
+    return run?.id === e.id ? run : null;
+  }
+
+  private physicalDirectory(dir: string): fs.Stats {
+    const stat = fs.lstatSync(dir);
+    const normalize = (value: string) => (process.platform === 'win32' ? value.toLowerCase() : value);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || normalize(fs.realpathSync.native(dir)) !== normalize(path.resolve(dir)))
+      throw new Error('SOURCE_TASK_UNKNOWN');
+    return stat;
+  }
+  private physicalDestination(file: string): string {
+    let parent = path.dirname(path.resolve(file));
+    const tail: string[] = [];
+    while (!fs.existsSync(parent)) {
+      const next = path.dirname(parent);
+      if (next === parent) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+      tail.unshift(path.basename(parent));
+      parent = next;
+    }
+    return path.join(fs.realpathSync.native(parent), ...tail, path.basename(file));
   }
 
   /** Host-only exact discovery, independent of index and worktree contents. No repair, migration write or fallback. */
@@ -134,8 +194,22 @@ export class RunStore {
       file = this.backupPath(id);
     let fd: number | undefined;
     try {
-      const folder = fs.lstatSync(dir);
-      const listed = fs.lstatSync(file);
+      this.physicalDirectory(this.dataDir);
+      let folder: fs.Stats;
+      try {
+        folder = this.physicalDirectory(dir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'missing' };
+        throw error;
+      }
+      let listed: fs.Stats;
+      try {
+        listed = fs.lstatSync(file);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        const current = this.physicalDirectory(dir);
+        return current.dev === folder.dev && current.ino === folder.ino ? { state: 'missing' } : { state: 'corrupt' };
+      }
       const physical = (value: string) => (process.platform === 'win32' ? value.toLowerCase() : value);
       if (
         !folder.isDirectory() ||
@@ -178,12 +252,18 @@ export class RunStore {
         raw.version !== 2 ||
         typeof raw.projectPath !== 'string' ||
         !path.isAbsolute(raw.projectPath) ||
-        !Array.isArray(raw.attempts)
+        !Array.isArray(raw.attempts) ||
+        !['quick', 'bug', 'task', 'epic', 'refactor', 'review'].includes(raw.mode) ||
+        !['worktree', 'branch'].includes(raw.workspace)
       )
         return { state: 'corrupt' };
-      return { state: 'found', run: migrateRun(raw) };
-    } catch (error) {
-      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'missing' } : { state: 'corrupt' };
+      if (raw.sourcePackage !== undefined) {
+        parseJobSourceRunIdentity(raw.sourcePackage);
+        if (raw.mode !== 'task' || raw.workspace !== 'worktree') return { state: 'corrupt' };
+      }
+      return { state: 'found', run: raw as RunFile };
+    } catch {
+      return { state: 'corrupt' };
     } finally {
       if (fd !== undefined) fs.closeSync(fd);
     }
