@@ -1,0 +1,230 @@
+import { useEffect, useRef, useState } from 'react';
+import type {
+  HarnessNotificationConfig,
+  HarnessNotificationsApi,
+  HarnessNotificationView,
+  ParticipationRequestRef,
+} from '@purpleflow/core';
+import { Button, Field } from '../../components/ui';
+import { cleanErr } from '../../lib/api';
+
+const CHANNEL = { center: 'Центр Harness', windows: 'Уведомления Windows', telegram: 'Telegram' };
+const DELIVERY = {
+  queued: 'Ожидает обработки',
+  disabled: 'Канал выключен',
+  unconfigured: 'Канал недоступен или не настроен',
+  sending: 'Доставка выполняется',
+  delivered: 'Канал подтвердил приём',
+  failed: 'Доставка отклонена',
+  unknown: 'Исход доставки неизвестен; автоматический повтор запрещён',
+};
+
+export function Notifications({
+  project,
+  api,
+  connections,
+  openRequest,
+}: {
+  project: string;
+  api: HarnessNotificationsApi;
+  connections: { id: string; name: string }[];
+  openRequest(ref: ParticipationRequestRef): Promise<void>;
+}) {
+  const [view, setView] = useState<HarnessNotificationView | null>(null);
+  const [draft, setDraft] = useState<HarnessNotificationConfig | null>(null);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const generation = useRef(0);
+  const reads = useRef(0);
+  const pending = useRef<number | null>(null);
+  const edited = useRef(false);
+  const currentProject = useRef(project);
+  currentProject.current = project;
+  useEffect(() => {
+    const ticket = ++generation.current;
+    let active = true;
+    edited.current = false;
+    pending.current = null;
+    setView(null);
+    setDraft(null);
+    setError('');
+    setBusy(false);
+    const refresh = async () => {
+      const read = ++reads.current;
+      try {
+        const next = await api.getHarnessNotifications(project);
+        if (!active || ticket !== generation.current || currentProject.current !== project || read !== reads.current) return;
+        setView(next);
+        if (!edited.current) setDraft(next.config);
+      } catch (cause) {
+        if (active && ticket === generation.current && currentProject.current === project) setError(cleanErr(cause));
+      }
+    };
+    void refresh();
+    const timer = setInterval(() => void refresh(), 2500);
+    return () => {
+      active = false;
+      generation.current = ticket + 1;
+      clearInterval(timer);
+    };
+  }, [project, api]);
+  const change = (patch: Partial<HarnessNotificationConfig>) => {
+    edited.current = true;
+    setDraft((value) => (value ? { ...value, ...patch } : value));
+  };
+  const act = async (action: () => Promise<unknown>, apply?: () => void) => {
+    if (pending.current === generation.current) return;
+    const ticket = generation.current,
+      selected = project;
+    setBusy(true);
+    pending.current = ticket;
+    setError('');
+    try {
+      await action();
+      if (ticket !== generation.current || currentProject.current !== selected) return;
+      apply?.();
+      const read = ++reads.current;
+      const next = await api.getHarnessNotifications(selected);
+      if (ticket !== generation.current || currentProject.current !== selected || read !== reads.current) return;
+      setView(next);
+      if (!edited.current) setDraft(next.config);
+    } catch (cause) {
+      if (ticket === generation.current && currentProject.current === selected) setError(cleanErr(cause));
+    } finally {
+      if (ticket === generation.current && currentProject.current === selected) {
+        pending.current = null;
+        setBusy(false);
+      }
+    }
+  };
+  const save = () => {
+    if (!draft) return;
+    const { revision, ...config } = draft;
+    void act(
+      () => api.configureHarnessNotifications(project, revision, config),
+      () => {
+        edited.current = false;
+      },
+    );
+  };
+  return (
+    <section className="adapter-panel" aria-label="Уведомления и центр запросов">
+      <h3>Уведомления и участие владельца</h3>
+      <p className="harness-note">
+        Запрос сохраняется независимо от каналов. Доставка и открытие запроса не означают ответ или разрешение действия.
+      </p>
+      {error && (
+        <p className="harness-error" role="alert">
+          {error}
+        </p>
+      )}
+      {draft && (
+        <section aria-label="Настройка каналов">
+          <label className="field">
+            <span>
+              <input
+                type="checkbox"
+                checked={draft.center}
+                disabled={busy}
+                onChange={(event) => change({ center: event.target.checked })}
+              />{' '}
+              Центр Harness
+            </span>
+          </label>
+          <label className="field">
+            <span>
+              <input
+                type="checkbox"
+                checked={draft.windows}
+                disabled={busy}
+                onChange={(event) => change({ windows: event.target.checked })}
+              />{' '}
+              Уведомления Windows
+            </span>
+          </label>
+          <label className="field">
+            <span>
+              <input
+                type="checkbox"
+                checked={draft.telegramEnabled}
+                disabled={busy}
+                onChange={(event) => change({ telegramEnabled: event.target.checked })}
+              />{' '}
+              Telegram
+            </span>
+          </label>
+          <Field
+            label="Защищённое подключение Telegram"
+            hint="Реквизиты и права задаются в подключении адаптера. Здесь сохраняется только ссылка; выбранный адаптер должен поддерживать доставку уведомлений."
+          >
+            <select
+              value={draft.telegramConnectionId ?? ''}
+              disabled={busy}
+              onChange={(event) => change({ telegramConnectionId: event.target.value || null })}
+            >
+              <option value="">Не настроено</option>
+              {connections.map((connection) => (
+                <option key={connection.id} value={connection.id}>
+                  {connection.name}
+                </option>
+              ))}
+              {draft.telegramConnectionId && !connections.some((connection) => connection.id === draft.telegramConnectionId) && (
+                <option value={draft.telegramConnectionId}>Сохранённое подключение недоступно</option>
+              )}
+            </select>
+          </Field>
+          <p className="harness-meta">
+            Включение внешнего канала разрешает только фиксированное уведомление «Harness: требуется ваше участие. Откройте центр
+            запросов.». Задание, содержимое писем, пути и секреты в него не включаются. Не настроенный канал не считается подключённым.
+          </p>
+          <Button busy={busy} onClick={save}>
+            Сохранить каналы
+          </Button>
+        </section>
+      )}
+      {!view && <p className="harness-meta">Загрузка сохранённых запросов…</p>}
+      {view && (
+        <section aria-label="Сохранённые запросы участия">
+          <h4>Центр запросов и история</h4>
+          {!view.requests.length && <p className="harness-meta">Запросов участия пока нет.</p>}
+          <ol className="harness-timeline">
+            {view.requests.map((request) => (
+              <li key={request.ref.id}>
+                <div>
+                  Запрос {request.ref.id} · версия {request.ref.version} · {request.state}
+                </div>
+                <p>
+                  Причина: {request.blocker.reason} ·{' '}
+                  {request.blocker.link
+                    ? `Цикл ${request.blocker.link.cycle}, этап ${request.blocker.link.stageId}, попытка ${request.blocker.link.attempt}`
+                    : 'Связанный этап пока не назначен'}
+                </p>
+                <Button busy={busy} onClick={() => void act(() => openRequest(request.ref))}>
+                  Открыть точный запрос
+                </Button>
+                <ul>
+                  {view.deliveries
+                    .filter((delivery) => delivery.requestId === request.ref.id)
+                    .map((delivery) => (
+                      <li key={delivery.channel}>
+                        {CHANNEL[delivery.channel]}: {DELIVERY[delivery.state]} · попыток {delivery.attempt}
+                        {delivery.code ? ` · ${delivery.code}` : ''}
+                        {delivery.state === 'failed' && request.state === 'open' && (
+                          <Button
+                            disabled={busy}
+                            onClick={() => void act(() => api.retryHarnessNotification(project, request.ref, delivery.channel))}
+                          >
+                            Повторить только уведомление
+                          </Button>
+                        )}
+                      </li>
+                    ))}
+                </ul>
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
+    </section>
+  );
+}
