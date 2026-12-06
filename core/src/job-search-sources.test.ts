@@ -1,0 +1,650 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { afterEach, test } from 'node:test';
+import { SqliteBackgroundJournal } from './background/store.js';
+import { canonicalStreamKey } from './background/import.js';
+import { createSqliteJobSourcePositionReader } from './job-search-sources/journal.js';
+import { createSqliteJobVacancyReader } from './job-search-sources/retained.js';
+import { JobSearchSourcesService } from './services/job-search-sources.js';
+import { AdapterConnectionStore } from './adapters/connections.js';
+import { AdapterPolicyStore } from './adapters/policy.js';
+import { AdapterService, type AdapterServiceConnection } from './adapters/service.js';
+import type { AdapterConnectionRecord, AdapterManifest, AdapterPreview } from './model/adapters.js';
+import type { BackgroundClaim, BackgroundSchedule, BackgroundSnapshot } from './model/background.js';
+import type { JobSourceContext, JobSourcePage, JobSourcePorts } from './model/job-search-sources.js';
+import type { Item, JobPass, SiteScope } from './model/sites.js';
+
+const projectId = 'D:/synthetic/job-search-project';
+const scope: SiteScope = { sourceId: 'qualified-fixture', accountId: 'fixture-account', streamId: 'jobs' };
+const stream = canonicalStreamKey(projectId, scope.sourceId, scope.accountId, scope.streamId);
+const job: JobPass = { projectId, scope, ruleVersion: 'v1', rules: [{ id: 'open', kind: 'vacancy', category: 'open', status: 'new' }] };
+const dirs: string[] = [];
+const journals: SqliteBackgroundJournal[] = [];
+
+function canonical(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record)
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonical(record[key])}`)
+    .join(',')}}`;
+}
+function snapshot(scopes: SiteScope[]): BackgroundSnapshot {
+  const body = {
+    project: projectId,
+    request: 'Read only the registered synthetic source',
+    workflow: {
+      version: 2,
+      name: 'Synthetic source collection',
+      stages: scopes.map((pageScope, index) => ({
+        id: `import-${index}`,
+        title: 'Import',
+        role: 'executor',
+        kind: 'program',
+        command: 'node',
+        args: ['fixture.js'],
+        isolation: 'project-only',
+        timeoutMs: 10000,
+        pageImport: { version: 1, ...pageScope },
+      })),
+      edges: [],
+    },
+    baseSha: 'a'.repeat(40),
+  };
+  return { ...body, digest: createHash('sha256').update(canonical(body)).digest('hex') } as BackgroundSnapshot;
+}
+function dbOf(journal: SqliteBackgroundJournal): DatabaseSync {
+  // Test fixture only. Production is injected a private narrow reader by the existing journal owner.
+  return (journal as unknown as { db: DatabaseSync }).db;
+}
+function fixture(scopes: SiteScope[] = [scope]) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-job-sources-'));
+  dirs.push(dir);
+  const journal = new SqliteBackgroundJournal(dir);
+  journals.push(journal);
+  const schedule: BackgroundSchedule = {
+    id: 'job-sources',
+    revision: 1,
+    enabled: true,
+    firstDue: 60_000,
+    periodMs: 60_000,
+    timeZone: 'UTC',
+  };
+  journal.bindings.bind(schedule, null, snapshot(scopes));
+  const claim = journal.bindings.claimCurrent(schedule.id, 1, 660_001, 'manual');
+  assert.ok(claim);
+  return { journal, claim, dir };
+}
+function context(claim: BackgroundClaim, override: Partial<JobSourceContext> = {}): JobSourceContext {
+  return {
+    claim,
+    stageId: 'import-0',
+    executionId: 'execution',
+    job,
+    filters: { location: ['Remote'], employment: 'full-time' },
+    ...override,
+  };
+}
+function vacancy(revision = 'r1', id = 'vacancy'): Item {
+  return {
+    kind: 'vacancy',
+    id,
+    revision,
+    fields: {
+      title: `Engineer ${revision}`,
+      text: `Real retained text ${revision}`,
+      company: 'Example',
+      location: 'Remote',
+      employment: 'full-time',
+    },
+  };
+}
+function message(): Item {
+  return {
+    kind: 'recruiter-message',
+    id: 'message',
+    revision: 'r1',
+    fields: {
+      direction: 'incoming',
+      confirmed: [
+        { target: { scope: { projectId, ...scope }, id: 'vacancy' }, kind: 'source-reference', evidenceId: 'fixture-source-proof' },
+      ],
+    },
+  };
+}
+function page(items: readonly Item[], next: string | null = 'watermark-1'): JobSourcePage {
+  return { items, next, coverage: 'partial' };
+}
+function setup(journal: SqliteBackgroundJournal, responses: unknown[] = []) {
+  const calls: { context: JobSourceContext; cursor: string | null; filters: unknown }[] = [];
+  let allowed = true;
+  const ports: JobSourcePorts = {
+    assertReadable() {
+      if (!allowed) throw new Error('Registered read operation revoked');
+    },
+    position: createSqliteJobSourcePositionReader(dbOf(journal)),
+    async readPage(bound, request) {
+      calls.push({ context: bound, cursor: request.cursor, filters: request.filters });
+      if (!responses.length) throw new Error('Synthetic source unavailable');
+      return responses.shift();
+    },
+    verifyReference(bound, proof) {
+      return (
+        proof.evidenceId === 'fixture-source-proof' &&
+        proof.target.scope.projectId === bound.job.projectId &&
+        proof.target.scope.sourceId === bound.job.scope.sourceId &&
+        proof.target.scope.accountId === bound.job.scope.accountId
+      );
+    },
+  };
+  return {
+    service: new JobSearchSourcesService(journal.pages, createSqliteJobVacancyReader(dbOf(journal)), ports),
+    calls,
+    revoke() {
+      allowed = false;
+    },
+  };
+}
+function counts(journal: SqliteBackgroundJournal) {
+  const db = dbOf(journal);
+  return {
+    records: db.prepare('SELECT count(*) AS n FROM records').get()?.n,
+    receipts: db.prepare('SELECT count(*) AS n FROM job_batch_receipts').get()?.n,
+    admissions: db.prepare('SELECT count(*) AS n FROM job_event_admissions').get()?.n,
+    cursor: db.prepare('SELECT cursor FROM streams WHERE stream=?').get(stream)?.cursor,
+  };
+}
+afterEach(() => {
+  for (const journal of journals.splice(0)) journal.close();
+  for (const dir of dirs.splice(0)) {
+    const root = path.resolve(os.tmpdir());
+    assert.ok(path.resolve(dir).startsWith(`${root}${path.sep}harness-job-sources-`));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('two pages update one identity, attach one message, retain old version; exact replay has the same receipt', async () => {
+  const { journal, claim } = fixture();
+  const first = page([vacancy()]);
+  const second = page([vacancy('r2'), message()], 'watermark-2');
+  const f = setup(journal, [first, second, page([], null)]);
+  const prepared = f.service.preparePage(context(claim));
+  assert.deepEqual(prepared, { passId: prepared.passId, pageNo: 1, previous: null });
+  const receipt = await f.service.collectPage(prepared);
+  const before = counts(journal);
+  const replay = f.service.commitPage(prepared, first);
+  assert.deepEqual(replay, { ...receipt, state: 'replay' });
+  assert.deepEqual(counts(journal), before);
+  const next = f.service.preparePage(context(claim));
+  assert.equal(next.pageNo, 2);
+  assert.equal(next.previous, 'watermark-1');
+  await f.service.collectPage(next);
+  const queue = journal.pages.readJobQueue(projectId);
+  assert.equal(queue.cards.length, 1);
+  assert.equal(queue.cards[0].version, 'r2');
+  assert.equal(queue.cards[0].status, 'new');
+  assert.equal(queue.cards[0].messages.length, 1);
+  const callCount = f.calls.length;
+  const current = await f.service.listVacancies(projectId);
+  assert.equal(current.length, 1);
+  assert.equal(current[0].text, 'Real retained text r2');
+  assert.deepEqual(Object.keys(current[0]).sort(), ['company', 'employment', 'location', 'reference', 'text', 'title']);
+  const old = await f.service.getVacancy(projectId, { ...current[0].reference, version: 'r1' });
+  assert.equal(old.text, 'Real retained text r1');
+  assert.equal(f.calls.length, callCount, 'list/get must not collect or invoke adapters');
+  await assert.rejects(f.service.getVacancy('D:/other-project', old.reference), /unavailable/);
+  await assert.rejects(f.service.getVacancy(projectId, { ...old.reference, version: 'absent' }), /unavailable/);
+  await assert.rejects(f.service.getVacancy(projectId, { ...old.reference, id: 'message' }), /unavailable/);
+  const terminal = await f.service.collectPage(f.service.preparePage(context(claim)));
+  assert.equal(terminal.passTerminated, true);
+  assert.equal(terminal.confirmedFullSync, 'unknown');
+  assert.equal(counts(journal).cursor, 'watermark-2', 'terminal null retains the previously saved watermark');
+  assert.throws(() => f.service.preparePage(context(claim)), /terminated/);
+  assert.deepEqual(
+    f.calls.map(({ cursor }) => cursor),
+    [null, 'watermark-1', 'watermark-2'],
+  );
+  assert.deepEqual(f.calls[0].filters, { location: ['Remote'], employment: 'full-time' });
+});
+
+test('restart and reviewed claim adoption resume the existing saved page position', async () => {
+  const { journal, claim, dir } = fixture();
+  const f = setup(journal, [page([vacancy()])]);
+  await f.service.collectPage(f.service.preparePage(context(claim)));
+  journal.close();
+  const reopened = new SqliteBackgroundJournal(dir);
+  journals.push(reopened);
+  const adopted = reopened.bindings.adoptAfterReview(claim);
+  const resumed = setup(reopened, [page([vacancy('r2')], 'watermark-2')]);
+  const prepared = resumed.service.preparePage(context(adopted));
+  assert.equal(prepared.pageNo, 2);
+  assert.equal(prepared.previous, 'watermark-1');
+  await resumed.service.collectPage(prepared);
+  assert.equal((await resumed.service.listVacancies(projectId))[0].reference.version, 'r2');
+  assert.equal(
+    (await resumed.service.getVacancy(projectId, { sourceId: scope.sourceId, accountId: scope.accountId, id: 'vacancy', version: 'r1' }))
+      .text,
+    'Real retained text r1',
+  );
+  assert.deepEqual(
+    resumed.calls.map(({ cursor }) => cursor),
+    ['watermark-1'],
+  );
+});
+
+test('recovery rehydrates the exact committed page from paired receipts after restart, without recollection', async () => {
+  const { journal, claim, dir } = fixture();
+  const first = page([vacancy()]);
+  const f = setup(journal);
+  const receipt = f.service.commitPage(f.service.preparePage(context(claim)), first);
+  f.service.commitPage(f.service.preparePage(context(claim)), page([], null));
+  journal.close();
+  const reopened = new SqliteBackgroundJournal(dir);
+  journals.push(reopened);
+  const adopted = reopened.bindings.adoptAfterReview(claim);
+  const restored = setup(reopened);
+  const before = counts(reopened);
+  const exact = restored.service.preparePage(context(adopted), 1);
+  assert.equal(exact.previous, null);
+  assert.deepEqual(restored.service.commitPage(exact, first), { ...receipt, state: 'replay' });
+  assert.throws(() => restored.service.commitPage(exact, page([vacancy('r2')])), /replay conflicts/);
+  assert.throws(() => restored.service.preparePage(context(adopted), 99), /exact receipt|checkpoint/);
+  assert.equal(restored.calls.length, 0);
+  assert.deepEqual(counts(reopened), before);
+});
+
+test('schema/authority injection, cursor stalling, and an unsaved final watermark do not advance the journal', async () => {
+  const { journal, claim } = fixture();
+  const f = setup(journal);
+  const prepared = f.service.preparePage(context(claim));
+  const before = counts(journal);
+  const invalid = [
+    { ...page([vacancy()]), stream: 'provider-owned' },
+    { ...page([vacancy()]), seq: 100 },
+    { ...page([vacancy()]), provider: 'untrusted' },
+    page([vacancy()], null),
+    page([{ ...vacancy(), fields: { title: 99 } }]),
+    page([{ ...vacancy(), fields: { ...vacancy().fields, secret: 'must not retain' } }]),
+    page([{ ...vacancy(), fields: { ...vacancy().fields, kind: 'mail' } }]),
+    page([vacancy(), vacancy('r2')]),
+    page([vacancy()], ''),
+    { items: [], next: 'x', coverage: 'definitely-everything' },
+  ];
+  for (const response of invalid) {
+    assert.throws(() => f.service.commitPage(prepared, response));
+    assert.deepEqual(counts(journal), before);
+  }
+  f.service.commitPage(prepared, page([vacancy()]));
+  const second = f.service.preparePage(context(claim));
+  const after = counts(journal);
+  assert.throws(() => f.service.commitPage(second, page([], 'watermark-1')), /advance/);
+  assert.deepEqual(counts(journal), after);
+});
+
+test('source references need permitted-source proof; cross-project and fabricated evidence remain unadmitted', () => {
+  const { journal, claim } = fixture();
+  const f = setup(journal);
+  const prepared = f.service.preparePage(context(claim));
+  const before = counts(journal);
+  for (const [proofProject, evidenceId] of [
+    [projectId, 'invented'],
+    ['D:/other-project', 'fixture-source-proof'],
+  ]) {
+    const item = message();
+    const response = page([
+      {
+        ...item,
+        fields: {
+          ...item.fields,
+          confirmed: [{ kind: 'source-reference', evidenceId, target: { scope: { projectId: proofProject, ...scope }, id: 'vacancy' } }],
+        },
+      },
+    ]);
+    assert.throws(() => f.service.commitPage(prepared, response), /permitted-source|different project/);
+    assert.deepEqual(counts(journal), before);
+  }
+});
+
+test('unavailable/revoked source, stale claim, forged handles, and foreign scope cannot advance a page', async () => {
+  const { journal, claim } = fixture();
+  const f = setup(journal);
+  const prepared = f.service.preparePage(context(claim));
+  const before = counts(journal);
+  await assert.rejects(f.service.collectPage(prepared), /unavailable/);
+  assert.deepEqual(counts(journal), before);
+  assert.throws(() => f.service.commitPage({ ...prepared }, page([vacancy()])), /Core owner/);
+  f.revoke();
+  assert.throws(() => f.service.commitPage(prepared, page([vacancy()])), /revoked/);
+  assert.deepEqual(counts(journal), before);
+  const current = setup(journal);
+  assert.throws(() => current.service.preparePage(context({ ...claim, generation: 'stale' })), /claim|generation/i);
+  assert.throws(() => current.service.preparePage(context(claim, { job: { ...job, projectId: 'D:/other-project' } })), /project/i);
+  assert.throws(
+    () => current.service.preparePage(context(claim, { job: { ...job, scope: { ...scope, accountId: 'other' } } })),
+    /registered/i,
+  );
+  assert.deepEqual(counts(journal), before);
+  assert.equal(current.calls.length, 0);
+});
+
+test('a provider returning after claim adoption cannot commit its stale issued page', async () => {
+  const { journal, claim, dir } = fixture();
+  let active = journal;
+  const service = new JobSearchSourcesService(
+    {
+      openJobPass: (...args) => active.pages.openJobPass(...args),
+      commitJobPage: (...args) => active.pages.commitJobPage(...args),
+    },
+    createSqliteJobVacancyReader(dbOf(journal)),
+    {
+      assertReadable() {},
+      position: createSqliteJobSourcePositionReader(dbOf(journal)),
+      async readPage() {
+        return page([vacancy()]);
+      },
+      verifyReference() {
+        return false;
+      },
+    },
+  );
+  const prepared = service.preparePage(context(claim));
+  journal.close();
+  const reopened = new SqliteBackgroundJournal(dir);
+  journals.push(reopened);
+  reopened.bindings.adoptAfterReview(claim);
+  active = reopened;
+  const before = counts(reopened);
+  await assert.rejects(service.collectPage(prepared), /claim|generation/i);
+  assert.deepEqual(counts(reopened), before);
+  assert.equal(prepared.previous, null);
+});
+
+test('generic records that look like vacancies stay invisible without positive job admission', async () => {
+  const { journal, claim } = fixture();
+  const opened = journal.pages.openPass(claim, 'generic', stream);
+  journal.pages.commitPage(claim, 'generic', 1, stream, opened.passId, null, {
+    records: [
+      { id: 'vacancy', version: 'r1', value: { kind: 'vacancy', title: 'Generic', text: 'Not admitted', confirmed: [], candidates: [] } },
+    ],
+    nextCursor: 'generic-watermark',
+    done: false,
+  });
+  const f = setup(journal);
+  assert.deepEqual(await f.service.listVacancies(projectId), []);
+  await assert.rejects(
+    f.service.getVacancy(projectId, { sourceId: scope.sourceId, accountId: scope.accountId, id: 'vacancy', version: 'r1' }),
+    /unavailable/,
+  );
+  assert.equal(f.calls.length, 0);
+  assert.throws(() => f.service.preparePage(context(claim)), /generic import pass/);
+});
+
+test('an abbreviated vacancy ref ambiguous between admitted streams fails instead of selecting a row', async () => {
+  const secondScope = { ...scope, streamId: 'other-jobs' };
+  const { journal, claim } = fixture([scope, secondScope]);
+  const f = setup(journal);
+  f.service.commitPage(f.service.preparePage(context(claim)), page([vacancy()]));
+  f.service.commitPage(
+    f.service.preparePage(context(claim, { stageId: 'import-1', executionId: 'second', job: { ...job, scope: secondScope } })),
+    page([vacancy()]),
+  );
+  const before = counts(journal);
+  await assert.rejects(f.service.listVacancies(projectId), /ambiguous/);
+  await assert.rejects(
+    f.service.getVacancy(projectId, { sourceId: scope.sourceId, accountId: scope.accountId, id: 'vacancy', version: 'r1' }),
+    /ambiguous/,
+  );
+  assert.deepEqual(counts(journal), before);
+  assert.equal(f.calls.length, 0);
+});
+
+test('legacy unknown strings remain unknown and receipt/full-scope mismatches are rejected', async () => {
+  const { journal, claim } = fixture();
+  const f = setup(journal);
+  f.service.commitPage(
+    f.service.preparePage(context(claim)),
+    page([{ kind: 'vacancy', id: 'legacy', revision: 'r1', fields: { title: 'Legacy' } }]),
+  );
+  const retained = (await f.service.listVacancies(projectId))[0];
+  assert.equal(retained.text, '');
+  assert.equal(retained.employment, '');
+  dbOf(journal)
+    .prepare('UPDATE job_passes SET scope_json=?')
+    .run(JSON.stringify({ ...scope, streamId: 'forged' }));
+  await assert.rejects(f.service.listVacancies(projectId), /pinned stream/);
+  await assert.rejects(f.service.getVacancy(projectId, retained.reference), /pinned stream/);
+});
+
+test('a record loses visibility when its positive receipt no longer matches the admitted pass', async () => {
+  const { journal, claim } = fixture();
+  const f = setup(journal);
+  f.service.commitPage(f.service.preparePage(context(claim)), page([vacancy()]));
+  const reference = (await f.service.listVacancies(projectId))[0].reference;
+  dbOf(journal).prepare('UPDATE job_batch_receipts SET pass_id=?').run('unrelated-pass');
+  const before = counts(journal);
+  assert.deepEqual(await f.service.listVacancies(projectId), []);
+  await assert.rejects(f.service.getVacancy(projectId, reference), /unavailable/);
+  assert.deepEqual(counts(journal), before);
+});
+
+test('private prepared snapshots retain confirmed filters and scope across caller mutation', async () => {
+  const { journal, claim } = fixture();
+  const f = setup(journal, [page([vacancy()])]);
+  const input = structuredClone(context(claim));
+  const prepared = f.service.preparePage(input);
+  (input.job.scope as { accountId: string }).accountId = 'mutated';
+  // Mutate the caller's object deliberately; prepared input was copied before issuance.
+  (input.filters as Record<string, unknown>).location = ['Elsewhere'];
+  await f.service.collectPage(prepared);
+  assert.equal(f.calls[0].context.job.scope.accountId, scope.accountId);
+  assert.deepEqual(f.calls[0].filters, context(claim).filters);
+});
+
+test('a registered read-only 05 adapter feeds 02 receipts, filters programmatically, and repeats without duplicate work', async () => {
+  const { journal, claim, dir } = fixture();
+  const connectionId = 'c233b406-c8ee-4f2e-8e5e-2b18c207166a';
+  const store = new AdapterConnectionStore(dir);
+  const registered: AdapterConnectionRecord = {
+    version: 1,
+    connectionId,
+    project: projectId,
+    packageId: scope.sourceId,
+    revision: 'r1',
+    digest: 'fixture-digest',
+    manifestHash: 'fixture-manifest',
+    runtimeHash: 'fixture-runtime',
+    gitSha: 'a'.repeat(40),
+    destination: 'synthetic-only',
+    accountId: scope.accountId,
+    config: {},
+    configHash: 'fixture-config',
+    operationsHash: 'fixture-operations',
+    epoch: 1,
+    policyEpoch: 1,
+    trustEpoch: 1,
+    trusted: true,
+    revoked: false,
+    secretRefs: {},
+    rights: [
+      { connectionId, revision: 'r1', destination: 'synthetic-only', operation: 'search', capability: 'site.read', mode: 'automatic' },
+    ],
+  };
+  store.create(registered);
+  new AdapterPolicyStore(dir).write(projectId, { version: 1, epoch: 1, git: {}, trade: [] });
+  const objectSchema: AdapterManifest['config'] = { type: 'object', properties: {}, required: [], additionalProperties: false };
+  const manifest: AdapterManifest = {
+    protocol: 1,
+    id: scope.sourceId,
+    version: '1.0.0',
+    title: 'Registered synthetic read source',
+    runtime: 'node',
+    entry: 'fixture.cjs',
+    files: ['fixture.cjs'],
+    args: [],
+    dependencies: [],
+    secretNames: [],
+    config: objectSchema,
+    operations: [
+      {
+        id: 'search',
+        title: 'Read one page',
+        access: 'read',
+        capability: 'site.read',
+        input: {
+          type: 'object',
+          properties: { cursor: { type: 'string' }, location: { type: 'string' } },
+          required: ['cursor', 'location'],
+          additionalProperties: false,
+        },
+        output: { type: 'string' },
+        secrets: { preflight: [], execute: [], status: [] },
+        timeoutMs: 1000,
+        retry: { intervalMs: 0, limit: 0 },
+        status: false,
+        events: [],
+        idempotency: 'none',
+        cancelOperation: null,
+        artifacts: [],
+      },
+    ],
+  };
+  const preview: AdapterPreview = {
+    manifest,
+    directory: dir,
+    dataDir: dir,
+    runtimePath: process.execPath,
+    fileHashes: [],
+    runtimeHash: 'fixture-runtime',
+    digest: registered.digest,
+  };
+  const assertRegistered = (bound: JobSourceContext) => {
+    const current = store.read(connectionId);
+    if (
+      current.project !== bound.job.projectId ||
+      current.accountId !== bound.job.scope.accountId ||
+      current.revoked ||
+      !current.trusted ||
+      current.rights[0].mode !== 'automatic'
+    )
+      throw new Error('Registered read operation revoked or outside scope');
+    return current;
+  };
+  const connection = (): AdapterServiceConnection => {
+    const current = store.read(connectionId);
+    return {
+      preview,
+      revision: current.revision,
+      destination: current.destination,
+      config: current.config,
+      digest: current.digest,
+      epoch: String(current.epoch),
+      rights: current.rights,
+      trusted: current.trusted,
+      revoked: current.revoked,
+      secrets: async () => ({}),
+    };
+  };
+  let programReads = 0;
+  const adapters = new AdapterService(dir, {
+    authorizedHost: true,
+    async resolve(ctx, binding) {
+      assert.equal(ctx.project, projectId);
+      assert.equal(binding.connectionId, connectionId);
+      assert.equal(binding.operation, 'search');
+      return connection();
+    },
+    authorizeSpawn(ctx, binding) {
+      assert.equal(ctx.project, projectId);
+      assert.equal(binding.operation, 'search');
+      assert.equal(store.read(connectionId).revoked, false);
+    },
+    // Transport is injected: this is a registered coordinator integration test,
+    // not qualification of an executable, OS owner, GUI, scheduler, or live source.
+    async invoke(_preview, request, _group, _notice, beforeSpawn) {
+      beforeSpawn();
+      assert.equal(request.operation, 'search', 'the fixture has no sending operation');
+      if (request.method === 'preflight')
+        return {
+          protocol: 1,
+          method: 'preflight',
+          key: request.key,
+          operation: request.operation,
+          state: 'ready',
+          checked: ['config'],
+          facts: { destination: 'synthetic-only', capability: 'site.read' },
+        };
+      assert.equal(request.method, 'execute');
+      programReads++;
+      const input = request.input as { cursor: string; location: string };
+      const remote = vacancy();
+      const onsite = { ...vacancy('r1', 'onsite'), fields: { ...vacancy().fields, location: 'Onsite' } };
+      const result =
+        input.cursor === '' ? page([remote, onsite].filter((item) => item.fields.location === input.location)) : page([], null);
+      return {
+        protocol: 1,
+        method: 'execute',
+        key: request.key,
+        operation: request.operation,
+        state: 'succeeded',
+        output: JSON.stringify(result),
+        artifacts: {},
+      };
+    },
+  });
+  const service = new JobSearchSourcesService(journal.pages, createSqliteJobVacancyReader(dbOf(journal)), {
+    assertReadable: assertRegistered,
+    position: createSqliteJobSourcePositionReader(dbOf(journal)),
+    verifyReference() {
+      return false;
+    },
+    async readPage(bound, request) {
+      const current = assertRegistered(bound);
+      const row = await adapters.submit(
+        {
+          project: bound.job.projectId,
+          principalId: 'fixture-owner',
+          source: 'schedule',
+          runId: bound.claim.runId,
+          stageId: bound.stageId,
+          executionId: bound.executionId,
+        },
+        {
+          connectionId,
+          revision: current.revision,
+          operation: 'search',
+          intent: `${bound.executionId}:${request.cursor ?? 'start'}`,
+          input: { cursor: request.cursor ?? '', location: (request.filters.location as string[])[0] },
+        },
+      );
+      if (row.state !== 'succeeded' || typeof row.output !== 'string')
+        throw new Error(`Synthetic adapter read failed: ${row.state}/${row.code}`);
+      return JSON.parse(row.output) as unknown;
+    },
+  });
+  try {
+    await service.collectPage(service.preparePage(context(claim)));
+    await service.collectPage(service.preparePage(context(claim)));
+    const before = counts(journal);
+    await service.collectPage(service.preparePage(context(claim, { executionId: 'repeat' })));
+    assert.equal(programReads, 3);
+    assert.equal((await service.listVacancies(projectId)).length, 1);
+    assert.equal(journal.pages.readJobQueue(projectId).cards.length, 1);
+    assert.equal(counts(journal).records, before.records);
+    assert.equal(counts(journal).admissions, before.admissions);
+    assert.equal(counts(journal).cursor, 'watermark-1');
+    store.update(connectionId, 1, (record) => {
+      record.revoked = true;
+    });
+    const after = counts(journal);
+    assert.throws(() => service.preparePage(context(claim, { executionId: 'revoked' })), /revoked/);
+    assert.deepEqual(counts(journal), after);
+    assert.equal(programReads, 3);
+  } finally {
+    await adapters.close();
+  }
+});
