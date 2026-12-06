@@ -55,9 +55,13 @@ export function Notifications({
         const next = await api.getHarnessNotifications(project);
         if (!active || ticket !== generation.current || currentProject.current !== project || read !== reads.current) return;
         setView(next);
+        setError('');
         if (!edited.current) setDraft(next.config);
       } catch (cause) {
-        if (active && ticket === generation.current && currentProject.current === project) setError(cleanErr(cause));
+        if (active && ticket === generation.current && currentProject.current === project && read === reads.current) {
+          setView(null);
+          setError(cleanErr(cause));
+        }
       }
     };
     void refresh();
@@ -89,7 +93,10 @@ export function Notifications({
       setView(next);
       if (!edited.current) setDraft(next.config);
     } catch (cause) {
-      if (ticket === generation.current && currentProject.current === selected) setError(cleanErr(cause));
+      if (ticket === generation.current && currentProject.current === selected) {
+        setView(null);
+        setError(cleanErr(cause));
+      }
     } finally {
       if (ticket === generation.current && currentProject.current === selected) {
         pending.current = null;
@@ -98,7 +105,7 @@ export function Notifications({
     }
   };
   const save = () => {
-    if (!draft) return;
+    if (!draft || !view) return;
     if (view && draft.revision !== view.config.revision) {
       setError('Настройки изменились. Сначала выберите, как согласовать черновик с текущей версией.');
       return;
@@ -209,12 +216,16 @@ export function Notifications({
             Включение внешнего канала разрешает только фиксированное уведомление «Harness: требуется ваше участие. Откройте центр
             запросов.». Задание, содержимое писем, пути и секреты в него не включаются. Не настроенный канал не считается подключённым.
           </p>
-          <Button busy={busy} disabled={Boolean(view && draft.revision !== view.config.revision)} onClick={save}>
+          <Button busy={busy} disabled={!view || draft.revision !== view.config.revision} onClick={save}>
             Сохранить каналы
           </Button>
         </section>
       )}
-      {!view && <p className="harness-meta">Загрузка сохранённых запросов…</p>}
+      {!view && (
+        <p className="harness-meta">
+          {error ? 'Сохранённые запросы сейчас недоступны. Проверка повторится автоматически.' : 'Загрузка сохранённых запросов…'}
+        </p>
+      )}
       {view && (
         <section aria-label="Сохранённые запросы участия">
           <h4>Центр запросов и история</h4>

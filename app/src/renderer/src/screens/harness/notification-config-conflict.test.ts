@@ -68,10 +68,24 @@ test('real notification form preserves a dirty draft and recovers a revision con
     clearInterval() {},
   });
   let server = { revision: 1, center: true, windows: false, telegramEnabled: false, telegramConnectionId: null };
+  let available = true;
+  let delayNext = false,
+    rejectDelayed: (() => void) | undefined;
   const submissions: { revision: number; windows: boolean }[] = [];
   const api = {
     async getHarnessNotifications() {
-      return { config: { ...server }, requests: [], deliveries: [] };
+      if (delayNext) {
+        delayNext = false;
+        await new Promise<void>((_resolve, reject) => {
+          rejectDelayed = () => reject(new Error('Old failed read'));
+        });
+      }
+      if (!available) throw new Error('NOTIFICATION_COORDINATOR_AUTHORITY');
+      return {
+        config: { ...server },
+        requests: [{ ref: { id: 'retained-request', version: 1 }, state: 'open', blocker: { reason: 'ask', link: null } }],
+        deliveries: [],
+      };
     },
     async configureHarnessNotifications(_project: string, revision: number, config: Omit<typeof server, 'revision'>) {
       submissions.push({ revision, windows: config.windows });
@@ -135,4 +149,29 @@ test('real notification form preserves a dirty draft and recovers a revision con
   ]);
   assert.equal(server.revision, 5);
   assert.equal(button('Сохранить каналы').props.disabled, true);
+  assert.ok(JSON.stringify(render()).includes('retained-request'));
+  const dirtyBeforeFailure = checked(),
+    submissionsBeforeFailure = submissions.length;
+  available = false;
+  timers[0]();
+  await tick();
+  assert.equal(JSON.stringify(render()).includes('retained-request'), false);
+  assert.equal(checked(), dirtyBeforeFailure);
+  assert.equal(button('Сохранить каналы').props.disabled, true);
+  click('Сохранить каналы');
+  await tick();
+  assert.equal(submissions.length, submissionsBeforeFailure);
+  available = true;
+  timers[0]();
+  await tick();
+  assert.ok(JSON.stringify(render()).includes('retained-request'));
+  assert.equal(checked(), dirtyBeforeFailure);
+  delayNext = true;
+  timers[0]();
+  timers[0]();
+  await tick();
+  rejectDelayed!();
+  await tick();
+  assert.ok(JSON.stringify(render()).includes('retained-request'));
+  assert.equal(checked(), dirtyBeforeFailure);
 });
