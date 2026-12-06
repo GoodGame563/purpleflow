@@ -148,6 +148,11 @@ export type JobSourceWorkspaceDependencies = Readonly<{
   ): Promise<
     Readonly<{ projectId: string; kind: 'proposeSource'; key: string; address: string; operations: readonly JobSourceOperation[] }>
   >;
+  /** Mandatory durable host idempotency: project/source/requestKey binds one immutable request
+   * to the existing PurpleFlow task identity. Repeated/concurrent calls and restart return that
+   * same task or unknown; missing discovery never authorizes a second create. The leaf's active
+   * coalescing is only an optimization and cannot supply this host guarantee. */
   prepareSourcePackage(projectId: string, request: JobSourcePackageRequest): Promise<JobSourceTaskLookup>;
+  /** Read-only discovery; missing is not proof that a previously issued request did not run. */
   lookupSourcePackageTask(projectId: string, source: JobSourceRef, requestKey: string): Promise<JobSourceTaskLookup>;
 }>;
