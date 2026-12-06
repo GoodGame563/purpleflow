@@ -1,6 +1,8 @@
 // Ядро оркестратора в отдельном utilityProcess: окно не подвисает ни от агентов, ни от git.
 import { Orchestrator, killAll, setChatWebBridge, setDesignBridge, loadLoginShellEnv, type CoreSettings } from '@purpleflow/core';
 import { coreMethodNames, type CoreApi, type HostMessage, type HostRequest } from '../shared/ipc';
+import type { AdapterSecretHostRequest } from '../shared/ipc';
+import type { AdapterSecretResolve } from '@purpleflow/core';
 import { ignoreClosedOutput } from './stdio';
 import { createBackgroundTimer } from './background-timer';
 
@@ -11,6 +13,36 @@ let settings: CoreSettings;
 let core: Orchestrator | null = null;
 
 const send = (m: HostMessage) => port.postMessage(m);
+let secretSequence = 0;
+const secretPending = new Map<
+  number,
+  { resolve(values: Record<string, string>): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }
+>();
+const secretError = (code: string) => Object.assign(new Error(code), { code });
+function closeSecretRequests() {
+  for (const pending of secretPending.values()) {
+    clearTimeout(pending.timer);
+    pending.reject(secretError('ADAPTER_SECRET_HOST_UNAVAILABLE'));
+  }
+  secretPending.clear();
+}
+function resolveSecrets(request: AdapterSecretResolve): Promise<Record<string, string>> {
+  const id = ++secretSequence;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      secretPending.delete(id);
+      reject(secretError('ADAPTER_SECRET_TIMEOUT'));
+    }, 30000);
+    secretPending.set(id, { resolve, reject, timer });
+    try {
+      port.postMessage({ kind: 'adapter-secret-resolve', id, request });
+    } catch {
+      clearTimeout(timer);
+      secretPending.delete(id);
+      reject(secretError('ADAPTER_SECRET_HOST_UNAVAILABLE'));
+    }
+  });
+}
 
 /** Только методы из реестра: окно не может вызвать внутренности ядра по имени. */
 function api(c: Orchestrator): CoreApi {
@@ -21,8 +53,28 @@ let methods: CoreApi | null = null;
 let backgroundTimer: ReturnType<typeof createBackgroundTimer> | null = null;
 let shuttingDown = false;
 
-port.on('message', async (e: { data: HostRequest }) => {
+port.on('message', async (e: { data: HostRequest | AdapterSecretHostRequest }) => {
   const msg = e.data;
+  if (msg.kind === 'adapter-secret-reply') {
+    const pending = secretPending.get(msg.id);
+    if (!pending) return;
+    secretPending.delete(msg.id);
+    clearTimeout(pending.timer);
+    if (msg.ok) pending.resolve(msg.values);
+    else pending.reject(secretError(/^ADAPTER_SECRET_[A-Z_]{1,60}$/.test(msg.code) ? msg.code : 'ADAPTER_SECRET_RESOLVE'));
+    return;
+  }
+  if (msg.kind === 'adapter-secret-owner') {
+    try {
+      if (shuttingDown || !core) throw secretError('ADAPTER_SECRET_HOST_UNAVAILABLE');
+      const result = await core.adapterSecretOwner(msg.command);
+      send({ kind: 'reply', id: msg.id, ok: true, result });
+    } catch (error) {
+      const message = error instanceof Error && /^[A-Z][A-Z0-9_]{0,80}$/.test(error.message) ? error.message : 'ADAPTER_SECRET_SCOPE';
+      send({ kind: 'reply', id: msg.id, ok: false, error: message });
+    }
+    return;
+  }
   if (msg.kind === 'init') {
     try {
       settings = msg.settings as CoreSettings;
@@ -35,6 +87,7 @@ port.on('message', async (e: { data: HostRequest }) => {
         env,
         getSettings: () => settings,
         background: msg.background ? { ...msg.background, onChange: () => backgroundTimer?.changed() } : undefined,
+        adapterSecrets: msg.background ? { profileId: msg.background.profileId, resolve: resolveSecrets } : undefined,
       });
       if (msg.background)
         backgroundTimer = createBackgroundTimer(
@@ -83,6 +136,7 @@ port.on('message', async (e: { data: HostRequest }) => {
   }
   if (msg.kind === 'shutdown') {
     shuttingDown = true;
+    closeSecretRequests();
     try {
       await backgroundTimer?.close();
       await killAll();
@@ -106,6 +160,7 @@ port.on('message', async (e: { data: HostRequest }) => {
     }
   }
 });
+process.once('exit', closeSecretRequests);
 
 process.on('uncaughtException', (err) => {
   // Ядро не должно падать от одной ошибки в стадии.

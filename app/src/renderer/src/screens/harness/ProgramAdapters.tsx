@@ -14,6 +14,7 @@ import { Select } from '../../components/Dropdown';
 import { bridge, cleanErr } from '../../lib/api';
 import { SchemaForm } from './SchemaForm';
 import { adapterDiagnostic } from './program-adapter-diagnostics';
+import { AdapterSecretForm } from './AdapterSecretForm';
 
 const diagnostics: Record<string, string> = {
   ADAPTER_PROJECT_NOT_REGISTERED: 'Сначала подключите выбранную папку в разделе «Проекты». Затем обновите подключения.',
@@ -23,8 +24,14 @@ const diagnostics: Record<string, string> = {
   ADAPTER_BAD_REQUEST: 'Неверный формат запроса. Обновите приложение и повторите ввод; журнал не изменён.',
   ADAPTER_STAGE_ACTION_UNAVAILABLE:
     'Эта операция принадлежит этапу. Возобновление должно пройти через права и инструкции прогона; отдельное продолжение из истории пока недоступно.',
-  ADAPTER_SECRET_BINDING_UNAVAILABLE:
-    'Для операции нужен секрет. Защищённая привязка для этого пакета ещё не подключена; выполнение заблокировано.',
+  ADAPTER_SECRET_BINDING_UNAVAILABLE: 'Для операции нужен секрет. Настройте защищённую привязку и нужные методы; выполнение заблокировано.',
+  ADAPTER_SECRET_ENCRYPTION_UNAVAILABLE: 'Защищённое хранилище ОС недоступно. Значение не сохранено; проверьте шифрование в профиле.',
+  ADAPTER_SECRET_STALE: 'Поколение подключения изменилось. Обновите подключение и повторите настройку секрета.',
+  ADAPTER_SECRET_CORRUPT: 'Зашифрованное значение недоступно или повреждено. Сохраните новое значение; прежнее не используется.',
+  ADAPTER_SECRET_STORAGE: 'Хранилище зашифрованных значений недоступно. Проверьте профиль и повторите сохранение.',
+  ADAPTER_SECRET_SCOPE: 'Секрет не соответствует проекту, аккаунту или методу. Обновите подключение и настройте его заново.',
+  ADAPTER_SECRET_HOST_UNAVAILABLE: 'Защищённый канал ядра недоступен. Перезапустите приложение и повторите настройку.',
+  ADAPTER_SECRET_RESOLVE: 'Не удалось получить разрешённое значение. Проверьте привязку секрета и методы.',
   ADAPTER_ACCESS: 'Подключение отозвано или версия изменилась. Выберите действующее подключение.',
   PACKAGE_CHANGED: 'Файлы пакета изменились. Повторите предпросмотр и заново подтвердите доверие.',
   RUNTIME: 'Исполнитель недоступен или изменился. Укажите проверенный абсолютный путь к node.exe или python.exe.',
@@ -383,6 +390,19 @@ export function ProgramAdapters({
             <h3>
               {selected.manifest.title} · {selected.manifest.version}
             </h3>
+            <AdapterSecretForm
+              key={selected.record.connectionId}
+              projectPath={projectPath}
+              connectionId={selected.record.connectionId}
+              epoch={selected.record.epoch}
+              disabled={selected.record.revoked}
+              api={bridge.adapterSecrets}
+              describeError={diagnostic}
+              onChanged={() => {
+                setPreflight(undefined);
+                void perform(readAll, applyAll);
+              }}
+            />
             <p className="harness-meta">
               Аккаунт: {selected.record.accountId} · адресат: {selected.record.destination} · ревизия: {selected.record.revision}
             </p>

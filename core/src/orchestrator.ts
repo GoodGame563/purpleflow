@@ -2,6 +2,7 @@ import { HarnessInstructions, type HarnessDocumentInput } from './services/harne
 import { ProgramAdapters } from './services/program-adapters.js';
 import type { AdapterBinding, AdapterCall } from './model/adapters.js';
 import type { ProgramAdapterRegistration } from './model/program-adapters.js';
+import type { AdapterSecretOwnerCommand } from './model/adapter-secrets.js';
 // Фасад ядра: публичный API (CoreApi) поверх движка, стадий и сервисов.
 // Логики здесь нет — только сборка ядра и разводка команд по модулям.
 import { chatBrowserAvailable, controlChatBrowser, type ChatBrowserAction } from './services/chatbrowser.js';
@@ -209,6 +210,7 @@ export class Orchestrator implements CoreApi {
       owner: createLocalOwnerPort(opts.dataDir, opts.background.profileId, opts.background.ownerBinary),
       members: () => this.projectMembersService(),
       gitHead: (root) => new Git(opts.getSettings().toolPaths.git || which('git', opts.env) || 'git', opts.env).head(root),
+      secrets: opts.adapterSecrets,
     });
     return this.programAdapters;
   }
@@ -235,6 +237,15 @@ export class Orchestrator implements CoreApi {
   }
   async actProgramAdapter(projectPath: string, key: string, seq: number, action: 'approve' | 'deny' | 'reconcile' | 'retry' | 'stop') {
     return this.adaptersService().action(projectPath, key, seq, action);
+  }
+  /** Trusted main/utility channel only. Never enters CoreApi or CORE_METHODS. */
+  async adapterSecretOwner(command: AdapterSecretOwnerCommand) {
+    const service = this.adaptersService();
+    if (command.action === 'list') return service.secretBindings(command.projectPath, command.connectionId);
+    if (command.action === 'prepare') return service.prepareSecret(command.input);
+    if (command.action === 'publish') return service.publishSecret(command.input, command.scope);
+    if (command.action === 'revoke') return service.revokeSecret(command.input);
+    throw new Error('ADAPTER_SECRET_SCOPE');
   }
 
   private harnessInstructions() {

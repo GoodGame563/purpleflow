@@ -5,11 +5,14 @@ import type { runCodex } from './agents/codex.js';
 import type { runOpencode } from './agents/opencode.js';
 import type { runAgy } from './agents/agy.js';
 import type { CheckResult, CoreEvent, CoreSettings } from './types.js';
+import type { AdapterSecretPort } from './model/adapter-secrets.js';
 
 /** Trusted desktop bootstrap only; absent for ordinary library/CLI clients. */
 export type BackgroundRuntimeOptions = { profileId: string; ownerBinary: { exe: string; sha256: string }; onChange?: () => void };
 
 export interface CoreOptions {
+  /** Main/utility-only secret resolver; never provided by a renderer or agent. */
+  adapterSecrets?: AdapterSecretPort;
   background?: BackgroundRuntimeOptions;
   dataDir: string;
   promptsDir: string;

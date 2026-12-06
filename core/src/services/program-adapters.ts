@@ -14,6 +14,7 @@ import { writeAtomic } from '../store.js';
 import { killGroup } from '../proc.js';
 import type { HarnessAdapterBinding } from '../model/harness.js';
 import type { HarnessAdapterExecution, HarnessAdapterPort } from './harness-adapters.js';
+import type { AdapterSecretInput, AdapterSecretPort, AdapterSecretScope, AdapterSecretView } from '../model/adapter-secrets.js';
 
 const hash = (value: Json) => createHash('sha256').update(canonical(value)).digest('hex');
 const samePath = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
@@ -47,6 +48,7 @@ export class ProgramAdapters {
       owner?: LocalOwnerPort;
       members(): ProjectMembersService;
       gitHead(root: string): Promise<string>;
+      secrets?: AdapterSecretPort;
     },
   ) {
     this.connections = new AdapterConnectionStore(ports.dataDir);
@@ -125,7 +127,18 @@ export class ProgramAdapters {
     const preview = this.metadata(record);
     const operation = preview.manifest.operations.find((operation) => operation.id === binding.operation);
     if (!operation || validate(operation.input, binding.input)) return fail('ADAPTER_INPUT_SCHEMA');
-    if (Object.values(operation.secrets).some((names) => names.length > 0)) return fail('ADAPTER_SECRET_BINDING_UNAVAILABLE');
+    for (const [method, names] of Object.entries(operation.secrets))
+      for (const name of names) {
+        const ref = record.secretRefs[name];
+        if (
+          !this.ports.secrets ||
+          !ref ||
+          ref.destination !== record.destination ||
+          !ref.methods.some((allowed) => allowed === method) ||
+          !Number.isSafeInteger(ref.generation)
+        )
+          return fail('ADAPTER_SECRET_BINDING_UNAVAILABLE');
+      }
     if (
       validate(preview.manifest.config, record.config) ||
       hash(record.config) !== record.configHash ||
@@ -147,10 +160,153 @@ export class ProgramAdapters {
       trusted: record.trusted,
       revoked: record.revoked,
       secrets: async (method) => {
-        if (operation.secrets[method].length) return fail('ADAPTER_SECRET_BINDING_UNAVAILABLE');
-        return {};
+        const names = operation.secrets[method];
+        if (!names.length) return {};
+        const port = this.ports.secrets;
+        if (!port) return fail('ADAPTER_SECRET_BINDING_UNAVAILABLE');
+        const current = this.connections.read(record.connectionId);
+        if (current.epoch !== record.epoch || current.revoked || !current.trusted) return fail('ADAPTER_CONNECTION_CHANGED');
+        const scopes: AdapterSecretScope[] = names.map((name) => {
+          const ref = current.secretRefs[name];
+          if (!ref || ref.destination !== current.destination || !ref.methods.includes(method))
+            return fail('ADAPTER_SECRET_BINDING_UNAVAILABLE');
+          return {
+            profileId: port.profileId,
+            projectId: current.project,
+            connectionId: current.connectionId,
+            revision: current.revision,
+            accountId: current.accountId,
+            destination: current.destination,
+            name,
+            referenceId: ref.referenceId,
+            generation: ref.generation,
+            methods: ref.methods,
+          };
+        });
+        let values: Record<string, string>;
+        try {
+          values = await port.resolve({ method, scopes });
+        } catch (error) {
+          const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : '';
+          return fail(
+            [
+              'ADAPTER_SECRET_CORRUPT',
+              'ADAPTER_SECRET_SCOPE',
+              'ADAPTER_SECRET_STORAGE',
+              'ADAPTER_SECRET_ENCRYPTION_UNAVAILABLE',
+              'ADAPTER_SECRET_HOST_UNAVAILABLE',
+              'ADAPTER_SECRET_TIMEOUT',
+            ].includes(code)
+              ? code
+              : 'ADAPTER_SECRET_RESOLVE',
+          );
+        }
+        if (
+          !values! ||
+          typeof values !== 'object' ||
+          Array.isArray(values) ||
+          Object.keys(values).sort().join(',') !== [...names].sort().join(',') ||
+          Object.values(values).some((value) => typeof value !== 'string' || !value || Buffer.byteLength(value) > 65536)
+        )
+          return fail('ADAPTER_SECRET_RESOLVE');
+        return values;
       },
     };
+  }
+
+  private secretRecord(input: AdapterSecretInput, requireMethods = false) {
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      Object.keys(input).sort().join(',') !== 'connectionId,expectedEpoch,methods,name,projectPath'
+    )
+      return fail('ADAPTER_SECRET_SCOPE');
+    const ctx = this.context(input.projectPath);
+    const record = this.connections.read(input.connectionId);
+    if (record.project !== ctx.project || record.revoked || !record.trusted) return fail('ADAPTER_ACCESS');
+    if (!Number.isSafeInteger(input.expectedEpoch) || record.epoch !== input.expectedEpoch) return fail('ADAPTER_SECRET_STALE');
+    const preview = this.metadata(record);
+    if (!preview.manifest.secretNames.includes(input.name)) return fail('ADAPTER_SECRET_SCOPE');
+    const allowed = this.secretMethods(preview, input.name);
+    if (
+      !Array.isArray(input.methods) ||
+      (requireMethods && !input.methods.length) ||
+      new Set(input.methods).size !== input.methods.length ||
+      input.methods.some((method) => !allowed.includes(method))
+    )
+      return fail('ADAPTER_SECRET_SCOPE');
+    return { ctx, record, preview };
+  }
+  private secretMethods(preview: AdapterPreview, name: string) {
+    return (['preflight', 'execute', 'status'] as const).filter((method) =>
+      preview.manifest.operations.some((operation) => operation.secrets[method].includes(name)),
+    );
+  }
+  private secretView(record: AdapterConnectionRecord): AdapterSecretView {
+    const preview = this.metadata(record);
+    return {
+      connectionId: record.connectionId,
+      epoch: record.epoch,
+      bindings: preview.manifest.secretNames.map((name) => ({
+        name,
+        hasValue: Boolean(record.secretRefs[name]) && record.trusted && !record.revoked,
+        methods: record.secretRefs[name]?.methods ?? [],
+        allowedMethods: this.secretMethods(preview, name),
+      })),
+    };
+  }
+  secretBindings(projectPath: string, connectionId: string) {
+    const ctx = this.context(projectPath);
+    const record = this.connections.read(connectionId);
+    if (record.project !== ctx.project) return fail('ADAPTER_ACCESS');
+    return this.secretView(record);
+  }
+  prepareSecret(input: AdapterSecretInput) {
+    const { record } = this.secretRecord(input, true);
+    if (!this.ports.secrets) return fail('ADAPTER_SECRET_HOST_UNAVAILABLE');
+    return {
+      scope: {
+        profileId: this.ports.secrets.profileId,
+        projectId: record.project,
+        connectionId: record.connectionId,
+        revision: record.revision,
+        accountId: record.accountId,
+        destination: record.destination,
+        name: input.name,
+        methods: [...input.methods].sort(),
+        generation: record.epoch + 1,
+      },
+      ...(record.secretRefs[input.name] ? { previousReferenceId: record.secretRefs[input.name].referenceId } : {}),
+    };
+  }
+  publishSecret(input: AdapterSecretInput, scope: AdapterSecretScope) {
+    const prepared = this.prepareSecret(input);
+    const { referenceId, ...identity } = scope;
+    if (
+      typeof referenceId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(referenceId) ||
+      canonical(identity as unknown as Json) !== canonical(prepared.scope as unknown as Json)
+    )
+      return fail('ADAPTER_SECRET_SCOPE');
+    const record = this.connections.update(input.connectionId, input.expectedEpoch, (record) => {
+      record.secretRefs[input.name] = {
+        referenceId,
+        destination: record.destination,
+        methods: [...input.methods].sort(),
+        generation: scope.generation,
+      };
+      record.policyEpoch++;
+    });
+    return this.secretView(record);
+  }
+  revokeSecret(input: AdapterSecretInput) {
+    const { record } = this.secretRecord(input);
+    const previousReferenceId = record.secretRefs[input.name]?.referenceId;
+    const changed = this.connections.update(input.connectionId, input.expectedEpoch, (record) => {
+      delete record.secretRefs[input.name];
+      record.policyEpoch++;
+    });
+    return { view: this.secretView(changed), ...(previousReferenceId ? { previousReferenceId } : {}) };
   }
 
   private assertStageBinding(ctx: AdapterContext, binding: HarnessAdapterBinding) {

@@ -11,6 +11,11 @@ const call =
 const bridge: PurpleFlowBridge = {
   reportsErrors: false,
   core: Object.fromEntries(coreMethodNames.map((m) => [m, call(m)])) as unknown as CoreApi,
+  adapterSecrets: {
+    list: (projectPath, connectionId) => ipcRenderer.invoke('adapter-secrets:list', projectPath, connectionId),
+    save: (input, value) => ipcRenderer.invoke('adapter-secrets:save', input, value),
+    revoke: (input) => ipcRenderer.invoke('adapter-secrets:revoke', input),
+  },
   onEvent(fn) {
     const h = (_: unknown, e: CoreEvent) => fn(e);
     ipcRenderer.on('core:event', h);
