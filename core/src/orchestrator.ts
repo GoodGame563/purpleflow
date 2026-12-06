@@ -1,4 +1,7 @@
 import { HarnessInstructions, type HarnessDocumentInput } from './services/harness-instructions.js';
+import { ProgramAdapters } from './services/program-adapters.js';
+import type { AdapterBinding, AdapterCall } from './model/adapters.js';
+import type { ProgramAdapterRegistration } from './model/program-adapters.js';
 // Фасад ядра: публичный API (CoreApi) поверх движка, стадий и сервисов.
 // Логики здесь нет — только сборка ядра и разводка команд по модулям.
 import { chatBrowserAvailable, controlChatBrowser, type ChatBrowserAction } from './services/chatbrowser.js';
@@ -82,6 +85,7 @@ export class Orchestrator implements CoreApi {
   readonly kernel: Kernel;
   readonly harness: HarnessService;
   private readonly backgroundRuntime?: CoreBackgroundRuntime;
+  private programAdapters?: ProgramAdapters;
 
   constructor(opts: CoreOptions) {
     // Acquire the existing exclusive profile writer before Kernel changes trackers/trace.
@@ -118,6 +122,10 @@ export class Orchestrator implements CoreApi {
             }
           : undefined,
         this.harnessInstructions(),
+        {
+          execute: (...args) => this.adaptersService().executeStage(...args),
+          stop: (...args) => this.adaptersService().stopStage(...args),
+        },
       );
       if (journal && owner)
         background = new CoreBackgroundRuntime({
@@ -188,7 +196,45 @@ export class Orchestrator implements CoreApi {
     return this.backgroundRuntime?.nextDue() ?? null;
   }
   closeBackground(): Promise<void> {
-    return this.backgroundRuntime?.close() ?? Promise.resolve();
+    return Promise.all([this.backgroundRuntime?.close(), this.programAdapters?.close()]).then(() => undefined);
+  }
+
+  private adaptersService() {
+    if (this.programAdapters) return this.programAdapters;
+    const { opts } = this.kernel;
+    if (!opts.background) throw new Error('ADAPTER_HOST_UNAVAILABLE: trusted desktop host is required');
+    this.programAdapters = new ProgramAdapters({
+      dataDir: opts.dataDir,
+      authorizedHost: true,
+      owner: createLocalOwnerPort(opts.dataDir, opts.background.profileId, opts.background.ownerBinary),
+      members: () => this.projectMembersService(),
+      gitHead: (root) => new Git(opts.getSettings().toolPaths.git || which('git', opts.env) || 'git', opts.env).head(root),
+    });
+    return this.programAdapters;
+  }
+  async inspectProgramAdapter(projectPath: string, directory: string, runtimePath: string | null) {
+    return this.adaptersService().inspect(projectPath, directory, runtimePath);
+  }
+  async registerProgramAdapter(projectPath: string, input: ProgramAdapterRegistration) {
+    return this.adaptersService().register(projectPath, input);
+  }
+  async listProgramAdapters(projectPath: string) {
+    return this.adaptersService().list(projectPath);
+  }
+  async revokeProgramAdapter(projectPath: string, connectionId: string, epoch: number) {
+    return this.adaptersService().revoke(projectPath, connectionId, epoch);
+  }
+  async preflightProgramAdapter(projectPath: string, binding: AdapterBinding) {
+    return this.adaptersService().preflight(projectPath, binding);
+  }
+  async submitProgramAdapter(projectPath: string, call: AdapterCall) {
+    return this.adaptersService().submit(projectPath, call);
+  }
+  async listProgramAdapterOperations(projectPath: string) {
+    return this.adaptersService().history(projectPath);
+  }
+  async actProgramAdapter(projectPath: string, key: string, seq: number, action: 'approve' | 'deny' | 'reconcile' | 'retry' | 'stop') {
+    return this.adaptersService().action(projectPath, key, seq, action);
   }
 
   private harnessInstructions() {
@@ -309,8 +355,10 @@ export class Orchestrator implements CoreApi {
   }
 
   /** После перезапуска приложения: оборванные прогоны встают в очередь и продолжаются сами. */
-  recover(): Promise<void> {
-    return engine.recover(this.kernel);
+  async recover(): Promise<void> {
+    await engine.recover(this.kernel);
+    if (this.kernel.opts.background && fs.existsSync(path.join(this.kernel.opts.dataDir, 'adapters', 'operations')))
+      await this.adaptersService().recover();
   }
 
   /** Настройки поменялись (например, лимит одновременных прогонов) — может, кого-то пора запустить из очереди. */

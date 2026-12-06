@@ -20,6 +20,7 @@ import { AdapterPolicyStore, type TradeScenarioPolicy } from './policy.js';
 import { unavailableRepairTrust, type RepairTrust } from './repair-trust.js';
 import { canonical, validate } from './schema.js';
 import { invoke as invokeTransport } from './transport.js';
+import { parseAdapterCall } from './validation.js';
 
 export type AdapterServiceErrorCode =
   | 'SERVICE_UNAVAILABLE'
@@ -64,13 +65,22 @@ export interface AdapterServicePorts {
   authorizedHost: boolean;
   resolve(ctx: AdapterContext, binding: AdapterBinding): Promise<AdapterServiceConnection>;
   /** Synchronous host-side final authority check, invoked immediately before transport spawn. */
-  authorizeSpawn(ctx: AdapterContext, binding: AdapterBinding, snapshot: AdapterServiceConnection): void;
+  authorizeSpawn(
+    ctx: AdapterContext,
+    binding: AdapterBinding,
+    snapshot: AdapterServiceConnection,
+    dispatch?: { key: string; method: AdapterRequest['method'] },
+  ): void;
   repairTrust?: RepairTrust;
   /** Production registry defaults empty. A package manifest alone never authorizes uncertain-write retry. */
   trustedRetry?: AdapterTrustedRetryContract;
   /** Accepted Windows owner executor. Writes remain blocked until one is injected. */
   invokeVerified?: typeof invokeTransport;
   invoke?: typeof invokeTransport;
+  /** Existing transport cancellation; invalidation is persisted before awaiting it. */
+  cancel?(key: string): Promise<void>;
+  /** Unsupported coordinators must never resume behind their run authority. */
+  canResume?(context: AdapterContext): boolean;
   clock?: AdapterServiceClock;
 }
 export interface AdapterTrustedRetryDetails {
@@ -511,7 +521,6 @@ export class AdapterService implements AdapterOperations {
               connection.revision !== current.row.call.revision
             )
               throw new AdapterServiceError('STALE');
-            this.ports.authorizeSpawn(record.row.context, record.row.call, connection);
             if (method === 'execute') {
               if (record.access === 'write') {
                 const decision = this.decision(
@@ -572,6 +581,7 @@ export class AdapterService implements AdapterOperations {
                   )
                     throw new AdapterServiceError('STALE_DECISION');
                 }
+                this.ports.authorizeSpawn(record.row.context, record.row.call, connection, { key: record.row.key, method });
                 current.row.state = 'dispatching';
                 currentAttempt.mayHaveSent = true;
                 currentAttempt.sendOrdinal = ordinal;
@@ -584,9 +594,10 @@ export class AdapterService implements AdapterOperations {
                   current.row.call.operation,
                   current.row.call.input,
                 );
+                this.ports.authorizeSpawn(record.row.context, record.row.call, connection, { key: record.row.key, method });
                 currentAttempt.mayHaveSent = true;
               }
-            }
+            } else this.ports.authorizeSpawn(record.row.context, record.row.call, connection, { key: record.row.key, method });
             currentAttempt.startedAt = new Date().toISOString();
             this.journal.save(current);
           },
@@ -732,6 +743,7 @@ export class AdapterService implements AdapterOperations {
   }
 
   private scheduleStatus(record: AdapterJournalRecord): void {
+    if (this.ports.canResume && !this.ports.canResume(record.row.context)) return;
     if (
       record.access !== 'write' ||
       !record.retry.status ||
@@ -745,6 +757,8 @@ export class AdapterService implements AdapterOperations {
   }
 
   private scheduleRead(record: AdapterJournalRecord): void {
+    if (this.ports.canResume && !this.ports.canResume(record.row.context)) return;
+    if (record.retryState?.read.lastCode === 'STOPPED') return;
     if (record.access !== 'read' || !['queued', 'failed', 'unknown'].includes(record.row.state)) return;
     const latest = record.attempts.at(-1);
     const lastCode = record.retryState?.read.lastCode ?? latest?.code;
@@ -1105,7 +1119,47 @@ export class AdapterService implements AdapterOperations {
   }
 
   submit(ctx: AdapterContext, call: AdapterCall): Promise<AdapterOperationRow> {
-    return this.track(() => this.begin(ctx, call));
+    return this.track(() => this.begin(ctx, parseAdapterCall(call, true)));
+  }
+
+  /** Readiness never executes the operation and never grants write authority. */
+  preflight(ctx: AdapterContext, binding: AdapterBinding): Promise<AdapterReply> {
+    return this.track(async () => {
+      binding = parseAdapterCall(binding);
+      const connection = await this.connection(ctx, binding);
+      this.decision(ctx, connection, binding.connectionId, binding.operation, binding.input);
+      const request: AdapterRequest = {
+        protocol: 1,
+        method: 'preflight',
+        key: randomUUID(),
+        operation: binding.operation,
+        connectionId: binding.connectionId,
+        destination: connection.destination,
+        config: connection.config,
+        input: binding.input,
+        secrets: await connection.secrets('preflight'),
+      };
+      return this.runTransport(
+        connection.preview,
+        request,
+        `adapter-preflight:${request.key}`,
+        () => {},
+        () => {
+          this.assertOpen();
+          this.ports.authorizeSpawn(ctx, binding, connection);
+          this.decision(ctx, connection, binding.connectionId, binding.operation, binding.input);
+        },
+      );
+    });
+  }
+
+  list(ctx: AdapterContext): Promise<AdapterOperationRow[]> {
+    return this.track(async () =>
+      this.journal
+        .list()
+        .filter((record) => record.row.context.project === ctx.project && (ctx.source === 'owner' || sameContext(record.row.context, ctx)))
+        .map(projectRow),
+    );
   }
 
   get(ctx: AdapterContext, key: string): Promise<AdapterOperationRow> {
@@ -1398,17 +1452,20 @@ export class AdapterService implements AdapterOperations {
     return this.track(async () => {
       const record = this.journal.get(key);
       const attempt = record.attempts.find((item) => item.id === record.activeAttemptId);
-      if (record.row.state === 'dispatching' || record.row.state === 'pending' || record.row.state === 'unknown') {
+      const issued = mayHaveSent(record);
+      if (issued && !['succeeded', 'rejected', 'denied'].includes(record.row.state)) {
         record.row.state = 'unknown';
-        record.row.code = 'LOCAL_STOP_UNVERIFIED';
-        if (attempt) attempt.localStop = 'unverified';
+        record.row.code = this.ports.cancel ? 'OUTCOME_UNKNOWN' : 'LOCAL_STOP_UNVERIFIED';
+        if (record.access === 'read' && record.retryState) record.retryState.read.lastCode = 'STOPPED';
+        if (attempt && !this.ports.cancel) attempt.localStop = 'unverified';
       } else if (record.row.state === 'queued' || record.row.state === 'ask') {
         record.row.state = 'blocked';
         record.row.code = 'STOPPED_BEFORE_SEND';
       }
       record.row.seq++;
       this.journal.save(record);
-      return projectRow(record);
+      await this.ports.cancel?.(key);
+      return projectRow(this.journal.get(key));
     });
   }
 

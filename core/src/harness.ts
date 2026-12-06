@@ -1,5 +1,8 @@
 import type { HarnessInstructionPort } from './services/harness-instructions.js';
 import type { InstructionGate } from './services/instructions.js';
+import type { HarnessAdapterPort } from './services/harness-adapters.js';
+import type { Json } from './model/adapters.js';
+import { canonical } from './adapters/schema.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -112,10 +115,34 @@ export function validateHarnessWorkflow(value: unknown): HarnessWorkflow {
     if (!roles.includes(s.role as HarnessRole)) throw new Error('Invalid stage role');
     if (!Number.isSafeInteger(s.timeoutMs) || (s.timeoutMs as number) < 1 || (s.timeoutMs as number) > 86400000)
       throw new Error('Invalid stage timeout');
+    if (s.adapterCall !== undefined && s.kind !== 'program') throw new Error('Adapter calls require a program stage');
     if (s.kind === 'program') {
       text(s.command, 'command', 10000);
       strings(s.args, 'arguments');
       if (!['trusted-host', 'project-only'].includes(String(s.isolation))) throw new Error('Invalid program isolation');
+      if (s.adapterCall !== undefined) {
+        object(s.adapterCall);
+        const call = s.adapterCall;
+        if (
+          value.version !== 1 ||
+          s.command !== '@harness/adapter-operation' ||
+          (s.args as string[]).length ||
+          s.isolation !== 'trusted-host' ||
+          s.pageImport !== undefined
+        )
+          throw new Error('Adapter operations require a linear trusted-host stage with the fixed non-executable command and no arguments');
+        if (Object.keys(call).sort().join(',') !== 'accountId,configHash,connectionId,destination,digest,epoch,input,operation,revision')
+          throw new Error('Invalid adapter operation binding');
+        for (const key of ['connectionId', 'revision', 'operation', 'accountId', 'destination']) text(call[key], `adapter ${key}`, 512);
+        for (const key of ['digest', 'configHash'])
+          if (typeof call[key] !== 'string' || !/^[0-9a-f]{64}$/.test(call[key] as string)) throw new Error('Invalid adapter binding hash');
+        if (
+          !Number.isSafeInteger(call.epoch) ||
+          (call.epoch as number) < 1 ||
+          Buffer.byteLength(canonical(call.input as Json)) > 1024 * 1024
+        )
+          throw new Error('Invalid adapter epoch or input');
+      } else if (s.command === '@harness/adapter-operation') throw new Error('Adapter command requires a pinned adapterCall');
       if (Object.hasOwn(s, 'pageImport')) {
         if (value.version !== 2 || s.pageImport === null || typeof s.pageImport !== 'object' || Array.isArray(s.pageImport))
           throw new Error('Page import is available only on v2 graph programs');
@@ -243,15 +270,17 @@ export function graphGrant(g: HarnessGraph): string {
       s.role,
       s.kind,
       s.kind === 'program'
-        ? s.pageImport
-          ? [
-              s.command,
-              s.args,
-              s.isolation,
-              s.timeoutMs,
-              [s.pageImport.version, s.pageImport.sourceId, s.pageImport.accountId, s.pageImport.streamId],
-            ]
-          : [s.command, s.args, s.isolation, s.timeoutMs]
+        ? s.adapterCall
+          ? [s.command, s.args, s.isolation, s.timeoutMs, s.adapterCall]
+          : s.pageImport
+            ? [
+                s.command,
+                s.args,
+                s.isolation,
+                s.timeoutMs,
+                [s.pageImport.version, s.pageImport.sourceId, s.pageImport.accountId, s.pageImport.streamId],
+              ]
+            : [s.command, s.args, s.isolation, s.timeoutMs]
         : null,
     ]),
     g.edges.map((e) => [e.from, e.to, e.on, e.maxReturns ?? null]),
@@ -290,6 +319,7 @@ export class HarnessService {
     private readonly codex?: HarnessCodex,
     private readonly background?: HarnessBackgroundSupport,
     private readonly instructions?: HarnessInstructionPort,
+    private readonly adapters?: HarnessAdapterPort,
   ) {
     this.dir = path.join(dataDir, 'harness', 'runs');
     fs.mkdirSync(this.dir, { recursive: true });
@@ -393,10 +423,14 @@ export class HarnessService {
     const permissions =
       (trusted?.version === 1 ? trusted.stages : undefined)
         ?.filter((s) => s.kind === 'program')
-        .map((s) => (s.kind === 'program' ? JSON.stringify([s.command, s.args, s.isolation]) : '')) ?? [];
+        .map((s) =>
+          s.kind === 'program' ? JSON.stringify([s.command, s.args, s.isolation, ...(s.adapterCall ? [s.adapterCall] : [])]) : '',
+        ) ?? [];
     for (const stage of hostPrograms) {
       if (stage.kind !== 'program') continue;
-      const permission = permissions.indexOf(JSON.stringify([stage.command, stage.args, stage.isolation]));
+      const permission = permissions.indexOf(
+        JSON.stringify([stage.command, stage.args, stage.isolation, ...(stage.adapterCall ? [stage.adapterCall] : [])]),
+      );
       if (permission < 0)
         throw new Error(
           'Host program is not trusted. Review and explicitly save its command, arguments, isolation and occurrence count before running.',
@@ -861,7 +895,7 @@ export class HarnessService {
       const interrupted = result ?? this.stages(run).find((s) => s.status === 'pending');
       if (interrupted) {
         interrupted.status = 'blocked';
-        if (run.joint) {
+        if (run.joint || (interrupted.launchState === 'issued' && interrupted.adapterOperationKey)) {
           interrupted.unknown = true;
           interrupted.message ??= 'Interrupted execution or transition; result unknown. No automatic replay.';
         } else interrupted.message = 'Interrupted execution or transition; result unknown. No automatic replay.';
@@ -1087,6 +1121,8 @@ export class HarnessService {
     text(request, 'request', 100000);
     const project = await this.project(projectPath);
     const config = validateHarnessWorkflow(workflow ?? (await this.getWorkflow(project)));
+    if ((background || selection) && config.stages.some((stage) => stage.kind === 'program' && stage.adapterCall))
+      throw new Error('Adapter stages are not yet available for schedules or joint checks');
     if (process.platform !== 'win32' && config.stages.some((stage) => stage.kind === 'agent' && stage.runtime?.windowsSandbox))
       throw new Error('Windows sandbox backend requires Windows');
     if (!background && config.version === 2 && config.stages.some((stage) => stage.kind === 'program' && stage.pageImport)) {
@@ -1495,11 +1531,16 @@ export class HarnessService {
   async stop(id: string): Promise<HarnessRun> {
     const snapshot = this.load(id);
     if (!snapshot) throw new Error('Harness run not found');
-    if (snapshot.workflow.version !== 1 || !snapshot.workflow.stages.some((s) => s.kind === 'agent' && s.runtime))
-      throw new Error('Stop is available for ordinary Codex runs');
+    if (
+      snapshot.workflow.version !== 1 ||
+      !snapshot.workflow.stages.some((s) => (s.kind === 'agent' && s.runtime) || (s.kind === 'program' && s.adapterCall))
+    )
+      throw new Error('Stop is available for ordinary Codex or adapter runs');
     if (snapshot.status !== 'running') return (await this.get(id))!;
     this.stopRequests.add(id);
     await this.codex?.stop(id);
+    for (const row of this.stages(snapshot))
+      if (row.status === 'running' && row.adapterOperationKey) await this.adapters?.stop(snapshot.projectPath, row.adapterOperationKey);
     await killGroup(`harness-${id}`);
     await this.active.get(id);
     return this.locked(id, async () => {
@@ -1509,6 +1550,8 @@ export class HarnessService {
       run.stop = 'interrupted';
       delete run.ownerPid;
       for (const row of this.stages(run)) {
+        // A later stop cannot invalidate a previously validated stage/receipt.
+        if (row.status === 'passed') continue;
         if (row.launchState === 'issued' && !row.agentExecution) {
           row.status = 'blocked';
           row.unknown = true;
@@ -3095,6 +3138,10 @@ export class HarnessService {
         );
         return run;
       }
+      if (stage.adapterCall) {
+        if (!(await this.advanceAdapter(run, stage, result, before.sha))) return run;
+        continue;
+      }
       if (this.instructions) {
         result.executionId ??= randomUUID();
         this.save(run);
@@ -3146,6 +3193,104 @@ export class HarnessService {
     delete run.ownerPid;
     this.save(run);
     return run;
+  }
+
+  private async advanceAdapter(
+    run: HarnessRun,
+    stage: Extract<HarnessStage, { kind: 'program' }>,
+    result: HarnessStageResult,
+    sha: string,
+  ): Promise<boolean> {
+    if (!stage.adapterCall || !this.adapters || !this.instructions) {
+      this.fail(run, result, 'ADAPTER_STAGE_UNAVAILABLE: trusted adapter and instruction ports are required');
+      return false;
+    }
+    result.executionId ??= randomUUID();
+    this.save(run);
+    const gate = await this.instructions.check(run, stage, result);
+    if (!this.instructionDecision(run, result, gate)) return false;
+    result.status = 'running';
+    result.launchState = 'reserved';
+    result.tools = [`adapter:${stage.adapterCall.connectionId}/${stage.adapterCall.operation}`];
+    this.save(run);
+    const started = Date.now();
+    try {
+      this.checkProgramTrust(run.projectPath, run.workflow);
+      const operation = await this.adapters.execute(
+        run.projectPath,
+        stage.adapterCall,
+        stage.timeoutMs,
+        {
+          runId: run.id,
+          stageId: stage.id,
+          executionId: result.executionId,
+          attempt: run.cycle,
+        },
+        (key, method) => {
+          const current = this.load(run.id);
+          const currentRow = current?.attempts.at(-1)?.stages.find((row) => row.executionId === result.executionId);
+          if (
+            !current ||
+            current.status !== 'running' ||
+            current.stop ||
+            current.cycle !== run.cycle ||
+            current.ownerPid !== process.pid ||
+            current.request !== run.request ||
+            JSON.stringify(current.workflow) !== JSON.stringify(run.workflow) ||
+            current.attempts.at(-1)?.instructionSnapshot !== run.attempts.at(-1)?.instructionSnapshot ||
+            currentRow?.status !== 'running' ||
+            this.stopRequests.has(run.id) ||
+            (result.adapterOperationKey && result.adapterOperationKey !== key)
+          )
+            throw new Error('ADAPTER_STAGE_AUTHORITY_CHANGED');
+          this.checkProgramTrust(run.projectPath, run.workflow);
+          result.adapterOperationKey = key;
+          if (method === 'execute') {
+            if (result.launchState === 'issued' || currentRow.launchState === 'issued') throw new Error('ADAPTER_STAGE_ALREADY_ISSUED');
+            const admitted = this.instructions!.guard(run, stage, result, () => !this.stopRequests.has(run.id));
+            if (!this.instructionDecision(run, result, admitted)) throw new Error('ADAPTER_INSTRUCTION_HOLD');
+            result.instructionGate = { state: 'consumed' };
+            result.launchState = 'issued';
+          }
+          // The operation key is durable before even preflight starts; the issued
+          // instruction admission is durable before the one actual execute spawn.
+          this.save(run);
+        },
+      );
+      result.adapterOperation = operation;
+      result.adapterOperationKey = operation.key;
+      result.durationMs = Date.now() - started;
+      if (result.instructionGate?.state === 'waiting' || result.instructionGate?.state === 'unavailable') {
+        this.save(run);
+        return false;
+      }
+      if (operation.state !== 'succeeded') {
+        result.unknown = ['unknown', 'pending', 'dispatching'].includes(operation.state) || undefined;
+        this.fail(
+          run,
+          result,
+          `Адаптер: ${operation.code ?? operation.state}. Подробности и следующий шаг — в истории операций.`,
+          operation.state === 'failed' ? 'failed' : 'blocked',
+        );
+        return false;
+      }
+      const after = await this.revision(run.projectPath);
+      if (!after.clean || after.sha !== sha) {
+        this.fail(run, result, 'Adapter changed the candidate revision or working copy');
+        return false;
+      }
+      result.status = 'passed';
+      result.exitCode = 0;
+      result.stdout = JSON.stringify(operation.output, null, 2);
+      result.finishedAt = now();
+      result.message = 'Получен результат адаптера; схема проверена ядром. Это программный вызов без модели.';
+      run.candidateSha = sha;
+      this.save(run);
+      return true;
+    } catch (error) {
+      this.fail(run, result, `Adapter stage: ${(error as Error).message}`);
+      return false;
+    }
   }
 
   async answerInstruction(
@@ -3329,6 +3474,8 @@ export class HarnessService {
       await this.inspect(run);
       if (run.joint?.phase === 'issued' || (run.joint && run.status === 'interrupted'))
         throw new Error('Unknown joint program outcome; no replay');
+      if (run.attempts.some((attempt) => attempt.stages.some((row) => row.adapterOperationKey && row.unknown)))
+        throw new Error('Unknown adapter outcome requires reconciliation before a new cycle');
       if (!['failed', 'blocked', 'interrupted'].includes(run.status)) throw new Error('Only failed, blocked or interrupted runs can retry');
       const ordinary = !run.joint && isOrdinaryWorkflow(run.workflow);
       if (!hasUnlimitedCycles(run) && run.cycle >= 6) throw new Error('Six cycles exhausted; user decision required');

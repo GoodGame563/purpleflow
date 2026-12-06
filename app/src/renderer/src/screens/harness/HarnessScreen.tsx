@@ -21,6 +21,7 @@ import { GraphEditor } from './GraphEditor';
 import { RunDetails, STATUS, runStatus } from './RunDetails';
 import { InstructionDocuments, InstructionSelection, InstructionView } from './Instructions';
 import { Schedules } from './Schedules';
+import { ProgramAdapters } from './ProgramAdapters';
 import { prepareScheduleNavigation } from './schedule-navigation';
 import { HarnessOperations, hasUnlimitedCycles, isOrdinaryRun, type HarnessOperation, type HarnessRequest } from './operations';
 
@@ -573,7 +574,11 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                       busy={busy}
                       onClick={() => void save()}
                     >
-                      {programs.length ? 'Сохранить и разрешить команды' : 'Сохранить сценарий'}
+                      {programs.some((stage) => !stage.adapterCall)
+                        ? 'Сохранить и разрешить команды'
+                        : programs.length
+                          ? 'Сохранить привязку адаптера'
+                          : 'Сохранить сценарий'}
                     </Button>
                   </div>
                   <fieldset disabled={busy} className="harness-fieldset">
@@ -731,9 +736,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                             {draft.edges !== undefined && ` · не более ${runBounds.get(stage.id) ?? 6} запусков за прогон`}
                           </div>
                           <pre className="harness-output">
-                            {stage.command}
-                            {'\n'}
-                            {stage.args}
+                            {stage.adapterCall ? JSON.stringify(stage.adapterCall, null, 2) : `${stage.command}\n${stage.args}`}
                           </pre>
                         </div>
                       ))}
@@ -816,6 +819,22 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                 </section>
               </>
             )
+          )}
+          {project && (
+            <ProgramAdapters
+              key={project}
+              projectPath={project}
+              api={bridge.core}
+              onCreateStage={(stage) => {
+                if (busy) return;
+                if (dirty && !window.confirm('Заменить несохранённый черновик одноэтапным сценарием адаптера?')) return;
+                setDraft(workflowDraft({ version: 1, name: `Операция: ${stage.title}`, stages: [stage] }));
+                setStageId(stage.id);
+                setNotice(
+                  'Привязка операции добавлена в сценарий. Проверьте инструкции и вход, сохраните привязку, затем запустите прогон.',
+                );
+              }}
+            />
           )}
           {project && (
             <Schedules

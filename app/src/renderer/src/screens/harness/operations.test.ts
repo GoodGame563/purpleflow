@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { HarnessEvidence, HarnessRun } from '@purpleflow/core';
-import { HarnessOperations, hasUnlimitedCycles, isOrdinaryRun } from './operations';
+import { HarnessOperations, hasUnlimitedCycles, hasUnknownAdapterOutcome, isOrdinaryRun } from './operations';
 
 const time = (seconds: number) => new Date(Date.UTC(2026, 11, 3, 0, 0, seconds)).toISOString();
 
@@ -19,6 +19,26 @@ function snapshot(id: string, status: HarnessRun['status'] = 'passed', updatedAt
     quarantineReason,
   } as unknown as HarnessRun;
 }
+
+test('known pre-send failure can retry, while any unknown adapter receipt prevents a new cycle', () => {
+  const operations = new HarnessOperations('project-adapter');
+  operations.selectRun('adapter-run');
+  const run = snapshot('adapter-run', 'interrupted');
+  run.projectPath = 'project-adapter';
+  run.workflow = { version: 1, name: 'adapter', stages: [] };
+  run.attempts = [
+    { cycle: 1, stages: [{ stageId: 'read', status: 'blocked', adapterOperationKey: 'key', unknown: false, tools: [], artifacts: [] }] },
+  ];
+  operations.mergeSnapshot(run, operations.issueRequest('get', run.id));
+  assert.equal(hasUnknownAdapterOutcome(run), false);
+  assert.equal(operations.canRetrySelectedRun(), true);
+  const unknown = structuredClone(run);
+  unknown.updatedAt = time(2);
+  unknown.attempts[0].stages[0].unknown = true;
+  operations.mergeSnapshot(unknown, operations.issueRequest('get', run.id));
+  assert.equal(hasUnknownAdapterOutcome(unknown), true);
+  assert.equal(operations.canRetrySelectedRun(), false);
+});
 
 test('ordinary retry remains admitted after cycle six while unchanged graph policy keeps its bound', () => {
   const operations = new HarnessOperations('project-cap');

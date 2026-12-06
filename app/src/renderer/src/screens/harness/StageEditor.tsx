@@ -54,7 +54,7 @@ export function StageEditor({
             ariaLabel="Исполнение этапа"
             value={stage.kind}
             options={kindOptions}
-            onChange={(kind) => update({ kind, isolation: kind === 'agent' ? 'read-only' : 'project-only' })}
+            onChange={(kind) => update({ kind, adapterCall: undefined, isolation: kind === 'agent' ? 'read-only' : 'project-only' })}
           />
         </Field>
         <Field
@@ -63,7 +63,12 @@ export function StageEditor({
             stage.kind === 'external' ? 'Внешний отчёт ожидается до его передачи; лимит локального процесса здесь не действует' : undefined
           }
         >
-          <Input inputMode="decimal" value={stage.seconds} onChange={(e) => update({ seconds: e.target.value })} />
+          <Input
+            disabled={!!stage.adapterCall}
+            inputMode="decimal"
+            value={stage.seconds}
+            onChange={(e) => update({ seconds: e.target.value })}
+          />
         </Field>
       </div>
       {stage.kind !== 'program' && stage.pageImport && (
@@ -102,7 +107,16 @@ export function StageEditor({
           />
         </Field>
       )}
-      {stage.kind === 'program' ? (
+      {stage.kind === 'program' && stage.adapterCall ? (
+        <section aria-label="Привязка операции адаптера">
+          <h3>Программная операция адаптера</h3>
+          <p className="harness-note">
+            Настройки, права и версия закреплены в снимке. Чтобы изменить операцию или вход, выберите их в панели адаптеров и снова создайте
+            сценарий. Граф, расписание и запись из этапа пока недоступны.
+          </p>
+          <pre className="harness-output">{JSON.stringify(stage.adapterCall, null, 2)}</pre>
+        </section>
+      ) : stage.kind === 'program' ? (
         <>
           <Field label="Исполняемый файл" hint="Запускается напрямую, без оболочки. Рабочая папка — выбранный проект">
             <Input mono placeholder="node" value={stage.command} onChange={(e) => update({ command: e.target.value })} />

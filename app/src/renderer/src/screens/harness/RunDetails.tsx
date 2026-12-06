@@ -5,7 +5,7 @@ import { Button, Field, TextArea } from '../../components/ui';
 import { cleanErr } from '../../lib/api';
 import { duration } from '../../lib/format';
 import { parseEvidence, ROLE_OPTIONS } from './draft';
-import { hasUnlimitedCycles, isOrdinaryRun } from './operations';
+import { hasUnlimitedCycles, hasUnknownAdapterOutcome, isOrdinaryRun } from './operations';
 import { RunInstructions } from './Instructions';
 import { InstructionQuestions, type AnswerInstruction } from './InstructionQuestions';
 
@@ -207,10 +207,12 @@ export function RunDetails({
       )}
       {run.status === 'running' &&
         run.workflow.version === 1 &&
-        run.workflow.stages.some((s) => s.kind === 'agent' && s.runtime) &&
+        run.workflow.stages.some((s) => (s.kind === 'agent' && s.runtime) || (s.kind === 'program' && s.adapterCall)) &&
         stop && (
           <Button busy={busy} disabled={!selectionReady || Boolean(run.quarantineReason)} onClick={stop}>
-            Остановить штатный Codex
+            {run.workflow.stages.some((stage) => stage.kind === 'program' && stage.adapterCall)
+              ? 'Остановить операцию адаптера'
+              : 'Остановить штатный Codex'}
           </Button>
         )}
       {['failed', 'blocked', 'interrupted'].includes(run.status) &&
@@ -219,16 +221,23 @@ export function RunDetails({
           <div className="harness-retry">
             <Button
               icon={<RotateCcw size={15} />}
-              disabled={!selectionReady || (!hasUnlimitedCycles(run) && run.cycle >= 6) || Boolean(run.quarantineReason)}
+              disabled={
+                !selectionReady ||
+                hasUnknownAdapterOutcome(run) ||
+                (!hasUnlimitedCycles(run) && run.cycle >= 6) ||
+                Boolean(run.quarantineReason)
+              }
               busy={busy}
               onClick={retry}
             >
               Новый цикл
             </Button>
             <span className="harness-meta">
-              {!hasUnlimitedCycles(run) && run.cycle >= 6
-                ? 'Достигнут предел шести циклов. Нужен разбор результатов'
-                : 'Повторит исходный снимок сценария с причинами предыдущего отказа'}
+              {hasUnknownAdapterOutcome(run)
+                ? 'Исход операции адаптера неизвестен. Сначала требуется сверка; новый цикл недоступен.'
+                : !hasUnlimitedCycles(run) && run.cycle >= 6
+                  ? 'Достигнут предел шести циклов. Нужен разбор результатов'
+                  : 'Повторит исходный снимок сценария с причинами предыдущего отказа'}
             </span>
           </div>
         )}
@@ -360,11 +369,19 @@ export function RunDetails({
                     </div>
                   )}
                   {result.message && <pre className="harness-output">{result.message}</pre>}
+                  {result.adapterOperation && (
+                    <details className="harness-receipt">
+                      <summary>Операция адаптера · {result.adapterOperation.state}</summary>
+                      <pre className="harness-output">{JSON.stringify(result.adapterOperation, null, 2)}</pre>
+                    </details>
+                  )}
                   {result.executionId && <div className="harness-meta mono harness-wrap">ID выполнения: {result.executionId}</div>}
                   {result.returned && <div className="harness-notice">Отказ обработан возвратом по графу</div>}
                   {result.stdout && (
                     <div className="harness-output-group">
-                      <span className="harness-meta">Стандартный вывод</span>
+                      <span className="harness-meta">
+                        {result.adapterOperation ? 'Проверенный результат адаптера' : 'Стандартный вывод'}
+                      </span>
                       <pre className="harness-output">{result.stdout}</pre>
                     </div>
                   )}
