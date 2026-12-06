@@ -600,3 +600,15 @@ export function verifyInstalledPackage(preview: AdapterPreview): void {
   if (!preview.installedPath) fail('PACKAGE_CHANGED');
   verifyInstalled(preview.installedPath as string, preview);
 }
+
+/** Host-only bounded metadata read using the same installed-file identity checks.
+ * This validates this declared file, not execution readiness of the whole package. */
+export function readPinnedInstalledFile(preview: AdapterPreview, relative: string, maxBytes: number): Buffer {
+  if (!preview.installedPath || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_FILE) fail('PACKAGE_FILE');
+  if (!preview.manifest.files.includes(relative)) fail('PACKAGE_FILE');
+  const expected = preview.fileHashes.find((file) => file.path === relative);
+  if (!expected) fail('PACKAGE_FILE');
+  const bytes = readCheckedFile(checkedPath(preview.installedPath!, relative), maxBytes);
+  if (hash(bytes) !== expected!.sha256) fail('PACKAGE_CHANGED');
+  return bytes;
+}
