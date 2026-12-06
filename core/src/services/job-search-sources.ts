@@ -1,5 +1,5 @@
 import { canonicalStreamKey } from '../background/import.js';
-import { MAX_WIRE_CURSOR_BYTES } from '../background/pages.js';
+import { BackgroundPageError, MAX_WIRE_CURSOR_BYTES } from '../background/pages.js';
 import { jobSourcePageDigest, jobSourcePageToWire } from '../job-search-sources/page.js';
 import { projectJobQueue, type Event } from '../jobs/matching.js';
 import type {
@@ -15,6 +15,14 @@ import type { Batch, Item, JobReceipt, SitePageWriter } from '../model/sites.js'
 export type PreparedJobSourcePage = JobSourcePageHandle;
 const strings = ['url', 'title', 'text', 'company', 'location', 'employment', 'contact', 'updatedAt'];
 const fields = new Set([...strings, 'direction', 'confirmed', 'candidates']);
+/** Expected provider content failure. Authority, policy and storage failures are not this type. */
+export class JobSourceResponseError extends Error {
+  readonly code = 'JOB_SOURCE_RESPONSE_INVALID';
+  constructor(message = 'JOB_SOURCE_RESPONSE_INVALID') {
+    super(message);
+    this.name = 'JobSourceResponseError';
+  }
+}
 
 function exact(value: unknown, keys: string[], label: string): asserts value is Record<string, unknown> {
   if (
@@ -63,7 +71,7 @@ function validateProofs(value: unknown): void {
   }
 }
 
-function normalizePage(response: unknown, context: JobSourceContext, prepared: PreparedJobSourcePage, ports: JobSourcePorts): Batch {
+function normalizePage(response: unknown, context: JobSourceContext, prepared: PreparedJobSourcePage): Batch {
   exact(response, ['items', 'next', 'coverage'], 'Source page');
   const page = response as unknown as JobSourcePage;
   if (!Array.isArray(page.items) || !['partial', 'complete'].includes(page.coverage)) throw new TypeError('Invalid source page schema');
@@ -116,18 +124,6 @@ function normalizePage(response: unknown, context: JobSourceContext, prepared: P
   // verify a proof. Provider references are data, never permission to join arbitrary rows.
   jobSourcePageToWire(page);
   projectJobQueue({ projectId: context.job.projectId, events, ruleVersion: context.job.ruleVersion, rules: context.job.rules, manual: [] });
-  for (const event of events) {
-    for (const proof of event.record.value.confirmed) {
-      const source = freeze({
-        scope: { ...event.scope },
-        kind: event.record.value.kind,
-        id: event.record.id,
-        revision: event.record.version,
-      });
-      if (!ports.verifyReference(context, source, proof))
-        throw new Error('Source reference lacks permitted-source evidence for this exact record');
-    }
-  }
   return {
     stream: canonicalStreamKey(context.job.projectId, context.job.scope.sourceId, context.job.scope.accountId, context.job.scope.streamId),
     seq: prepared.pageNo - 1,
@@ -135,6 +131,26 @@ function normalizePage(response: unknown, context: JobSourceContext, prepared: P
     next: page.next,
     coverage: page.coverage,
   };
+}
+
+/** Canonical data-only validation, also used before the graph saves a completion candidate.
+ * It reads/writes no journal and cannot acquire publication or reference authority. */
+export function validateJobSourcePage(response: unknown, context: JobSourceContext, prepared: PreparedJobSourcePage): Batch {
+  // Invalid trusted policy/context remains an integrity error, outside the content-error boundary.
+  projectJobQueue({
+    projectId: context.job.projectId,
+    events: [],
+    ruleVersion: context.job.ruleVersion,
+    rules: context.job.rules,
+    manual: [],
+  });
+  try {
+    return normalizePage(response, context, prepared);
+  } catch (error) {
+    if (error instanceof TypeError || (error instanceof BackgroundPageError && error.code !== 'PAGE_RECEIPT_MISSING'))
+      throw new JobSourceResponseError(error.message);
+    throw error;
+  }
 }
 
 /** One-page handler called only by the existing Core owner. It does not schedule, launch
@@ -202,12 +218,30 @@ export class JobSearchSourcesService implements JobVacancyReadPort {
     const context = this.context(prepared);
     this.ports.assertReadable(context);
     // Seal the content checked by the owner so the exact digest reaches the writer unchanged.
-    const batch = freeze(structuredClone(normalizePage(response, context, prepared, this.ports)));
+    const batch = this.validateResponse(context, prepared, response);
     const state = this.ports.readState(context, prepared);
     if (state === 'next') this.ports.assertCompletedPage(context, prepared, jobSourcePageDigest(batch));
     else if (state !== 'committed') throw new Error('Job page publication authority is unavailable');
     this.ports.assertReadable(context);
     return this.writer.commitJobPage(context.claim, context.executionId, prepared.pageNo, prepared.passId, prepared.previous, batch);
+  }
+
+  /** Content validation only. A supplied tuple here cannot acquire a prepared handle or publication authority. */
+  validateResponse(context: JobSourceContext, prepared: PreparedJobSourcePage, response: unknown): Batch {
+    const batch = freeze(structuredClone(validateJobSourcePage(response, context, prepared)));
+    for (const item of batch.items) {
+      for (const proof of (item.fields.confirmed as Event['record']['value']['confirmed'] | undefined) ?? []) {
+        const source = freeze({
+          scope: { projectId: context.job.projectId, ...context.job.scope },
+          kind: item.kind as Event['record']['value']['kind'],
+          id: item.id,
+          revision: item.revision,
+        });
+        if (!this.ports.verifyReference(context, source, proof))
+          throw new JobSourceResponseError('Source reference lacks permitted-source evidence for this exact record');
+      }
+    }
+    return batch;
   }
 
   private context(prepared: PreparedJobSourcePage): JobSourceContext {

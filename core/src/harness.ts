@@ -5,6 +5,7 @@ import type { AdapterReply, Json } from './model/adapters.js';
 import { canonical } from './adapters/schema.js';
 import { projectJobQueue } from './jobs/matching.js';
 import { HarnessJobSources, jobInvocationStage, normalizeAdapterJobPage } from './services/harness-job-sources.js';
+import { JobSourceResponseError } from './services/job-search-sources.js';
 import { jobSourcePageToWire } from './job-search-sources/page.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -2693,7 +2694,12 @@ export class HarnessService {
           result.stdout = redactDiagnostics(output.stdout, this.env).slice(-64000);
           result.stderr = redactDiagnostics(output.stderr, this.env).slice(-64000);
         }
-        let failure = eventError ? 'Background output could not be persisted' : undefined;
+        const stopping = () => !!run.stop || this.backgroundStops.has(id);
+        let failure = eventError
+          ? 'Background output could not be persisted'
+          : stopping()
+            ? 'Scheduled run stopped before page publication'
+            : undefined;
         if (task.stage.adapterCall) {
           if (!adapterResult || adapterResult.operation.state !== 'succeeded' || adapterResult.reply?.state !== 'succeeded')
             failure ??= 'ADAPTER_RESPONSE_INVALID: registered read has no validated successful response';
@@ -2703,6 +2709,9 @@ export class HarnessService {
           }
         }
         const revision = await this.revision(run.projectPath);
+        // Stop can close admission while revision yields under the existing graph
+        // lock. Treat it as a stopped current page before any first publication.
+        if (stopping() && !eventError) failure = 'Scheduled run stopped before page publication';
         if (!revision.clean || revision.sha !== run.baseSha) failure = 'Project changed after background command';
         if (!stopped) failure = 'Owned command stop is unverified; outcome unknown';
         else if (!cleanOwnedOutcome(output))
@@ -2713,15 +2722,22 @@ export class HarnessService {
           try {
             if (task.stage.pageImport.job) {
               if (adapterResult?.reply?.state !== 'succeeded') throw new Error('JOB_SOURCE_OUTPUT_INVALID');
-              command.jobPage = normalizeAdapterJobPage(adapterResult.reply.output);
+              if (!this.jobSources) throw new Error('JOB_SOURCE_BINDING_UNAVAILABLE');
+              command.jobPage = this.jobSources.validateResponse(
+                run,
+                task.stage,
+                result,
+                normalizeAdapterJobPage(adapterResult.reply.output),
+              );
               command.wire = jobSourcePageToWire(command.jobPage);
             } else command.wire = parseWirePage(output.stdout);
-          } catch {
+          } catch (error) {
+            if (task.stage.pageImport.job && !(error instanceof JobSourceResponseError)) throw error;
             failure = 'PAGE_RESPONSE_INVALID: background page was rejected';
           }
         }
         const knownExitFailure =
-          !run.stop && stopped && failedOwnedOutcome(output) && !eventError && revision.clean && revision.sha === run.baseSha;
+          !stopping() && stopped && failedOwnedOutcome(output) && !eventError && revision.clean && revision.sha === run.baseSha;
         // Preserve the classification at the proof flush. A later recovery
         // must not reinterpret a drift/storage/stop failure as a retryable exit.
         if (failure && !knownExitFailure) this.stopGraph(run, stopped ? 'blocked' : 'interrupted', failure);

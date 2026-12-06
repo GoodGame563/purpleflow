@@ -5,7 +5,7 @@ import type { JobSourceContext, JobSourcePage, JobSourcePorts, JobVacancyReadPor
 import type { SitePageWriter, Batch } from '../model/sites.js';
 import type { Json } from '../model/adapters.js';
 import type { LocalOwnerPort } from '../windows-receipts.js';
-import { JobSearchSourcesService } from './job-search-sources.js';
+import { JobSearchSourcesService, JobSourceResponseError } from './job-search-sources.js';
 import { jobSourcePageDigest, jobSourcePageToWire } from '../job-search-sources/page.js';
 import { canonicalStreamKey } from '../background/import.js';
 import { BackgroundPageError } from '../background/pages.js';
@@ -42,13 +42,19 @@ export function normalizeAdapterJobPage(output: Json | undefined): JobSourcePage
     !Array.isArray(output.items) ||
     !Object.hasOwn(output, 'coverage')
   )
-    throw new Error('JOB_SOURCE_OUTPUT_INVALID');
+    throw new JobSourceResponseError();
   const page = structuredClone({
     items: output.items,
     next: Object.hasOwn(output, 'next') ? output.next : null,
     coverage: output.coverage,
   }) as unknown as JobSourcePage;
-  jobSourcePageDigest(page);
+  try {
+    jobSourcePageDigest(page);
+  } catch (error) {
+    if (error instanceof TypeError || (error instanceof BackgroundPageError && error.code !== 'PAGE_RECEIPT_MISSING'))
+      throw new JobSourceResponseError();
+    throw error;
+  }
   return page;
 }
 
@@ -150,6 +156,20 @@ export class HarnessJobSources {
   }
   prepare(run: HarnessRun, stage: Program, row: HarnessStageResult) {
     return this.collector.preparePage(this.context(run, stage, row));
+  }
+  validateResponse(run: HarnessRun, stage: Program, row: HarnessStageResult, page: JobSourcePage): JobSourcePage {
+    const execution = row.backgroundProgram;
+    if (!execution?.passId) throw new Error('JOB_SOURCE_PASS_MISSING');
+    const batch = this.collector.validateResponse(
+      this.context(run, stage, row),
+      {
+        passId: execution.passId,
+        pageNo: execution.nextPage,
+        previous: execution.cursor,
+      },
+      page,
+    );
+    return structuredClone({ items: batch.items, next: batch.next, coverage: batch.coverage });
   }
   /** Release only the current page; already committed pages retain their paired receipts and queue effects. */
   abandon(run: HarnessRun, stage: Program, row: HarnessStageResult, stopping: boolean, acknowledgeOnly = false): boolean {
