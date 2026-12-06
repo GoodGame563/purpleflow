@@ -124,12 +124,15 @@ export type InstructionGate =
 interface InstructionEvaluation {
   gate: InstructionGate;
   key: string;
+  effectKey: string;
   revision: number;
   actionFingerprint: string;
   pendingQuestion?: InstructionQuestion;
 }
 
 export interface InstructionQuestion {
+  /** Missing on historical questions means the original semantic gate. */
+  mode?: 'formal' | 'disclosure';
   id: string;
   attempt: string;
   snapshot: string;
@@ -390,6 +393,8 @@ function validateState(value: unknown): asserts value is InstructionState {
   }
   const questions = new Set<string>();
   for (const question of state.questions) {
+    if (question.mode !== undefined && question.mode !== 'formal' && question.mode !== 'disclosure')
+      throw new Error('Invalid instruction question mode');
     if (!validId(question.id) || !ids.has(question.snapshot) || !['pending', 'allowed-once', 'follow-rule'].includes(question.status))
       throw new Error('Invalid instruction question');
     const snapshot = state.snapshots.find((candidate) => candidate.id === question.snapshot)!;
@@ -448,7 +453,12 @@ function validateState(value: unknown): asserts value is InstructionState {
   }
 }
 
-function actionKey(snapshot: InstructionSnapshot, action: InstructionAction, effectHash: string): string {
+function actionKey(
+  snapshot: InstructionSnapshot,
+  action: InstructionAction,
+  effectHash: string,
+  mode: 'semantic' | 'formal' | 'disclosure' = 'semantic',
+): string {
   return hash(
     canonical({
       attempt: action.attempt,
@@ -459,6 +469,7 @@ function actionKey(snapshot: InstructionSnapshot, action: InstructionAction, eff
       actionId: action.actionId,
       scope: action.scope,
       effectHash,
+      ...(mode !== 'semantic' ? { mode } : {}),
     }),
   );
 }
@@ -595,6 +606,8 @@ export function formalInstructionConflicts(stage: InstructionStageSnapshot, acti
     const values = new Set(rules.map((rule) => rule.value));
     const value = effect[rules[0]!.key];
     if (value === undefined) continue;
+    if (!['string', 'number', 'boolean'].includes(typeof value) || (typeof value === 'number' && !Number.isFinite(value)))
+      throw new Error(`Unsupported composite or null instruction fact: ${rules[0]!.key}`);
     if (values.size === 1 && String(value) === rules[0]!.value) continue;
     for (const rule of rules) {
       const doc = stage.activeDocs.find((candidate) => candidate.id === rule.doc && candidate.version === rule.version)!;
@@ -692,15 +705,19 @@ export function createInstructionService(options: InstructionServiceOptions): In
     if (callerFingerprint !== actionFingerprint) throw new Error('Instruction action could not be captured exactly');
     const snapshot = snapshotFor(action);
     const effectHash = hash(canonical(action.effect));
-    const key = actionKey(snapshot, action, effectHash);
+    const key = actionKey(snapshot, action, effectHash, mode);
+    // Permission for one kind of check is not permission for another. Effect
+    // consumption stays shared so changing the check mode cannot replay it.
+    const effectKey = actionKey(snapshot, action, effectHash);
     const result = (gate: InstructionGate, pendingQuestion?: InstructionQuestion): InstructionEvaluation => ({
       gate,
       key,
+      effectKey,
       revision,
       actionFingerprint: callerFingerprint,
       ...(pendingQuestion ? { pendingQuestion } : {}),
     });
-    if (state.consumed.includes(key)) return result({ state: 'denied', reason: 'action-already-consumed' });
+    if (state.consumed.includes(effectKey)) return result({ state: 'denied', reason: 'action-already-consumed' });
     const prior = state.questions.find((question) => question.id === key);
     if (prior?.status === 'pending') return result({ state: 'waiting', question: clone(prior) });
     if (prior?.status === 'follow-rule') return result({ state: 'denied', reason: 'owner-followed-rule' });
@@ -773,6 +790,7 @@ export function createInstructionService(options: InstructionServiceOptions): In
       const byKey = new Map(conflicts.map((conflict) => [canonical(conflict), conflict]));
       const unique = [...byKey.values()];
       const question: InstructionQuestion = {
+        ...(mode !== 'semantic' ? { mode } : {}),
         id: key,
         attempt: action.attempt,
         snapshot: snapshot.id,
@@ -819,8 +837,8 @@ export function createInstructionService(options: InstructionServiceOptions): In
       }
       if (evaluation.gate.state !== 'ready') return evaluation.gate;
       transact(evaluation.revision, (next) => {
-        if (next.consumed.includes(evaluation.key)) throw new Error('Instruction action authorization was already consumed');
-        next.consumed.push(evaluation.key);
+        if (next.consumed.includes(evaluation.effectKey)) throw new Error('Instruction action authorization was already consumed');
+        next.consumed.push(evaluation.effectKey);
       });
       return { state: 'ready' };
     } catch (error) {
@@ -973,8 +991,8 @@ export function createInstructionService(options: InstructionServiceOptions): In
         throw new Error('Instruction action changed before consume', { cause: error });
       }
       return transact(evaluation.revision, (next) => {
-        if (next.consumed.includes(evaluation.key)) throw new Error('Instruction action authorization was already consumed');
-        next.consumed.push(evaluation.key);
+        if (next.consumed.includes(evaluation.effectKey)) throw new Error('Instruction action authorization was already consumed');
+        next.consumed.push(evaluation.effectKey);
       });
     },
     close() {

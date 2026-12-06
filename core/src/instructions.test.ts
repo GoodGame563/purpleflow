@@ -742,3 +742,74 @@ test('transmission question precedes semantic disclosure and its one-off answer 
     'unavailable',
   );
 });
+
+test('answers stay mode-bound for the same action while consumption forbids replay across all modes', (t) => {
+  const { dir, service } = fixture(t);
+  service.saveDocument(0, {
+    id: 'command',
+    level: 'global',
+    owner: 'global',
+    text: 'Use Python.',
+    rules: [{ key: 'command', scope: 'write-report', value: 'python', quote: 'Use Python.' }],
+  });
+  const snapshot = service.createSnapshot(service.revision, request());
+  const action: InstructionAction = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'identical-action',
+    scope: 'write-report',
+    effect: { command: 'node' },
+  };
+  const formal = service.gateFormal(action);
+  assert.equal(formal.state, 'waiting');
+  if (formal.state !== 'waiting') throw new Error('Expected formal question');
+  service.answer(service.revision, formal.question.id, true);
+  assert.equal(service.gate(action).state, 'unavailable', 'formal answer cannot stand in for semantic evidence');
+  const disclosure = service.gateDisclosure(action);
+  assert.equal(disclosure.state, 'waiting');
+  if (disclosure.state !== 'waiting') throw new Error('Expected a separate disclosure question');
+  assert.notEqual(disclosure.question.id, formal.question.id);
+  assert.equal(disclosure.question.mode, 'disclosure');
+  assert.equal(formal.question.mode, 'formal');
+  assert.deepEqual(
+    service.guardedFormal(action, () => true),
+    { state: 'ready' },
+  );
+  for (const gate of [service.gate(action), service.gateFormal(action), service.gateDisclosure(action)])
+    assert.deepEqual(gate, { state: 'denied', reason: 'action-already-consumed' });
+  service.close();
+  const reopened = createInstructionService({ dataDir: dir });
+  try {
+    assert.deepEqual(reopened.gateDisclosure(action), { state: 'denied', reason: 'action-already-consumed' });
+    assert.deepEqual(reopened.gate(action), { state: 'denied', reason: 'action-already-consumed' });
+    assert.equal(reopened.questions(snapshot.id).questions.length, 2);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('formal and disclosure facts reject arrays, objects and null rather than flattening them into scalar strings', (t) => {
+  const { service } = fixture(t);
+  service.saveDocument(0, {
+    id: 'arguments',
+    level: 'global',
+    owner: 'global',
+    text: 'Use exact arguments.',
+    rules: [{ key: 'arguments', scope: 'write-report', value: 'a,b,c', quote: 'Use exact arguments.' }],
+  });
+  const snapshot = service.createSnapshot(service.revision, request());
+  const base: InstructionAction = {
+    attempt: 'attempt-1',
+    snapshot: snapshot.id,
+    stage: 'write-report',
+    actionId: 'typed-facts',
+    scope: 'write-report',
+    effect: {},
+  };
+  for (const value of [['a,b', 'c'], ['a', 'b,c'], { to: 'a,b,c' }, null]) {
+    assert.equal(service.gateFormal({ ...base, effect: { arguments: value } }).state, 'unavailable');
+    assert.equal(service.gateDisclosure({ ...base, effect: { arguments: value } }).state, 'unavailable');
+  }
+  assert.deepEqual(service.gateFormal({ ...base, effect: { arguments: 'a,b,c' } }), { state: 'ready' });
+});
