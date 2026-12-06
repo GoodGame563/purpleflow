@@ -65,6 +65,7 @@ function slotKey(slot: ReadySlot): string {
 export class HarnessNavigation<T> {
   private pending: Pending | null = null;
   private readySlot: ReadySlot | null = null;
+  private readonly subscriptionWatermarks = new WeakMap<object, Map<number, number>>();
   private nonce = 0;
   private closed = false;
 
@@ -109,10 +110,20 @@ export class HarnessNavigation<T> {
     if (!sameRenderer(snapshot.renderer, this.readRenderer())) return;
 
     const previous = this.readySlot;
-    if (previous) {
-      const sameInstance = previous.host === snapshot.host && sameRenderer(previous.renderer, snapshot.renderer);
-      if (sameInstance && subscription < previous.subscription) return;
-      if (!sameInstance && snapshot.renderer.epoch < previous.renderer.epoch) return;
+    const epochs = this.subscriptionWatermarks.get(snapshot.renderer.token);
+    const highest = epochs?.get(snapshot.renderer.epoch);
+    if (highest !== undefined) {
+      if (subscription < highest) return;
+      if (subscription === highest) {
+        const sameActiveSubscription =
+          previous !== null && sameRenderer(previous.renderer, snapshot.renderer) && previous.subscription === subscription;
+        if (!sameActiveSubscription || previous.host === snapshot.host) return;
+      }
+    }
+    if (highest === undefined || subscription > highest) {
+      const byEpoch = epochs ?? new Map<number, number>();
+      byEpoch.set(snapshot.renderer.epoch, subscription);
+      this.subscriptionWatermarks.set(snapshot.renderer.token, byEpoch);
     }
     this.readySlot = snapshot;
     if (this.pending) this.flush(this.pending);
