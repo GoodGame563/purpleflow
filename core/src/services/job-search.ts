@@ -34,6 +34,8 @@ import type {
   JobSourceTaskClaimResult,
 } from '../model/job-search-source-task-claim.js';
 import { readJobSourceTaskClaim as readStoredTaskClaim, claimJobSourceTask as claimStoredTask } from './job-search-source-task-claim.js';
+import type { JobSourceReadPort } from '../model/job-search-source-read.js';
+import { prepareJobSourceRead } from './job-search-source-read.js';
 
 function next<T extends JobVersionRef>(items: T[], input: Record<string, unknown>): JobVersionRef {
   if (input.id === undefined) return { id: randomUUID(), version: 1 };
@@ -55,6 +57,7 @@ export interface JobSearchDependencies {
   listVacancies?: (projectId: string) => Promise<JobAnalysisVacancy[]>;
   applications?: JobApplicationPort;
   sources?: Partial<Omit<JobSourceWorkspaceDependencies, 'assertProject' | 'getSourceProposal'>>;
+  sourceRead?: JobSourceReadPort;
 }
 
 /** Owner GUI service. Agent access requires a separate ACL-filtered projection, never this API. */
@@ -248,6 +251,15 @@ export class JobSearchService implements JobSearchApi {
     try {
       const row = object(command);
       const expectedRevision = integer(row.expectedRevision);
+      if (row.kind === 'prepareSourceRead')
+        return await prepareJobSourceRead(
+          this.store,
+          this.deps.sourceRead,
+          (id) => this.deps.assertProject(id),
+          projectId,
+          expectedRevision,
+          row,
+        );
       if (
         ['saveSource', 'selectSourceConnection', 'qualifySource', 'linkSourceProposal', 'prepareSourcePackage'].includes(String(row.kind))
       ) {

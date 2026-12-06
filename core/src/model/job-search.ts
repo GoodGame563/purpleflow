@@ -1,6 +1,7 @@
 import type { JobAnalyzeCommand, JobAnalysisHistory, JobAnalysisResult, JobAnalysisVacancy } from './job-search-analysis.js';
 import type { JobVacancyRef } from './job-search-vacancy.js';
 import type { JobSourceWorkspaceCommand, JobSourceWorkspaceData, JobSourceWorkspaceView } from './job-search-source-workspace.js';
+import type { JobSourceReadCommand, JobSourceReadResult } from './job-search-source-read.js';
 import type {
   JobApplicationCommand,
   JobApplicationView,
@@ -109,6 +110,7 @@ export type JobCommandInput =
   | JobAnalyzeCommand
   | JobApplicationCommand
   | JobSourceWorkspaceCommand
+  | JobSourceReadCommand
   | { kind: 'saveProfile'; input: JobProfileInput }
   | { kind: 'saveFact'; input: JobFactInput }
   | { kind: 'saveDocument'; input: JobDocumentInput }
@@ -128,6 +130,7 @@ export type JobCommandResult =
       exported?: JobExport;
       analysis?: JobAnalysisResult;
       application?: JobApplicationView;
+      sourceRead?: JobSourceReadResult;
     }
   | { ok: false; revision: number; code: 'conflict' | 'invalid' | 'forbidden' | 'unavailable'; message: string; refreshRequired?: boolean };
 export interface JobSearchApi {
