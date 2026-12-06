@@ -4,6 +4,7 @@
 import { personalEnv, personalProxy } from './retired-provider.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
+import fs from 'node:fs';
 import { runClaude } from './agents/claude.js';
 import { runCodex } from './agents/codex.js';
 import { runOpencode } from './agents/opencode.js';
@@ -97,6 +98,26 @@ export class Kernel {
           store.readPids(g).filter((p) => p !== pid),
         ),
     });
+  }
+
+  /** Presence gate before any lazy writer factory on an instruction polling path. */
+  hasExistingInstructionData(snapshotId?: string): boolean {
+    try {
+      const dir = path.join(this.opts.dataDir, 'instructions');
+      const marker = JSON.parse(fs.readFileSync(path.join(dir, '.initialized'), 'utf8'));
+      const state = JSON.parse(fs.readFileSync(path.join(dir, 'v1.json'), 'utf8'));
+      return (
+        marker?.schema === 1 &&
+        marker.initialized === true &&
+        state?.schema === 1 &&
+        Number.isSafeInteger(state.rev) &&
+        state.rev >= 0 &&
+        Array.isArray(state.snapshots) &&
+        (snapshotId === undefined || state.snapshots.some((entry: { id?: unknown }) => entry?.id === snapshotId))
+      );
+    } catch {
+      return false;
+    }
   }
 
   /** Lazily opens the one memory/instruction pair owned by this Kernel. */

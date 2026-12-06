@@ -33,6 +33,8 @@ export interface HarnessInstructionPort {
   ): Promise<InstructionGate>;
   guard(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult, finalize: () => boolean): InstructionGate;
   executionText(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult): string;
+  /** Existing, exact pending formal question only; no capture, analysis or consume. */
+  pendingWait?(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult): Promise<boolean>;
   answer(
     projectPath: string,
     run: HarnessRun,
@@ -52,6 +54,7 @@ export class HarnessInstructions implements HarnessInstructionPort {
     private readonly store: () => InstructionService,
     private readonly prepareLaunchProject?: (projectPath: string) => Promise<void>,
     private readonly analyze?: HarnessInstructionAnalysis,
+    private readonly existingDataAvailable: (snapshotId?: string) => boolean = () => true,
   ) {}
 
   private async inProject<T>(projectPath: string, fn: (projectId: string) => T): Promise<T> {
@@ -67,6 +70,29 @@ export class HarnessInstructions implements HarnessInstructionPort {
       members.verifyMember(selected[0]);
       return fn(project.projectId);
     });
+  }
+
+  /** Polling never takes the authority writer lock. Verify physical identity,
+   * then reread the registry fingerprint before publishing the frozen result. */
+  private readProject<T>(projectPath: string, fn: (projectId: string) => T, snapshotId?: string): T {
+    if (!path.isAbsolute(projectPath)) throw new Error('Registered physical project required');
+    const root = fs.realpathSync.native(projectPath);
+    if (!samePath(path.resolve(projectPath), root)) throw new Error('Physical project path required');
+    const members = this.members();
+    const before = members.listProjectMembers();
+    const matches = before.filter((project) => project.members.some((member) => samePath(member.root, root)));
+    if (matches.length !== 1) throw new Error('Registered project is missing or ambiguous');
+    const selected = matches[0].members.filter((member) => samePath(member.root, root));
+    if (selected.length !== 1) throw new Error('Project member changed');
+    members.verifyMember(selected[0]);
+    if (!this.existingDataAvailable(snapshotId)) throw new Error('Existing instruction registry is unavailable');
+    const result = fn(matches[0].projectId);
+    if (JSON.stringify(members.listProjectMembers()) !== JSON.stringify(before) || !samePath(fs.realpathSync.native(projectPath), root))
+      throw new Error('Project membership changed during instruction read');
+    members.verifyMember(selected[0]);
+    if (JSON.stringify(members.listProjectMembers()) !== JSON.stringify(before))
+      throw new Error('Project identity changed during instruction read');
+    return result;
   }
 
   private input(project: string, order: string, workflow: HarnessWorkflow) {
@@ -310,9 +336,53 @@ export class HarnessInstructions implements HarnessInstructionPort {
   }
 
   async questions(projectPath: string, run: HarnessRun, cycle: number) {
-    const snapshot = await this.snapshot(projectPath, run, cycle);
-    if (!snapshot) return { revision: this.store().revision, order: run.request, questions: [] };
-    return { ...this.store().questions(snapshot.id), order: snapshot.order };
+    if (!samePath(fs.realpathSync.native(projectPath), run.projectPath)) throw new Error('Run belongs to another project member');
+    return this.readProject(
+      projectPath,
+      (project) => {
+        const snapshot = this.boundSnapshot(project, run, cycle);
+        if (!snapshot) return { revision: this.store().revision, order: run.request, questions: [] };
+        return { ...this.store().questions(snapshot.id), order: snapshot.order };
+      },
+      run.attempts.find((attempt) => attempt.cycle === cycle)?.instructionSnapshot,
+    );
+  }
+
+  async pendingWait(run: HarnessRun, stage: HarnessStage, row: HarnessStageResult): Promise<boolean> {
+    try {
+      return this.readProject(
+        run.projectPath,
+        (project) => {
+          const snapshot = this.boundSnapshot(project, run, run.cycle);
+          if (!snapshot || stage.kind !== 'program' || row.instructionGate?.state !== 'waiting') return false;
+          const action = this.action(run, stage, row);
+          const store = this.store();
+          const input = store.analysisInput(action);
+          const question = store.questions(snapshot.id).questions.find((entry) => entry.id === row.instructionGate!.question);
+          if (
+            !question ||
+            question.status !== 'pending' ||
+            question.mode !== 'formal' ||
+            question.snapshot !== snapshot.id ||
+            question.attempt !== action.attempt ||
+            question.stage !== action.stage ||
+            question.actionId !== action.actionId ||
+            question.scope !== action.scope ||
+            question.effectHash !== input.effectHash ||
+            question.orderHash !== input.orderHash ||
+            question.planHash !== input.planHash
+          )
+            return false;
+          // The pure evaluation also detects consume and a forged/stale question ID
+          // without creating the question that would match a different action key.
+          const gate = store.peekFormal?.(action);
+          return gate?.state === 'waiting' && JSON.stringify(gate.question) === JSON.stringify(question);
+        },
+        run.attempts.at(-1)?.instructionSnapshot,
+      );
+    } catch {
+      return false;
+    }
   }
 
   async answer(
@@ -368,19 +438,21 @@ export class HarnessInstructions implements HarnessInstructionPort {
 
   snapshot(projectPath: string, run: HarnessRun, cycle: number) {
     if (!samePath(fs.realpathSync.native(projectPath), run.projectPath)) throw new Error('Run belongs to another project member');
-    return this.inProject(projectPath, (project) => {
-      const attempt = run.attempts.find((attempt) => attempt.cycle === cycle);
-      if (!attempt) throw new Error('Harness attempt not found');
-      if (!attempt.instructionSnapshot) return null; // History predating instruction capture stays readable.
-      const snapshot = this.store().getSnapshot(attempt.instructionSnapshot);
-      if (
-        snapshot.project !== project ||
-        snapshot.attempt !== `${run.id}:${cycle}` ||
-        snapshot.order !== run.request ||
-        snapshot.plan !== JSON.stringify(run.workflow)
-      )
-        throw new Error('Instruction snapshot does not match the run');
-      return snapshot;
-    });
+    return this.inProject(projectPath, (project) => this.boundSnapshot(project, run, cycle));
+  }
+
+  private boundSnapshot(project: string, run: HarnessRun, cycle: number) {
+    const attempt = run.attempts.find((attempt) => attempt.cycle === cycle);
+    if (!attempt) throw new Error('Harness attempt not found');
+    if (!attempt.instructionSnapshot) return null; // History predating instruction capture stays readable.
+    const snapshot = this.store().getSnapshot(attempt.instructionSnapshot);
+    if (
+      snapshot.project !== project ||
+      snapshot.attempt !== `${run.id}:${cycle}` ||
+      snapshot.order !== run.request ||
+      snapshot.plan !== JSON.stringify(run.workflow)
+    )
+      throw new Error('Instruction snapshot does not match the run');
+    return snapshot;
   }
 }
