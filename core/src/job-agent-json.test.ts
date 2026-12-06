@@ -206,6 +206,62 @@ test('sync caller lease is checked at dispatch and revocation never publishes a 
   safeFailure(await dispatchJobAgentJson(get(), read.ports), 'forbidden', 'intent-1');
 });
 
+test('only synchronous undefined authorizes dispatch; boolean predicates and other values deny', async () => {
+  for (const returned of [false, true, null, 0, 'allowed', {}, () => {}]) {
+    const f = fixture();
+    // A boolean-returning predicate is assignable to () => void in TypeScript.
+    f.hooks.capture = () => ({ assertCurrent: () => returned });
+    safeFailure(await dispatchJobAgentJson(invoke(), f.ports), 'forbidden', 'intent-1');
+    safeFailure(await dispatchJobAgentJson(get(), f.ports), 'forbidden', 'intent-1');
+    assert.deepEqual(f.counts(), { captures: 2, invokes: 0, gets: 0, effects: 0 });
+  }
+});
+
+test('rejected get rechecks revoked/changed caller lease while invoke still reports unknown', async () => {
+  for (const change of ['revoke', 'changeScope'] as const) {
+    const f = fixture();
+    await dispatchJobAgentJson(invoke(), f.ports);
+    f.hooks.get = async () => {
+      f[change]();
+      throw Error('SYNTHETIC_SECRET transport error');
+    };
+    safeFailure(await dispatchJobAgentJson(get(), f.ports), 'forbidden', 'intent-1');
+    assert.deepEqual(f.counts(), { captures: 2, invokes: 1, gets: 1, effects: 1 });
+    const write = fixture();
+    write.hooks.invoke = async () => {
+      write[change]();
+      throw Error('SYNTHETIC_SECRET transport error');
+    };
+    safeFailure(await dispatchJobAgentJson(invoke(), write.ports), 'unknown', 'intent-1');
+    assert.deepEqual(write.counts(), { captures: 1, invokes: 1, gets: 0, effects: 1 });
+  }
+  const live = fixture();
+  live.hooks.get = async () => {
+    throw Error('SYNTHETIC_SECRET live transport failure');
+  };
+  safeFailure(await dispatchJobAgentJson(get(), live.ports), 'unavailable', 'intent-1');
+});
+
+test('nonstandard array prototypes and hidden own metadata are not public Json', async () => {
+  class MetadataList extends Array<number> {}
+  const hidden = Object.defineProperty([1, 2], 'units', { value: 'SYNTHETIC_SECRET', enumerable: false });
+  const hiddenIndex = Object.defineProperty([1, 2], '0', { value: 1, enumerable: false });
+  const differentPrototype = Object.setPrototypeOf([1, 2], {});
+  for (const output of [MetadataList.of(1, 2), hidden, hiddenIndex, differentPrototype]) {
+    const f = fixture();
+    f.hooks.reply = { key: 'op-1', seq: 1, state: 'succeeded', output };
+    safeFailure(await dispatchJobAgentJson(invoke(), f.ports), 'unknown', 'intent-1');
+    safeFailure(await dispatchJobAgentJson(get(), f.ports), 'unavailable', 'intent-1');
+  }
+  for (const output of [[], [1, 2], Object.freeze([1, 2])]) {
+    const f = fixture();
+    f.hooks.reply = { key: 'op-1', seq: 1, state: 'succeeded', output };
+    const response = await dispatchJobAgentJson(invoke(), f.ports);
+    assert.ok(response.ok);
+    assert.deepEqual(response.operation.output, output);
+  }
+});
+
 test('a lost effect reply returns unknown with the same intent and never invokes status or retry', async () => {
   const f = fixture();
   f.hooks.invoke = async () => {

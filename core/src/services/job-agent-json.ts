@@ -64,11 +64,11 @@ function json(value: unknown): Json {
     if (typeof item === 'string') return Buffer.byteLength(item, 'utf8') <= MAX_STRING_BYTES ? item : invalid();
     if (!item || typeof item !== 'object' || Object.getOwnPropertySymbols(item).length) return invalid();
     if (Array.isArray(item)) {
-      const keys = Object.keys(item);
-      if (keys.length !== item.length || keys.some((key, index) => key !== String(index))) return invalid();
-      return keys.map((key) => {
+      const keys = Object.getOwnPropertyNames(item);
+      if (Object.getPrototypeOf(item) !== Array.prototype || keys.length !== item.length + 1 || keys.at(-1) !== 'length') return invalid();
+      return keys.slice(0, -1).map((key, index) => {
         const descriptor = Object.getOwnPropertyDescriptor(item, key)!;
-        if (!Object.hasOwn(descriptor, 'value')) return invalid();
+        if (key !== String(index) || !descriptor.enumerable || !Object.hasOwn(descriptor, 'value')) return invalid();
         return visit(descriptor.value, depth + 1);
       });
     }
@@ -137,7 +137,8 @@ function thenable(value: unknown): boolean {
 class AccessChanged extends Error {}
 function assertCurrent(authority: JobAgentJsonAuthority): void {
   try {
-    if (thenable(authority.assertCurrent())) throw new AccessChanged();
+    const result = authority.assertCurrent();
+    if (thenable(result) || result !== undefined) throw new AccessChanged();
   } catch {
     throw new AccessChanged();
   }
@@ -183,6 +184,11 @@ export async function dispatchJobAgentJson(raw: string, ports: JobAgentJsonPort)
     return response;
   } catch (error) {
     if (invoked) return failure('unknown', request.intent);
+    try {
+      assertCurrent(authority);
+    } catch {
+      return failure('forbidden', request.intent);
+    }
     return failure(error instanceof AccessChanged ? 'forbidden' : 'unavailable', request.intent);
   }
 }

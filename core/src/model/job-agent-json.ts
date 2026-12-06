@@ -17,6 +17,7 @@ export type JobAgentJsonResponse =
 
 /** Captures the trusted caller/project scope. Both capture and assertion must be synchronous. */
 export interface JobAgentJsonAuthority {
+  /** Synchronous undefined on success; throw to deny. Predicate return values cannot authorize. */
   assertCurrent(): void;
 }
 export interface JobAgentJsonPort {
