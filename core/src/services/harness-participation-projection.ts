@@ -3,6 +3,7 @@ import { canonical } from '../adapters/schema.js';
 import type { HarnessRun } from '../model/harness.js';
 import type { ParticipationBlocker, ParticipationStore } from '../model/background.js';
 import type { HarnessNotificationStore } from '../background/notification-delivery.js';
+import { harnessExecutionRef } from './harness-execution-ref.js';
 
 /** Host-only after-save projection. It never grants rights, answers questions, dispatches or resumes a run. */
 export function synchronizeHarnessParticipation(
@@ -14,10 +15,11 @@ export function synchronizeHarnessParticipation(
   for (const attempt of run.attempts) {
     for (let index = 0; index < attempt.stages.length; index++) {
       const row = attempt.stages[index];
-      if (!row.executionId) continue;
-      const source = { project: run.projectPath, kind: 'graph' as const, id: `${run.id}:${row.executionId}` };
+      const executionId = harnessExecutionRef(run, attempt.cycle, index);
+      if (!executionId) continue;
+      const source = { project: run.projectPath, kind: 'graph' as const, id: `${run.id}:${executionId}` };
       let blocker: ParticipationBlocker | null = null;
-      if (row.status === 'waiting' || row.status === 'blocked') {
+      if (attempt.cycle === run.cycle && (row.status === 'waiting' || row.status === 'blocked')) {
         const reason: ParticipationBlocker['reason'] =
           row.instructionGate?.state === 'waiting'
             ? 'ask'
@@ -38,7 +40,7 @@ export function synchronizeHarnessParticipation(
               runId: run.id,
               cycle: attempt.cycle,
               stageId: row.stageId,
-              executionId: row.executionId,
+              executionId,
               snapshot: attempt.instructionSnapshot ?? null,
               question: row.instructionGate?.question ?? null,
               gate: row.instructionGate?.state ?? null,
@@ -56,7 +58,7 @@ export function synchronizeHarnessParticipation(
             runId: run.id,
             cycle: attempt.cycle,
             stageId: row.stageId,
-            executionId: row.executionId,
+            executionId,
             attempt: attempt.stages.slice(0, index + 1).filter((candidate) => candidate.stageId === row.stageId).length,
           },
           scheduleId: run.background?.claim.scheduleId ?? null,

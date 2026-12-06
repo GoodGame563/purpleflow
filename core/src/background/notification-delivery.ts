@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { ParticipationBlocker, ParticipationChannel, ParticipationRequestRef, ParticipationSource } from '../model/background.js';
 import { canonical } from '../adapters/schema.js';
+import { assertStoredParticipationBlocker } from './participation.js';
 
 export type NotificationDeliveryState = 'queued' | 'disabled' | 'unconfigured' | 'sending' | 'delivered' | 'failed' | 'unknown';
 export type NotificationDeliveryCode = 'CHANNEL_DISABLED' | 'CHANNEL_UNCONFIGURED' | 'DELIVERY_FAILED' | 'DELIVERY_INTERRUPTED' | null;
@@ -118,9 +119,11 @@ export function createHarnessNotificationStore(db: DatabaseSync, transaction: Tr
     if (!integer(row.revision) || row.revision === 0) throw new Error('Invalid stored notification configuration');
     return { ...config, revision: row.revision };
   };
-  const assertRequest = (ref: ParticipationRequestRef) => {
+  const assertRequest = (ref: ParticipationRequestRef, now: number) => {
     validateProject(ref.project);
-    const row = db.prepare('SELECT project,version,source_seq,binding_digest,state FROM participation_requests WHERE id=?').get(ref.id);
+    const row = db
+      .prepare('SELECT project,version,source_seq,binding_digest,state,blocker_json FROM participation_requests WHERE id=?')
+      .get(ref.id);
     if (
       !row ||
       row.project !== ref.project ||
@@ -130,6 +133,9 @@ export function createHarnessNotificationStore(db: DatabaseSync, transaction: Tr
       row.state !== 'open'
     )
       throw new Error('Stale notification request');
+    assertStoredParticipationBlocker(row.blocker_json);
+    const { expiresAt } = JSON.parse(row.blocker_json as string) as ParticipationBlocker;
+    if (expiresAt !== null && now >= expiresAt) throw new Error('Notification request expired');
   };
   const validateDelivery = (channel: ParticipationChannel, now: number) => {
     if (!channels.includes(channel) || !integer(now)) throw new Error('Invalid notification delivery');
@@ -186,12 +192,12 @@ export function createHarnessNotificationStore(db: DatabaseSync, transaction: Tr
       validateDelivery(channel, now);
       return transaction(() => {
         assertGeneration();
-        assertRequest(ref);
+        assertRequest(ref, now);
         if (settings(ref.project).revision !== revision) throw new Error('Stale notification configuration');
         if (state !== 'disabled' && state !== 'unconfigured') throw new Error('Invalid unavailable channel state');
         db.prepare(
           `UPDATE participation_deliveries SET state=?,code=?,config_revision=?,updated_at=?,request_version=?
-          WHERE request_id=? AND channel=? AND state IN ('queued','disabled','unconfigured','failed')`,
+          WHERE request_id=? AND channel=? AND state IN ('queued','disabled','unconfigured')`,
         ).run(state, state === 'disabled' ? 'CHANNEL_DISABLED' : 'CHANNEL_UNCONFIGURED', revision, now, ref.version, ref.id, channel);
       });
     },
@@ -205,7 +211,7 @@ export function createHarnessNotificationStore(db: DatabaseSync, transaction: Tr
       validateDelivery(channel, now);
       return transaction(() => {
         const generation = assertGeneration();
-        assertRequest(ref);
+        assertRequest(ref, now);
         if (settings(ref.project).revision !== revision) throw new Error('Stale notification configuration');
         const row = db
           .prepare('SELECT state,attempt FROM participation_deliveries WHERE request_id=? AND channel=?')

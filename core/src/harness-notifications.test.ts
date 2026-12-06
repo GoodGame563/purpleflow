@@ -7,6 +7,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { SqliteBackgroundJournal } from './background/store.js';
 import type { HarnessRun } from './model/harness.js';
 import { synchronizeHarnessParticipation } from './services/harness-participation-projection.js';
+import { harnessExecutionRef } from './services/harness-execution-ref.js';
 import { assertNotificationSchema, createHarnessNotificationStore, migrateNotificationSchema } from './background/notification-delivery.js';
 import {
   HarnessNotifications,
@@ -374,4 +375,130 @@ test('ordinary run projection creates one exact question, resolves only from sou
   assert.notEqual(next.ref.id, first.ref.id);
   assert.equal(next.ref.sourceSeq, 3);
   assert.equal(next.decisions.length, 0);
+});
+
+test('a failed attempt still requires explicit retry after availability or enabled state changes', async (t) => {
+  const f = fixture(t);
+  f.migrate();
+  const store = f.store();
+  let available = true,
+    calls = 0;
+  const service = new HarnessNotifications(
+    f.journal().participation,
+    store,
+    { available: async () => available, send: async () => (++calls === 1 ? 'failed' : 'delivered') },
+    () => 10,
+  );
+  service.configure(project, 0, config);
+  await service.deliver(f.request.ref, 'windows');
+  available = false;
+  await service.deliver(f.request.ref, 'windows');
+  available = true;
+  await service.deliver(f.request.ref, 'windows');
+  service.configure(project, 1, { ...config, windows: false });
+  await service.deliver(f.request.ref, 'windows');
+  service.configure(project, 2, config);
+  await service.deliver(f.request.ref, 'windows');
+  assert.equal(calls, 1);
+  assert.equal(store.list(project).find((row) => row.channel === 'windows')?.state, 'failed');
+  await service.deliver(f.request.ref, 'windows', true);
+  assert.equal(calls, 2);
+  assert.equal(store.list(project).find((row) => row.channel === 'windows')?.state, 'delivered');
+});
+
+test('deadline is checked at reservation after awaited availability and no expired request is sent', async (t) => {
+  const f = fixture(t);
+  f.migrate();
+  const store = f.store();
+  store.configure(project, 0, config);
+  let now = 1,
+    calls = 0;
+  const request = f
+    .journal()
+    .participation.observe({ project, kind: 'adapter', id: 'deadline' }, 1, { ...f.request.blocker, expiresAt: 5 }, 0)!;
+  const service = new HarnessNotifications(
+    f.journal().participation,
+    store,
+    {
+      available: async () => {
+        now = 6;
+        return true;
+      },
+      send: async () => {
+        calls++;
+        return 'delivered';
+      },
+    },
+    () => now,
+  );
+  await assert.rejects(service.deliver(request.ref, 'windows'), /expired/);
+  assert.equal(calls, 0);
+  assert.equal(store.list(project).find((row) => row.requestId === request.ref.id && row.channel === 'windows')?.attempt, 0);
+  assert.equal(service.view(project).requests.find((row) => row.ref.id === request.ref.id)?.state, 'expired');
+});
+
+test('legacy linear waiting has a stable navigation reference without modifying history and old cycles close their blockers', (t) => {
+  const f = fixture(t);
+  f.migrate();
+  let store = f.store();
+  const value = {
+    id: 'legacy',
+    projectPath: project,
+    request: 'fixture',
+    cycle: 1,
+    createdAt: new Date(0).toISOString(),
+    updatedAt: new Date(0).toISOString(),
+    status: 'waiting',
+    workflow: {
+      version: 1,
+      name: 'external',
+      stages: [
+        {
+          id: 'ext',
+          kind: 'external',
+          title: 'External',
+          role: 'reviewer',
+          timeoutMs: 1000,
+          profile: { model: 'fixture', effort: '', instructions: '', skills: [], tools: [] },
+        },
+      ],
+    },
+    attempts: [{ cycle: 1, stages: [{ stageId: 'ext', status: 'waiting', tools: [], artifacts: [] }] }],
+  } as HarnessRun;
+  const before = JSON.stringify(value),
+    reference = harnessExecutionRef(value, 1, 0);
+  assert.ok(reference);
+  synchronizeHarnessParticipation(value, f.journal().participation, store, 1);
+  const first = f
+    .journal()
+    .participation.list(project, 1)
+    .find((row) => row.source.id === `legacy:${reference}`)!;
+  assert.equal(first.blocker.link?.executionId, reference);
+  assert.equal(first.state, 'open');
+  assert.equal(JSON.stringify(value), before);
+  f.reopen();
+  store = f.store();
+  synchronizeHarnessParticipation(value, f.journal().participation, store, 2);
+  assert.equal(
+    f
+      .journal()
+      .participation.list(project, 2)
+      .find((row) => row.ref.id === first.ref.id)?.state,
+    'open',
+  );
+  value.cycle = 2;
+  value.status = 'passed';
+  value.attempts.push({ cycle: 2, stages: [{ stageId: 'ext', status: 'passed', tools: [], artifacts: [] }] });
+  synchronizeHarnessParticipation(value, f.journal().participation, store, 3);
+  assert.equal(
+    f
+      .journal()
+      .participation.list(project, 3)
+      .find((row) => row.ref.id === first.ref.id)?.state,
+    'resolved',
+  );
+  assert.equal(value.attempts[0].stages[0].status, 'waiting');
+  const ambiguous = structuredClone(value);
+  ambiguous.attempts.push(structuredClone(ambiguous.attempts[0]));
+  assert.equal(harnessExecutionRef(ambiguous, 1, 0), null);
 });
