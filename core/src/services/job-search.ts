@@ -25,6 +25,8 @@ import type { JobSourceRecord, JobSourceRef, JobSourceWorkspaceDependencies } fr
 import { JobSourceCommands } from './job-search-source-commands.js';
 import { JOB_SOURCE_OPERATIONS } from '../model/job-search-source-workspace.js';
 import { JobSourceWorkspaceError, validateJobSourceRecord } from './job-search-source-workspace.js';
+import type { JobSourceAuthority, JobSourceAuthorityRequest } from '../model/job-search-source-authority.js';
+import { jobSourceAuthority } from './job-search-source-authority.js';
 
 function next<T extends JobVersionRef>(items: T[], input: Record<string, unknown>): JobVersionRef {
   if (input.id === undefined) return { id: randomUUID(), version: 1 };
@@ -132,6 +134,13 @@ export class JobSearchService implements JobSearchApi {
   }
   private now(): string {
     return this.deps.now?.() ?? new Date().toISOString();
+  }
+
+  /** Host-only final admission snapshot. The trusted caller checks synchronous membership,
+   * access, connection/proof/secret pins before consuming a gate. No authorization is inferred here. */
+  readJobSourceAuthority(projectId: string, request: JobSourceAuthorityRequest): JobSourceAuthority {
+    text(projectId, 'Проект');
+    return jobSourceAuthority(projectId, this.store.read(projectId), request);
   }
 
   /** Trusted host DI only; not part of JobSearchApi/CoreApi/IPC. No full view or host port is invoked. */
