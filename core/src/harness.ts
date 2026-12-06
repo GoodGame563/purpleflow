@@ -851,7 +851,7 @@ export class HarnessService {
 
   private async revision(projectPath: string): Promise<{ sha: string; clean: boolean }> {
     const head = await runProc('git', ['rev-parse', 'HEAD'], { cwd: projectPath, env: this.env, timeoutMs: 5000 });
-    const status = await runProc('git', ['status', '--porcelain', '--untracked-files=all'], {
+    const status = await runProc('git', ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all'], {
       cwd: projectPath,
       env: this.env,
       timeoutMs: 5000,

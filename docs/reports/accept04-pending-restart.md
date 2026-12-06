@@ -49,3 +49,9 @@ Expanded real-child suite: `D:/CodexTemp/accept04-pending-restart-r2-full.log` i
 The actual get/list + questions polling pair runs under fs mkdir/open/write guards forbidding project/run locks and run/registry writes, with unchanged JSON and zero effects. The original killed-child/reopen/owner-allow markers remain one each. Other passing new cases cover missing directory/marker/snapshot with lazy factoryCalls=0, concurrent member changes during get and during questions, ambiguity and identity rewrite. Existing owner/run-election races remain PASS with no lock deletion or effects. The negative-PID mutation and full formal-conflict tamper controls above also pass. No real model, native helper, GUI, build or full product check ran.
 
 Additional source paths required by R1 are exactly core/src/kernel.ts (readonly presence method) and core/src/orchestrator.ts (one constructor callback argument). Remaining paths are the previously authorized Harness, two instruction services, restart test and this report. Source review, Root's fresh build and Terra's continuation of the preserved live question remain pending.
+
+## R2 final delta: Git index remains read-only during polling
+
+The existing revision status command now uses Git's existing `--no-optional-locks` pattern. Its porcelain output and clean/base checks remain the same; polling no longer refreshes the Git index or creates an optional index.lock.
+
+The actual killed-child/reopen/get/list/questions control now changes only a tracked file's mtime before polling and compares both exact index bytes and index mtime after recovery and after the full polling pair. It passes 1/1, `D:/CodexTemp/accept04-pending-restart-r2-index.log`, then confirms the normal owner answer still yields one marker per stage. Scoped core test types/lint/format/diff-check PASS. This is a separate delta after frozen 13e0936, with no GUI/native/model/full build/check or live fixture changes.

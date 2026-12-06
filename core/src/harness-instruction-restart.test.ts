@@ -128,6 +128,12 @@ test('killed pending inspection reopens its exact question without effects and o
   const f = await fixture(t),
     runBytes = fs.readFileSync(f.file),
     registry = fs.readFileSync(f.registry);
+  const index = path.join(f.project, '.git', 'index'),
+    indexBytes = fs.readFileSync(index),
+    indexMtime = fs.statSync(index).mtimeMs;
+  const tracked = path.join(f.project, 'base.txt'),
+    trackedStat = fs.statSync(tracked);
+  fs.utimesSync(tracked, trackedStat.atime, new Date(trackedStat.mtimeMs + 2000));
   const core = f.open();
   const waiting = await core.getHarnessRun(f.run.id);
   assert.equal(waiting?.status, 'waiting');
@@ -135,6 +141,8 @@ test('killed pending inspection reopens its exact question without effects and o
   assert.equal(fs.existsSync(f.lock), false);
   assert.deepEqual(fs.readFileSync(f.file), runBytes);
   assert.deepEqual(fs.readFileSync(f.registry), registry);
+  assert.deepEqual(fs.readFileSync(index), indexBytes);
+  assert.equal(fs.statSync(index).mtimeMs, indexMtime);
   // Repeated stable reads must not write even a transient polling lock.
   Object.defineProperty(core.harness, 'writeLockHeader', {
     value: () => {
@@ -165,6 +173,8 @@ test('killed pending inspection reopens its exact question without effects and o
   t.mock.restoreAll();
   assert.deepEqual(fs.readFileSync(f.file), runBytes);
   assert.deepEqual(fs.readFileSync(f.registry), registry);
+  assert.deepEqual(fs.readFileSync(index), indexBytes);
+  assert.equal(fs.statSync(index).mtimeMs, indexMtime);
   assert.equal(fs.existsSync(f.lock), false);
   assert.equal(fs.existsSync(f.marker('route')), false);
   assert.equal(fs.existsSync(f.marker('join')), false);
