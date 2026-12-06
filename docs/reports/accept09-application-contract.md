@@ -49,6 +49,19 @@ type JobApplicationMaterial = {
   documentHash: string;
   representation: { format: 'markdown'; text: string } | { format: 'fields'; fields: Record<string, string> };
 };
+interface JobPreparedApplication {
+  id: string;
+  intent: string; // Равен id, однажды сохранённому до handoff.
+  createdAt: string;
+  option: JobApplicationOption;
+  vacancy: JobAnalysisVacancy;
+  resume: JobApplicationMaterial;
+  letter: JobApplicationMaterial | null;
+  resumeTemplate: { reference: JobVersionRef; hash: string } | null;
+  binding: AdapterBinding;
+  bindingHash: string;
+  targetKey: string;
+}
 interface JobApplicationPort {
   listOptions(projectId: string): Promise<JobApplicationOption[]>; // Только сохранённая квалификация/metadata.
   bind(
