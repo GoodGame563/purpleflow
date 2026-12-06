@@ -57,9 +57,9 @@ export class ProgramAdapters {
       invoke(preview, request, group, events, admission, ports.owner);
     this.operations = new AdapterService(ports.dataDir, {
       authorizedHost: ports.authorizedHost,
-      resolve: async (ctx, binding) => this.resolve(ctx, binding),
+      resolve: async (ctx, binding, purpose) => this.resolve(ctx, binding, purpose),
       authorizeSpawn: (ctx, binding, snapshot, dispatch) => {
-        const fresh = this.resolve(ctx, binding);
+        const fresh = this.resolve(ctx, binding, dispatch?.method === 'status' ? 'status' : 'execute');
         if (fresh.epoch !== snapshot.epoch || fresh.digest !== snapshot.digest || canonical(fresh.config) !== canonical(snapshot.config))
           fail('ADAPTER_CONNECTION_CHANGED');
         if (ctx.source === 'stage') {
@@ -116,7 +116,7 @@ export class ProgramAdapters {
     return { record: publicRecord, manifest: preview.manifest, runtimePath: preview.runtimePath };
   }
 
-  private resolve(ctx: AdapterContext, binding: AdapterBinding): AdapterServiceConnection {
+  private resolve(ctx: AdapterContext, binding: AdapterBinding, purpose: 'execute' | 'status' = 'execute'): AdapterServiceConnection {
     if (ctx.source === 'stage' && !this.stageCalls.has(`${ctx.runId}:${ctx.executionId}`))
       return fail('ADAPTER_STAGE_DISPATCH_UNAVAILABLE');
     const project = this.ports.members().getMembers(ctx.project);
@@ -127,8 +127,10 @@ export class ProgramAdapters {
     const preview = this.metadata(record);
     const operation = preview.manifest.operations.find((operation) => operation.id === binding.operation);
     if (!operation || validate(operation.input, binding.input)) return fail('ADAPTER_INPUT_SCHEMA');
-    for (const [method, names] of Object.entries(operation.secrets))
-      for (const name of names) {
+    // Read-only reconciliation must remain possible after revoking the send credential.
+    const requiredMethods = purpose === 'status' ? (['status'] as const) : (['preflight', 'execute'] as const);
+    for (const method of requiredMethods)
+      for (const name of operation.secrets[method]) {
         const ref = record.secretRefs[name];
         if (
           !this.ports.secrets ||

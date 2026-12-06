@@ -29,3 +29,17 @@ The first qualification helper used unavailable stdin input and later attempted 
 A **new profile followed immediately by `app.exit(0)` after first encryption** produced `ADAPTER_SECRET_CORRUPT` on the next launch (`accept05-secret-dpapi-proof9`). A normal `app.quit()` persisted the backend state and passed across restarts (`proof10` and `-final`). Crash-safe first-profile encryption persistence is therefore **not proven**. No undocumented Chromium flush, alternate cryptography or new runtime was added. A damaged/unavailable value blocks the operation and asks the owner to bind it again; it is never replaced with an empty value or sent without a secret.
 
 This is backend/source evidence, not the complete GUI → main → utility → real adapter acceptance on a compiled product. Security/permission clicks are not delegated to Terra as a workaround for its skill restrictions. Independent source review, combined candidate checks, the remaining permitted GUI checks and separate final audit remain required. Live account setup and real sends are not authorized by these synthetic checks.
+
+## Secret source review R1 corrections
+
+Review of `ee26b8e` found three issues, corrected in the following bounded change:
+
+- Selecting a configured secret now copies its saved method scope rather than all allowed methods. New bindings start with no implicit method grants; the owner selects the visible checkboxes. A successful save updates the selected methods from the authoritative response.
+- Connection resolution distinguishes execute readiness (preflight and execute bindings) from read-only status requirements. Both initial reconciliation and final native admission check only the status binding for status requests. Revoking the send credential therefore blocks another send while preserving a valid status lookup.
+- First-load failures display a safe error and a retry button, including when there was no previous view. Retry invalidates stale requests and reloads at the same connection epoch. Loading and scope changes clear the temporary selection and password field.
+
+Focused core checks: 5/5 PASS, including a real local pending write followed by send-key revocation, rejection of execute readiness and successful status-only reconciliation with its separate read key. Evidence: `D:/CodexTemp/accept05-secret-r1-final-core.log`, SHA-256 `5A596F74AD95CA4A991BC445AC65F83BD869A77708A6B868D7EE90E0E939340D`. The fixture closes and reopens the existing service and journal before the explicit status lookup; it sends no external request.
+
+Renderer scope-selection and server-rendered loading/error/retry checks: 2/2 PASS in `D:/CodexTemp/accept05-secret-r1-final-ui.log`, SHA-256 `9A6FC05B4ADBC12438541515415EDD27A2D17BED30F195D21229A3FC352F1388`. These are source/component checks, not interactive GUI acceptance. Core test, app web and app test TypeScript configurations, scoped ESLint/Prettier and diff checks pass. An earlier test run exposed fixture setup errors (missing journal authorization and a lazily absent retry bucket); those were corrected before the final focused run.
+
+The main ciphertext store and qualification script retain the exact hashes above, so the real DPAPI proof was not repeated. The hard-exit limitation and all pending GUI/live/audit qualifications remain unchanged.

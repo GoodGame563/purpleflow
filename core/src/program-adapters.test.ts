@@ -799,3 +799,54 @@ test('a protected adapter echo is rejected and its value is absent from the dura
   assert.equal(row.output, undefined);
   for (const file of filesUnder(f.dataDir)) assert.equal(fs.readFileSync(file).includes(Buffer.from(marker)), false);
 });
+
+test('status reconciliation needs only status bindings after the execute binding is revoked', async (t) => {
+  const f = await fixture(t);
+  const directory = f.packageDir('method-scoped-secrets', 'pending-write');
+  const manifestPath = path.join(directory, 'adapter.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  manifest.secretNames = ['sendKey', 'readKey'];
+  manifest.operations[1].secrets = { preflight: [], execute: ['sendKey'], status: ['readKey'] };
+  manifest.operations[1].retry.intervalMs = 60000;
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+  const connection = await f.register(directory, { read: 'automatic', write: 'automatic' });
+  await f.service.close();
+  const resolved: string[] = [];
+  const secretPort: AdapterSecretPort = {
+    profileId: randomUUID(),
+    resolve: async ({ method, scopes }) => {
+      resolved.push(method);
+      assert.deepEqual(
+        scopes.map((scope) => scope.name),
+        [method === 'status' ? 'readKey' : 'sendKey'],
+      );
+      return Object.fromEntries(scopes.map((scope) => [scope.name, randomUUID()]));
+    },
+  };
+  let service = f.open(secretPort);
+  const common = { projectPath: f.repo, connectionId: connection.record.connectionId };
+  const send = { ...common, expectedEpoch: 1, name: 'sendKey', methods: ['execute' as const] };
+  service.publishSecret(send, { ...service.prepareSecret(send).scope, referenceId: randomUUID() });
+  // Readiness for execute does not require the unused status binding.
+  assert.equal((await service.preflight(f.repo, binding(connection.record, 'write'))).state, 'ready');
+  const read = { ...common, expectedEpoch: 2, name: 'readKey', methods: ['status' as const] };
+  service.publishSecret(read, { ...service.prepareSecret(read).scope, referenceId: randomUUID() });
+  const pending = await service.submit(f.repo, { ...binding(connection.record, 'write'), intent: 'pending-with-status-secret' });
+  assert.equal(pending.state, 'pending');
+  service.revokeSecret({ ...send, expectedEpoch: 3, methods: [] });
+  await assert.rejects(service.preflight(f.repo, binding(connection.record, 'write')), /ADAPTER_SECRET_BINDING_UNAVAILABLE/);
+  await service.close();
+  const journal = new AdapterJournal(f.dataDir, true);
+  try {
+    const record = journal.get(pending.key);
+    if (record.retryState) record.retryState.status.nextAt = new Date(0).toISOString();
+    record.nextAt = new Date(0).toISOString();
+    journal.save(record);
+  } finally {
+    journal.close();
+  }
+  service = f.open(secretPort);
+  const reconciled = await service.action(f.repo, pending.key, pending.seq, 'reconcile');
+  assert.equal(reconciled.state, 'succeeded');
+  assert.deepEqual(resolved, ['execute', 'status']);
+});

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { AdapterMethod, AdapterSecretOwnerApi, AdapterSecretView } from '@purpleflow/core';
 import { Button, Input } from '../../components/ui';
 import { cleanErr } from '../../lib/api';
+import { AdapterSecretLoadState, selectedSecretMethods } from './AdapterSecretFormView';
 
 /** Values remain in the temporary password DOM field and are cleared before awaiting the save response. */
 export function AdapterSecretForm({
@@ -26,6 +27,7 @@ export function AdapterSecretForm({
   const [pending, setPending] = useState(false);
   const [name, setName] = useState('');
   const [methods, setMethods] = useState<AdapterMethod[]>([]);
+  const [reload, setReload] = useState(0);
   const field = useRef<HTMLInputElement>(null);
   const alive = useRef(true);
   const generation = useRef(0);
@@ -33,6 +35,10 @@ export function AdapterSecretForm({
     alive.current = true;
     ++generation.current;
     setPending(false);
+    setView(undefined);
+    setName('');
+    setMethods([]);
+    setError('');
     if (field.current) field.current.value = '';
     let active = true;
     void api
@@ -47,7 +53,7 @@ export function AdapterSecretForm({
       active = false;
       alive.current = false;
     };
-  }, [api, projectPath, connectionId, epoch]);
+  }, [api, projectPath, connectionId, epoch, reload]);
   useEffect(() => {
     const input = field.current;
     return () => {
@@ -78,6 +84,8 @@ export function AdapterSecretForm({
       const next = await result;
       if (alive.current && token === generation.current) {
         setView(next);
+        const saved = next.bindings.find((binding) => binding.name === name);
+        setMethods(saved ? selectedSecretMethods(saved) : []);
         onChanged();
       }
     } catch (error) {
@@ -89,7 +97,8 @@ export function AdapterSecretForm({
       }
     }
   }
-  if (!view?.bindings.length) return null;
+  if (!view) return <AdapterSecretLoadState error={error} pending={pending} retry={() => setReload((value) => value + 1)} />;
+  if (!view.bindings.length) return null;
   return (
     <section aria-label="Защищённые привязки секретов" className="adapter-connection">
       <h3>Секреты подключения</h3>
@@ -112,7 +121,7 @@ export function AdapterSecretForm({
               onChange={() => {
                 clear();
                 setName(item.name);
-                setMethods(item.allowedMethods);
+                setMethods(selectedSecretMethods(item));
               }}
             />
             {item.name} · {item.hasValue ? 'Значение настроено' : 'Не настроено'} · методы: {item.methods.join(', ') || 'Нет'}
