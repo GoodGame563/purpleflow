@@ -327,3 +327,27 @@ test('resume preview reports a removed base section while retaining unchanged su
   assert.deepEqual(checked.changedSections, []);
   assert.deepEqual(checked.removedSections, [{ index: 1, section: second }]);
 });
+
+test('diff matches unchanged duplicate headings before ordinal edits, removal and movement', async (t) => {
+  const { open } = fixture(t);
+  const service = open();
+  const sections = ['A', 'B'].map((text) => ({ heading: 'Проект', text, facts: [], confirmedByOwner: true }));
+  const base = await apply(service, { kind: 'saveDocument', input: document([], { sections }) });
+  const cases = [
+    { sections: [sections[1]], removed: ['A'], changed: [0] },
+    { sections: [sections[1], sections[0]], removed: [], changed: [0, 1] },
+    { sections: [{ ...sections[0], text: 'A updated' }, sections[1]], removed: [], changed: [0] },
+  ];
+  for (const row of cases) {
+    const variant = await apply(service, {
+      kind: 'saveDocument',
+      input: document([], { kind: 'resume-variant', base, sections: row.sections }),
+    });
+    const checked = (await service.getJobSearchWorkspace('p')).previews.find((p) => p.document.id === variant.id)!;
+    assert.deepEqual(
+      checked.removedSections.map((r) => r.section.text),
+      row.removed,
+    );
+    assert.deepEqual(checked.changedSections, row.changed);
+  }
+});

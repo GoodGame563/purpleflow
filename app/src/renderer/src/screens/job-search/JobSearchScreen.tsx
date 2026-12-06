@@ -35,6 +35,7 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
   const [reload, setReload] = useState(0);
+  const [refreshRequired, setRefreshRequired] = useState(true);
   useEffect(() => {
     let active = true;
     void api
@@ -42,29 +43,36 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
       .then((next) => {
         if (active) {
           setView(next);
+          setRefreshRequired(false);
           setError('');
         }
       })
       .catch(() => {
-        if (active) setError('Не удалось открыть данные поиска работы. Повторите загрузку.');
+        if (active) {
+          setRefreshRequired(true);
+          setError('Не удалось открыть данные поиска работы. Повторите загрузку.');
+        }
       });
     return () => {
       active = false;
     };
   }, [api, projectId, reload]);
   const apply: JobApply = async (command) => {
-    if (!view || busy) return null;
+    if (!view || busy || refreshRequired) return null;
     setBusy(true);
     setError('');
     setNotice('');
     try {
       const { result, view: refreshed, refreshFailed } = await executeJobCommand(api, projectId, view.revision, command);
-      if (refreshed) setView(refreshed);
+      if (refreshed) {
+        setView(refreshed);
+        setRefreshRequired(false);
+      }
+      if (refreshFailed) setRefreshRequired(true);
       if (!result.ok) {
         setError(result.message);
         return null;
       }
-      if (!refreshed) setView((old) => (old ? { ...old, revision: result.revision } : old));
       if (refreshFailed) setError('Изменение сохранено, но список не обновился. Нажмите «Обновить».');
       if (result.exported) {
         const url = URL.createObjectURL(new Blob([result.exported.text], { type: result.exported.mime }));
@@ -90,7 +98,14 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
   return (
     <div className="screen job-search-screen">
       <Topbar title="Поиск работы" sub="Ваш опыт → версия под вакансию → проверенный отклик">
-        <Button type="button" onClick={() => setReload((n) => n + 1)} disabled={busy}>
+        <Button
+          type="button"
+          onClick={() => {
+            setRefreshRequired(true);
+            setReload((n) => n + 1);
+          }}
+          disabled={busy}
+        >
           Обновить
         </Button>
       </Topbar>
@@ -116,7 +131,7 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
           {!view ? (
             <p>{error ? 'Данные не открыты.' : 'Открываем ваше рабочее пространство…'}</p>
           ) : (
-            <fieldset disabled={busy} className="job-fieldset">
+            <fieldset disabled={busy || refreshRequired} className="job-fieldset">
               <div hidden={tab !== 'profile'}>
                 <ProfileEditor view={view} apply={apply} />
               </div>

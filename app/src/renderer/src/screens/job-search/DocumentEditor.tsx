@@ -82,7 +82,7 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
                   void file
                     .text()
                     .then((text) => {
-                      if (!chooseDraft(importDocument(text, file.name.replace(/\.(txt|md)$/i, '')))) return;
+                      if (!chooseDraft(importDocument(text, file.name.replace(/\.(txt|md)$/i, '')), true)) return;
                       setSelected('');
                       setImportError('');
                     })
@@ -242,13 +242,16 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
                 type="button"
                 onClick={() => {
                   if (
-                    !chooseDraft({
-                      ...structuredClone(editableJobRecord(saved)),
-                      id: undefined,
-                      kind: saved.kind === 'cover-letter' ? 'cover-letter' : 'resume-variant',
-                      base: { id: saved.id, version: saved.version },
-                      title: `${saved.title} — вариант`,
-                    })
+                    !chooseDraft(
+                      {
+                        ...structuredClone(editableJobRecord(saved)),
+                        id: undefined,
+                        kind: saved.kind === 'cover-letter' ? 'cover-letter' : 'resume-variant',
+                        base: { id: saved.id, version: saved.version },
+                        title: `${saved.title} — вариант`,
+                      },
+                      true,
+                    )
                   )
                     return;
                   setSelected('');

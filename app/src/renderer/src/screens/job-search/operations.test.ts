@@ -58,3 +58,15 @@ test('stale title edit is merged with the other editor notes while overlapping e
   assert.equal(overlap.conflicts[0].current, current.notes);
   assert.equal(overlap.conflicts[0].mine, 'Мои заметки');
 });
+
+test('confirmation of an old fact payload never approves unseen concurrent text or provenance', () => {
+  const base = { id: 'fact', kind: 'project', title: 'Fact', text: 'Seen text', source: 'Seen source', confirmed: false };
+  const mine = { ...base, confirmed: true };
+  for (const change of [{ text: 'Unseen text' }, { source: 'Unseen source' }, { kind: 'achievement' }, { title: 'Unseen title' }]) {
+    const merged = mergeJobDraft(base, mine, { ...base, ...change }).merged;
+    assert.equal(merged.confirmed, false);
+  }
+  assert.equal(mergeJobDraft(base, mine, base).merged.confirmed, true);
+  const { id, ...withoutId } = base;
+  assert.equal(mergeJobDraft(base, mine, { ...withoutId, id }).merged.confirmed, true);
+});

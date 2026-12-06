@@ -45,16 +45,46 @@ function preview(data: JobWorkspaceData, document: JobDocument): JobDocumentPrev
     }
   });
   const base = document.base ? resolve(data.documents, document.base) : null;
-  const remaining = new Map<string, number[]>();
-  base?.sections.forEach((section, index) => remaining.set(section.heading, [...(remaining.get(section.heading) ?? []), index]));
-  const matched = new Set<number>();
-  const changedSections = document.sections.flatMap((section, index) => {
-    const baseIndex = remaining.get(section.heading)?.shift();
-    if (baseIndex === undefined) return [index];
-    matched.add(baseIndex);
-    return baseIndex === index && JSON.stringify(section) === JSON.stringify(base?.sections[baseIndex]) ? [] : [index];
+  const originals = base?.sections ?? [];
+  const originalText = originals.map((section) => JSON.stringify(section));
+  const currentText = document.sections.map((section) => JSON.stringify(section));
+  const byContent = new Map<string, number[]>();
+  const byHeading = new Map<string, number[]>();
+  originals.forEach((section, index) => {
+    const sameContent = byContent.get(originalText[index]);
+    if (sameContent) sameContent.push(index);
+    else byContent.set(originalText[index], [index]);
+    const sameHeading = byHeading.get(section.heading);
+    if (sameHeading) sameHeading.push(index);
+    else byHeading.set(section.heading, [index]);
   });
-  const removedSections = base?.sections.flatMap((section, index) => (matched.has(index) ? [] : [{ index, section }])) ?? [];
+  const matched = new Set<number>();
+  const associations = new Map<number, number>();
+  // Match unchanged duplicates first, before an ordinal/heading fallback can consume their identity.
+  document.sections.forEach((_, index) => {
+    const candidates = byContent.get(currentText[index]);
+    const found = originalText[index] === currentText[index] && !matched.has(index) ? index : candidates?.find((i) => !matched.has(i));
+    if (found !== undefined) {
+      matched.add(found);
+      associations.set(index, found);
+    }
+  });
+  document.sections.forEach((section, index) => {
+    if (associations.has(index)) return;
+    const found =
+      originals[index]?.heading === section.heading && !matched.has(index)
+        ? index
+        : byHeading.get(section.heading)?.find((i) => !matched.has(i));
+    if (found !== undefined) {
+      matched.add(found);
+      associations.set(index, found);
+    }
+  });
+  const changedSections = document.sections.flatMap((_, index) => {
+    const from = associations.get(index);
+    return from === index && originalText[from] === currentText[index] ? [] : [index];
+  });
+  const removedSections = originals.flatMap((section, index) => (matched.has(index) ? [] : [{ index, section }]));
   return { document, ready: issues.length === 0 && document.sections.length > 0, issues, outdatedFacts, changedSections, removedSections };
 }
 

@@ -18,7 +18,21 @@ export function mergeJobDraft<T extends object>(base: T, mine: T, current: T): {
       conflicts.push({ field: String(field), base: base[field], mine: mine[field], current: current[field] });
     }
   }
+  // Confirmation belongs to the exact fact payload the owner saw, not to an independently merged boolean.
+  const mergedRecord = merged as Record<string, unknown>;
+  const mineRecord = mine as Record<string, unknown>;
+  if (mergedRecord.confirmed === true) {
+    const payload = (record: Record<string, unknown>) =>
+      Object.keys(record)
+        .filter((key) => key !== 'confirmed')
+        .sort()
+        .map((key) => [key, record[key]]);
+    if (JSON.stringify(payload(mergedRecord)) !== JSON.stringify(payload(mineRecord))) mergedRecord.confirmed = false;
+  }
   return { merged, conflicts };
+}
+export function isJobDraftDirty<T extends object>(draft: T, basis: T): boolean {
+  return JSON.stringify(draft) !== JSON.stringify(basis);
 }
 export function editableJobRecord<T extends { version: number; createdAt: string }>(record: T): Omit<T, 'version' | 'createdAt'> {
   const { version: _version, createdAt: _createdAt, ...input } = record;
@@ -38,13 +52,17 @@ export function useJobDraft<T extends object>(initial: () => T) {
     setBasis(value);
     setConflict(null);
   };
-  const chooseDraft = (value: T) => {
+  const chooseDraft = (value: T, unsaved = false) => {
     if (
-      JSON.stringify(draft) !== JSON.stringify(basis) &&
+      isJobDraftDirty(draft, basis) &&
       !window.confirm('В этом редакторе есть несохранённые изменения. Отбросить их и открыть выбранную запись?')
     )
       return false;
-    markSaved(value);
+    if (unsaved) {
+      setValue(value);
+      setBasis(initial());
+      setConflict(null);
+    } else markSaved(value);
     return true;
   };
   const prepare = (current: T): T | null => {
