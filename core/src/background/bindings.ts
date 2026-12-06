@@ -199,8 +199,8 @@ export function createBackgroundBindings(
       row.slot !== expected.slot ||
       row.generation !== expected.generation ||
       (receiptOnly && row.outcome !== null
-        ? !['passed', 'paused'].includes(row.outcome) || row.state !== row.outcome
-        : row.outcome !== null || row.active_run_id !== expected.runId) ||
+        ? !['passed', 'paused'].includes(row.outcome) || row.state !== row.outcome || row.active_run_id === expected.runId
+        : row.outcome !== null || row.active_run_id !== expected.runId || ['passed', 'paused'].includes(row.state)) ||
       (requireCurrent && expected.generation !== generation) ||
       readSnapshot(row).digest !== row.snapshot_digest ||
       !['claimed', 'running', 'issued', 'waiting', 'passed', 'paused', 'quarantined'].includes(row.state)

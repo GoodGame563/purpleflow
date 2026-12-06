@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { SqliteBackgroundJournal } from './background/store.js';
 import { backgroundDigest } from './background/authority.js';
 import { canonicalStreamKey } from './background/import.js';
+import { jobSourcePageToWire } from './job-search-sources/page.js';
 import type { BackgroundClaim, BackgroundSnapshot } from './model/background.js';
 import type { Batch, JobPass } from './model/sites.js';
 
@@ -70,6 +71,10 @@ test('job history reads only exact paired receipts across finished claims, a new
   );
   journal.pages.commitJobPage(claim, 'first', 1, opened.passId, null, batch);
   const receipt = journal.pages.readJobPageReceipt(claim, 'first', 1, opened.passId, null, batch);
+  unchanged(() => {
+    const generic = journal.pages.readPageReceipt as unknown as (...args: unknown[]) => unknown;
+    assert.throws(() => generic(claim, 'first', 1, stream, opened.passId, null, jobSourcePageToWire(batch), true), /Job-bound pass/);
+  });
   assert.equal(receipt.recordCount, 1);
   assert.equal(receipt.done, false);
   journal.pages.commitJobPage(claim, 'first', 2, opened.passId, 'watermark-1', {
@@ -81,12 +86,20 @@ test('job history reads only exact paired receipts across finished claims, a new
   });
   journal.finish(claim.runId, 'passed');
   unchanged(() => assert.deepEqual(journal.pages.readJobPageReceipt(claim, 'first', 1, opened.passId, null, batch), receipt));
+  db().prepare('UPDATE schedules SET active_run_id=? WHERE id=?').run(claim.runId, schedule.id);
+  unchanged(() => assert.throws(() => journal.pages.readJobPageReceipt(claim, 'first', 1, opened.passId, null, batch), /Claim state/));
+  db().prepare('UPDATE claims SET outcome=NULL WHERE run_id=?').run(claim.runId);
+  unchanged(() => assert.throws(() => journal.pages.readJobPageReceipt(claim, 'first', 1, opened.passId, null, batch), /Claim state/));
+  db().prepare("UPDATE claims SET outcome='passed' WHERE run_id=?").run(claim.runId);
+  db().prepare('UPDATE schedules SET active_run_id=NULL WHERE id=?').run(schedule.id);
   unchanged(() => {
     assert.throws(() => journal.bindings.markClaimIssued(claim), /Claim state/);
     assert.throws(
       () => journal.pages.commitJobPage(claim, 'first', 3, opened.passId, null, { ...batch, seq: 2 }),
       /Stale background claim/,
     );
+    const publicCommit = journal.pages.commitJobPage as unknown as (...args: unknown[]) => unknown;
+    assert.throws(() => publicCommit(claim, 'first', 1, opened.passId, null, batch, [], true), /Stale background claim/);
   });
   const second = journal.bindings.claimCurrent(schedule.id, 1, 60000, 'manual')!;
   journal.bindings.markClaimIssued(second);
