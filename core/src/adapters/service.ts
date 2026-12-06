@@ -1218,6 +1218,9 @@ export class AdapterService implements AdapterOperations {
       config: record.config,
       unissued: !record.attempts.some((attempt) => attempt.method === 'execute'),
       quiet: !record.activeAttemptId && record.attempts.every((attempt) => Boolean(attempt.endedAt) && attempt.localStop !== 'unverified'),
+      /** Original successful execute timestamp, never a status/GUI refresh timestamp. */
+      executedAt:
+        [...record.attempts].reverse().find((attempt) => attempt.method === 'execute' && attempt.result === 'succeeded')?.endedAt ?? null,
     };
   }
   readIntentQuiescence(ctx: AdapterContext, intent: string) {

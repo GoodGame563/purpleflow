@@ -1455,3 +1455,204 @@ test(
     }
   },
 );
+
+test(
+  'current source qualification joins one real registered page intent, native outcome and paired receipt across restart',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t);
+    const directory = registeredJobPackage(f);
+    const descriptor = {
+      contractVersion: 1,
+      operations: [
+        {
+          providerId: 'harness-job-control',
+          destination: 'https://control.jobs.harness.invalid/',
+          operationId: 'read',
+          jobOperation: 'search',
+          access: 'read',
+          capability: 'site.read',
+          logicalSourceId: 'harness-control-vacancies',
+          streamId: 'vacancies',
+          normalizerVersion: 'harness-job-page-v1',
+          proofContractId: 'job-read-control-v1',
+        },
+      ],
+    };
+    const bytes = JSON.stringify(descriptor);
+    fs.writeFileSync(path.join(directory, 'job-source.json'), bytes);
+    const manifestFile = path.join(directory, 'adapter.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+    manifest.files.push('job-source.json');
+    fs.writeFileSync(manifestFile, JSON.stringify(manifest));
+    const preview = await f.inspect(directory);
+    const connection = await f.service.register(f.repo, {
+      directory,
+      runtimePath: process.execPath,
+      digest: preview.digest,
+      trust: true,
+      destination: 'https://control.jobs.harness.invalid/',
+      accountId: 'control-public',
+      config: { prefix: 'hello ', enabled: false },
+      modes: { read: 'automatic', write: 'forbidden' },
+    });
+    await f.service.close();
+    let host = coreFor(f);
+    const projectId = (await host.core.listProjectMembers())[0].projectId;
+    let runId: string;
+    let reference: { id: string; version: number };
+    let optionId: string;
+    let receiptId: string;
+    try {
+      await host.core.recoverBackground();
+      let view = await host.core.getJobSearchWorkspace(projectId);
+      const saved = await host.core.applyJobSearchCommand(projectId, {
+        kind: 'saveSource',
+        expectedRevision: view.revision,
+        input: {
+          address: 'https://control.jobs.harness.invalid/',
+          desiredOperations: ['search'],
+          existingConnectionId: connection.record.connectionId,
+        },
+      });
+      assert.equal(saved.ok, true, JSON.stringify(saved));
+      view = await host.core.getJobSearchWorkspace(projectId);
+      reference = { id: view.sourceWorkspace.sources[0].id, version: 1 };
+      const option = view.sourceWorkspaceView.sources[0].operations[0].options[0];
+      assert.equal(option.state, 'available');
+      optionId = option.optionId;
+      const selected = await host.core.applyJobSearchCommand(projectId, {
+        kind: 'selectSourceConnection',
+        source: reference,
+        optionId,
+        expectedRevision: view.revision,
+      });
+      assert.equal(selected.ok, true, JSON.stringify(selected));
+      view = await host.core.getJobSearchWorkspace(projectId);
+      const noProof = await host.core.applyJobSearchCommand(projectId, {
+        kind: 'qualifySource',
+        source: reference,
+        optionId,
+        operation: 'search',
+        expectedRevision: view.revision,
+      });
+      assert.equal(noProof.ok, false, 'Metadata, automatic rights and manifest do not qualify a source');
+      const graph = { ...stageWorkflow(connection), version: 2 as const, edges: [] };
+      const stage = graph.stages[0];
+      if (stage.kind !== 'program') assert.fail();
+      stage.adapterCall!.input = { filters: { query: 'Engineer' } };
+      stage.pageImport = {
+        version: 1,
+        sourceId: 'harness-control-vacancies',
+        accountId: 'control-public',
+        streamId: 'vacancies',
+        job: {
+          ruleVersion: 'v1',
+          rules: [{ id: 'open', kind: 'vacancy', category: 'open', status: 'new' }],
+          qualification: {
+            version: 1,
+            projectId,
+            source: reference,
+            optionId,
+            descriptorHash: createHash('sha256').update(bytes).digest('hex'),
+            proofContractId: 'job-read-control-v1',
+            contour: 'control',
+          },
+        },
+      };
+      await host.core.saveHarnessWorkflow(f.repo, graph);
+      const schedulePreview = await host.core.previewBackgroundSchedule(f.repo, 'Read only the local controlled source');
+      const scheduleId = randomUUID();
+      await host.core.saveBackgroundSchedule(
+        f.repo,
+        { id: scheduleId, revision: 1, enabled: true, firstDue: Date.now() + 60000, periodMs: 60000, timeZone: 'UTC' },
+        null,
+        schedulePreview,
+        'allowExact',
+      );
+      runId = (await host.core.runBackgroundSchedule(f.repo, scheduleId, 1)).runId;
+      const run = await settled(host.core, runId, 90000);
+      assert.equal(run.status, 'passed', JSON.stringify(run));
+      view = await host.core.getJobSearchWorkspace(projectId);
+      const qualified = await host.core.applyJobSearchCommand(projectId, {
+        kind: 'qualifySource',
+        source: reference,
+        optionId,
+        operation: 'search',
+        expectedRevision: view.revision,
+      });
+      assert.equal(qualified.ok, true, JSON.stringify(qualified));
+      view = await host.core.getJobSearchWorkspace(projectId);
+      const receipt = view.sourceWorkspaceView.sources[0].operations[0].receipt!;
+      assert.equal(receipt.contour, 'control');
+      receiptId = receipt.id;
+      const operations = await host.core.listProgramAdapterOperations(f.repo);
+      const dataOperation = operations.find(
+        (row) =>
+          !!row.output &&
+          typeof row.output === 'object' &&
+          !Array.isArray(row.output) &&
+          Array.isArray(row.output.items) &&
+          row.output.items.length > 0,
+      )!;
+      assert.ok(receipt.evidenceRefs.includes(`adapter:${dataOperation.key}`));
+      assert.notEqual(dataOperation.key, run.attempts[0].stages[0].adapterOperationKey, 'A terminal last row is not the data page intent');
+      assert.equal(host.modelCalls(), 0);
+    } finally {
+      await host.close();
+    }
+    host = coreFor(f);
+    try {
+      await host.core.recoverBackground();
+      let view = await host.core.getJobSearchWorkspace(projectId);
+      assert.equal(view.sourceWorkspaceView.sources[0].operations[0].receipt?.id, receiptId);
+      const pathToRun = path.join(f.dataDir, 'harness', 'runs', `${runId}.json`);
+      const original = fs.readFileSync(pathToRun, 'utf8');
+      const changed = JSON.parse(original) as HarnessRun;
+      changed.attempts[0].stages[0].backgroundProgram!.commands[0].receipt!.receiptDigest = 'a'.repeat(64);
+      fs.writeFileSync(pathToRun, JSON.stringify(changed));
+      const corrupt = await host.core.applyJobSearchCommand(projectId, {
+        kind: 'qualifySource',
+        source: reference!,
+        optionId,
+        operation: 'search',
+        expectedRevision: view.revision,
+      });
+      assert.equal(corrupt.ok, false, 'A different paired receipt cannot qualify');
+      fs.writeFileSync(pathToRun, original);
+      const changedSource = await host.core.applyJobSearchCommand(projectId, {
+        kind: 'saveSource',
+        expectedRevision: view.revision,
+        input: {
+          id: reference!.id,
+          address: 'https://control.jobs.harness.invalid/',
+          desiredOperations: ['search', 'read-mail'],
+          existingConnectionId: connection.record.connectionId,
+        },
+      });
+      assert.equal(changedSource.ok, true, JSON.stringify(changedSource));
+      view = await host.core.getJobSearchWorkspace(projectId);
+      const oldProof = await host.core.applyJobSearchCommand(projectId, {
+        kind: 'qualifySource',
+        source: reference!,
+        optionId,
+        operation: 'search',
+        expectedRevision: view.revision,
+      });
+      assert.equal(oldProof.ok, false, 'A previous source version is never reassigned retrospectively');
+      const work = path.join(f.dataDir, 'adapters', 'work', connection.record.connectionId);
+      assert.equal(
+        fs
+          .readFileSync(path.join(work, 'calls.txt'), 'utf8')
+          .trim()
+          .split('\n')
+          .filter((x) => x === 'execute').length,
+        2,
+        'Qualification and reopen issue no reads',
+      );
+      assert.equal(host.modelCalls(), 0);
+    } finally {
+      await host.close();
+    }
+  },
+);

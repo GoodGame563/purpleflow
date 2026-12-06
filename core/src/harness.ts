@@ -7,7 +7,10 @@ import { projectJobQueue } from './jobs/matching.js';
 import { HarnessJobSources, jobInvocationStage, normalizeAdapterJobPage } from './services/harness-job-sources.js';
 import { JobSourceResponseError } from './services/job-search-sources.js';
 import { parseJobSourceReadPins } from './services/job-source-descriptor.js';
-import { jobSourcePageToWire } from './job-search-sources/page.js';
+import { jobSourcePageDigest, jobSourcePageToWire } from './job-search-sources/page.js';
+import type { JobSourceReadPins, JobSourceReadEvidence } from './model/job-search-qualification.js';
+import type { JobSourceOperationIdentity } from './model/job-search-source-workspace.js';
+import type { ProgramAdapters } from './services/program-adapters.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -729,6 +732,97 @@ export class HarnessService {
     this.validateGraphRun(run);
     validateBackgroundRun(run);
     return run;
+  }
+
+  /** Private host lookup only: immutable historical evidence, no claim adoption, read or publication. */
+  readJobSourceEvidence(
+    projectPath: string,
+    pins: JobSourceReadPins,
+    identity: JobSourceOperationIdentity,
+    kind: 'vacancy' | 'recruiter-message' | 'mail',
+    readOperation: ProgramAdapters['readStagePageEvidence'],
+  ): JobSourceReadEvidence | null {
+    if (!this.background || !this.jobSources) return null;
+    const found: JobSourceReadEvidence[] = [];
+    for (const file of fs
+      .readdirSync(this.dir)
+      .filter((file) => file.endsWith('.json'))
+      .sort()) {
+      const run = this.load(file.slice(0, -5));
+      if (!run?.background || run.projectPath !== projectPath || run.storageFault || run.quarantineReason || this.graphFenceFault(run.id))
+        continue;
+      // Read the immutable scheduled snapshot; do not adopt/open today's claim or pass.
+      this.backgroundSnapshot(run);
+      for (const stage of run.workflow.stages) {
+        if (
+          stage.kind !== 'program' ||
+          !stage.pageImport?.job?.qualification ||
+          backgroundDigest(stage.pageImport.job.qualification) !== backgroundDigest(pins) ||
+          stage.pageImport.sourceId !== identity.logicalSourceId ||
+          stage.pageImport.accountId !== identity.account.accountId ||
+          stage.pageImport.streamId !== identity.streamId ||
+          !stage.adapterCall ||
+          stage.adapterCall.connectionId !== identity.connectionId ||
+          stage.adapterCall.revision !== identity.revision ||
+          stage.adapterCall.operation !== identity.operationId ||
+          stage.adapterCall.digest !== identity.packageDigest ||
+          stage.adapterCall.configHash !== identity.configHash ||
+          stage.adapterCall.accountId !== identity.account.accountId ||
+          // Connections retain their literal destination spelling; catalog identity uses URL.href.
+          new URL(stage.adapterCall.destination).href !== identity.destination ||
+          stage.adapterCall.epoch !== identity.epoch
+        )
+          continue;
+        for (const attempt of run.attempts) {
+          for (const row of attempt.stages.filter((row) => row.stageId === stage.id)) {
+            if (!row.executionId || row.unknown) continue;
+            for (const command of row.backgroundProgram?.commands ?? []) {
+              if (
+                command.state !== 'committed' ||
+                !command.receipt ||
+                !command.jobPage?.items.length ||
+                command.jobPage.items.some((item) => item.kind !== kind) ||
+                !command.outcome ||
+                !cleanOwnedOutcome(command.outcome) ||
+                !ownedCommandStopped(command, this.background.owner)
+              )
+                continue;
+              const actual = jobInvocationStage(stage, command.previousCursor, command.pageNo);
+              const operation = readOperation(
+                projectPath,
+                actual.adapterCall!,
+                { runId: run.id, stageId: stage.id, executionId: row.executionId, attempt: attempt.cycle },
+                command.pageNo,
+              );
+              if (!operation) continue;
+              const contentDigest = jobSourcePageDigest(command.jobPage);
+              if (
+                jobSourcePageDigest(normalizeAdapterJobPage(operation.output)) !== contentDigest ||
+                backgroundDigest(jobSourcePageToWire(command.jobPage)) !== backgroundDigest(command.wire)
+              )
+                continue;
+              const receipt = this.jobSources.readReceipt(run, stage, row, command);
+              if (backgroundDigest(receipt) !== backgroundDigest(command.receipt)) continue;
+              found.push({
+                operationKey: operation.key,
+                runId: run.id,
+                stageId: stage.id,
+                executionId: row.executionId,
+                cycle: attempt.cycle,
+                pageNo: command.pageNo,
+                passId: receipt.passId,
+                contentDigest,
+                receiptDigest: receipt.receiptDigest,
+                checkedAt: operation.checkedAt,
+              });
+            }
+          }
+        }
+      }
+    }
+    return (
+      found.sort((a, b) => a.checkedAt.localeCompare(b.checkedAt) || backgroundDigest(a).localeCompare(backgroundDigest(b))).at(-1) ?? null
+    );
   }
 
   private async locked<T>(id: string, fn: () => Promise<T>, graphExpected = false): Promise<T> {

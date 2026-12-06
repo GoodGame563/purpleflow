@@ -27,3 +27,16 @@ export interface JobSourceReadPins {
   proofContractId: string;
   contour: 'control' | 'live';
 }
+/** Host-only correlation of the existing operation, native command and paired data receipt. */
+export interface JobSourceReadEvidence {
+  operationKey: string;
+  runId: string;
+  stageId: string;
+  executionId: string;
+  cycle: number;
+  pageNo: number;
+  passId: string;
+  contentDigest: string;
+  receiptDigest: string;
+  checkedAt: string;
+}

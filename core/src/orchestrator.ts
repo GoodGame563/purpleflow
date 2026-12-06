@@ -2,6 +2,7 @@ import { HarnessInstructions, type HarnessDocumentInput } from './services/harne
 import { ProgramAdapters } from './services/program-adapters.js';
 import { JobSearchService } from './services/job-search.js';
 import { jobSearchCodex } from './services/job-search-codex.js';
+import { JobSourceHost } from './services/job-source-host.js';
 import type { JobCommand } from './model/job-search.js';
 import type { JobVacancyReadPort } from './model/job-search-sources.js';
 import type { AdapterBinding, AdapterCall } from './model/adapters.js';
@@ -94,6 +95,7 @@ export class Orchestrator implements CoreApi {
   private closingBackground = false;
   private jobSearch?: JobSearchService;
   private jobModel?: ReturnType<typeof jobSearchCodex>;
+  private jobSourceBroker?: JobSourceHost;
   private readonly jobRequests = new Set<Promise<unknown>>();
   private jobClosing?: Promise<void>;
   private readonly jobVacancies?: JobVacancyReadPort;
@@ -237,7 +239,7 @@ export class Orchestrator implements CoreApi {
     for (const member of project.members) members.verifyMember(member);
   }
 
-  private jobSearchService() {
+  private jobSearchService(): JobSearchService {
     if (this.closingBackground) throw new Error('JOB_SEARCH_CLOSING');
     this.jobModel ??= jobSearchCodex(this.kernel, {
       authorize: (projectId) => this.assertJobProject(projectId),
@@ -252,6 +254,10 @@ export class Orchestrator implements CoreApi {
     this.jobSearch ??= new JobSearchService(this.kernel.opts.dataDir, {
       assertProject: (projectId) => this.assertJobProject(projectId),
       model: this.jobModel.port,
+      sources: {
+        listSourceOptions: (...args) => this.jobSourceHost().listSourceOptions(...args),
+        getQualifiedJobOperation: (...args) => this.jobSourceHost().getQualifiedJobOperation(...args),
+      },
       ...(this.jobVacancies
         ? {
             listVacancies: async (projectId: string) => {
@@ -287,6 +293,16 @@ export class Orchestrator implements CoreApi {
         : {}),
     });
     return this.jobSearch;
+  }
+  private jobSourceHost(): JobSourceHost {
+    this.jobSourceBroker ??= new JobSourceHost({
+      members: () => this.projectMembersService(),
+      adapters: () => this.adaptersService(),
+      authority: (projectId, request) => this.jobSearchService().readJobSourceAuthority(projectId, request),
+      evidence: (...args) =>
+        this.harness.readJobSourceEvidence(...args, this.adaptersService().readStagePageEvidence.bind(this.adaptersService())),
+    });
+    return this.jobSourceBroker;
   }
   private jobRequest<T>(action: () => Promise<T>): Promise<T> {
     if (this.closingBackground) return Promise.reject(new Error('JOB_SEARCH_CLOSING'));
@@ -329,6 +345,7 @@ export class Orchestrator implements CoreApi {
       members: () => this.projectMembersService(),
       gitHead: (root) => new Git(opts.getSettings().toolPaths.git || which('git', opts.env) || 'git', opts.env).head(root),
       secrets: opts.adapterSecrets,
+      assertJobRead: (...args) => this.jobSourceHost().assertRead(...args),
     });
     if (this.closingBackground) this.programAdapters.stopAccepting();
     return this.programAdapters;

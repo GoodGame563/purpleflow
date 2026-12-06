@@ -15,6 +15,7 @@ import { killGroup } from '../proc.js';
 import type { HarnessAdapterBinding, PageImport } from '../model/harness.js';
 import type { HarnessAdapterExecution, HarnessAdapterPort, HarnessOwnedAdapterResult } from './harness-adapters.js';
 import type { AdapterSecretInput, AdapterSecretPort, AdapterSecretScope, AdapterSecretView } from '../model/adapter-secrets.js';
+import { AdapterPolicyStore } from '../adapters/policy.js';
 
 const hash = (value: Json) => createHash('sha256').update(canonical(value)).digest('hex');
 const samePath = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
@@ -367,6 +368,60 @@ export class ProgramAdapters {
     const interpreter = preview.manifest.runtime === 'native' ? script : preview.runtimePath;
     if (!interpreter) return fail('ADAPTER_RUNTIME_UNAVAILABLE');
     return { interpreter, script };
+  }
+  /** Private host catalog. Never projected through CoreApi/IPC; contains no resolved secret values. */
+  jobSourceConnections(projectPath: string) {
+    const ctx = this.context(projectPath);
+    return this.connections
+      .list()
+      .filter((record) => record.project === ctx.project)
+      .map((record) => record.connectionId);
+  }
+  jobSourceConnection(projectPath: string, connectionId: string) {
+    const { project } = this.project(projectPath);
+    for (const member of project.members) this.ports.members().verifyMember(member);
+    const record = this.connections.read(connectionId);
+    if (record.project !== project.projectId || !record.trusted || record.revoked) return fail('ADAPTER_ACCESS');
+    const preview = this.metadata(record);
+    if (
+      validate(preview.manifest.config, record.config) ||
+      hash(record.config) !== record.configHash ||
+      hash(preview.manifest.operations as unknown as Json) !== record.operationsHash
+    )
+      return fail('ADAPTER_CONFIG_CHANGED');
+    verifyInstalledPackage(preview);
+    return {
+      record,
+      preview,
+      members: project,
+      access: this.ports.members().getProjectAccess(project.projectId),
+      policy: new AdapterPolicyStore(this.ports.dataDir).read(project.projectId),
+    };
+  }
+  /** Exact immutable page intent, not the last adapter key displayed on a multi-page stage. */
+  readStagePageEvidence(projectPath: string, binding: HarnessAdapterBinding, execution: HarnessAdapterExecution, pageNo: number) {
+    const ctx: AdapterContext = { ...this.context(projectPath), source: 'stage', principalId: 'harness', ...execution };
+    const intent = `${execution.runId}:${execution.attempt}:${execution.executionId}:page:${pageNo}`;
+    const proof = this.operations.readIntentQuiescence(ctx, intent);
+    if (
+      !proof ||
+      this.stageCalls.has(`${ctx.runId}:${ctx.executionId}`) ||
+      !proof.quiet ||
+      proof.unissued ||
+      proof.row.state !== 'succeeded' ||
+      !proof.executedAt ||
+      !Number.isFinite(Date.parse(proof.executedAt)) ||
+      proof.row.call.intent !== intent ||
+      canonical(proof.row.call.input) !== canonical(binding.input) ||
+      proof.row.call.connectionId !== binding.connectionId ||
+      proof.row.call.revision !== binding.revision ||
+      proof.row.call.operation !== binding.operation ||
+      proof.digest !== binding.digest ||
+      proof.destination !== binding.destination ||
+      hash(proof.config as Json) !== binding.configHash
+    )
+      return null;
+    return { key: proof.row.key, output: proof.row.output, checkedAt: proof.executedAt };
   }
   assertBackgroundRead(projectPath: string, binding: HarnessAdapterBinding) {
     const ctx = this.context(projectPath);
