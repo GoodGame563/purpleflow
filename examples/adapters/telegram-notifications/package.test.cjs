@@ -4,6 +4,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { TEXT } = require('./main.cjs');
 test('existing PackageInspector accepts the actual closed manifest and source outside Git', async () => {
   const root = path.resolve(__dirname, '../../..');
   const { inspect } = await import(pathToFileURL(path.join(root, 'core/src/adapters/packages.ts')).href);
@@ -25,6 +26,15 @@ test('existing PackageInspector accepts the actual closed manifest and source ou
   assert.equal(operation.cancelOperation, null);
   assert.deepEqual(operation.events, []);
   assert.deepEqual(operation.artifacts, []);
+  assert.deepEqual(preview.manifest.config, { type: 'object', properties: {}, required: [], additionalProperties: false });
+  assert.deepEqual(operation.input.required, ['requestId', 'requestVersion', 'text']);
+  assert.deepEqual(operation.input.properties.text.enum, [TEXT]);
+  assert.deepEqual(operation.output, {
+    type: 'object',
+    properties: { accepted: { type: 'boolean' } },
+    required: ['accepted'],
+    additionalProperties: false,
+  });
   assert.equal(preview.fileHashes.length, 1);
   assert.equal(preview.fileHashes[0].path, 'main.cjs');
   console.log(
