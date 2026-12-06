@@ -1,4 +1,5 @@
 import type { JobDocumentInput, JobDocumentSection, JobVersionRef } from '../../../../../../core/src/model/job-search.js';
+import type { JobAnalysisHistory } from '../../../../../../core/src/model/job-search-analysis.js';
 
 export function latest<T extends JobVersionRef>(items: readonly T[]): T[] {
   const result = new Map<string, T>();
@@ -22,6 +23,26 @@ export const blankDocument = (): JobDocumentInput => ({
   platform: '',
   sections: [{ heading: 'О себе', text: '', facts: [], confirmedByOwner: false }],
 });
+export function documentFromAnalysis(entry: JobAnalysisHistory, baseTitle: string): JobDocumentInput {
+  const command = entry.command;
+  if (command.kind !== 'adaptResume' || !entry.result.output.sections.length) throw new Error('В этом результате нет предложения резюме');
+  return {
+    ...blankDocument(),
+    title: `${baseTitle} — вариант`,
+    kind: 'resume-variant',
+    source: 'model',
+    analysisKey: entry.result.key,
+    base: command.resume,
+    profile: command.profile,
+    vacancy: command.vacancy,
+    sections: entry.result.output.sections.map((section) => ({
+      heading: section.heading,
+      text: section.text,
+      facts: section.facts.map(({ id, version }) => ({ id, version })),
+      confirmedByOwner: false,
+    })),
+  };
+}
 
 /** Local plain text / Markdown import. It produces an editable draft, never verified facts. */
 export function importDocument(text: string, title: string): JobDocumentInput {

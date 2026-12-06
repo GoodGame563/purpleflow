@@ -21,6 +21,34 @@ export function ProfileEditor({ view, apply }: { view: JobWorkspaceView; apply: 
         <Button type="button" onClick={() => chooseDraft(blankProfile())}>
           Новый профиль
         </Button>
+        {view.analyses?.some(
+          (entry) => entry.command.kind === 'interpretProfile' && entry.result.output.proposedConstraints.length > 0,
+        ) && (
+          <details>
+            <summary>Предложенные условия</summary>
+            {view.analyses
+              .filter((entry) => entry.command.kind === 'interpretProfile' && entry.result.output.proposedConstraints.length > 0)
+              .map((entry) => (
+                <Button
+                  type="button"
+                  key={entry.id}
+                  onClick={() => {
+                    const command = entry.command;
+                    if (command.kind !== 'interpretProfile') return;
+                    const profile = latest(view.profiles).find((profile) => profile.id === command.profile.id);
+                    if (!profile) return;
+                    const basis = editableJobRecord(profile);
+                    const constraints = [...basis.constraints];
+                    for (const proposed of entry.result.output.proposedConstraints)
+                      if (!constraints.some((rule) => JSON.stringify(rule) === JSON.stringify(proposed))) constraints.push(proposed);
+                    chooseDraft({ ...basis, constraints }, true, basis);
+                  }}
+                >
+                  {entry.result.output.summary}
+                </Button>
+              ))}
+          </details>
+        )}
         {latest(view.profiles).map((profile) => (
           <button
             type="button"

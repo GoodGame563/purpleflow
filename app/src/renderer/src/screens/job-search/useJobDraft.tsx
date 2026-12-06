@@ -56,7 +56,7 @@ export function useJobDraft<T extends object>(initial: () => T) {
     setBasis(value);
     setConflict(null);
   };
-  const chooseDraft = (value: T, unsaved = false) => {
+  const chooseDraft = (value: T, unsaved = false, existingBasis?: T) => {
     if (
       isJobDraftDirty(draft, basis) &&
       !window.confirm('В этом редакторе есть несохранённые изменения. Отбросить их и открыть выбранную запись?')
@@ -64,7 +64,7 @@ export function useJobDraft<T extends object>(initial: () => T) {
       return false;
     if (unsaved) {
       setValue(value);
-      setBasis(initial());
+      setBasis(existingBasis ?? initial());
       setConflict(null);
     } else markSaved(value);
     return true;

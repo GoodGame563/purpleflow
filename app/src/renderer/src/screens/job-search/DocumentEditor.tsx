@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { JobDocumentInput, JobDocumentSection, JobWorkspaceView } from '../../../../../../core/src/model/job-search.js';
 import { Button, Field, Input, TextArea } from '../../components/ui';
-import { blankDocument, importDocument, latest, ownerTextProvenance, refKey, sameRef } from './draft';
+import { blankDocument, documentFromAnalysis, importDocument, latest, ownerTextProvenance, refKey, sameRef } from './draft';
 import type { JobApply } from './JobSearchScreen';
 import { editableJobRecord, JobDraftConflicts, useJobDraft } from './useJobDraft';
 
@@ -29,6 +29,27 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
         <Button type="button" onClick={newDocument}>
           Новое резюме или письмо
         </Button>
+        {view.analyses?.some((entry) => entry.command.kind === 'adaptResume' && entry.result.output.sections.length > 0) && (
+          <details>
+            <summary>Предложения модели</summary>
+            {view.analyses
+              .filter((entry) => entry.command.kind === 'adaptResume' && entry.result.output.sections.length > 0)
+              .map((entry) => (
+                <Button
+                  type="button"
+                  key={entry.id}
+                  onClick={() => {
+                    const command = entry.command;
+                    if (command.kind !== 'adaptResume') return;
+                    const base = view.documents.find((document) => sameRef(document, command.resume));
+                    if (chooseDraft(documentFromAnalysis(entry, base?.title ?? 'Резюме'), true)) setSelected('');
+                  }}
+                >
+                  {entry.result.output.summary}
+                </Button>
+              ))}
+          </details>
+        )}
         {view.documents.length === 0 && (
           <p className="job-muted">Создайте первое резюме или импортируйте текст. Один опыт можно использовать в нескольких вариантах.</p>
         )}
@@ -274,6 +295,9 @@ export function DocumentEditor({ view, apply }: { view: JobWorkspaceView; apply:
               </p>
             )}
             <h3>{saved.title}</h3>
+            {saved.source === 'model' && (
+              <p className="job-muted">Текст подготовлен из сохранённого предложения модели. Формулировки и факты проверяются отдельно.</p>
+            )}
             {saved.sections.map((item, index) => (
               <article key={index} className={checked.changedSections.includes(index) && saved.base ? 'job-changed' : ''}>
                 <h4>

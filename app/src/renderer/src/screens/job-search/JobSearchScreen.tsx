@@ -5,15 +5,17 @@ import { ProfileEditor, ExperienceEditor } from './ProfileEditors';
 import { DocumentEditor } from './DocumentEditor';
 import { TemplateEditor } from './TemplateEditor';
 import { executeJobCommand } from './operations';
+import { AnalysisPanel } from './AnalysisPanel';
 import './job-search.css';
 
 export type JobApply = (command: JobCommandInput) => Promise<JobVersionRef | null>;
-type Tab = 'profile' | 'experience' | 'documents' | 'platforms' | 'history';
+type Tab = 'profile' | 'experience' | 'documents' | 'platforms' | 'analysis' | 'history';
 const tabs: { id: Tab; label: string }[] = [
   { id: 'profile', label: 'Поиск' },
   { id: 'experience', label: 'Мой опыт' },
   { id: 'documents', label: 'Резюме и письма' },
   { id: 'platforms', label: 'Площадки' },
+  { id: 'analysis', label: 'Помощь модели' },
   { id: 'history', label: 'История' },
 ];
 const actions: Record<string, string> = {
@@ -22,6 +24,11 @@ const actions: Record<string, string> = {
   saveDocument: 'Версия документа',
   saveExportTemplate: 'Поля площадки',
   exportDocument: 'Экспорт документа',
+  evaluateVacancy: 'Оценка вакансии',
+  adaptResume: 'Предложение резюме',
+  interpretProfile: 'Структура заметок',
+  proposeSource: 'Предложение подключения',
+  'reuse-analysis': 'Повторное использование анализа',
 };
 
 /** A new project resets every editor; an old pending read cannot populate the next project. */
@@ -150,6 +157,13 @@ function Workspace({ projectId, api }: { projectId: string; api: JobSearchApi })
                   </p>
                 </section>
                 <TemplateEditor view={view} apply={apply} />
+              </div>
+              <div hidden={tab !== 'analysis'}>
+                <AnalysisPanel
+                  view={view}
+                  apply={apply}
+                  onUse={(entry) => setTab(entry.command.kind === 'interpretProfile' ? 'profile' : 'documents')}
+                />
               </div>
               {tab === 'history' && (
                 <section className="job-panel">
