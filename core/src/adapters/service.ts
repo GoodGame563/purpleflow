@@ -955,7 +955,10 @@ export class AdapterService implements AdapterOperations {
     if (!creating && key !== (record.domainTargetKey ?? null)) throw new AdapterServiceError('JOB_TARGET_UNAVAILABLE');
     if (key === null) return null;
     for (const candidate of this.journal.list()) {
-      if (candidate.row.key === record.row.key || !holdsEquivalent(candidate)) continue;
+      // A host-qualified provider/account/vacancy target is also held by a known application success.
+      // Ordinary successful writes without that private target key keep their existing behavior.
+      const applied = candidate.access === 'write' && candidate.row.state === 'succeeded' && !!candidate.domainTargetKey;
+      if (candidate.row.key === record.row.key || (!holdsEquivalent(candidate) && !applied)) continue;
       let target: string | null;
       try {
         target = candidate.domainTargetKey ?? this.ports.jobTargets!.legacy(candidate);

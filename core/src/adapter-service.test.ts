@@ -1613,14 +1613,16 @@ test('qualified job target holds across resume versions, connection aliases, pro
   assert.equal((await service.list(owner)).length, 1);
 });
 
-test('known job success permits a new material version and the private target key is immutable', async (t) => {
+test('known job success holds a new material version, alias and project while its private target key is immutable', async (t) => {
   const f = fixture(t, 'automatic');
   await f.service.close();
-  const service = f.createService({ jobTargets: jobResolver });
+  let service = f.createService({ jobTargets: jobResolver });
   t.after(() => service.close());
   const first = await service.submit(owner, jobCall('job-success'));
   assert.equal(first.state, 'succeeded');
-  assert.equal((await service.submit(owner, jobCall('job-new-material', 'resume-v2'))).state, 'succeeded');
+  await assert.rejects(service.submit(owner, jobCall('job-new-material', 'resume-v2')), /JOB_TARGET_CONFLICT/);
+  assert.equal((await service.submit(owner, jobCall('job-success'))).key, first.key, 'The same intent remains accessible');
+  assert.equal((await service.reconcile(owner, first.key)).state, 'succeeded');
   const journal = (service as unknown as { journal: AdapterJournal }).journal;
   const record = journal.get(first.key);
   assert.equal(record.domainTargetKey, jobTarget);
@@ -1630,6 +1632,36 @@ test('known job success permits a new material version and the private target ke
     (error) => error instanceof AdapterJournalError && error.code === 'JOURNAL_CORRUPT',
   );
   assert.equal(journal.get(first.key).domainTargetKey, jobTarget);
+  await service.close();
+  service = f.createService({ jobTargets: jobResolver });
+  const alias = randomUUID();
+  f.connection.rights.push({ ...f.connection.rights[0], connectionId: alias });
+  new AdapterPolicyStore(f.profile).write('project-b', { version: 1, epoch: 1, git: {}, trade: [] });
+  await assert.rejects(
+    service.submit({ ...owner, project: 'project-b' }, { ...jobCall('job-new-qualification', 'resume-v3'), connectionId: alias }),
+    (error) => error instanceof AdapterServiceError && error.code === 'JOB_TARGET_CONFLICT' && !String(error).includes(owner.project),
+  );
+  assert.equal(f.effects(), 1);
+});
+
+test('known reconciled job success holds another intent while generic successful writes are not reclassified', async (t) => {
+  const f = fixture(t, 'automatic', false, true, false, true, false, false, false, true);
+  await f.service.close();
+  const service = f.createService({ jobTargets: jobResolver });
+  t.after(() => service.close());
+  const first = await service.submit(owner, jobCall('pending-job'));
+  assert.equal(first.state, 'unknown');
+  assert.equal((await service.reconcile(owner, first.key)).state, 'succeeded');
+  await assert.rejects(service.submit(owner, jobCall('after-status-new-cv', 'resume-v2')), /JOB_TARGET_CONFLICT/);
+  assert.equal(f.effects(), 1);
+
+  const ordinary = fixture(t, 'automatic');
+  assert.equal((await ordinary.service.submit(owner, jobCall('ordinary-success'))).state, 'succeeded');
+  await ordinary.service.close();
+  const qualified = ordinary.createService({ jobTargets: jobResolver });
+  t.after(() => qualified.close());
+  assert.equal((await qualified.submit(owner, jobCall('first-qualified-job', 'resume-v2'))).state, 'succeeded');
+  assert.equal(ordinary.effects(), 2, 'An arbitrary historical script is not invented as a qualified application');
 });
 
 test('legacy unresolved job identity cannot be skipped when a new qualified intent changes materials', async (t) => {
