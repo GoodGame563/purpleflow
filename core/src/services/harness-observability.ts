@@ -192,7 +192,10 @@ export function projectHarnessRun(run: HarnessRun, now = Date.now()) {
       const observed = observedTimes(work, wait);
       const queuedAt = row.observation?.queuedAt;
       const queueKnown = Number.isFinite(timestamp(queuedAt));
-      const complete = row.observation?.complete === true && queueKnown && rowEnd !== null;
+      // A measured terminal row has no open interval to extend, even when its attempt boundary was never captured.
+      const closedRow =
+        terminal(row.status) && row.observation?.current.status === row.status && Number.isFinite(timestamp(row.observation.current.at));
+      const complete = row.observation?.complete === true && queueKnown && (rowEnd !== null || closedRow);
       const finished = timestamp(row.finishedAt);
       const elapsedEnd = Number.isFinite(finished) ? Math.min(finished, rowEnd ?? finished) : rowEnd;
       const receipt = row.agentExecution?.backend === 'purpleflow-codex-v1' ? row.agentExecution : undefined;
