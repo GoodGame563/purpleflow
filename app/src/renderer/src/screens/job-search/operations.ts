@@ -12,7 +12,7 @@ export async function executeJobCommand(
   refreshFailed: boolean;
 }> {
   const result = await api.applyJobSearchCommand(projectId, { ...command, expectedRevision: revision });
-  if (!result.ok && result.code !== 'conflict') return { result, view: null, refreshFailed: false };
+  if (!result.ok && result.code !== 'conflict' && !result.refreshRequired) return { result, view: null, refreshFailed: false };
   try {
     return { result, view: await api.getJobSearchWorkspace(projectId), refreshFailed: false };
   } catch {

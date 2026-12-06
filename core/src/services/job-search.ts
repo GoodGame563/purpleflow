@@ -17,6 +17,8 @@ import type {
 import type { JobAnalysisVacancy, JobModelPort } from '../model/job-search-analysis.js';
 import { analyzeJobCommand, JobFeatureUnavailable, originalJobExecution } from './job-search-analysis-service.js';
 import { JobSearchModelBridge } from './job-search-modelbridge.js';
+import type { JobApplicationPort } from '../model/job-search-applications.js';
+import { JobApplications, JobApplicationUnavailable } from './job-search-applications.js';
 import { JobRevisionConflict, JobSearchStore } from './job-search-store.js';
 import { assertModelDocumentOrigin, flag, integer, list, object, oneOf, ref, text } from './job-search-validation.js';
 
@@ -38,17 +40,25 @@ export interface JobSearchDependencies {
   getVacancy?: (projectId: string, reference: JobVacancyRef) => Promise<JobAnalysisVacancy>;
   /** Read retained normalized records only. Opening the editor does not initiate a network import. */
   listVacancies?: (projectId: string) => Promise<JobAnalysisVacancy[]>;
+  applications?: JobApplicationPort;
 }
 
 /** Owner GUI service. Agent access requires a separate ACL-filtered projection, never this API. */
 export class JobSearchService implements JobSearchApi {
   private store: JobSearchStore;
   private model: JobSearchModelBridge | undefined;
+  private applications: JobApplications;
   constructor(
     dataDir: string,
     private deps: JobSearchDependencies,
   ) {
     this.store = new JobSearchStore(dataDir);
+    this.applications = new JobApplications(this.store, {
+      port: deps.applications,
+      getVacancy: deps.getVacancy,
+      authorize: deps.assertProject,
+      now: deps.now,
+    });
     try {
       if (deps.model) {
         const model = deps.model;
@@ -90,6 +100,7 @@ export class JobSearchService implements JobSearchApi {
         connections = { state: 'unavailable', reason: 'Источник временно недоступен. Сохранённые профиль, опыт и документы доступны.' };
       }
     }
+    const applications = await this.applications.view(projectId, data);
     await this.deps.assertProject(projectId);
     return {
       ...data,
@@ -99,6 +110,7 @@ export class JobSearchService implements JobSearchApi {
       previews: data.documents.map((doc) => previewJobDocument(data, doc)),
       connections,
       vacancies,
+      applications,
       model: {
         state: this.model ? 'available' : 'unavailable',
         reason: this.model
@@ -119,6 +131,8 @@ export class JobSearchService implements JobSearchApi {
           this.deps.assertProject(projectId),
         );
       }
+      if (['prepareApplication', 'submitApplication', 'decideApplication', 'reconcileApplication'].includes(String(row.kind)))
+        return await this.applications.command(projectId, expectedRevision, row);
       const { revision, result } = this.store.update(projectId, expectedRevision, (data) => {
         const kind = oneOf(row.kind, ['saveProfile', 'saveFact', 'saveDocument', 'saveExportTemplate', 'exportDocument']);
         let reference: JobVersionRef | null;
@@ -147,13 +161,25 @@ export class JobSearchService implements JobSearchApi {
       try {
         await this.deps.assertProject(projectId);
       } catch {
-        return { ok: false, revision: 0, code: 'forbidden', message: 'Доступ к проекту отозван. Результат не прикреплён.' };
+        return {
+          ok: false,
+          revision: 0,
+          code: 'forbidden',
+          message: 'Доступ к проекту отозван. Обновите состояние проекта.',
+          refreshRequired: true,
+        };
       }
       return {
         ok: false,
         revision: this.store.read(projectId).revision,
-        code: error instanceof JobRevisionConflict ? 'conflict' : error instanceof JobFeatureUnavailable ? 'unavailable' : 'invalid',
+        code:
+          error instanceof JobRevisionConflict
+            ? 'conflict'
+            : error instanceof JobFeatureUnavailable || error instanceof JobApplicationUnavailable
+              ? 'unavailable'
+              : 'invalid',
         message: error instanceof Error ? error.message : 'Не удалось сохранить изменение',
+        ...(error instanceof JobApplicationUnavailable && error.refreshRequired ? { refreshRequired: true } : {}),
       };
     }
   }

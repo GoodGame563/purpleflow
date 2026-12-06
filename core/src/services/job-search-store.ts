@@ -6,7 +6,7 @@ import type { JobDocumentInput, JobWorkspaceData } from '../model/job-search.js'
 import type { JobAnalysisHistory } from '../model/job-search-analysis.js';
 import { assertModelDocumentOrigin, checkWorkspace, object } from './job-search-validation.js';
 
-const VERSION = 4;
+const VERSION = 5;
 export const emptyJobWorkspace = (): JobWorkspaceData => ({
   profiles: [],
   facts: [],
@@ -14,6 +14,7 @@ export const emptyJobWorkspace = (): JobWorkspaceData => ({
   templates: [],
   history: [],
   analyses: [],
+  preparedApplications: [],
 });
 export class JobRevisionConflict extends Error {}
 
@@ -21,7 +22,12 @@ export class JobRevisionConflict extends Error {}
  * Reclassify only records with real CV lineage; never invent lineage or confirm their contents. */
 function migrateWorkspace(value: unknown, fromVersion: number): JobWorkspaceData {
   const old = object(value);
-  const migrated: Record<string, unknown> = { ...old, templates: old.templates ?? [], analyses: old.analyses ?? [] };
+  const migrated: Record<string, unknown> = {
+    ...old,
+    templates: old.templates ?? [],
+    analyses: old.analyses ?? [],
+    preparedApplications: old.preparedApplications ?? [],
+  };
   if (fromVersion === 3 && Array.isArray(migrated.documents) && Array.isArray(migrated.analyses)) {
     const analyses = migrated.analyses as JobAnalysisHistory[];
     for (const raw of migrated.documents) {
@@ -81,7 +87,7 @@ export class JobSearchStore {
       );
       return null;
     }
-    if (version !== 1 && version !== 2 && version !== 3 && version !== VERSION) {
+    if (version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== VERSION) {
       this.db.close();
       throw new Error('Версия данных поиска работы не поддерживается');
     }

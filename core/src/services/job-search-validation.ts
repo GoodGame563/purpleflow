@@ -1,40 +1,10 @@
 import type { JobDocumentInput, JobWorkspaceData } from '../model/job-search.js';
 import type { JobAnalysisHistory } from '../model/job-search-analysis.js';
+import { assertPreparedApplications } from './job-search-applications-validation.js';
 
-export function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Ожидался объект');
-  return value as Record<string, unknown>;
-}
-export function text(value: unknown, name: string, empty = false): string {
-  if (typeof value !== 'string' || value.length > 100_000 || (!empty && !value.trim())) throw new Error(`Проверьте поле «${name}»`);
-  return value;
-}
-export function integer(value: unknown): number {
-  if (!Number.isSafeInteger(value) || Number(value) < 0) throw new Error('Некорректная версия');
-  return Number(value);
-}
-export function list(value: unknown): unknown[] {
-  if (!Array.isArray(value) || value.length > 10_000) throw new Error('Некорректный список');
-  return value;
-}
-function storedList(value: unknown): unknown[] {
-  if (!Array.isArray(value)) throw new Error('Повреждён список в хранилище');
-  return value;
-}
-export function flag(value: unknown): boolean {
-  if (typeof value !== 'boolean') throw new Error('Требуется явный выбор');
-  return value;
-}
-export function oneOf<T extends string>(value: unknown, values: readonly T[]): T {
-  if (typeof value !== 'string' || !values.includes(value as T)) throw new Error('Неподдерживаемое значение');
-  return value as T;
-}
-export function ref(value: unknown): { id: string; version: number } {
-  const row = object(value);
-  const version = integer(row.version);
-  if (version < 1) throw new Error('Некорректная версия');
-  return { id: text(row.id, 'ID'), version };
-}
+import { object, text, integer, storedList, flag, oneOf, ref } from './job-search-values.js';
+export { object, text, integer, list, storedList, flag, oneOf, ref } from './job-search-values.js';
+
 export function assertModelDocumentOrigin(document: JobDocumentInput, analyses: JobAnalysisHistory[]): void {
   if (document.source !== 'model' && document.analysisKey === undefined) return;
   const origin = analyses.find((entry) => entry.result.key === document.analysisKey);
@@ -222,4 +192,5 @@ export function checkWorkspace(value: unknown): asserts value is JobWorkspaceDat
   for (const document of typed.documents) {
     assertModelDocumentOrigin(document, typed.analyses);
   }
+  assertPreparedApplications(typed);
 }
