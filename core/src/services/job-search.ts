@@ -1,4 +1,4 @@
-import { resolveJobVersion, previewJobDocument, exportJobDocument } from './job-search-documents.js';
+import { resolveJobVersion, previewJobDocument, exportJobDocument, hashJobValue } from './job-search-documents.js';
 import { randomUUID } from 'node:crypto';
 import type {
   JobCommand,
@@ -21,6 +21,10 @@ import type { JobApplicationPort } from '../model/job-search-applications.js';
 import { JobApplications, JobApplicationUnavailable } from './job-search-applications.js';
 import { JobRevisionConflict, JobSearchStore } from './job-search-store.js';
 import { assertModelDocumentOrigin, flag, integer, list, object, oneOf, ref, text } from './job-search-validation.js';
+import type { JobSourceRecord, JobSourceRef, JobSourceWorkspaceDependencies } from '../model/job-search-source-workspace.js';
+import { JobSourceCommands } from './job-search-source-commands.js';
+import { JOB_SOURCE_OPERATIONS } from '../model/job-search-source-workspace.js';
+import { JobSourceWorkspaceError, validateJobSourceRecord } from './job-search-source-workspace.js';
 
 function next<T extends JobVersionRef>(items: T[], input: Record<string, unknown>): JobVersionRef {
   if (input.id === undefined) return { id: randomUUID(), version: 1 };
@@ -41,6 +45,7 @@ export interface JobSearchDependencies {
   /** Read retained normalized records only. Opening the editor does not initiate a network import. */
   listVacancies?: (projectId: string) => Promise<JobAnalysisVacancy[]>;
   applications?: JobApplicationPort;
+  sources?: Partial<Omit<JobSourceWorkspaceDependencies, 'assertProject' | 'getSourceProposal'>>;
 }
 
 /** Owner GUI service. Agent access requires a separate ACL-filtered projection, never this API. */
@@ -48,11 +53,60 @@ export class JobSearchService implements JobSearchApi {
   private store: JobSearchStore;
   private model: JobSearchModelBridge | undefined;
   private applications: JobApplications;
+  private sources: JobSourceCommands;
   constructor(
     dataDir: string,
     private deps: JobSearchDependencies,
   ) {
     this.store = new JobSearchStore(dataDir);
+    const unavailable = {
+      state: 'unavailable' as const,
+      reason: 'Проверка операций источника ещё не подключена. Откройте настройки подключений.',
+      manualStep: null,
+    };
+    this.sources = new JobSourceCommands(
+      this.store,
+      {
+        assertProject: (id) => deps.assertProject(id),
+        listSourceOptions: async (...args) => (deps.sources?.listSourceOptions ? deps.sources.listSourceOptions(...args) : unavailable),
+        getQualifiedJobOperation: async (...args) =>
+          deps.sources?.getQualifiedJobOperation ? deps.sources.getQualifiedJobOperation(...args) : unavailable,
+        prepareSourcePackage: async (id, request) => {
+          await deps.assertProject(id);
+          const current = this.store.read(id).data.sourceWorkspace;
+          const latest = current.links.filter((item) => item.kind === 'task' && item.requestKey === request.requestKey).at(-1);
+          if (
+            !latest ||
+            latest.kind !== 'task' ||
+            latest.state !== 'requested' ||
+            latest.source.id !== request.source.id ||
+            latest.source.version !== request.source.version ||
+            latest.reason !== request.reason
+          )
+            return {
+              state: 'unknown',
+              reason: 'Состояние запроса подготовки изменилось. Сверьте тот же запрос; повторный запуск не выдан.',
+            };
+          if (current.sources.some((source) => source.id === request.source.id && source.version > request.source.version))
+            return { state: 'unavailable', reason: 'Настройки источника изменились до выдачи задачи. Сохранённый запрос не запущен.' };
+          return deps.sources?.prepareSourcePackage
+            ? deps.sources.prepareSourcePackage(id, request)
+            : { state: 'unavailable', reason: 'Подготовка пакета через штатную задачу пока не подключена.' };
+        },
+        lookupSourcePackageTask: async (...args) =>
+          deps.sources?.lookupSourcePackageTask
+            ? deps.sources.lookupSourcePackageTask(...args)
+            : { state: 'unavailable', reason: 'Сверка задачи подготовки пока не подключена.' },
+        getSourceProposal: async (id, analysisKey) => {
+          await deps.assertProject(id);
+          const entry = this.store.read(id).data.analyses.find((item) => item.result.key === analysisKey);
+          if (!entry || entry.command.kind !== 'proposeSource') throw new Error('Сохранённое предложение подключения не найдено');
+          const operations = entry.command.operations.map((value) => oneOf(value, JOB_SOURCE_OPERATIONS));
+          return { projectId: id, kind: 'proposeSource', key: entry.result.key, address: entry.command.url, operations };
+        },
+      },
+      () => this.now(),
+    );
     this.applications = new JobApplications(this.store, {
       port: deps.applications,
       getVacancy: deps.getVacancy,
@@ -80,6 +134,42 @@ export class JobSearchService implements JobSearchApi {
     return this.deps.now?.() ?? new Date().toISOString();
   }
 
+  /** Trusted host DI only; not part of JobSearchApi/CoreApi/IPC. No full view or host port is invoked. */
+  async listCurrentJobSources(projectId: string): Promise<readonly JobSourceRecord[]> {
+    text(projectId, 'Проект');
+    await this.deps.assertProject(projectId);
+    const snapshot = () => {
+      const records = new Map<string, JobSourceRecord>();
+      for (const source of this.store.read(projectId).data.sourceWorkspace.sources) {
+        if (!records.has(source.id) || records.get(source.id)!.version < source.version) records.set(source.id, source);
+      }
+      return Object.freeze([...records.values()].map(validateJobSourceRecord));
+    };
+    const result = snapshot();
+    await this.deps.assertProject(projectId);
+    if (JSON.stringify(result) !== JSON.stringify(snapshot()))
+      throw new JobSourceWorkspaceError('stale', 'Источники изменились во время проверки доступа. Повторите чтение.');
+    return result;
+  }
+
+  /** Exact historical lookup for a host resolver. New operations must additionally match listCurrentJobSources. */
+  async getJobSourceRecord(projectId: string, reference: JobSourceRef): Promise<JobSourceRecord | null> {
+    text(projectId, 'Проект');
+    await this.deps.assertProject(projectId);
+    const requested = ref(reference);
+    const source = this.store
+      .read(projectId)
+      .data.sourceWorkspace.sources.find((item) => item.id === requested.id && item.version === requested.version);
+    const result = source ? validateJobSourceRecord(source) : null;
+    await this.deps.assertProject(projectId);
+    const current = this.store
+      .read(projectId)
+      .data.sourceWorkspace.sources.find((item) => item.id === requested.id && item.version === requested.version);
+    if (JSON.stringify(result) !== JSON.stringify(current ? validateJobSourceRecord(current) : null))
+      throw new JobSourceWorkspaceError('stale', 'Версия источника изменилась во время проверки доступа. Повторите чтение.');
+    return result;
+  }
+
   async getJobSearchWorkspace(projectId: string): Promise<JobWorkspaceView> {
     text(projectId, 'Проект');
     await this.deps.assertProject(projectId);
@@ -101,7 +191,10 @@ export class JobSearchService implements JobSearchApi {
       }
     }
     const applications = await this.applications.view(projectId, data);
+    const sourceWorkspaceView = await this.sources.service.projectView(projectId, data.sourceWorkspace);
     await this.deps.assertProject(projectId);
+    if (hashJobValue(this.store.read(projectId).data.sourceWorkspace) !== hashJobValue(data.sourceWorkspace))
+      throw new JobSourceWorkspaceError('stale', 'Настройки или подтверждения источников изменились во время чтения. Обновите снимок.');
     return {
       ...data,
       analyses: data.analyses.map((entry) => ({ ...entry, result: originalJobExecution(entry.result) })),
@@ -111,6 +204,7 @@ export class JobSearchService implements JobSearchApi {
       connections,
       vacancies,
       applications,
+      sourceWorkspaceView,
       model: {
         state: this.model ? 'available' : 'unavailable',
         reason: this.model
@@ -126,6 +220,23 @@ export class JobSearchService implements JobSearchApi {
     try {
       const row = object(command);
       const expectedRevision = integer(row.expectedRevision);
+      if (
+        ['saveSource', 'selectSourceConnection', 'qualifySource', 'linkSourceProposal', 'prepareSourcePackage'].includes(String(row.kind))
+      ) {
+        if (
+          row.kind === 'prepareSourcePackage' &&
+          (!this.deps.sources?.prepareSourcePackage || !this.deps.sources.lookupSourcePackageTask)
+        ) {
+          const source = ref(row.source);
+          const prior = this.store
+            .read(projectId)
+            .data.sourceWorkspace.links.some(
+              (item) => item.kind === 'task' && item.source.id === source.id && item.source.version === source.version,
+            );
+          if (!prior) throw new JobFeatureUnavailable('Подготовка пакета через штатную задачу пока не подключена. Запрос не создан.');
+        }
+        return await this.sources.command(projectId, expectedRevision, row);
+      }
       if (['evaluateVacancy', 'adaptResume', 'interpretProfile', 'proposeSource'].includes(String(row.kind))) {
         return await analyzeJobCommand(this.store, this.model, this.deps.getVacancy, projectId, expectedRevision, row, () =>
           this.deps.assertProject(projectId),
@@ -173,9 +284,11 @@ export class JobSearchService implements JobSearchApi {
         ok: false,
         revision: this.store.read(projectId).revision,
         code:
-          error instanceof JobRevisionConflict
+          error instanceof JobRevisionConflict || (error instanceof JobSourceWorkspaceError && error.code === 'stale')
             ? 'conflict'
-            : error instanceof JobFeatureUnavailable || error instanceof JobApplicationUnavailable
+            : error instanceof JobFeatureUnavailable ||
+                error instanceof JobApplicationUnavailable ||
+                (error instanceof JobSourceWorkspaceError && error.code === 'unavailable')
               ? 'unavailable'
               : 'invalid',
         message: error instanceof Error ? error.message : 'Не удалось сохранить изменение',

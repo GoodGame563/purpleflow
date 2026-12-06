@@ -2,6 +2,8 @@ import type { JobDocumentInput, JobWorkspaceData } from '../model/job-search.js'
 import type { JobAnalysisHistory } from '../model/job-search-analysis.js';
 import { assertPreparedApplications } from './job-search-applications-validation.js';
 import { jobModelMeasurement } from './job-search-measurement.js';
+import { JOB_SOURCE_OPERATIONS } from '../model/job-search-source-workspace.js';
+import { validateJobSourceWorkspaceData } from './job-search-source-workspace.js';
 
 import { object, text, integer, storedList, flag, oneOf, ref } from './job-search-values.js';
 export { object, text, integer, list, storedList, flag, oneOf, ref } from './job-search-values.js';
@@ -122,7 +124,7 @@ export function checkWorkspace(value: unknown, schema5Applications = false): ass
       const url = new URL(text(command.url, 'Площадка'));
       if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
         throw new Error('Некорректный адрес сохранённой площадки');
-      storedList(command.operations).forEach((value) => oneOf(value, ['search', 'messages', 'apply', 'update-resume']));
+      storedList(command.operations).forEach((value) => oneOf(value, [...JOB_SOURCE_OPERATIONS, 'messages']));
     } else {
       if (!profileKeys.has(key(ref(command.profile)))) throw new Error('Анализ ссылается на отсутствующий профиль');
       if (kind !== 'interpretProfile') {
@@ -191,4 +193,17 @@ export function checkWorkspace(value: unknown, schema5Applications = false): ass
     assertModelDocumentOrigin(document, typed.analyses);
   }
   assertPreparedApplications(typed, schema5Applications);
+  const sourceData = validateJobSourceWorkspaceData(typed.sourceWorkspace);
+  for (const link of sourceData.links) {
+    if (link.kind !== 'proposal') continue;
+    const source = sourceData.sources.find((item) => item.id === link.source.id && item.version === link.source.version)!;
+    const analysis = typed.analyses.find((item) => item.result.key === link.proposalKey);
+    if (
+      !analysis ||
+      analysis.command.kind !== 'proposeSource' ||
+      analysis.command.url !== source.address ||
+      JSON.stringify([...analysis.command.operations].sort()) !== JSON.stringify([...source.desiredOperations].sort())
+    )
+      throw new Error('Предложение источника не соответствует сохранённым адресу и операциям');
+  }
 }

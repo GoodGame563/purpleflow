@@ -1,6 +1,7 @@
 import type { JobAnalysisRequest, JobAnalysisTask, JobAnalysisVacancy } from '../model/job-search-analysis.js';
 import type { JobDocument, JobProfile } from '../model/job-search.js';
 import { flag, list, object, oneOf, ref, text } from './job-search-validation.js';
+import { JOB_SOURCE_OPERATIONS } from '../model/job-search-source-workspace.js';
 
 /** Closed projection: an extra property in a stored/imported DTO cannot reach a model or its cache key. */
 export function projectJobAnalysis(value: unknown): JobAnalysisRequest {
@@ -75,7 +76,7 @@ export function projectJobAnalysis(value: unknown): JobAnalysisRequest {
     const url = new URL(text(raw.url, 'Площадка'));
     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash)
       throw new Error('Адрес площадки должен быть HTTPS без секретов и параметров');
-    task = { kind, url: url.href, operations: list(raw.operations).map((v) => oneOf(v, ['search', 'messages', 'apply', 'update-resume'])) };
+    task = { kind, url: url.href, operations: list(raw.operations).map((v) => oneOf(v, [...JOB_SOURCE_OPERATIONS, 'messages'])) };
   } else if (kind === 'profile-interpretation') task = { kind, profile: profile(raw.profile) };
   else if (kind === 'vacancy-evaluation') task = { kind, profile: profile(raw.profile), vacancy: vacancy(raw.vacancy) };
   else

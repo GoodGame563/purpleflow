@@ -10,6 +10,7 @@ import { DocumentEditor } from './DocumentEditor';
 import { TemplateEditor } from './TemplateEditor';
 import { mergeJobDraft } from './useJobDraft';
 import { ApplicationPanel } from './Applications';
+import { SourceHistory } from './SourceOnboarding';
 
 test('successful create retains its identity when refresh fails so editors continue the saved record', async () => {
   let writes = 0;
@@ -108,6 +109,37 @@ test('prepared card renders exact vacancy identity and safe sole receipt link', 
   assert.match(html, /https:\/\/synthetic.example\/receipt\/a/);
   workspace.items[0].operation!.url = 'javascript:alert(1)';
   assert.ok(!renderToStaticMarkup(createElement(ApplicationPanel, props)).includes('javascript:'));
+});
+
+test('source history keeps previous version and unknown preparation visible without claiming current authority', () => {
+  const source = {
+    id: 'old-source',
+    version: 1,
+    address: 'https://synthetic.example/',
+    desiredOperations: ['search'] as const,
+    existingConnectionId: null,
+  };
+  const html = renderToStaticMarkup(
+    createElement(SourceHistory, {
+      data: {
+        sources: [source],
+        links: [
+          {
+            kind: 'task',
+            source: { id: source.id, version: 1 },
+            requestKey: 'original-request',
+            task: null,
+            state: 'unknown',
+            reason: 'New source',
+          },
+        ],
+      },
+    }),
+  );
+  assert.match(html, /https:\/\/synthetic.example/);
+  assert.match(html, /original-request/);
+  assert.match(html, /исход неизвестен/);
+  assert.match(html, /прежние настройки/);
 });
 test('utility buttons in all workspace forms explicitly avoid native form submission', () => {
   const view = { profiles: [], facts: [], documents: [], templates: [], history: [], previews: [] } as unknown as JobWorkspaceView;

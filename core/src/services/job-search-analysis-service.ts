@@ -4,6 +4,7 @@ import type { JobAnalysisRequest, JobAnalysisResult, JobAnalysisVacancy, JobAnal
 import { JobRevisionConflict, type JobSearchStore } from './job-search-store.js';
 import type { JobSearchModelBridge } from './job-search-modelbridge.js';
 import { flag, list, object, oneOf, ref, text } from './job-search-validation.js';
+import { JOB_SOURCE_OPERATIONS } from '../model/job-search-source-workspace.js';
 
 export class JobFeatureUnavailable extends Error {}
 export function resolveJobVersion<T extends JobVersionRef>(items: T[], reference: JobVersionRef): T {
@@ -50,7 +51,7 @@ export async function analyzeJobCommand(
   let task: JobAnalysisRequest['task'];
   if (kind === 'proposeSource') {
     const url = jobSourceUrl(raw.url);
-    const operations = list(raw.operations).map((value) => oneOf(value, ['search', 'messages', 'apply', 'update-resume']));
+    const operations = list(raw.operations).map((value) => oneOf(value, JOB_SOURCE_OPERATIONS));
     if (!operations.length) throw new Error('Выберите необходимые операции площадки');
     command = { kind, url, operations };
     task = { kind: 'adapter-proposal', url, operations };
