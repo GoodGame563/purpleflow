@@ -9,6 +9,8 @@ interface IndexEntry {
   id: string;
   runJsonPath: string;
   createdAt: string;
+  /** Source tasks may never fall back to an agent-editable worktree copy. */
+  sourcePackage?: true;
 }
 
 export function writeAtomic(file: string, data: string, options: { flush?: boolean } = {}) {
@@ -89,13 +91,21 @@ export class RunStore {
     run.updatedAt = new Date().toISOString();
     const json = JSON.stringify(run, null, 2) + '\n';
     fs.mkdirSync(path.join(this.dataDir, 'runs'), { recursive: true });
-    writeAtomic(this.backupPath(run.id), json);
+    writeAtomic(this.backupPath(run.id), json, { flush: Boolean(run.sourcePackage) });
     const file = RunStore.inProject(run) ? RunStore.runJsonPath(run) : this.backupPath(run.id);
     if (file !== this.backupPath(run.id)) writeAtomic(file, json);
     const index = this.readIndex();
     const entry = index.find((e) => e.id === run.id);
-    if (entry) entry.runJsonPath = file;
-    else index.unshift({ id: run.id, runJsonPath: file, createdAt: run.createdAt });
+    if (entry) {
+      entry.runJsonPath = file;
+      if (run.sourcePackage) entry.sourcePackage = true;
+    } else
+      index.unshift({
+        id: run.id,
+        runJsonPath: file,
+        createdAt: run.createdAt,
+        ...(run.sourcePackage ? { sourcePackage: true as const } : {}),
+      });
     this.writeIndex(index);
   }
 
@@ -109,8 +119,74 @@ export class RunStore {
    * Сперва копия в данных приложения: save пишет её всегда, а файл в рабочей копии может править агент,
    * и из него нельзя брать команды и пути. Он — для старых прогонов, у которых копии ещё нет.
    */
-  private readOf(e: { id: string; runJsonPath: string }): RunFile | null {
+  private readOf(e: { id: string; runJsonPath: string; sourcePackage?: true }): RunFile | null {
+    if (e.sourcePackage) {
+      const read = this.readProfileRun(e.id);
+      return read.state === 'found' && read.run.sourcePackage ? read.run : null;
+    }
     return this.readFile(this.backupPath(e.id)) ?? this.readFile(e.runJsonPath);
+  }
+
+  /** Host-only exact discovery, independent of index and worktree contents. No repair, migration write or fallback. */
+  readProfileRun(id: string): { state: 'missing' } | { state: 'corrupt' } | { state: 'found'; run: RunFile } {
+    if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(id)) return { state: 'corrupt' };
+    const dir = path.join(this.dataDir, 'runs'),
+      file = this.backupPath(id);
+    let fd: number | undefined;
+    try {
+      const folder = fs.lstatSync(dir);
+      const listed = fs.lstatSync(file);
+      const physical = (value: string) => (process.platform === 'win32' ? value.toLowerCase() : value);
+      if (
+        !folder.isDirectory() ||
+        folder.isSymbolicLink() ||
+        physical(fs.realpathSync.native(dir)) !== physical(path.resolve(dir)) ||
+        !listed.isFile() ||
+        listed.isSymbolicLink() ||
+        listed.nlink !== 1
+      )
+        return { state: 'corrupt' };
+      fd = fs.openSync(file, 'r');
+      const before = fs.fstatSync(fd);
+      if (before.dev !== listed.dev || before.ino !== listed.ino || before.size > 32 * 1024 * 1024) return { state: 'corrupt' };
+      const bytes = fs.readFileSync(fd);
+      const after = fs.fstatSync(fd),
+        current = fs.lstatSync(file),
+        folderAfter = fs.lstatSync(dir);
+      if (
+        before.dev !== after.dev ||
+        before.ino !== after.ino ||
+        before.size !== after.size ||
+        before.mtimeMs !== after.mtimeMs ||
+        before.ctimeMs !== after.ctimeMs ||
+        after.dev !== current.dev ||
+        after.ino !== current.ino ||
+        folder.dev !== folderAfter.dev ||
+        folder.ino !== folderAfter.ino ||
+        folderAfter.isSymbolicLink() ||
+        physical(fs.realpathSync.native(dir)) !== physical(path.resolve(dir)) ||
+        current.isSymbolicLink() ||
+        current.nlink !== 1 ||
+        bytes.length > 32 * 1024 * 1024
+      )
+        return { state: 'corrupt' };
+      const raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      if (
+        !raw ||
+        typeof raw !== 'object' ||
+        raw.id !== id ||
+        raw.version !== 2 ||
+        typeof raw.projectPath !== 'string' ||
+        !path.isAbsolute(raw.projectPath) ||
+        !Array.isArray(raw.attempts)
+      )
+        return { state: 'corrupt' };
+      return { state: 'found', run: migrateRun(raw) };
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'missing' } : { state: 'corrupt' };
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
   }
 
   /** Все сохранённые прогоны, даже если индекс битый или потерян. */

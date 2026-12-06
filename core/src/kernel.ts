@@ -69,6 +69,8 @@ export class Kernel {
   /** Очередь прогонов сейчас разбирается. */
   pumping = false;
   engine!: EngineHooks;
+  /** Private source-task admission, wired by the trusted host. Never accepted through StartRunInput. */
+  sourcePackageAuthority?: (run: RunFile) => void;
 
   readonly opts: CoreOptions;
   private memoryRuntime?: MemoryRuntime;

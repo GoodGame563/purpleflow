@@ -32,6 +32,24 @@ import { stageVisual } from './stages/visual.js';
 import { traced } from './trace.js';
 import type { AgentKind, Efforts, GateId, ReviewTarget, Role, RunFile, StartRunInput } from './types.js';
 import { DEFAULT_AGENTS, effortFor, enabledAgent } from './types.js';
+import type { JobSourceRunStart } from './model/job-search-source-run.js';
+import { JobSourceRunError, parseJobSourceRunStart, parseJobSourceRunIdentity, sameJobSourceRun } from './services/job-source-run.js';
+
+/** Synchronous final source/member admission; generic runs do not acquire a new dependency. */
+function assertSourcePackage(k: Kernel, run: RunFile): void {
+  if (!run.sourcePackage) return;
+  try {
+    parseJobSourceRunIdentity(run.sourcePackage);
+    if (run.mode !== 'task' || run.workspace !== 'worktree' || !k.sourcePackageAuthority) throw new Error('unavailable');
+    const result = k.sourcePackageAuthority(run) as unknown;
+    if (result !== undefined) {
+      if (result instanceof Promise) void result.catch(() => {});
+      throw new Error('asynchronous source admission is unavailable');
+    }
+  } catch {
+    throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
+  }
+}
 
 /** После перезапуска приложения: прогоны, оборванные посреди стадии, помечаются остановленными. */
 export async function recover(k: Kernel): Promise<void> {
@@ -82,7 +100,18 @@ export async function recover(k: Kernel): Promise<void> {
   void pump(k);
 }
 
-export async function start(k: Kernel, input: StartRunInput): Promise<string> {
+export async function start(k: Kernel, input: StartRunInput, source?: JobSourceRunStart): Promise<string> {
+  const sourceStart = source === undefined ? undefined : parseJobSourceRunStart(source);
+  if (sourceStart) {
+    if (input.mode !== 'task' || input.workspace !== 'worktree') throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
+    const previous = k.store.readProfileRun(sourceStart.id);
+    if (previous.state === 'corrupt') throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+    if (previous.state === 'found') {
+      if (!sameJobSourceRun(previous.run, sourceStart, input.projectPath)) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+      // Discovery never restarts a previously assigned task, even if its status is stopped.
+      return sourceStart.id;
+    }
+  }
   const s = k.opts.getSettings();
   // Нужны только агенты, выбранные для ролей: на машине может стоять один claude или один codex.
   // Выключенный в настройках CLI роль не выполняет: она переходит на включённый, с его моделью по умолчанию.
@@ -131,6 +160,7 @@ export async function start(k: Kernel, input: StartRunInput): Promise<string> {
   // Несколько репозиториев: у каждого своя рабочая копия на той же ветке, все — в общей папке прогона.
   // Ревью кода смотрит один репозиторий и всегда в отдельной копии: проект не переключается ни на какую ветку.
   const multi = review ? null : multiRepoOf(repo, (getProjectConfig(k, repo) ?? getProjectConfig(k, input.projectPath))?.multiRepo);
+  if (sourceStart && multi) throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
   const workspace = multi || review ? 'worktree' : (input.workspace ?? 'worktree');
   if (workspace === 'branch') {
     // В режиме «ветка» прогон занимает рабочую копию проекта целиком — второй в том же проекте ей бы помешал.
@@ -172,7 +202,7 @@ export async function start(k: Kernel, input: StartRunInput): Promise<string> {
   const queued = activeCount(k) >= maxParallel(k);
 
   const now = new Date().toISOString();
-  const id = crypto.randomUUID();
+  const id = sourceStart?.id ?? crypto.randomUUID();
   const carried = (input.attachmentPaths ?? [])
     .filter((p) => fs.existsSync(p))
     .map((p) => ({ name: path.basename(p).replace(/^\d+-/, ''), data: fs.readFileSync(p) }));
@@ -180,6 +210,7 @@ export async function start(k: Kernel, input: StartRunInput): Promise<string> {
   const run: RunFile = {
     version: RUN_VERSION,
     id,
+    ...(sourceStart ? { sourcePackage: sourceStart.identity } : {}),
     changeId,
     title: makeTitle(review ? `Ревью: ${review.label}` : input.task),
     task: input.task.trim(),
@@ -223,6 +254,16 @@ export async function start(k: Kernel, input: StartRunInput): Promise<string> {
     createdAt: now,
     updatedAt: now,
   };
+  if (sourceStart) {
+    // Another same-ID call may have completed its first save during the tool/Git awaits.
+    const previous = k.store.readProfileRun(sourceStart.id);
+    if (previous.state === 'corrupt') throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+    if (previous.state === 'found') {
+      if (!sameJobSourceRun(previous.run, sourceStart, repo)) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+      return sourceStart.id;
+    }
+  }
+  assertSourcePackage(k, run);
   if (queued) {
     k.save(run);
     k.log(
@@ -237,7 +278,8 @@ export async function start(k: Kernel, input: StartRunInput): Promise<string> {
   k.save(run);
   k.preparing.add(run.id);
   try {
-    await prepareWorkspace(k, run);
+    await prepareWorkspace(k, run, () => assertSourcePackage(k, run));
+    assertSourcePackage(k, run);
     if (k.stopping.delete(run.id)) {
       k.markStopped(run, 'Остановлено пользователем');
       return run.id;
@@ -245,6 +287,12 @@ export async function start(k: Kernel, input: StartRunInput): Promise<string> {
   } catch (e) {
     k.stopping.delete(run.id);
     // Рабочую копию создать не удалось (грязная копия, ветка уже есть…) — прогона нет, ошибка уходит в окно.
+    if (sourceStart) {
+      run.status = 'stopped';
+      run.message = 'SOURCE_TASK_UNAVAILABLE: подготовка рабочей копии не завершена. Сверьте исходную задачу.';
+      k.save(run);
+      throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
+    }
     k.store.forget(run.id);
     k.emit({ type: 'run.deleted', runId: run.id });
     throw e;
@@ -327,14 +375,16 @@ export async function pump(k: Kernel) {
 }
 
 export async function launchQueued(k: Kernel, run: RunFile) {
-  run.status = 'running';
-  run.message = undefined;
-  k.save(run);
   k.preparing.add(run.id);
   try {
-    if (run.workspacePending) await prepareWorkspace(k, run);
+    assertSourcePackage(k, run);
+    run.status = 'running';
+    run.message = undefined;
+    k.save(run);
+    if (run.workspacePending) await prepareWorkspace(k, run, () => assertSourcePackage(k, run));
     // Продолжение после перезапуска приложения: в режиме «ветка» проект могли переключить на другую ветку.
     else await ensureOnBranch(k, run);
+    assertSourcePackage(k, run);
     if (k.deleted.has(run.id)) return;
     if (k.stopping.delete(run.id)) return k.markStopped(run, 'Остановлено пользователем');
   } catch (e) {
@@ -516,10 +566,12 @@ export async function drive(k: Kernel, run: RunFile) {
   k.driving.add(run.id);
   k.live.set(run.id, run);
   k.stopping.delete(run.id);
-  // Продолжение старого прогона: файлов окружения в worktree могло ещё не быть.
-  copyEnvFiles(k, run);
   try {
+    assertSourcePackage(k, run);
+    // Продолжение старого прогона: файлов окружения в worktree могло ещё не быть.
+    copyEnvFiles(k, run);
     while (run.status === 'running') {
+      assertSourcePackage(k, run);
       // «Стоп» между стадиями убивать некого — иначе он потерялся бы, а следующая стадия пошла как ни в чём не бывало.
       k.checkStop(run);
       if (isGate(run.next)) {

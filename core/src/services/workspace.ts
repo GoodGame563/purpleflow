@@ -19,8 +19,9 @@ export function diffBase(k: Kernel, run: RunFile): string {
 }
 
 /** Рабочая копия прогона: worktree или новая ветка в проекте, OpenSpec, файлы окружения. Для очереди — в момент старта. */
-export async function prepareWorkspace(k: Kernel, run: RunFile) {
+export async function prepareWorkspace(k: Kernel, run: RunFile, beforeMutation?: () => void) {
   const tools = await k.tools(['git', 'openspec']);
+  beforeMutation?.();
   const git = new Git(tools.git, k.opts.env);
   if (run.workspace === 'branch') {
     // Чужие незакоммиченные правки попали бы в коммит прогона — поэтому только с чистой копией.
