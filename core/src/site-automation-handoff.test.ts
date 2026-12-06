@@ -91,7 +91,8 @@ const code = (expected: SiteHandoffError['code']) => (error: unknown) => error i
 test('real parsed login/OTP/CAPTCHA halts commit exact pins and idempotently project one existing participation request', async () => {
   const f = await fixture();
   for (const reason of ['login', 'otp', 'captcha']) {
-    const checkpoint = f.checkpoints.commitHalt('project-a', reason, 0, pins(reason));
+    const brief = await f.wizard.saveSiteAutomation('project-a', { url: f.brief.url, goal: reason, operations: f.brief.operations }, 0);
+    const checkpoint = f.checkpoints.commitHalt('project-a', brief.id, 0, pins(reason));
     const request = observeHalt(f.checkpoints, 'project-a', checkpoint.ref, f.journal.participation, 100);
     const repeated = observeHalt(f.checkpoints, 'project-a', checkpoint.ref, f.journal.participation, 101);
     assert.deepEqual(repeated.ref, request.ref);
@@ -101,13 +102,13 @@ test('real parsed login/OTP/CAPTCHA halts commit exact pins and idempotently pro
     assert.equal(request.blocker.policyHash, checkpoint.pins.policyHash);
     assert.equal(request.blocker.scheduleId, checkpoint.pins.scheduleId);
     assert.equal(checkpoint.reason, reason);
-    assert.deepEqual(f.checkpoints.commitHalt('project-a', reason, checkpoint.ref.expectedRevision, pins(reason)), checkpoint);
+    assert.deepEqual(f.checkpoints.commitHalt('project-a', brief.id, checkpoint.ref.expectedRevision, pins(reason)), checkpoint);
   }
   assert.equal(f.journal.participation.list('project-a', 102).length, 3);
 });
 test('restart in the checkpoint-to-request gap recovers the same checkpoint and ref without another effect or request', async () => {
   const f = await fixture();
-  const checkpoint = f.checkpoints.commitHalt('project-a', 'automation', 0, pins());
+  const checkpoint = f.checkpoints.commitHalt('project-a', f.brief.id, 0, pins());
   close(f.checkpoints);
   close(f.journal);
   const first = new SiteHandoffCheckpoints(f.dir, f.guard);
@@ -129,8 +130,13 @@ test('restart in the checkpoint-to-request gap recovers the same checkpoint and 
 });
 test('new run and changed rights/script pins supersede the old request and reject stale CAS/reference', async () => {
   const f = await fixture();
-  const a = f.checkpoints.commitHalt('project-a', 'automation', 0, pins());
+  const a = f.checkpoints.commitHalt('project-a', f.brief.id, 0, pins());
   const original = observeHalt(f.checkpoints, 'project-a', a.ref, f.journal.participation, 100);
+  await f.wizard.saveSiteAutomation(
+    'project-a',
+    { id: f.brief.id, url: f.brief.url, goal: 'Обновлённая заявка', operations: f.brief.operations },
+    1,
+  );
   const nextPins = {
     ...pins(),
     briefRevision: 2,
@@ -138,27 +144,27 @@ test('new run and changed rights/script pins supersede the old request and rejec
     policyHash: hash('new-policy'),
     link: { ...pins().link, runId: 'run-2', executionId: 'execution-2' },
   };
-  const b = f.checkpoints.commitHalt('project-a', 'automation', 1, nextPins);
+  const b = f.checkpoints.commitHalt('project-a', f.brief.id, 1, nextPins);
   assert.notEqual(a.ref.checkpointId, b.ref.checkpointId);
   assert.equal(b.sourceSeq, 2);
   const replacement = observeHalt(f.checkpoints, 'project-a', b.ref, f.journal.participation, 101);
   assert.notEqual(replacement.ref.id, original.ref.id);
   assert.equal(f.journal.participation.list('project-a', 102).find((row) => row.ref.id === original.ref.id)?.state, 'superseded');
   assert.throws(() => observeHalt(f.checkpoints, 'project-a', a.ref, f.journal.participation, 103), code('STALE'));
-  assert.throws(() => f.checkpoints.commitHalt('project-a', 'automation', 1, pins()), code('STALE'));
+  assert.throws(() => f.checkpoints.commitHalt('project-a', f.brief.id, 1, pins()), code('STALE'));
   assert.throws(
-    () => f.checkpoints.commitHalt('project-a', 'automation', 2, pins()),
+    () => f.checkpoints.commitHalt('project-a', f.brief.id, 2, pins()),
     code('STALE'),
     'an old execution/step cannot be resurrected',
   );
-  const changed = f.checkpoints.commitHalt('project-a', 'automation', 2, { ...nextPins, policyHash: hash('another-policy') });
+  const changed = f.checkpoints.commitHalt('project-a', f.brief.id, 2, { ...nextPins, policyHash: hash('another-policy') });
   assert.equal(changed.ref.checkpointId, b.ref.checkpointId);
   assert.equal(changed.ref.expectedRevision, 3);
   assert.notEqual(changed.bindingDigest, b.bindingDigest);
 });
 test('no host preserves the request and denies all program actions; open/recheck cannot resolve it', async () => {
   const f = await fixture();
-  const checkpoint = f.checkpoints.commitHalt('project-a', 'automation', 0, pins());
+  const checkpoint = f.checkpoints.commitHalt('project-a', f.brief.id, 0, pins());
   const handoff = new SiteAutomationHandoff(f.checkpoints, f.journal.participation);
   const view = handoff.view('project-a', checkpoint.ref, 100);
   assert.equal(view.manualSession, 'unavailable');
@@ -177,7 +183,7 @@ test('no host preserves the request and denies all program actions; open/recheck
 });
 test('reference-only callbacks do not grant resume, reject forged request and hold after revocation or a changed checkpoint', async () => {
   const f = await fixture();
-  const checkpoint = f.checkpoints.commitHalt('project-a', 'automation', 0, pins());
+  const checkpoint = f.checkpoints.commitHalt('project-a', f.brief.id, 0, pins());
   let opens = 0,
     checks = 0;
   const host: SiteManualHost = {
@@ -207,7 +213,7 @@ test('reference-only callbacks do not grant resume, reject forged request and ho
 });
 test('pending host result cannot validate a newly replaced checkpoint or settle the old request', async () => {
   const f = await fixture();
-  const checkpoint = f.checkpoints.commitHalt('project-a', 'automation', 0, pins());
+  const checkpoint = f.checkpoints.commitHalt('project-a', f.brief.id, 0, pins());
   let resolve!: (value: 'waiting') => void;
   const host: SiteManualHost = {
     async openManual() {
@@ -221,7 +227,7 @@ test('pending host result cannot validate a newly replaced checkpoint or settle 
   const handoff = new SiteAutomationHandoff(f.checkpoints, f.journal.participation, host);
   const view = handoff.view('project-a', checkpoint.ref, 100);
   const pending = handoff.recheckManual('project-a', checkpoint.ref, view.request.ref, 101);
-  const replacement = f.checkpoints.commitHalt('project-a', 'automation', 1, { ...pins(), connectionEpoch: 2 });
+  const replacement = f.checkpoints.commitHalt('project-a', f.brief.id, 1, { ...pins(), connectionEpoch: 2 });
   resolve('waiting');
   assert.equal(await pending, 'unknown');
   assert.equal(handoff.view('project-a', replacement.ref, 102).request.state, 'open');
@@ -261,7 +267,7 @@ test('a copied existing profile keeps briefs and participation history when chec
   resources.add(journal);
   assert.deepEqual(await wizard.listSiteAutomations('project-a'), [brief]);
   assert.deepEqual(journal.participation.list('project-a', 101)[0].ref, request.ref);
-  const checkpoint = checkpoints.commitHalt('project-a', 'automation', 0, pins());
+  const checkpoint = checkpoints.commitHalt('project-a', brief.id, 0, pins());
   observeHalt(checkpoints, 'project-a', checkpoint.ref, journal.participation, 102);
   assert.equal(journal.participation.list('project-a', 103).length, 2);
   assert.deepEqual(
@@ -273,8 +279,8 @@ test('a copied existing profile keeps briefs and participation history when chec
 test('non-auth script steps, altered script hashes, foreign projects and persisted corruption fail closed', async () => {
   const f = await fixture();
   for (const invalid of [{ ...pins(), step: 0 }, { ...pins('drift') }, { ...pins(), scriptDigest: hash('not-the-script') }])
-    assert.throws(() => f.checkpoints.commitHalt('project-a', 'automation', 0, invalid), code('INVALID'));
-  const checkpoint = f.checkpoints.commitHalt('project-a', 'automation', 0, pins());
+    assert.throws(() => f.checkpoints.commitHalt('project-a', f.brief.id, 0, invalid), code('INVALID'));
+  const checkpoint = f.checkpoints.commitHalt('project-a', f.brief.id, 0, pins());
   assert.throws(() => f.checkpoints.current('project-b', checkpoint.ref), code('STALE'));
   const db = new DatabaseSync(path.join(f.dir, 'site-automations.sqlite'));
   try {
@@ -284,4 +290,118 @@ test('non-auth script steps, altered script hashes, foreign projects and persist
   }
   assert.throws(() => f.checkpoints.current('project-a', checkpoint.ref), code('CORRUPT'));
   assert.equal(f.journal.participation.list('project-a', 100).length, 0);
+});
+test('lost commit acknowledgement recovers by execution/script/step and replays the original expected revision', async () => {
+  const f = await fixture();
+  f.checkpoints.commitHalt('project-a', f.brief.id, 0, pins()); // caller loses the generated ref before observe
+  close(f.checkpoints);
+  const reopened = new SiteHandoffCheckpoints(f.dir, f.guard);
+  resources.add(reopened);
+  const recovered = reopened.recoverHalt('project-a', f.brief.id, {
+    executionId: pins().link.executionId,
+    scriptDigest: pins().scriptDigest,
+    step: 2,
+  });
+  assert.deepEqual(reopened.commitHalt('project-a', f.brief.id, 0, pins()), recovered);
+  const first = observeHalt(reopened, 'project-a', recovered.ref, f.journal.participation, 100);
+  const again = reopened.recoverHalt('project-a', f.brief.id, {
+    executionId: pins().link.executionId,
+    scriptDigest: pins().scriptDigest,
+    step: 2,
+  });
+  assert.deepEqual(observeHalt(reopened, 'project-a', again.ref, f.journal.participation, 101).ref, first.ref);
+  assert.equal(f.journal.participation.list('project-a', 101).length, 1);
+});
+test('a foreign automation or invented/obsolete brief revision cannot create or expose a checkpoint', async () => {
+  const f = await fixture();
+  assert.throws(() => f.checkpoints.commitHalt('project-b', f.brief.id, 0, pins()), code('STALE'));
+  assert.throws(() => f.checkpoints.commitHalt('project-a', f.brief.id, 0, { ...pins(), briefRevision: 99 }), code('STALE'));
+  const checkpoint = f.checkpoints.commitHalt('project-a', f.brief.id, 0, pins());
+  await f.wizard.saveSiteAutomation(
+    'project-a',
+    { id: f.brief.id, url: f.brief.url, goal: 'Новая версия', operations: f.brief.operations },
+    1,
+  );
+  assert.throws(() => f.checkpoints.current('project-a', checkpoint.ref), code('STALE'));
+  assert.throws(() => f.checkpoints.commitHalt('project-a', f.brief.id, 0, pins()), code('STALE'));
+  assert.equal(f.journal.participation.list('project-b', 100).length, 0);
+});
+test('metadata updates cannot erase an issued key and later executions retain all issued-key lineage', async () => {
+  const f = await fixture();
+  const checkpoint = f.checkpoints.commitHalt('project-a', f.brief.id, 0, pins());
+  const request = observeHalt(f.checkpoints, 'project-a', checkpoint.ref, f.journal.participation, 100);
+  assert.throws(
+    () => f.checkpoints.commitHalt('project-a', f.brief.id, 1, { ...pins(), connectionEpoch: 2, issuedOperationKey: null }),
+    code('STALE'),
+  );
+  assert.deepEqual(f.checkpoints.current('project-a', checkpoint.ref), checkpoint);
+  assert.equal(f.journal.participation.list('project-a', 101)[0].state, 'open');
+  const next = f.checkpoints.commitHalt('project-a', f.brief.id, 1, {
+    ...pins(),
+    issuedOperationKey: null,
+    link: { ...pins().link, executionId: 'execution-2', runId: 'run-2' },
+  });
+  assert.deepEqual(next.issuedOperationKeys, ['prior-issued-key']);
+  assert.equal(observeHalt(f.checkpoints, 'project-a', next.ref, f.journal.participation, 102).state, 'open');
+  assert.equal(f.journal.participation.list('project-a', 103).find((row) => row.ref.id === request.ref.id)?.state, 'superseded');
+});
+test('caller mutation cannot retarget an in-flight open or recheck to a replacement checkpoint/request', async () => {
+  for (const action of ['openManual', 'recheckManual'] as const) {
+    const f = await fixture();
+    const checkpoint = f.checkpoints.commitHalt('project-a', f.brief.id, 0, pins());
+    let release!: () => void;
+    const pause = () =>
+      new Promise<void>((done) => {
+        release = done;
+      });
+    const host: SiteManualHost = {
+      async openManual(_project, ref) {
+        assert.equal(Object.isFrozen(ref), true);
+        await pause();
+        return 'opened';
+      },
+      async recheckManual(_project, ref) {
+        assert.equal(Object.isFrozen(ref), true);
+        await pause();
+        return 'waiting';
+      },
+    };
+    const handoff = new SiteAutomationHandoff(f.checkpoints, f.journal.participation, host);
+    const view = handoff.view('project-a', checkpoint.ref, 100);
+    const callerRef = { ...checkpoint.ref },
+      callerRequest = { ...view.request.ref };
+    const pending = handoff[action]('project-a', callerRef, callerRequest, 101);
+    const replacement = f.checkpoints.commitHalt('project-a', f.brief.id, 1, { ...pins(), connectionEpoch: 2 });
+    const next = handoff.view('project-a', replacement.ref, 102);
+    Object.assign(callerRef, replacement.ref);
+    Object.assign(callerRequest, next.request.ref);
+    release();
+    assert.equal(await pending, 'unknown');
+    assert.equal(handoff.view('project-a', replacement.ref, 103).request.state, 'open');
+    assert.throws(() => handoff.assertProgramMayContinue('project-a', replacement.ref), code('MANUAL_WAITING'));
+  }
+});
+test('legacy checkpoint payloads reopen with retained issued lineage and the original participation binding', async () => {
+  const f = await fixture();
+  const checkpoint = f.checkpoints.commitHalt('project-a', f.brief.id, 0, pins());
+  const legacy = {
+    ...checkpoint,
+    bindingDigest: hash(
+      JSON.stringify(['project-a', f.brief.id, checkpoint.ref.checkpointId, checkpoint.ref.expectedRevision, checkpoint.pins]),
+    ),
+  } as Partial<typeof checkpoint>;
+  delete legacy.issuedOperationKeys;
+  const db = new DatabaseSync(path.join(f.dir, 'site-automations.sqlite'));
+  try {
+    db.prepare('UPDATE site_handoff_checkpoints SET payload=?').run(JSON.stringify(legacy));
+  } finally {
+    db.close();
+  }
+  const restored = f.checkpoints.current('project-a', checkpoint.ref);
+  assert.deepEqual(restored.issuedOperationKeys, ['prior-issued-key']);
+  const request = observeHalt(f.checkpoints, 'project-a', restored.ref, f.journal.participation, 100);
+  close(f.checkpoints);
+  const reopened = new SiteHandoffCheckpoints(f.dir, f.guard);
+  resources.add(reopened);
+  assert.deepEqual(observeHalt(reopened, 'project-a', restored.ref, f.journal.participation, 101).ref, request.ref);
 });

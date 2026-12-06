@@ -33,6 +33,7 @@ export interface SiteHaltCheckpoint {
   sourceSeq: number;
   bindingDigest: string;
   pins: SiteHaltPins;
+  issuedOperationKeys: string[];
   reason: 'login' | 'otp' | 'captcha';
 }
 type OpenResult = 'opened' | 'unavailable' | 'unknown';
@@ -150,17 +151,56 @@ function parseRef(value: unknown): SiteCheckpointRef {
     expectedRevision: integer(row.expectedRevision, 1),
   });
 }
-const bindingHash = (project: string, ref: SiteCheckpointRef, pins: SiteHaltPins) =>
-  digest(JSON.stringify([project, ref.automationId, ref.checkpointId, ref.expectedRevision, pins]));
+const bindingHash = (project: string, ref: SiteCheckpointRef, pins: SiteHaltPins, issuedOperationKeys?: string[]) =>
+  digest(
+    JSON.stringify([
+      project,
+      ref.automationId,
+      ref.checkpointId,
+      ref.expectedRevision,
+      pins,
+      ...(issuedOperationKeys ? [issuedOperationKeys] : []),
+    ]),
+  );
 function parseCheckpoint(payload: string): SiteHaltCheckpoint {
   try {
-    const row = object(JSON.parse(payload), ['projectId', 'ref', 'sourceSeq', 'bindingDigest', 'pins', 'reason']);
+    const parsed: unknown = JSON.parse(payload);
+    const hasLineage = Boolean(parsed && typeof parsed === 'object' && Object.hasOwn(parsed, 'issuedOperationKeys'));
+    const row = object(parsed, [
+      'projectId',
+      'ref',
+      'sourceSeq',
+      'bindingDigest',
+      'pins',
+      'reason',
+      ...(hasLineage ? ['issuedOperationKeys'] : []),
+    ]);
     const projectId = id(row.projectId),
       ref = parseRef(row.ref),
       { pins, reason } = parsePins(row.pins);
-    if (row.sourceSeq !== ref.expectedRevision || row.reason !== reason || row.bindingDigest !== bindingHash(projectId, ref, pins))
+    const issuedOperationKeys = hasLineage ? row.issuedOperationKeys : pins.issuedOperationKey ? [pins.issuedOperationKey] : [];
+    if (
+      !Array.isArray(issuedOperationKeys) ||
+      issuedOperationKeys.some((key) => id(key) !== key) ||
+      new Set(issuedOperationKeys).size !== issuedOperationKeys.length ||
+      (pins.issuedOperationKey !== null && !issuedOperationKeys.includes(pins.issuedOperationKey))
+    )
       return fail('CORRUPT');
-    return { projectId, ref, sourceSeq: ref.expectedRevision, bindingDigest: row.bindingDigest as string, pins, reason };
+    if (
+      row.sourceSeq !== ref.expectedRevision ||
+      row.reason !== reason ||
+      row.bindingDigest !== bindingHash(projectId, ref, pins, hasLineage ? issuedOperationKeys : undefined)
+    )
+      return fail('CORRUPT');
+    return {
+      projectId,
+      ref,
+      sourceSeq: ref.expectedRevision,
+      bindingDigest: row.bindingDigest as string,
+      pins,
+      issuedOperationKeys,
+      reason,
+    };
   } catch {
     return fail('CORRUPT');
   }
@@ -219,6 +259,19 @@ export class SiteHandoffCheckpoints {
       return fail('CORRUPT');
     return checkpoint;
   }
+  private assertBrief(projectId: string, automationId: string, revision: number): void {
+    const row = this.db
+      .prepare('SELECT revision,payload FROM site_briefs WHERE project=? AND id=? ORDER BY revision DESC LIMIT 1')
+      .get(projectId, automationId) as { revision: number; payload: string } | undefined;
+    if (!row || row.revision !== revision) return fail('STALE');
+    let brief: Record<string, unknown>;
+    try {
+      brief = JSON.parse(row.payload) as Record<string, unknown>;
+    } catch {
+      return fail('CORRUPT');
+    }
+    if (!brief || brief.id !== automationId || brief.projectId !== projectId || brief.revision !== revision) fail('CORRUPT');
+  }
   commitHalt(projectId: string, automationId: string, expectedRevision: number, input: SiteHaltPins): SiteHaltCheckpoint {
     id(projectId);
     id(automationId);
@@ -228,6 +281,12 @@ export class SiteHandoffCheckpoints {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const current = this.head(projectId, automationId);
+      this.assertBrief(projectId, automationId, pins.briefRevision);
+      if (current && expectedRevision <= current.ref.expectedRevision && JSON.stringify(current.pins) === JSON.stringify(pins)) {
+        this.guard(projectId);
+        this.db.exec('COMMIT');
+        return current;
+      }
       if ((current?.ref.expectedRevision ?? 0) !== expectedRevision) fail('STALE');
       const prior = this.db
         .prepare(
@@ -235,22 +294,22 @@ export class SiteHandoffCheckpoints {
         )
         .get(projectId, automationId, pins.link.executionId, pins.scriptDigest, pins.step) as { checkpoint_id: string } | undefined;
       if (prior && prior.checkpoint_id !== current?.ref.checkpointId) fail('STALE');
-      if (current && JSON.stringify(current.pins) === JSON.stringify(pins)) {
-        this.guard(projectId);
-        this.db.exec('COMMIT');
-        return current;
-      }
+      if (prior && current?.pins.issuedOperationKey && pins.issuedOperationKey !== current.pins.issuedOperationKey) fail('STALE');
       const ref = Object.freeze({
         automationId,
         checkpointId: prior?.checkpoint_id ?? randomUUID(),
         expectedRevision: integer(expectedRevision + 1, 1),
       });
+      const issuedOperationKeys = [
+        ...new Set([...(current?.issuedOperationKeys ?? []), ...(pins.issuedOperationKey ? [pins.issuedOperationKey] : [])]),
+      ];
       const checkpoint: SiteHaltCheckpoint = {
         projectId,
         ref,
         sourceSeq: ref.expectedRevision,
-        bindingDigest: bindingHash(projectId, ref, pins),
+        bindingDigest: bindingHash(projectId, ref, pins, issuedOperationKeys),
         pins,
+        issuedOperationKeys,
         reason,
       };
       this.guard(projectId);
@@ -284,8 +343,27 @@ export class SiteHandoffCheckpoints {
     const current = this.head(projectId, ref.automationId);
     if (!current || current.ref.checkpointId !== ref.checkpointId || current.ref.expectedRevision !== ref.expectedRevision)
       return fail('STALE');
+    this.assertBrief(projectId, ref.automationId, current.pins.briefRevision);
     this.guard(projectId);
     return current;
+  }
+  recoverHalt(
+    projectId: string,
+    automationId: string,
+    input: { executionId: string; scriptDigest: string; step: number },
+  ): SiteHaltCheckpoint {
+    id(projectId);
+    id(automationId);
+    this.guard(projectId);
+    const stable = object(input, ['executionId', 'scriptDigest', 'step']);
+    const row = this.db
+      .prepare(
+        'SELECT checkpoint_id,revision FROM site_handoff_checkpoints WHERE project=? AND automation=? AND execution_id=? AND script_digest=? AND step=?',
+      )
+      .get(projectId, automationId, id(stable.executionId), hash(stable.scriptDigest), integer(stable.step)) as
+      { checkpoint_id: string; revision: number } | undefined;
+    if (!row) return fail('STALE');
+    return this.current(projectId, { automationId, checkpointId: row.checkpoint_id, expectedRevision: row.revision });
   }
   close(): void {
     this.db.close();
@@ -317,6 +395,16 @@ export function observeHalt(
 }
 const sameRequest = (a: ParticipationRequestRef, b: ParticipationRequestRef) =>
   a.id === b.id && a.project === b.project && a.version === b.version && a.sourceSeq === b.sourceSeq && a.bindingDigest === b.bindingDigest;
+function ownRequest(value: ParticipationRequestRef): ParticipationRequestRef {
+  const row = object(value, ['id', 'project', 'version', 'sourceSeq', 'bindingDigest']);
+  return Object.freeze({
+    id: id(row.id),
+    project: id(row.project),
+    version: integer(row.version, 1),
+    sourceSeq: integer(row.sourceSeq),
+    bindingDigest: hash(row.bindingDigest),
+  });
+}
 
 export class SiteAutomationHandoff {
   constructor(
@@ -346,10 +434,12 @@ export class SiteAutomationHandoff {
   }
   async openManual(projectId: string, ref: SiteCheckpointRef, request: ParticipationRequestRef, now: number): Promise<OpenResult> {
     try {
-      if (!this.validRequest(projectId, ref, request, now)) return 'unknown';
+      const ownedRef = parseRef(ref),
+        ownedRequest = ownRequest(request);
+      if (!this.validRequest(projectId, ownedRef, ownedRequest, now)) return 'unknown';
       if (!this.host) return 'unavailable';
-      const result = await this.host.openManual(projectId, Object.freeze({ ...parseRef(ref) }));
-      if (!this.validRequest(projectId, ref, request, now)) return 'unknown';
+      const result = await this.host.openManual(projectId, ownedRef);
+      if (!this.validRequest(projectId, ownedRef, ownedRequest, now)) return 'unknown';
       return ['opened', 'unavailable', 'unknown'].includes(result) ? result : 'unknown';
     } catch {
       return 'unknown';
@@ -357,10 +447,12 @@ export class SiteAutomationHandoff {
   }
   async recheckManual(projectId: string, ref: SiteCheckpointRef, request: ParticipationRequestRef, now: number): Promise<CheckResult> {
     try {
-      if (!this.validRequest(projectId, ref, request, now)) return 'unknown';
+      const ownedRef = parseRef(ref),
+        ownedRequest = ownRequest(request);
+      if (!this.validRequest(projectId, ownedRef, ownedRequest, now)) return 'unknown';
       if (!this.host) return 'unavailable';
-      const result = await this.host.recheckManual(projectId, Object.freeze({ ...parseRef(ref) }));
-      if (!this.validRequest(projectId, ref, request, now)) return 'unknown';
+      const result = await this.host.recheckManual(projectId, ownedRef);
+      if (!this.validRequest(projectId, ownedRef, ownedRequest, now)) return 'unknown';
       return ['waiting', 'unavailable', 'unknown'].includes(result) ? result : 'unknown';
     } catch {
       return 'unknown';
