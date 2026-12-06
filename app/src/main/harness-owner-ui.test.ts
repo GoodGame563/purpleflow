@@ -68,12 +68,68 @@ test('invalid and unsupported notification envelopes fail closed without creatin
   );
   assert.equal(invalid.calls.create, 0);
 
+  for (const requestId of ['two words', 'a'.repeat(201)]) {
+    const invalidId = notificationPorts();
+    assert.equal(
+      await showHarnessNotification({ requestId, requestVersion: 1, text: HARNESS_NOTIFICATION_TEXT }, invalidId.ports),
+      'failed',
+    );
+    assert.deepEqual(invalidId.calls, { create: 0, show: 0, clicked: [], options: undefined });
+  }
+
   const unsupported = notificationPorts({ supported: () => false });
   assert.equal(
     await showHarnessNotification({ requestId: 'r', requestVersion: 1, text: HARNESS_NOTIFICATION_TEXT }, unsupported.ports),
     'failed',
   );
   assert.equal(unsupported.calls.create, 0);
+
+  const supportThrows = notificationPorts({
+    supported: () => {
+      throw new Error('private support failure');
+    },
+  });
+  assert.equal(
+    await showHarnessNotification({ requestId: 'r', requestVersion: 1, text: HARNESS_NOTIFICATION_TEXT }, supportThrows.ports),
+    'unknown',
+  );
+  assert.equal(supportThrows.calls.create, 0);
+});
+
+test('default notification timer is cleared after the first synchronous acknowledgement', async () => {
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  const scheduled: unknown[] = [];
+  const cleared: unknown[] = [];
+  const listeners = new Map<string, () => void>();
+  globalThis.setTimeout = ((callback: () => void) => {
+    const handle = { callback };
+    scheduled.push(handle);
+    return handle;
+  }) as unknown as typeof setTimeout;
+  globalThis.clearTimeout = ((handle: unknown) => {
+    cleared.push(handle);
+  }) as typeof clearTimeout;
+  let pending: Promise<'delivered' | 'failed' | 'unknown'>;
+  try {
+    pending = showHarnessNotification(
+      { requestId: 'job-7.read:v1', requestVersion: 1, text: HARNESS_NOTIFICATION_TEXT },
+      {
+        supported: () => true,
+        create: () => ({
+          on: (event, listener) => listeners.set(event, listener),
+          show: () => listeners.get('show')?.(),
+        }),
+        onClick: () => undefined,
+      },
+    );
+  } finally {
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+  }
+  assert.equal(await pending!, 'delivered');
+  assert.equal(scheduled.length, 1);
+  assert.deepEqual(cleared, scheduled);
 });
 
 test('notification reports failure event, timeout, and thrown creation without retry or raw errors', async () => {
@@ -151,6 +207,36 @@ test('reveal rejects symlink, URL, UNC and extra fields with one fixed error', (
     assert.throws(() => revealHarnessArtifact(bad as never, ports), { message: 'HARNESS_ARTIFACT_UNAVAILABLE' });
   }
   assert.equal(reveals, 0);
+});
+
+test('reserved Windows device components are rejected before the first filesystem probe', (t) => {
+  const root = tempRoot();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'artifact.txt');
+  fs.writeFileSync(file, 'artifact');
+  const proof = artifactProof(file);
+  const fsMutable = fs as unknown as { lstatSync: typeof fs.lstatSync };
+  const originalLstat = fsMutable.lstatSync;
+  let filesystemTouched = false;
+  fsMutable.lstatSync = ((...args: Parameters<typeof fs.lstatSync>) => {
+    filesystemTouched = true;
+    return originalLstat(...args);
+  }) as typeof fs.lstatSync;
+  try {
+    for (const invalidPath of [
+      'D:\\CON .exe\\artifact.txt',
+      'D:\\COM¹.txt\\artifact.txt',
+      'D:\\NUL\\artifact.txt',
+      'D:\\CONIN$.txt\\artifact.txt',
+    ]) {
+      assert.throws(() => revealHarnessArtifact({ ...proof, path: invalidPath }, { reveal: () => undefined }), {
+        message: 'HARNESS_ARTIFACT_UNAVAILABLE',
+      });
+    }
+  } finally {
+    fsMutable.lstatSync = originalLstat;
+  }
+  assert.equal(filesystemTouched, false);
 });
 
 test('notification click rejection is contained and does not change the delivery result', async () => {

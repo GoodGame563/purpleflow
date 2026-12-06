@@ -54,7 +54,7 @@ export function showHarnessNotification(
     requestVersion = input.requestVersion;
     if (
       typeof requestId !== 'string' ||
-      requestId.length === 0 ||
+      !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(requestId) ||
       !Number.isSafeInteger(requestVersion) ||
       requestVersion < 1 ||
       input.text !== HARNESS_NOTIFICATION_TEXT
@@ -67,7 +67,7 @@ export function showHarnessNotification(
   try {
     supported = ports.supported();
   } catch {
-    return Promise.resolve('failed');
+    return Promise.resolve('unknown');
   }
   if (!supported) return Promise.resolve('failed');
 
@@ -81,12 +81,19 @@ export function showHarnessNotification(
   return new Promise((resolve) => {
     let settled = false;
     let timer: unknown;
+    const scheduler =
+      ports.setTimeout && ports.clearTimeout
+        ? { set: ports.setTimeout, clear: ports.clearTimeout }
+        : {
+            set: (callback: () => void, ms: number) => setTimeout(callback, ms),
+            clear: (handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+          };
     const finish = (outcome: HarnessNotificationOutcome) => {
       if (settled) return;
       settled = true;
       if (timer !== undefined) {
         try {
-          ports.clearTimeout?.(timer);
+          scheduler.clear(timer);
         } catch {
           // Timer cleanup must not change the delivery result.
         }
@@ -104,8 +111,7 @@ export function showHarnessNotification(
           // A click only requests navigation; it never answers or starts the paused work.
         }
       });
-      const setTimer = ports.setTimeout ?? setTimeout;
-      timer = setTimer(() => finish('unknown'), ports.timeoutMs ?? 5000);
+      timer = scheduler.set(() => finish('unknown'), ports.timeoutMs ?? 5000);
       notification.show();
     } catch {
       finish('unknown');
@@ -119,7 +125,14 @@ function validLocalWindowsPath(value: unknown): value is string {
   if (value.startsWith('\\\\') || /^\\\\[?.]\\/.test(value)) return false;
   if (value.slice(2).includes(':')) return false;
   const normalized = path.win32.normalize(value);
-  return normalized === value && !value.includes('/');
+  if (normalized !== value || value.includes('/')) return false;
+  const components = value.slice(3).split('\\');
+  if (components.length === 0 || components.some((component) => !component || /[<>:"|?*\x00-\x1f]/u.test(component))) return false;
+  return components.every((component) => {
+    if (/[. ]$/u.test(component)) return false;
+    const deviceStem = component.split('.')[0].replace(/[. ]+$/u, '');
+    return !/^(?:con|prn|aux|nul|clock\$|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³])$/iu.test(deviceStem);
+  });
 }
 
 function validateArtifact(proof: HarnessArtifactProof): string {
