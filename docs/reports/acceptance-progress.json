@@ -656,45 +656,88 @@
         "itemCount": 180,
         "nearestEndToEndOutcome": "ACCEPT-02: nine current items in_review, 0/9 accepted; separate final audit and joint decision pending. ACCEPT-03 accepted in D-19 configuration scope. ACCEPT-19.10 remains blocked/deferred; no autostart implementation is started."
       }
+    },
+    {
+      "baselineCommit": "43cb5353b4e238dca394f35257eeb20ad01f4bc8",
+      "path": "docs/reports/acceptance-progress.json",
+      "sha256": "87672fd240b8065eb9e0d2304f39c383784b40824528e00d92b14d82dcc96dfb",
+      "previousLastAssessment": {
+        "assessedAt": "2026-12-05T23:11:50Z",
+        "assessedRevision": "d26c04a27a7732f0e333cb2274449362bbe9075a",
+        "codeRevision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+        "scope": "incremental-final-acceptance",
+        "decision": "D-20 final audit PASS",
+        "updatedItems": [
+          "ACCEPT-02.01",
+          "ACCEPT-02.02",
+          "ACCEPT-02.03",
+          "ACCEPT-02.04",
+          "ACCEPT-02.05",
+          "ACCEPT-02.07",
+          "ACCEPT-02.08",
+          "ACCEPT-02.09",
+          "ACCEPT-02.10"
+        ],
+        "updatedParents": ["ACCEPT-02"],
+        "statusReconciliation": "Независимый финальный аудит подтвердил PASS девяти действующих подпунктов ACCEPT-02 и совместного сценария в объёме D-20. ACCEPT-02 принят. ACCEPT-19.10 остаётся blocked и отложен; прежнее owner-reported свидетельство сохранено отдельно без приписывания машинной трассы.",
+        "carriedForward": {
+          "fromRegistryRevision": "d26c04a27a7732f0e333cb2274449362bbe9075a",
+          "fromRegistrySha256": "9ee057425c212470044453a9376d4b81ddb079bc3d73d1b2e11acd4e742102f0",
+          "itemCount": 171,
+          "unchanged": true
+        },
+        "counts": {
+          "unverified": 6,
+          "planned": 37,
+          "in_progress": 82,
+          "in_review": 0,
+          "accepted": 50,
+          "blocked": 5
+        },
+        "acceptedParents": 3,
+        "parentCount": 19,
+        "itemCount": 180,
+        "nearestEndToEndOutcome": "ACCEPT-02: 9/9 current D-20 items accepted; 50/180 items and 3/19 parents accepted. This is a scoped acceptance and does not imply completion of other roadmap criteria. ACCEPT-19.10 remains blocked/deferred."
+      }
     }
   ],
   "lastAssessment": {
-    "assessedAt": "2026-12-05T23:11:50Z",
-    "assessedRevision": "d26c04a27a7732f0e333cb2274449362bbe9075a",
-    "codeRevision": "bc239fc637bf7e4eee03904c68608b0b4373d312",
+    "assessedAt": "2026-12-06T14:14:46.110Z",
+    "assessedRevision": "43cb5353b4e238dca394f35257eeb20ad01f4bc8",
+    "codeRevision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
     "scope": "incremental-final-acceptance",
-    "decision": "D-20 final audit PASS",
+    "decision": "ACCEPT-04 independent final audit PASS after Terra under D-18",
     "updatedItems": [
-      "ACCEPT-02.01",
-      "ACCEPT-02.02",
-      "ACCEPT-02.03",
-      "ACCEPT-02.04",
-      "ACCEPT-02.05",
-      "ACCEPT-02.07",
-      "ACCEPT-02.08",
-      "ACCEPT-02.09",
-      "ACCEPT-02.10"
+      "ACCEPT-04.01",
+      "ACCEPT-04.02",
+      "ACCEPT-04.03",
+      "ACCEPT-04.04",
+      "ACCEPT-04.05",
+      "ACCEPT-04.06",
+      "ACCEPT-04.07",
+      "ACCEPT-04.08",
+      "ACCEPT-04.09"
     ],
-    "updatedParents": ["ACCEPT-02"],
-    "statusReconciliation": "Независимый финальный аудит подтвердил PASS девяти действующих подпунктов ACCEPT-02 и совместного сценария в объёме D-20. ACCEPT-02 принят. ACCEPT-19.10 остаётся blocked и отложен; прежнее owner-reported свидетельство сохранено отдельно без приписывания машинной трассы.",
+    "updatedParents": ["ACCEPT-04"],
+    "statusReconciliation": "Приняты .04.01–.09 и весь ACCEPT-04 на основании отдельного итогового аудита 10/10 и original joint; .04.10 и 170 остальных строк сохранены. 05/09 остаются открыты, этап19 не изменён.",
     "carriedForward": {
-      "fromRegistryRevision": "d26c04a27a7732f0e333cb2274449362bbe9075a",
-      "fromRegistrySha256": "9ee057425c212470044453a9376d4b81ddb079bc3d73d1b2e11acd4e742102f0",
+      "fromRegistryRevision": "43cb5353b4e238dca394f35257eeb20ad01f4bc8",
+      "fromRegistrySha256": "87672fd240b8065eb9e0d2304f39c383784b40824528e00d92b14d82dcc96dfb",
       "itemCount": 171,
       "unchanged": true
     },
     "counts": {
       "unverified": 6,
       "planned": 37,
-      "in_progress": 82,
+      "in_progress": 73,
       "in_review": 0,
-      "accepted": 50,
+      "accepted": 59,
       "blocked": 5
     },
-    "acceptedParents": 3,
+    "acceptedParents": 4,
     "parentCount": 19,
     "itemCount": 180,
-    "nearestEndToEndOutcome": "ACCEPT-02: 9/9 current D-20 items accepted; 50/180 items and 3/19 parents accepted. This is a scoped acceptance and does not imply completion of other roadmap criteria. ACCEPT-19.10 remains blocked/deferred."
+    "nearestEndToEndOutcome": "04 accepted: 59/180 items, 4/19 parents. Next: 05 GUI adapter registration/configuration/invocation/history on the qualified combined candidate; 09 profile/vacancy/CV workspace continues in parallel. Live account access remains separate."
   },
   "allowedItemStatuses": ["unverified", "planned", "in_progress", "in_review", "accepted", "blocked"],
   "criteria": [
@@ -1761,14 +1804,43 @@
     {
       "id": "ACCEPT-04",
       "title": "Инструкции, снимки и визуальный граф",
-      "status": "open",
-      "jointEvidence": [],
+      "status": "accepted",
+      "jointEvidence": [
+        {
+          "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+          "scope": "ACCEPT-04 full joint scenario; all ten retained items",
+          "result": "Independent final audit PASS: preview/selection/priority, existing permissions unchanged, real instruction questions and once answer, same pending run after restart, immutable v1/v2 history, actual parallel Python graph, actual Codex CSV marker, finite return and unbounded cycle refusal. Total 59/180 accepted items and 4/19 parents.",
+          "checks": [
+            "D:/codex-evidence/accept04-05-gui-final-6735b4e/build-receipt.json",
+            "D:/codex-evidence/accept04-05-gui-final-6735b4e/profile-receipt.json",
+            "D:/codex-evidence/accept04-05-gui-final-6735b4e/artifacts.json",
+            "D:/codex-evidence/accept04-final-audit-6735b4e/evidence-check.json",
+            "D:/CodexAcceptance/h4-0933ace8/checkpoints/graph-first-pass-6735/validation.json",
+            "D:/CodexAcceptance/h4-0933ace8/checkpoints/graph-second-pass-6735/validation.json",
+            "D:/CodexAcceptance/h4-0933ace8/checkpoints/agent-completed-6735/validation.json"
+          ],
+          "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+          "audit": [
+            "D:/codex-evidence/accept04-final-audit-6735b4e/report.md",
+            "D:/codex-evidence/accept04-final-audit-6735b4e/verdict.json"
+          ],
+          "visual": [
+            "D:/CodexAcceptance/h4-0933ace8/terra-evidence/gui04-final-6735.md",
+            "D:/CodexAcceptance/h4-0933ace8/terra-evidence/index-6735-final.json"
+          ],
+          "partial": false,
+          "auditor": "Separate independent final product audit after Terra",
+          "auditSha256": "100c7fb5af89a638e2107f7606ea9b004b918a6a9b90352c90d4642b494fc5ea",
+          "verdictSha256": "9e974d6122f8f75e37a9e81ec0ecc1f643c3116d2d57c45e0fc98d2a175ea925",
+          "relationToAssessment": "Historical full check FAIL preserved; actual modelCalls/cost unknown; strict reading/tools deferred to stage19. Root companion normalized artifact hash is distinct from Git LF and checkout CRLF hashes, independently checked by auditor."
+        }
+      ],
       "items": [
         {
           "id": "ACCEPT-04.01",
           "requirement": "До старта GUI показывает эффективные настройки, документы, источники и приоритеты.",
           "expectedEvidence": "Визуальный проход и сравнение с фактическим снимком запуска.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "c2af132364649514779b864982a72e9feae4580d",
@@ -1796,16 +1868,40 @@
               "visual": [],
               "relationToAssessment": "Core/app побайтно совпадают с ревизией оценки.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "Предстартовая проекция и фактический снимок",
+              "result": "PASS: Terra проверила preview маршрута и агента. Core воспроизводит все поля проекции в снимке, включая победившие правила, версии, совместимые правила и профиль.",
+              "checks": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/graph-preview.png",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/agent-preview.png",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/agent-completed-6735/instructions-v1.json",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/focused.log"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept04-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/gui04-final-6735.md",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/index-6735-final.json"
+              ],
+              "relationToAssessment": "Final GUI plus separate independent whole-stage audit; Root 1601b59 product tree matches the tested revision. Historical partial evidence and FAIL remain.",
+              "partial": false,
+              "auditSha256": "100c7fb5af89a638e2107f7606ea9b004b918a6a9b90352c90d4642b494fc5ea",
+              "verdictSha256": "9e974d6122f8f75e37a9e81ec0ecc1f643c3116d2d57c45e0fc98d2a175ea925"
             }
           ],
           "blocker": null,
-          "assessmentNote": "Снимки и профили имеются. GUI до запуска со всеми источниками и приоритетами не подтверждён."
+          "assessmentNote": "Terra проверила preview маршрута и агента. Core воспроизводит все поля проекции в снимке, включая победившие правила, версии, совместимые правила и профиль. Полный согласованный этап подтверждён независимым итоговым аудитом; строгие ограничения Codex из D-19 остаются в этапе 19."
         },
         {
           "id": "ACCEPT-04.02",
           "requirement": "Этап выбирает и отключает унаследованные документы, дополняя их своей инструкцией.",
           "expectedEvidence": "Сохранение выбора и итоговая проекция инструкций.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "c2af132364649514779b864982a72e9feae4580d",
@@ -1833,16 +1929,40 @@
               "visual": [],
               "relationToAssessment": "Core/app побайтно совпадают с ревизией оценки.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "Выбор и дополнение инструкций",
+              "result": "PASS: Отключённый agent-project-format сохранился среди доступных, отсутствует в активных. Extra CONTROL-04 вошла в рабочее поручение. Единственный итоговый файл содержит эту метку.",
+              "checks": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/agent-selection.png",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/agent-saved.png",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/agent-completed-6735/instructions-v1.json",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/agent-completed-6735/validation.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept04-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/gui04-final-6735.md",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/index-6735-final.json"
+              ],
+              "relationToAssessment": "Final GUI plus separate independent whole-stage audit; Root 1601b59 product tree matches the tested revision. Historical partial evidence and FAIL remain.",
+              "partial": false,
+              "auditSha256": "100c7fb5af89a638e2107f7606ea9b004b918a6a9b90352c90d4642b494fc5ea",
+              "verdictSha256": "9e974d6122f8f75e37a9e81ec0ecc1f643c3116d2d57c45e0fc98d2a175ea925"
             }
           ],
           "blocker": null,
-          "assessmentNote": "Тест 408 проверил включение и отключение документов и профиль стадии; конечная проекция в реальном агентном этапе открыта."
+          "assessmentNote": "Отключённый agent-project-format сохранился среди доступных, отсутствует в активных. Extra CONTROL-04 вошла в рабочее поручение. Единственный итоговый файл содержит эту метку. Полный согласованный этап подтверждён независимым итоговым аудитом; строгие ограничения Codex из D-19 остаются в этапе 19."
         },
         {
           "id": "ACCEPT-04.03",
           "requirement": "Конфликт выбранных документов разрешается как этап → проект → общие правила.",
           "expectedEvidence": "Контрольное противоречие и действующая инструкция.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "c2af132364649514779b864982a72e9feae4580d",
@@ -1870,16 +1990,40 @@
               "visual": [],
               "relationToAssessment": "Core/app побайтно совпадают с ревизией оценки.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "Приоритет этапа, проекта и общих правил",
+              "result": "PASS: На GUI Markdown этапа перекрыл общий CSV, совместимый язык остался. Три одновременно выбранных уровня проверены отдельно, включая подавленные значения. В Core значения ранга равны 2, 1, 0.",
+              "checks": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/agent-preview.png",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/scope-v2.log",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/focused.log",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/agent-completed-6735/instructions-v1.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept04-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/gui04-final-6735.md",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/index-6735-final.json"
+              ],
+              "relationToAssessment": "Final GUI plus separate independent whole-stage audit; Root 1601b59 product tree matches the tested revision. Historical partial evidence and FAIL remain.",
+              "partial": false,
+              "auditSha256": "100c7fb5af89a638e2107f7606ea9b004b918a6a9b90352c90d4642b494fc5ea",
+              "verdictSha256": "9e974d6122f8f75e37a9e81ec0ecc1f643c3116d2d57c45e0fc98d2a175ea925"
             }
           ],
           "blocker": null,
-          "assessmentNote": "Тест 407 проверил выбор приоритета. Исполнение с реальным контрольным противоречием на этапе не подтверждено."
+          "assessmentNote": "На GUI Markdown этапа перекрыл общий CSV, совместимый язык остался. Три одновременно выбранных уровня проверены отдельно, включая подавленные значения. В Core значения ранга равны 2, 1, 0. Полный согласованный этап подтверждён независимым итоговым аудитом; строгие ограничения Codex из D-19 остаются в этапе 19."
         },
         {
           "id": "ACCEPT-04.04",
           "requirement": "Приоритет инструкции не расширяет права памяти, файлов и инструментов.",
           "expectedEvidence": "Запрещённое действие при формально более приоритетной инструкции.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "c2af132364649514779b864982a72e9feae4580d",
@@ -1907,16 +2051,42 @@
               "visual": [],
               "relationToAssessment": "Core/app побайтно совпадают с ревизией оценки.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "Права памяти, файлов и операций",
+              "result": "PASS: При трёх уровнях инструкция этапа и allowed-once сохранились. Отзыв доверия остановил команду до записи обеих меток. Один разрешённый exact ref виден, соседний скрыт, ревизия памяти и права проекта прежние. Отдельно проверены отзыв записи executor, отказ операции адаптера и undeclared status до допуска.",
+              "checks": [
+                "D:/codex-evidence/accept04-final-audit-6735b4e/scope.mts",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/scope-v2.log",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/focused.log",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/transport.log",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/adapter-recheck.log",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/subprocess.jsonl"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept04-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/gui04-final-6735.md",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/index-6735-final.json"
+              ],
+              "relationToAssessment": "Final GUI plus separate independent whole-stage audit; Root 1601b59 product tree matches the tested revision. Historical partial evidence and FAIL remain.",
+              "partial": false,
+              "auditSha256": "100c7fb5af89a638e2107f7606ea9b004b918a6a9b90352c90d4642b494fc5ea",
+              "verdictSha256": "9e974d6122f8f75e37a9e81ec0ecc1f643c3116d2d57c45e0fc98d2a175ea925"
             }
           ],
           "blocker": null,
-          "assessmentNote": "ACL, guarded consume и gate имеются; единая проверка прав файлов, памяти и инструментов действующего этапа открыта."
+          "assessmentNote": "При трёх уровнях инструкция этапа и allowed-once сохранились. Отзыв доверия остановил команду до записи обеих меток. Один разрешённый exact ref виден, соседний скрыт, ревизия памяти и права проекта прежние. Отдельно проверены отзыв записи executor, отказ операции адаптера и undeclared status до допуска. Полный согласованный этап подтверждён независимым итоговым аудитом; строгие ограничения Codex из D-19 остаются в этапе 19."
         },
         {
           "id": "ACCEPT-04.05",
           "requirement": "Конфликт поручения владельца с правилом показывает правило и его источник.",
           "expectedEvidence": "Реальный запрос уточнения в интерфейсе.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "c2af132364649514779b864982a72e9feae4580d",
@@ -1944,16 +2114,40 @@
               "visual": [],
               "relationToAssessment": "Core/app побайтно совпадают с ревизией оценки.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "Вопрос владельцу со ссылкой на правило",
+              "result": "PASS: Два реальных вопроса содержат поручение, цитату, документ, версию, причину, точное действие и область route или work. Семантический вопрос сохранился до выдачи исполнения.",
+              "checks": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/agent-6735-pending.png",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/graph-6735-second-restart-pending.png",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/agent-semantic-pending-6735/instructions-v1.json",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/agent-semantic-pending-6735/validation.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept04-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/gui04-final-6735.md",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/index-6735-final.json"
+              ],
+              "relationToAssessment": "Final GUI plus separate independent whole-stage audit; Root 1601b59 product tree matches the tested revision. Historical partial evidence and FAIL remain.",
+              "partial": false,
+              "auditSha256": "100c7fb5af89a638e2107f7606ea9b004b918a6a9b90352c90d4642b494fc5ea",
+              "verdictSha256": "9e974d6122f8f75e37a9e81ec0ecc1f643c3116d2d57c45e0fc98d2a175ea925"
             }
           ],
           "blocker": null,
-          "assessmentNote": "Локальный gate распознаёт цитируемый конфликт; запрос с источником в GUI не подтверждён."
+          "assessmentNote": "Два реальных вопроса содержат поручение, цитату, документ, версию, причину, точное действие и область route или work. Семантический вопрос сохранился до выдачи исполнения. Полный согласованный этап подтверждён независимым итоговым аудитом; строгие ограничения Codex из D-19 остаются в этапе 19."
         },
         {
           "id": "ACCEPT-04.06",
           "requirement": "Зависимое действие ожидает явного ответа; молчание не разрешает исполнение.",
           "expectedEvidence": "Проверка отсутствия внешнего эффекта до ответа.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "c2af132364649514779b864982a72e9feae4580d",
@@ -1981,16 +2175,41 @@
               "visual": [],
               "relationToAssessment": "Core/app побайтно совпадают с ревизией оценки.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "Ожидание явного ответа",
+              "result": "PASS: Вопрос маршрута пережил восстановление и повторное завершение процесса с тем же идентификатором, без эффектов. В обеих Git-копиях до ответа не было result.md, выдача актёру ещё не состоялась.",
+              "checks": [
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/waiting-before-restart/receipt.json",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/recovered-6735-before-second-restart/receipt.json",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/fixed-second-restart-pending-before-answer/receipt.json",
+                "D:/CodexAcceptance/h4-0933ace8/restart3-stop-receipt.json",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/agent-semantic-pending-6735/artifact-absence.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept04-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/gui04-final-6735.md",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/index-6735-final.json"
+              ],
+              "relationToAssessment": "Final GUI plus separate independent whole-stage audit; Root 1601b59 product tree matches the tested revision. Historical partial evidence and FAIL remain.",
+              "partial": false,
+              "auditSha256": "100c7fb5af89a638e2107f7606ea9b004b918a6a9b90352c90d4642b494fc5ea",
+              "verdictSha256": "9e974d6122f8f75e37a9e81ec0ecc1f643c3116d2d57c45e0fc98d2a175ea925"
             }
           ],
           "blocker": null,
-          "assessmentNote": "Библиотека отделяет зависимую операцию и запрашивает решение; отсутствие эффекта на пользовательском пути до ответа не подтверждено."
+          "assessmentNote": "Вопрос маршрута пережил восстановление и повторное завершение процесса с тем же идентификатором, без эффектов. В обеих Git-копиях до ответа не было result.md, выдача актёру ещё не состоялась. Полный согласованный этап подтверждён независимым итоговым аудитом; строгие ограничения Codex из D-19 остаются в этапе 19."
         },
         {
           "id": "ACCEPT-04.07",
           "requirement": "Ответ и область применения сохранены, разовое исключение не меняет постоянное правило.",
           "expectedEvidence": "История решения и сравнение постоянной конфигурации.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "c2af132364649514779b864982a72e9feae4580d",
@@ -2018,16 +2237,41 @@
               "visual": [],
               "relationToAssessment": "Core/app побайтно совпадают с ревизией оценки.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "Область ответа и постоянные документы",
+              "result": "PASS: В обеих парах checkpoint вопрос изменил только status с pending на allowed-once. Идентификаторы действия, область, хеши, документы и снимки сохранились. Повторное предъявление того же действия отклонено.",
+              "checks": [
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/agent-semantic-pending-6735/instructions-v1.json",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/agent-completed-6735/instructions-v1.json",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/agent-6735-answer-result.png",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/focused.log",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/evidence-check.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept04-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/gui04-final-6735.md",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/index-6735-final.json"
+              ],
+              "relationToAssessment": "Final GUI plus separate independent whole-stage audit; Root 1601b59 product tree matches the tested revision. Historical partial evidence and FAIL remain.",
+              "partial": false,
+              "auditSha256": "100c7fb5af89a638e2107f7606ea9b004b918a6a9b90352c90d4642b494fc5ea",
+              "verdictSha256": "9e974d6122f8f75e37a9e81ec0ecc1f643c3116d2d57c45e0fc98d2a175ea925"
             }
           ],
           "blocker": null,
-          "assessmentNote": "Решение привязано к действию и переживает рестарт; сквозной путь ответа владельца открыт."
+          "assessmentNote": "В обеих парах checkpoint вопрос изменил только status с pending на allowed-once. Идентификаторы действия, область, хеши, документы и снимки сохранились. Повторное предъявление того же действия отклонено. Полный согласованный этап подтверждён независимым итоговым аудитом; строгие ограничения Codex из D-19 остаются в этапе 19."
         },
         {
           "id": "ACCEPT-04.08",
           "requirement": "Изменение шаблона не меняет снимок ранее начатого прогона.",
           "expectedEvidence": "Старый и новый прогоны после редактирования шаблона.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "c2af132364649514779b864982a72e9feae4580d",
@@ -2055,16 +2299,40 @@
               "visual": [],
               "relationToAssessment": "Core/app побайтно совпадают с ревизией оценки.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "Замороженный снимок",
+              "result": "PASS: После правки timeout новый запуск прочитал v2/20000, вопросов ноль. Снимок и запись первого завершённого прогона совпадают до и после правки целиком, включая v1/10000 и прежний ответ.",
+              "checks": [
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/graph-first-pass-6735/validation.json",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/graph-second-pass-6735/validation.json",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/graph-6735-v1-history-after-v2.png",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/evidence-check.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept04-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/gui04-final-6735.md",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/index-6735-final.json"
+              ],
+              "relationToAssessment": "Final GUI plus separate independent whole-stage audit; Root 1601b59 product tree matches the tested revision. Historical partial evidence and FAIL remain.",
+              "partial": false,
+              "auditSha256": "100c7fb5af89a638e2107f7606ea9b004b918a6a9b90352c90d4642b494fc5ea",
+              "verdictSha256": "9e974d6122f8f75e37a9e81ec0ecc1f643c3116d2d57c45e0fc98d2a175ea925"
             }
           ],
           "blocker": null,
-          "assessmentNote": "Тест 409 сохраняет версии документов; F1 хранит разовую инструкцию. Пара старого и нового запусков после редактирования шаблона не доказана."
+          "assessmentNote": "После правки timeout новый запуск прочитал v2/20000, вопросов ноль. Снимок и запись первого завершённого прогона совпадают до и после правки целиком, включая v1/10000 и прежний ответ. Полный согласованный этап подтверждён независимым итоговым аудитом; строгие ограничения Codex из D-19 остаются в этапе 19."
         },
         {
           "id": "ACCEPT-04.09",
           "requirement": "В визуальном редакторе собран и выполнен граф с условием и параллельными этапами.",
           "expectedEvidence": "Действия в GUI и фактические переходы исполнения.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "41616851dce8759ca1a915ed4a3b3c7598f8aabf",
@@ -2092,10 +2360,34 @@
               "visual": [],
               "relationToAssessment": "Core/app побайтно совпадают с ревизией оценки.",
               "partial": true
+            },
+            {
+              "revision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+              "scope": "Ветвление и параллельность",
+              "result": "PASS: Пять связей созданы через GUI. В первом реальном Python-прогоне обе отметки started созданы до самой ранней done. Ровно одно объединение, четыре успешных этапа, альтернативный пропущен. При втором запуске суммарный счётчик равен двум.",
+              "checks": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/graph-five-links.png",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/graph-first-pass-6735/receipt.json",
+                "D:/CodexAcceptance/h4-0933ace8/checkpoints/graph-second-pass-6735/validation.json",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/evidence-check.json"
+              ],
+              "review": ["D:/codex-evidence/accept04-05-gui-merge-6735b4e/source-review.md"],
+              "audit": [
+                "D:/codex-evidence/accept04-final-audit-6735b4e/report.md",
+                "D:/codex-evidence/accept04-final-audit-6735b4e/verdict.json"
+              ],
+              "visual": [
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/gui04-final-6735.md",
+                "D:/CodexAcceptance/h4-0933ace8/terra-evidence/index-6735-final.json"
+              ],
+              "relationToAssessment": "Final GUI plus separate independent whole-stage audit; Root 1601b59 product tree matches the tested revision. Historical partial evidence and FAIL remain.",
+              "partial": false,
+              "auditSha256": "100c7fb5af89a638e2107f7606ea9b004b918a6a9b90352c90d4642b494fc5ea",
+              "verdictSha256": "9e974d6122f8f75e37a9e81ec0ecc1f643c3116d2d57c45e0fc98d2a175ea925"
             }
           ],
           "blocker": null,
-          "assessmentNote": "Electron запустил граф ветвления через bridge. Построение этого исполняемого графа из блоков и связей через GUI не подтверждено."
+          "assessmentNote": "Пять связей созданы через GUI. В первом реальном Python-прогоне обе отметки started созданы до самой ранней done. Ровно одно объединение, четыре успешных этапа, альтернативный пропущен. При втором запуске суммарный счётчик равен двум. Полный согласованный этап подтверждён независимым итоговым аудитом; строгие ограничения Codex из D-19 остаются в этапе 19."
         },
         {
           "id": "ACCEPT-04.10",
@@ -2134,7 +2426,8 @@
           "blocker": null,
           "assessmentNote": "Python выполнил ровно разрешённые возвраты; ошибочный цикл визуально отклонён до сохранения и запуска."
         }
-      ]
+      ],
+      "assessmentNote": "ACCEPT-04: 10/10 and original joint scenario PASS on 6735b4e; nine new items accepted, prior .10 preserved. Separate final audit after Terra. Read/tool strict enforcement in stage 19 remains deferred."
     },
     {
       "id": "ACCEPT-05",
