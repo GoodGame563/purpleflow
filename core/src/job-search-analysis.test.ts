@@ -91,6 +91,31 @@ test('reference-only analysis resolves saved inputs, opt-in notes, deduplicates 
   assert.equal(tasks[1].kind === 'vacancy-evaluation' && tasks[1].profile.notes, profile.notes);
 });
 
+test('new source proposals distinguish recruiter messages from mail without granting source rights', async (t) => {
+  const tasks: JobAnalysisTask[] = [];
+  const { open } = fixture(t, {
+    model: {
+      authorize: async () => {},
+      run: async (request) => {
+        tasks.push(request.task);
+        return { output: answer, measurement: unknownMeasurement };
+      },
+    },
+  });
+  const service = open();
+  const result = await apply(service, {
+    kind: 'proposeSource',
+    url: 'https://synthetic.example',
+    operations: ['read-recruiter-messages', 'read-mail'],
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(tasks[0].kind === 'adapter-proposal' && tasks[0].operations, ['read-recruiter-messages', 'read-mail']);
+  const legacy = await apply(service, { kind: 'proposeSource', url: 'https://synthetic.example', operations: ['messages'] });
+  assert.ok(!legacy.ok && legacy.code === 'invalid');
+  assert.equal(tasks.length, 1);
+  assert.equal((await service.getJobSearchWorkspace('p')).sourceWorkspace.sources.length, 0);
+});
+
 test('model resume suggestions cite selected confirmed facts and remain unconfirmed until owner reviews exact wording', async (t) => {
   const { open } = fixture(t, {
     model: {

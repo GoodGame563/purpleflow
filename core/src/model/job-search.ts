@@ -1,5 +1,6 @@
 import type { JobAnalyzeCommand, JobAnalysisHistory, JobAnalysisResult, JobAnalysisVacancy } from './job-search-analysis.js';
 import type { JobVacancyRef } from './job-search-vacancy.js';
+import type { JobSourceWorkspaceCommand, JobSourceWorkspaceData, JobSourceWorkspaceView } from './job-search-source-workspace.js';
 import type {
   JobApplicationCommand,
   JobApplicationView,
@@ -91,6 +92,7 @@ export interface JobWorkspaceData {
   history: JobHistoryEntry[];
   analyses: JobAnalysisHistory[];
   preparedApplications: JobPreparedApplication[];
+  sourceWorkspace: JobSourceWorkspaceData;
 }
 export interface JobWorkspaceView extends JobWorkspaceData {
   projectId: string;
@@ -101,10 +103,12 @@ export interface JobWorkspaceView extends JobWorkspaceData {
   vacancies: JobAnalysisVacancy[];
   model: { state: 'available' | 'unavailable'; reason: string };
   applications: JobApplicationWorkspace;
+  sourceWorkspaceView: JobSourceWorkspaceView;
 }
 export type JobCommandInput =
   | JobAnalyzeCommand
   | JobApplicationCommand
+  | JobSourceWorkspaceCommand
   | { kind: 'saveProfile'; input: JobProfileInput }
   | { kind: 'saveFact'; input: JobFactInput }
   | { kind: 'saveDocument'; input: JobDocumentInput }

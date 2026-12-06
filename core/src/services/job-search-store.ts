@@ -8,7 +8,7 @@ import { assertModelDocumentOrigin, checkWorkspace, object } from './job-search-
 import { applicationFingerprint } from './job-search-applications-validation.js';
 import { jobDocumentHash, resolveJobVersion } from './job-search-documents.js';
 
-const VERSION = 6;
+const VERSION = 7;
 export const emptyJobWorkspace = (): JobWorkspaceData => ({
   profiles: [],
   facts: [],
@@ -17,6 +17,7 @@ export const emptyJobWorkspace = (): JobWorkspaceData => ({
   history: [],
   analyses: [],
   preparedApplications: [],
+  sourceWorkspace: { sources: [], links: [] },
 });
 export class JobRevisionConflict extends Error {}
 
@@ -29,6 +30,7 @@ function migrateWorkspace(value: unknown, fromVersion: number): JobWorkspaceData
     templates: old.templates ?? [],
     analyses: old.analyses ?? [],
     preparedApplications: old.preparedApplications ?? [],
+    sourceWorkspace: old.sourceWorkspace ?? { sources: [], links: [] },
   };
   if (fromVersion === 3 && Array.isArray(migrated.documents) && Array.isArray(migrated.analyses)) {
     const analyses = migrated.analyses as JobAnalysisHistory[];
@@ -98,7 +100,7 @@ export class JobSearchStore {
       );
       return null;
     }
-    if (![1, 2, 3, 4, 5, VERSION].includes(version)) {
+    if (![1, 2, 3, 4, 5, 6, VERSION].includes(version)) {
       this.db.close();
       throw new Error('Версия данных поиска работы не поддерживается');
     }
