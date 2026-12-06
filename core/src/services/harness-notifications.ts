@@ -88,7 +88,10 @@ export class HarnessNotifications {
     this.store.settle(lease, outcome, this.now());
   }
 }
-export type HarnessNotificationView = ReturnType<HarnessNotifications['view']>;
+export type HarnessNotificationView = ReturnType<HarnessNotifications['view']> & {
+  /** Fixed profile diagnostic; affected run requests remain hidden until their source can be checked again. */
+  projectionError?: 'PARTICIPATION_PROJECTION_UNAVAILABLE' | null;
+};
 
 /** Injectable GUI contract. The host still verifies the selected physical project and owner permissions. */
 export interface HarnessNotificationsApi {

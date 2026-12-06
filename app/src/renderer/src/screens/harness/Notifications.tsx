@@ -144,6 +144,12 @@ export function Notifications({
       <p className="harness-note">
         Запрос сохраняется независимо от каналов. Доставка и открытие запроса не означают ответ или разрешение действия.
       </p>
+      {view?.projectionError && (
+        <p className="harness-error" role="alert">
+          Некоторые сохранённые прогоны не удалось проверить. Уведомления для них приостановлены; данные не изменены. Проверка повторится
+          автоматически.
+        </p>
+      )}
       {error && (
         <p className="harness-error" role="alert">
           {error}
@@ -254,7 +260,7 @@ export function Notifications({
           {!view.requests.length && <p className="harness-meta">Запросов участия пока нет.</p>}
           <ol className="harness-timeline">
             {view.requests.map((request) => (
-              <li key={request.ref.id}>
+              <li key={request.ref.id} id={`harness-request-${request.ref.id}`}>
                 <div>
                   Запрос {request.ref.id} · версия {request.ref.version} · {request.state}
                 </div>
@@ -262,7 +268,9 @@ export function Notifications({
                   Причина: {request.blocker.reason} ·{' '}
                   {request.blocker.link
                     ? `Цикл ${request.blocker.link.cycle}, этап ${request.blocker.link.stageId}, попытка ${request.blocker.link.attempt}`
-                    : 'Связанный этап пока не назначен'}
+                    : request.source.kind === 'schedule'
+                      ? `Расписание ${request.source.id}`
+                      : 'Связанный этап пока не назначен'}
                 </p>
                 <Button busy={busy} onClick={() => void act(() => openRequest(request.ref))}>
                   Открыть точный запрос

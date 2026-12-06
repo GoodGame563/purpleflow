@@ -703,9 +703,17 @@ export class HarnessService {
   }
 
   /** Host-only readback for participation recovery. No inspection, persistence or dispatch. */
-  visitSavedRuns(visitor: (run: HarnessRun) => void): void {
+  visitSavedRuns(visitor: (run: HarnessRun) => void, unavailable?: (id: string) => void): void {
     for (const file of fs.readdirSync(this.dir).filter((file) => file.endsWith('.json'))) {
-      const run = this.load(file.slice(0, -5));
+      const id = file.slice(0, -5);
+      let run: HarnessRun | null;
+      try {
+        run = this.load(id);
+      } catch (error) {
+        if (!unavailable) throw error;
+        unavailable(id);
+        continue;
+      }
       if (run) visitor(run);
     }
   }

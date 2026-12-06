@@ -57,6 +57,7 @@ export function HarnessScreen({
   const [historyFilter, setHistoryFilter] = useState(emptyObservationFilter);
   const [notificationConnections, setNotificationConnections] = useState<{ id: string; name: string }[]>([]);
   const [notificationTarget, setNotificationTarget] = useState<HarnessNotificationTarget | null>(null);
+  const completedNotificationFocus = useRef<HarnessNotificationTarget | null>(null);
   const incomingNavigation = useRef<unknown>(null);
   const [producerIds, setProducerIds] = useState<string[]>([]);
   useEffect(() => setProducerIds([]), [project]);
@@ -421,6 +422,7 @@ export function HarnessScreen({
       return;
     }
     setNotificationTarget(target);
+    if (!('runId' in target)) return;
     operations.current.selectRun(target.runId, true);
     setSelectionEpoch(operations.current.selectedGeneration);
     setRunId(target.runId);
@@ -431,12 +433,26 @@ export function HarnessScreen({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target, navigation, project, busy]);
   useEffect(() => {
-    if (!notificationTarget || !run || run.id !== notificationTarget.runId || !selectionConfirmed) return;
+    if (!notificationTarget || completedNotificationFocus.current === notificationTarget) return;
+    if (!('runId' in notificationTarget)) {
+      const element = document.getElementById(`harness-request-${notificationTarget.request.id}`);
+      if (element) {
+        element.scrollIntoView?.({ block: 'center' });
+        completedNotificationFocus.current = notificationTarget;
+      }
+      return;
+    }
+    if (!run || run.id !== notificationTarget.runId || !selectionConfirmed) return;
     const attempt = run.attempts.find((item) => item.cycle === notificationTarget.cycle);
     const refs = indexHarnessExecutions(run);
     const index = attempt?.stages.findIndex((_row, index) => refs.get(attempt.cycle, index) === notificationTarget.executionId) ?? -1;
-    if (index >= 0)
-      document.getElementById(`harness-stage-${run.id}-${notificationTarget.cycle}-${index}`)?.scrollIntoView?.({ block: 'center' });
+    if (index >= 0) {
+      const element = document.getElementById(`harness-stage-${run.id}-${notificationTarget.cycle}-${index}`);
+      if (element) {
+        element.scrollIntoView?.({ block: 'center' });
+        completedNotificationFocus.current = notificationTarget;
+      }
+    }
   }, [notificationTarget, run, selectionConfirmed]);
   const openNotification = async (ref: ParticipationRequestRef) => {
     await openNotificationReference({
@@ -447,6 +463,7 @@ export function HarnessScreen({
       mounted: () => mounted.current,
       commit: (generation, next) => {
         setNotificationTarget(next);
+        if (!('runId' in next)) return;
         setSelectionEpoch(generation);
         setRunId(next.runId);
         setRun(null);

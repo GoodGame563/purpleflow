@@ -23,15 +23,21 @@ export async function openNotificationReference(options: {
     if (current()) throw error;
     return false;
   }
-  if (
-    !current() ||
-    !sameProjectPath(target.projectPath, selection.project) ||
-    !target.runId ||
-    !target.executionId ||
-    !Number.isSafeInteger(target.cycle) ||
-    target.cycle < 1
-  )
-    return false;
-  options.commit(operations.selectRun(target.runId, true), target);
+  if (!current() || !sameProjectPath(target.projectPath, selection.project)) return false;
+  if ('runId' in target) {
+    if (!target.runId || !target.executionId || !Number.isSafeInteger(target.cycle) || target.cycle < 1) return false;
+    options.commit(operations.selectRun(target.runId, true), target);
+  } else {
+    if (
+      !target.request ||
+      target.request.id !== ref.id ||
+      target.request.project !== ref.project ||
+      target.request.version !== ref.version ||
+      target.request.sourceSeq !== ref.sourceSeq ||
+      target.request.bindingDigest !== ref.bindingDigest
+    )
+      return false;
+    options.commit(operations.selectedGeneration, target);
+  }
   return true;
 }

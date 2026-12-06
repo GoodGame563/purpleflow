@@ -60,7 +60,10 @@ test('current request opens exact target while stale rejection cannot overwrite 
     selection: operations.selectionRef(),
     ref,
     mounted: () => true,
-    commit: (_generation: number, next: HarnessNotificationTarget) => commits.push(next.runId),
+    commit: (_generation: number, next: HarnessNotificationTarget) => {
+      assert.ok('runId' in next);
+      commits.push(next.runId);
+    },
   };
   const old = openNotificationReference({ ...base, api: { openHarnessNotification: () => first.promise } });
   assert.equal(await openNotificationReference({ ...base, api: { openHarnessNotification: async () => target } }), true);
@@ -68,4 +71,23 @@ test('current request opens exact target while stale rejection cannot overwrite 
   assert.equal(await old, false);
   assert.deepEqual(commits, [target.runId]);
   assert.equal(operations.selectedRunId, target.runId);
+});
+
+test('an exact center-only request opens without changing the selected run; foreign or stale references are refused', async () => {
+  for (const changed of [false, true]) {
+    const operations = new HarnessOperations(project);
+    operations.selectRun('retained-run', true);
+    const commits: HarnessNotificationTarget[] = [];
+    const result = await openNotificationReference({
+      operations,
+      selection: operations.selectionRef(),
+      ref,
+      mounted: () => true,
+      api: { openHarnessNotification: async () => ({ projectPath: project, request: { ...ref, version: changed ? 2 : 1 } }) },
+      commit: (_generation, next) => commits.push(next),
+    });
+    assert.equal(result, !changed);
+    assert.equal(commits.length, changed ? 0 : 1);
+    assert.equal(operations.selectedRunId, 'retained-run');
+  }
 });

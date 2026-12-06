@@ -99,7 +99,14 @@ function mount() {
       if (!available) throw new Error('NOTIFICATION_COORDINATOR_AUTHORITY');
       return {
         config: { ...server },
-        requests: [{ ref: { id: 'retained-request', version: 1 }, state: 'open', blocker: { reason: 'ask', link: null } }],
+        requests: [
+          {
+            ref: { id: 'retained-request', version: 1 },
+            state: 'open',
+            source: { kind: 'graph', id: 'retained-source' },
+            blocker: { reason: 'ask', link: null },
+          },
+        ],
         deliveries: [],
       };
     },

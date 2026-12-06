@@ -12,17 +12,19 @@ import { ProjectMembersService } from './services/project-members.js';
 import type { HarnessNotificationStore } from './background/notification-delivery.js';
 import type { CoreSettings, HarnessRun, HarnessWindowsEnvelope, HarnessArtifactProof } from './types.js';
 
-async function fixture(t: test.TestContext) {
+async function fixture(t: test.TestContext, worktree = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'notification-host-'));
   const project = path.join(root, 'project'),
     dataDir = path.join(root, 'profile');
-  fs.mkdirSync(project);
+  const seed = worktree ? path.join(root, 'seed') : project;
+  fs.mkdirSync(seed);
   const env = { ...process.env };
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: project, env, windowsHide: true, stdio: 'ignore' });
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: seed, env, windowsHide: true, stdio: 'ignore' });
   git('init', '-q');
-  fs.writeFileSync(path.join(project, 'README.md'), 'Notification host fixture');
+  fs.writeFileSync(path.join(seed, 'README.md'), 'Notification host fixture');
   git('add', '.');
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Initial');
+  if (worktree) git('worktree', 'add', '--detach', project, 'HEAD');
   const members = new ProjectMembersService(dataDir, 'git', env);
   const registration = await members.attachProject(project);
   const service = new HarnessService(dataDir, env);
@@ -128,7 +130,9 @@ test('real Core recovers saved owner wait, navigates exact row, dispatches once 
   await core.recoverBackground();
   const retained = (await core.getHarnessNotifications(f.project)).requests.find((item) => item.ref.id === request.ref.id)!;
   assert.notEqual(retained.state, 'open');
-  assert.equal((await core.openHarnessNotification(f.project, retained.ref)).runId, f.saved.id);
+  const historyTarget = await core.openHarnessNotification(f.project, retained.ref);
+  assert.ok('runId' in historyTarget);
+  assert.equal(historyTarget.runId, f.saved.id);
   await core.closeBackground();
   core.kernel.closeMemoryServices();
   core = f.open();
@@ -221,6 +225,66 @@ test('Core shutdown drains an already issued notification acknowledgement before
   await core.recoverBackground();
   assert.equal((await core.getHarnessNotifications(f.project)).deliveries.find((row) => row.channel === 'windows')?.state, 'delivered');
   await core.tickBackground();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.models(), 0);
+});
+
+test('cheap due checks never authorize a changed Git association at the public read or Windows boundary', async (t) => {
+  const f = await fixture(t, true),
+    core = f.open();
+  await core.recoverBackground();
+  await core.configureHarnessNotifications(f.project, 0, {
+    center: true,
+    windows: true,
+    telegramEnabled: false,
+    telegramConnectionId: null,
+  });
+  const pointer = path.join(f.project, '.git'),
+    original = fs.readFileSync(pointer);
+  const other = path.join(f.root, 'other');
+  fs.mkdirSync(other);
+  execFileSync('git', ['init', '-q'], { cwd: other, windowsHide: true });
+  fs.unlinkSync(pointer);
+  fs.writeFileSync(pointer, `gitdir: ${path.join(other, '.git')}\n`);
+  // The cheap check intentionally proves only the unchanged registered directory identities.
+  f.members.verifyMemberPhysical(f.registration.members[0]);
+  await assert.rejects(core.getHarnessNotifications(f.project), /NOTIFICATION_PROJECT_UNAVAILABLE/);
+  await core.tickBackground();
+  assert.equal(f.sent.length, 0);
+  fs.unlinkSync(pointer);
+  fs.writeFileSync(pointer, original);
+  assert.equal((await core.getHarnessNotifications(f.project)).requests.length, 1);
+  assert.equal(f.models(), 0);
+});
+
+test('one unreadable run is isolated, never sends, and re-enters notification projection only after source recovery', async (t) => {
+  const f = await fixture(t);
+  let core = f.open();
+  await core.recoverBackground();
+  await core.configureHarnessNotifications(f.project, 0, {
+    center: true,
+    windows: true,
+    telegramEnabled: false,
+    telegramConnectionId: null,
+  });
+  const file = path.join(f.dataDir, 'harness', 'runs', f.saved.id + '.json'),
+    original = fs.readFileSync(file);
+  await core.closeBackground();
+  core.kernel.closeMemoryServices();
+  fs.writeFileSync(file, '{');
+  core = f.open();
+  await core.recoverBackground();
+  await core.tickBackground();
+  const blocked = await core.getHarnessNotifications(f.project);
+  assert.equal(blocked.requests.length, 0);
+  assert.equal(blocked.projectionError, 'PARTICIPATION_PROJECTION_UNAVAILABLE');
+  assert.equal(f.sent.length, 0);
+  assert.equal(fs.readFileSync(file, 'utf8'), '{');
+  fs.writeFileSync(file, original);
+  await core.tickBackground();
+  const restored = await core.getHarnessNotifications(f.project);
+  assert.equal(restored.requests.length, 1);
+  assert.equal(restored.projectionError, null);
   assert.equal(f.sent.length, 1);
   assert.equal(f.models(), 0);
 });
