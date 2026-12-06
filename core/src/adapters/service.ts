@@ -79,6 +79,13 @@ export interface AdapterServicePorts {
   invoke?: typeof invokeTransport;
   /** Existing graph-owner reservation, never renderer input or package authority. */
   ownedInvocation?(context: AdapterContext, binding: AdapterBinding, method: AdapterRequest['method']): AdapterOwnedInvocation | undefined;
+  /** Existing graph queue lease around READY/admission only, after secrets have resolved. */
+  withInvocation?(
+    context: AdapterContext,
+    binding: AdapterBinding,
+    method: AdapterRequest['method'],
+    invoke: () => Promise<AdapterReply>,
+  ): Promise<AdapterReply>;
   /** Existing transport cancellation; invalidation is persisted before awaiting it. */
   cancel?(key: string): Promise<void>;
   /** Unsupported coordinators must never resume behind their run authority. */
@@ -499,118 +506,134 @@ export class AdapterService implements AdapterOperations {
           throw new AdapterServiceError('STALE');
         request.secrets = secrets;
         const transport = record.access === 'write' ? this.ports.invokeVerified! : this.runTransport;
-        return transport(
-          connection.preview,
-          request,
-          `adapter:${record.row.key}`,
-          (notice) => this.recordEvent(record.row.key, attemptId, notice),
-          () => {
-            this.assertOpen();
-            const current = this.journal.get(record.row.key);
-            const currentAttempt = current.attempts.find((item) => item.id === attemptId);
-            if (
-              this.generation(record.row.key) !== generation ||
-              current.row.seq !== startedSeq ||
-              !currentAttempt ||
-              current.activeAttemptId !== attemptId ||
-              currentAttempt.mayHaveSent === true ||
-              current.row.state === 'blocked' ||
-              current.row.state === 'denied'
-            )
-              throw new AdapterServiceError('STALE');
-            if (connection.repairStatusOnly && method !== 'status') throw new AdapterServiceError('ACCESS');
-            if (connection.repairPending && !connection.repairStatusOnly) throw new AdapterServiceError('ACCESS');
-            if (
-              connection.revoked ||
-              !connection.trusted ||
-              connection.repairPending ||
-              connection.digest !== current.digest ||
-              connection.revision !== current.row.call.revision
-            )
-              throw new AdapterServiceError('STALE');
-            if (method === 'execute') {
-              if (record.access === 'write') {
-                const decision = this.decision(
-                  current.row.context,
-                  connection,
-                  current.row.call.connectionId,
-                  current.row.call.operation,
-                  current.row.call.input,
-                );
-                const facts = current.row.facts;
-                if (mayHaveSent(current)) {
-                  const contract = this.ports.trustedRetry;
-                  if (
-                    !retryProof ||
-                    !contract ||
-                    !contract.allows(retryProof.details) ||
-                    retryProof.details.key !== current.row.key ||
-                    retryProof.details.connectionId !== current.row.call.connectionId ||
-                    retryProof.details.digest !== current.digest ||
-                    retryProof.details.destination !== current.destination ||
-                    retryProof.details.operation !== current.row.call.operation ||
-                    !contract.confirmsAbsent(retryProof.details, retryProof.reply)
-                  )
-                    throw new AdapterServiceError('RETRY_UNSAFE');
-                }
-                if (!facts || !this.validTradeFacts(current.row.context, connection, current, facts)) {
-                  current.row.state = 'blocked';
-                  current.row.code = facts ? 'FACTS_MISMATCH' : 'FACTS_REQUIRED';
-                  this.journal.save(current);
-                  throw new AdapterServiceError('STALE');
-                }
-                const ordinal = nextSendOrdinal(current);
-                if (decision.mode === 'ask') {
-                  const purpose = retryProof ? 'retry' : 'send';
-                  const fingerprint = consentFingerprint(current, connection, [connection.epoch, decision.epoch], facts, purpose, ordinal);
-                  if (
-                    !current.consent?.approved ||
-                    current.consent.consumed ||
-                    (current.consent.purpose ?? 'send') !== purpose ||
-                    current.consent.sendOrdinal !== ordinal ||
-                    current.consent.fingerprint !== fingerprint
-                  ) {
-                    current.row.state = 'ask';
-                    current.row.seq++;
-                    current.consent = { fingerprint, consumed: false, approved: false, purpose, sendOrdinal: ordinal };
-                    current.policyEpoch = [connection.epoch, decision.epoch];
-                    current.row.facts = facts;
-                    this.journal.save(current);
-                    throw new AdapterServiceError('STALE_DECISION');
+        const dispatch = () =>
+          transport(
+            connection.preview,
+            request,
+            `adapter:${record.row.key}`,
+            (notice) => this.recordEvent(record.row.key, attemptId, notice),
+            () => {
+              this.assertOpen();
+              const current = this.journal.get(record.row.key);
+              const currentAttempt = current.attempts.find((item) => item.id === attemptId);
+              if (
+                this.generation(record.row.key) !== generation ||
+                current.row.seq !== startedSeq ||
+                !currentAttempt ||
+                current.activeAttemptId !== attemptId ||
+                currentAttempt.mayHaveSent === true ||
+                current.row.state === 'blocked' ||
+                current.row.state === 'denied'
+              )
+                throw new AdapterServiceError('STALE');
+              if (connection.repairStatusOnly && method !== 'status') throw new AdapterServiceError('ACCESS');
+              if (connection.repairPending && !connection.repairStatusOnly) throw new AdapterServiceError('ACCESS');
+              if (
+                connection.revoked ||
+                !connection.trusted ||
+                connection.repairPending ||
+                connection.digest !== current.digest ||
+                connection.revision !== current.row.call.revision
+              )
+                throw new AdapterServiceError('STALE');
+              if (method === 'execute') {
+                if (record.access === 'write') {
+                  const decision = this.decision(
+                    current.row.context,
+                    connection,
+                    current.row.call.connectionId,
+                    current.row.call.operation,
+                    current.row.call.input,
+                  );
+                  const facts = current.row.facts;
+                  if (mayHaveSent(current)) {
+                    const contract = this.ports.trustedRetry;
+                    if (
+                      !retryProof ||
+                      !contract ||
+                      !contract.allows(retryProof.details) ||
+                      retryProof.details.key !== current.row.key ||
+                      retryProof.details.connectionId !== current.row.call.connectionId ||
+                      retryProof.details.digest !== current.digest ||
+                      retryProof.details.destination !== current.destination ||
+                      retryProof.details.operation !== current.row.call.operation ||
+                      !contract.confirmsAbsent(retryProof.details, retryProof.reply)
+                    )
+                      throw new AdapterServiceError('RETRY_UNSAFE');
                   }
-                } else if (retryProof && current.consent?.purpose === 'retry') {
-                  const fingerprint = consentFingerprint(current, connection, [connection.epoch, decision.epoch], facts, 'retry', ordinal);
-                  if (
-                    !current.consent.approved ||
-                    current.consent.consumed ||
-                    current.consent.sendOrdinal !== ordinal ||
-                    current.consent.fingerprint !== fingerprint
-                  )
-                    throw new AdapterServiceError('STALE_DECISION');
+                  if (!facts || !this.validTradeFacts(current.row.context, connection, current, facts)) {
+                    current.row.state = 'blocked';
+                    current.row.code = facts ? 'FACTS_MISMATCH' : 'FACTS_REQUIRED';
+                    this.journal.save(current);
+                    throw new AdapterServiceError('STALE');
+                  }
+                  const ordinal = nextSendOrdinal(current);
+                  if (decision.mode === 'ask') {
+                    const purpose = retryProof ? 'retry' : 'send';
+                    const fingerprint = consentFingerprint(
+                      current,
+                      connection,
+                      [connection.epoch, decision.epoch],
+                      facts,
+                      purpose,
+                      ordinal,
+                    );
+                    if (
+                      !current.consent?.approved ||
+                      current.consent.consumed ||
+                      (current.consent.purpose ?? 'send') !== purpose ||
+                      current.consent.sendOrdinal !== ordinal ||
+                      current.consent.fingerprint !== fingerprint
+                    ) {
+                      current.row.state = 'ask';
+                      current.row.seq++;
+                      current.consent = { fingerprint, consumed: false, approved: false, purpose, sendOrdinal: ordinal };
+                      current.policyEpoch = [connection.epoch, decision.epoch];
+                      current.row.facts = facts;
+                      this.journal.save(current);
+                      throw new AdapterServiceError('STALE_DECISION');
+                    }
+                  } else if (retryProof && current.consent?.purpose === 'retry') {
+                    const fingerprint = consentFingerprint(
+                      current,
+                      connection,
+                      [connection.epoch, decision.epoch],
+                      facts,
+                      'retry',
+                      ordinal,
+                    );
+                    if (
+                      !current.consent.approved ||
+                      current.consent.consumed ||
+                      current.consent.sendOrdinal !== ordinal ||
+                      current.consent.fingerprint !== fingerprint
+                    )
+                      throw new AdapterServiceError('STALE_DECISION');
+                  }
+                  this.ports.authorizeSpawn(record.row.context, record.row.call, connection, { key: record.row.key, method });
+                  current.row.state = 'dispatching';
+                  currentAttempt.mayHaveSent = true;
+                  currentAttempt.sendOrdinal = ordinal;
+                  if (current.consent?.approved) current.consent.consumed = true;
+                } else {
+                  this.decision(
+                    current.row.context,
+                    connection,
+                    current.row.call.connectionId,
+                    current.row.call.operation,
+                    current.row.call.input,
+                  );
+                  this.ports.authorizeSpawn(record.row.context, record.row.call, connection, { key: record.row.key, method });
+                  currentAttempt.mayHaveSent = true;
                 }
-                this.ports.authorizeSpawn(record.row.context, record.row.call, connection, { key: record.row.key, method });
-                current.row.state = 'dispatching';
-                currentAttempt.mayHaveSent = true;
-                currentAttempt.sendOrdinal = ordinal;
-                if (current.consent?.approved) current.consent.consumed = true;
-              } else {
-                this.decision(
-                  current.row.context,
-                  connection,
-                  current.row.call.connectionId,
-                  current.row.call.operation,
-                  current.row.call.input,
-                );
-                this.ports.authorizeSpawn(record.row.context, record.row.call, connection, { key: record.row.key, method });
-                currentAttempt.mayHaveSent = true;
-              }
-            } else this.ports.authorizeSpawn(record.row.context, record.row.call, connection, { key: record.row.key, method });
-            currentAttempt.startedAt = new Date().toISOString();
-            this.journal.save(current);
-          },
-          undefined,
-          this.ports.ownedInvocation?.(record.row.context, record.row.call, method),
-        );
+              } else this.ports.authorizeSpawn(record.row.context, record.row.call, connection, { key: record.row.key, method });
+              currentAttempt.startedAt = new Date().toISOString();
+              this.journal.save(current);
+            },
+            undefined,
+            this.ports.ownedInvocation?.(record.row.context, record.row.call, method),
+          );
+        return this.ports.withInvocation ? this.ports.withInvocation(record.row.context, record.row.call, method, dispatch) : dispatch();
       })
       .then(
         (reply) => {
@@ -1129,6 +1152,14 @@ export class AdapterService implements AdapterOperations {
 
   submit(ctx: AdapterContext, call: AdapterCall): Promise<AdapterOperationRow> {
     return this.track(() => this.begin(ctx, parseAdapterCall(call, true)));
+  }
+
+  /** Private coordinator proof. An old intent with any execute attempt is never classified as unissued. */
+  hasExecuteAttempt(ctx: AdapterContext, key: string): boolean {
+    this.assertOpen();
+    const record = this.journal.get(key);
+    if (!sameContext(record.row.context, ctx)) throw new AdapterServiceError('ACCESS');
+    return record.attempts.some((attempt) => attempt.method === 'execute');
   }
 
   /** Readiness never executes the operation and never grants write authority. */

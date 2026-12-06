@@ -33,6 +33,7 @@ function publicText(value: unknown): asserts value is string {
 
 /** Trusted desktop facade: Context, package copies and transport ports never come from renderer JSON. */
 export class ProgramAdapters {
+  private accepting = true;
   private readonly connections: AdapterConnectionStore;
   private readonly operations: AdapterService;
   private readonly registrations: string;
@@ -42,6 +43,7 @@ export class ProgramAdapters {
       binding: HarnessAdapterBinding;
       admission: Parameters<HarnessAdapterPort['execute']>[4];
       ownedInvocation?: AdapterOwnedInvocation;
+      withInvocation?: Parameters<NonNullable<HarnessAdapterPort['executeOwned']>>[7];
     }
   >();
 
@@ -63,6 +65,7 @@ export class ProgramAdapters {
       authorizedHost: ports.authorizedHost,
       resolve: async (ctx, binding, purpose) => this.resolve(ctx, binding, purpose),
       authorizeSpawn: (ctx, binding, snapshot, dispatch) => {
+        if (!this.accepting && dispatch?.method !== 'status') fail('ADAPTER_SERVICE_CLOSING');
         const fresh = this.resolve(ctx, binding, dispatch?.method === 'status' ? 'status' : 'execute');
         if (fresh.epoch !== snapshot.epoch || fresh.digest !== snapshot.digest || canonical(fresh.config) !== canonical(snapshot.config))
           fail('ADAPTER_CONNECTION_CHANGED');
@@ -78,6 +81,10 @@ export class ProgramAdapters {
         ctx.source === 'stage' && method === 'execute'
           ? this.stageCalls.get(`${ctx.runId}:${ctx.executionId}`)?.ownedInvocation
           : undefined,
+      withInvocation: (ctx, _binding, method, invoke) => {
+        const call = ctx.source === 'stage' ? this.stageCalls.get(`${ctx.runId}:${ctx.executionId}`) : undefined;
+        return call?.withInvocation ? call.withInvocation(method, invoke) : invoke();
+      },
       cancel: (key) => killGroup(`adapter:${key}`),
       canResume: (ctx) => ctx.source === 'owner',
       ...(ports.owner ? { invokeVerified: transport } : {}),
@@ -358,15 +365,25 @@ export class ProgramAdapters {
     timeoutMs: number,
     execution: HarnessAdapterExecution,
     admission: Parameters<HarnessAdapterPort['execute']>[4],
-    owned?: { pageNo: number; invocation: AdapterOwnedInvocation },
+    owned?: {
+      pageNo: number;
+      invocation: AdapterOwnedInvocation;
+      withInvocation?: Parameters<NonNullable<HarnessAdapterPort['executeOwned']>>[7];
+    },
   ) {
+    if (!this.accepting) fail('ADAPTER_SERVICE_CLOSING');
     const owner = this.context(projectPath);
     const ctx: AdapterContext = { ...owner, source: 'stage', principalId: 'harness', ...execution };
     if (this.assertStageBinding(ctx, binding).timeoutMs !== timeoutMs) fail('ADAPTER_STAGE_TIMEOUT_CHANGED');
     const key = `${ctx.runId}:${ctx.executionId}`;
     if (this.stageCalls.has(key)) fail('ADAPTER_STAGE_ALREADY_ACTIVE');
     if (owned && (!Number.isSafeInteger(owned.pageNo) || owned.pageNo < 1)) fail('ADAPTER_STAGE_PAGE_INVALID');
-    this.stageCalls.set(key, { binding: structuredClone(binding), admission, ownedInvocation: owned?.invocation });
+    this.stageCalls.set(key, {
+      binding: structuredClone(binding),
+      admission,
+      ownedInvocation: owned?.invocation,
+      withInvocation: owned?.withInvocation,
+    });
     try {
       return await this.operations.submit(ctx, {
         connectionId: binding.connectionId,
@@ -388,10 +405,12 @@ export class ProgramAdapters {
     pageNo: number,
     admission: Parameters<HarnessAdapterPort['execute']>[4],
     prepared: ReturnType<LocalOwnerPort['prepare']>,
+    withInvocation?: Parameters<NonNullable<HarnessAdapterPort['executeOwned']>>[7],
   ): Promise<HarnessOwnedAdapterResult> {
     let proof: Pick<HarnessOwnedAdapterResult, 'outcome' | 'reply'> = {};
     const operation = await this.executeStage(projectPath, binding, timeoutMs, execution, admission, {
       pageNo,
+      withInvocation,
       invocation: {
         prepared,
         completed: (outcome, reply) => {
@@ -399,7 +418,8 @@ export class ProgramAdapters {
         },
       },
     });
-    return { operation, ...proof };
+    const ctx = operation.context;
+    return { operation, unissued: !this.operations.hasExecuteAttempt(ctx, operation.key), ...proof };
   }
 
   async stopStage(projectPath: string, key: string) {
@@ -412,11 +432,13 @@ export class ProgramAdapters {
   }
 
   async register(projectPath: string, input: ProgramAdapterRegistration) {
+    if (!this.accepting) fail('ADAPTER_SERVICE_CLOSING');
     const { project, member } = this.project(projectPath);
     if (input.trust !== true) fail('ADAPTER_TRUST_REQUIRED');
     publicText(input.destination);
     publicText(input.accountId);
     const preview = await inspect(input.directory, input.runtimePath, this.ports.dataDir);
+    if (!this.accepting) fail('ADAPTER_SERVICE_CLOSING');
     if (preview.digest !== input.digest) fail('PACKAGE_CHANGED');
     const issue = validate(preview.manifest.config, input.config);
     if (issue) fail(`ADAPTER_CONFIG_SCHEMA:${issue.path}`);
@@ -497,15 +519,18 @@ export class ProgramAdapters {
     );
   }
   preflight(projectPath: string, binding: AdapterBinding) {
+    if (!this.accepting) fail('ADAPTER_SERVICE_CLOSING');
     return this.operations.preflight(this.context(projectPath), binding);
   }
   submit(projectPath: string, call: AdapterCall) {
+    if (!this.accepting) fail('ADAPTER_SERVICE_CLOSING');
     return this.operations.submit(this.context(projectPath), call);
   }
   history(projectPath: string) {
     return this.operations.list(this.context(projectPath));
   }
   async action(projectPath: string, key: string, seq: number, action: 'approve' | 'deny' | 'reconcile' | 'retry' | 'stop') {
+    if (!this.accepting && action !== 'stop' && action !== 'reconcile') fail('ADAPTER_SERVICE_CLOSING');
     const ctx = this.context(projectPath);
     // Always check project ownership even for actions that do not send anything.
     const row = await this.operations.get(ctx, key);
@@ -522,6 +547,10 @@ export class ProgramAdapters {
     return this.operations.recover();
   }
   close() {
+    this.stopAccepting();
     return this.operations.close();
+  }
+  stopAccepting() {
+    this.accepting = false;
   }
 }

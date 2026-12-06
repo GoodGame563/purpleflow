@@ -1015,3 +1015,137 @@ test(
     }
   },
 );
+
+async function scheduledAdapter(f: Awaited<ReturnType<typeof fixture>>, connection: ProgramAdapterConnection, text = 'world') {
+  await f.service.close();
+  const host = coreFor(f);
+  await host.core.recoverBackground();
+  const graph = { ...stageWorkflow(connection), version: 2 as const, edges: [] };
+  const stage = graph.stages[0];
+  if (stage.kind !== 'program') assert.fail();
+  stage.adapterCall!.input = { text };
+  await host.core.saveHarnessWorkflow(f.repo, graph);
+  const preview = await host.core.previewBackgroundSchedule(f.repo, 'Scheduled adapter lifecycle control');
+  const scheduleId = randomUUID();
+  await host.core.saveBackgroundSchedule(
+    f.repo,
+    { id: scheduleId, revision: 1, enabled: true, firstDue: 0, periodMs: 60000, timeZone: 'UTC' },
+    null,
+    preview,
+    'allowExact',
+  );
+  const dispatch = await host.core.runBackgroundSchedule(f.repo, scheduleId, 1);
+  return { host, scheduleId, runId: dispatch.runId, work: path.join(f.dataDir, 'adapters', 'work', connection.record.connectionId) };
+}
+async function waitForMarker(file: string) {
+  const deadline = Date.now() + 15000;
+  while (!fs.existsSync(file)) {
+    assert.ok(Date.now() < deadline, 'Native fixture must actually start');
+    await delay(20);
+  }
+}
+
+test(
+  'scheduled slow preflight releases the graph lock so Stop cancels it before execute',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t);
+    const connection = await f.register(f.packageDir('scheduled-preflight-stop', 'slow-preflight'));
+    const { host, scheduleId, runId, work } = await scheduledAdapter(f, connection, 'slow');
+    try {
+      await waitForMarker(path.join(work, 'preflight-started'));
+      const started = Date.now();
+      await host.core.stopBackgroundScheduleRun(f.repo, scheduleId, runId);
+      assert.ok(Date.now() - started < 2000, 'Stop must not wait for the slow preflight response');
+      await delay(3200);
+      assert.equal(fs.existsSync(path.join(work, 'preflight-finished')), false);
+      const row = (await host.core.getHarnessRun(runId))!.attempts[0].stages[0];
+      assert.equal(row.unknown, false);
+      assert.notEqual(row.instructionGate?.state, 'consumed');
+      assert.equal(fs.readFileSync(path.join(work, 'calls.txt'), 'utf8').includes('execute'), false);
+      const saved = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'harness', 'runs', `${runId}.json`), 'utf8')) as HarnessRun;
+      assert.deepEqual(saved.attempts[0].stages[0].backgroundProgram?.commands, []);
+      assert.equal(saved.attempts[0].stages[0].backgroundProgram?.phase, 'abandoned');
+    } finally {
+      await host.close();
+    }
+  },
+);
+
+test(
+  'unavailable scheduled preflight finishes its unissued claim without inventing unknown native effects',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t);
+    const connection = await f.register(f.packageDir('scheduled-unavailable-preflight', 'unavailable'));
+    const { host, runId, work } = await scheduledAdapter(f, connection);
+    try {
+      const run = await settled(host.core, runId);
+      assert.equal(run.status, 'blocked', JSON.stringify(run));
+      assert.equal(run.attempts[0].stages[0].unknown, false);
+      assert.notEqual(run.attempts[0].stages[0].instructionGate?.state, 'consumed');
+      const deadline = Date.now() + 5000;
+      while ((await host.core.listBackgroundSchedules(f.repo))[0].state.activeRunId) {
+        assert.ok(Date.now() < deadline, 'Unissued claim must be finalized');
+        await delay(25);
+      }
+      assert.equal((await host.core.listBackgroundSchedules(f.repo))[0].state.paused, true);
+      assert.equal(fs.readFileSync(path.join(work, 'calls.txt'), 'utf8').includes('execute'), false);
+    } finally {
+      await host.close();
+    }
+  },
+);
+
+test(
+  'graceful close seals new admissions and keeps adapter cancellation alive until scheduled claims stop',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t);
+    const connection = await f.register(f.packageDir('scheduled-graceful-close', 'slow-read'));
+    const { host, runId, work } = await scheduledAdapter(f, connection, 'slow');
+    try {
+      await waitForMarker(path.join(work, 'execute-started'));
+      await host.close();
+      await assert.rejects(
+        host.core.submitProgramAdapter(f.repo, { ...binding(connection.record), intent: 'after-close' }),
+        /ADAPTER_SERVICE_CLOSING/,
+      );
+      await delay(3200);
+      assert.equal(fs.existsSync(path.join(work, 'execute-finished')), false);
+      const saved = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'harness', 'runs', `${runId}.json`), 'utf8')) as HarnessRun;
+      const row = saved.attempts[0].stages[0];
+      assert.notEqual(row.status, 'passed');
+      assert.equal(row.backgroundProgram?.commands[0].outcome?.localStop, 'verified');
+      assert.equal(row.backgroundProgram?.commands[0].outcome?.stdout, '');
+      assert.equal(host.modelCalls(), 0);
+    } finally {
+      await host.close();
+    }
+  },
+);
+
+test(
+  'graceful close during real scheduled preflight cancels before execute and finalizes an unissued claim',
+  { skip: process.platform !== 'win32' },
+  async (t) => {
+    const f = await fixture(t);
+    const connection = await f.register(f.packageDir('scheduled-close-preflight', 'slow-preflight'));
+    const { host, runId, work } = await scheduledAdapter(f, connection, 'slow');
+    try {
+      await waitForMarker(path.join(work, 'preflight-started'));
+      await host.close();
+      await delay(3200);
+      assert.equal(fs.existsSync(path.join(work, 'preflight-finished')), false);
+      assert.equal(fs.readFileSync(path.join(work, 'calls.txt'), 'utf8').includes('execute'), false);
+      const saved = JSON.parse(fs.readFileSync(path.join(f.dataDir, 'harness', 'runs', `${runId}.json`), 'utf8')) as HarnessRun;
+      const row = saved.attempts[0].stages[0];
+      assert.equal(row.unknown, false);
+      assert.equal(row.backgroundProgram?.phase, 'abandoned');
+      assert.deepEqual(row.backgroundProgram?.commands, []);
+      assert.notEqual(row.instructionGate?.state, 'consumed');
+    } finally {
+      await host.close();
+    }
+  },
+);

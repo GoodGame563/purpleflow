@@ -87,6 +87,7 @@ export class Orchestrator implements CoreApi {
   readonly harness: HarnessService;
   private readonly backgroundRuntime?: CoreBackgroundRuntime;
   private programAdapters?: ProgramAdapters;
+  private closingBackground = false;
 
   constructor(opts: CoreOptions) {
     // Acquire the existing exclusive profile writer before Kernel changes trackers/trace.
@@ -198,8 +199,12 @@ export class Orchestrator implements CoreApi {
   nextBackgroundDue(): number | null {
     return this.backgroundRuntime?.nextDue() ?? null;
   }
-  closeBackground(): Promise<void> {
-    return Promise.all([this.backgroundRuntime?.close(), this.programAdapters?.close()]).then(() => undefined);
+  async closeBackground(): Promise<void> {
+    this.closingBackground = true;
+    this.programAdapters?.stopAccepting();
+    // Keep cancellation and status available until all existing scheduled claims stop.
+    await this.backgroundRuntime?.close();
+    await this.programAdapters?.close();
   }
 
   private adaptersService() {
@@ -214,6 +219,7 @@ export class Orchestrator implements CoreApi {
       gitHead: (root) => new Git(opts.getSettings().toolPaths.git || which('git', opts.env) || 'git', opts.env).head(root),
       secrets: opts.adapterSecrets,
     });
+    if (this.closingBackground) this.programAdapters.stopAccepting();
     return this.programAdapters;
   }
   async inspectProgramAdapter(projectPath: string, directory: string, runtimePath: string | null) {

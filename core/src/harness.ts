@@ -1,7 +1,7 @@
 import type { HarnessInstructionPort } from './services/harness-instructions.js';
 import type { InstructionGate } from './services/instructions.js';
 import type { HarnessAdapterPort, HarnessOwnedAdapterResult } from './services/harness-adapters.js';
-import type { Json } from './model/adapters.js';
+import type { AdapterReply, Json } from './model/adapters.js';
 import { canonical } from './adapters/schema.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -2339,6 +2339,7 @@ export class HarnessService {
   private async executeBackgroundGraphProgram(id: string, task: GraphProgramTask): Promise<void> {
     let outputPromise: Promise<Awaited<ReturnType<typeof runProc>>> | undefined;
     let adapterResult: HarnessOwnedAdapterResult | undefined;
+    let startAdapter: (() => Promise<Awaited<ReturnType<typeof runProc>>>) | undefined;
     let commandRef: BackgroundOwnedCommand['ref'] | undefined;
     let eventWrites = Promise.resolve();
     let eventError: Error | undefined;
@@ -2446,6 +2447,7 @@ export class HarnessService {
               currentRow.adapterOperationKey = adapterKey;
               if (method !== 'execute') {
                 this.save(current);
+                admitted();
                 return;
               }
             }
@@ -2469,17 +2471,39 @@ export class HarnessService {
           // synchronous final admission callback and START, not for the program.
           if (task.stage.adapterCall) {
             if (!this.adapters?.executeOwned || !this.instructions) throw new Error('ADAPTER_BACKGROUND_UNAVAILABLE');
-            outputPromise = this.adapters
-              .executeOwned(
+            const executeOwned = this.adapters.executeOwned.bind(this.adapters);
+            // Preflight and secret resolution run outside the graph mutation lock. Each
+            // native READY/START gets the same short queue/lock lease as a plain program.
+            const withInvocation: Parameters<NonNullable<HarnessAdapterPort['executeOwned']>>[7] = async (_method, launch) => {
+              let launched: Promise<AdapterReply> | undefined;
+              await this.queuedGraph(id, () =>
+                this.graphLocked(id, async () => {
+                  const ready = new Promise<void>((resolve) => {
+                    admitted = resolve;
+                  });
+                  launched = launch();
+                  await Promise.race([
+                    ready,
+                    launched.then(
+                      () => undefined,
+                      () => undefined,
+                    ),
+                  ]);
+                }),
+              );
+              return launched!;
+            };
+            startAdapter = () =>
+              executeOwned(
                 run.projectPath,
-                task.stage.adapterCall,
+                task.stage.adapterCall!,
                 task.stage.timeoutMs,
                 { runId: run.id, stageId: task.stageId, executionId: task.executionId, attempt: task.cycle },
                 execution.nextPage,
                 beforeSpawn,
                 prepared,
-              )
-              .then((value) => {
+                withInvocation,
+              ).then((value) => {
                 adapterResult = value;
                 if (!value.outcome) throw new Error('Scheduled adapter has no native execution proof');
                 return value.outcome;
@@ -2491,15 +2515,17 @@ export class HarnessService {
               page: Boolean(task.stage.pageImport),
             });
           }
-          await Promise.race([
-            admission,
-            outputPromise.then(
-              () => undefined,
-              () => undefined,
-            ),
-          ]);
+          if (outputPromise)
+            await Promise.race([
+              admission,
+              outputPromise.then(
+                () => undefined,
+                () => undefined,
+              ),
+            ]);
         }),
       );
+      if (startAdapter) outputPromise = startAdapter();
     } catch (error) {
       eventError ??= error as Error;
       this.rememberGraphFault(id, error);
@@ -2529,6 +2555,45 @@ export class HarnessService {
       };
     }
     await eventWrites;
+    if (adapterResult?.unissued && !adapterResult.outcome) {
+      try {
+        await this.graphStep(id, async (run) => {
+          const row = this.stages(run).find((row) => row.executionId === task.executionId);
+          const execution = row?.backgroundProgram;
+          const command = execution?.commands.at(-1);
+          if (
+            !row ||
+            !execution ||
+            execution.stream !== null ||
+            !command ||
+            command.state !== 'reserved' ||
+            row.launchState !== 'reserved' ||
+            !sameStopRef(command.ref, commandRef!) ||
+            run.cycle !== task.cycle ||
+            run.storageFault ||
+            this.graphFenceFault(id) ||
+            this.graphFaults.has(id)
+          )
+            throw new Error('Unissued adapter reservation cannot be finalized');
+          // The existing adapter journal has no execute attempt at all. Retain its
+          // failure in stage history; an unused native target is not a stop proof.
+          execution.commands.pop();
+          execution.phase = 'abandoned';
+          row.adapterOperationKey = adapterResult!.operation.key;
+          row.adapterOperation = structuredClone(adapterResult!.operation);
+          row.status = 'blocked';
+          row.message = `ADAPTER_NOT_ISSUED: ${adapterResult!.operation.code ?? adapterResult!.operation.state}`;
+          row.finishedAt = now();
+          row.unknown = false;
+          delete row.ownerPid;
+          this.stopGraph(run, 'blocked', row.message);
+        });
+      } catch (error) {
+        this.rememberGraphFault(id, error);
+        await this.persistGraphFault(id);
+      }
+      return;
+    }
     let nextPage = false;
     try {
       await this.graphStep(id, async (run) => {

@@ -11,6 +11,8 @@ export interface HarnessAdapterExecution {
 }
 export interface HarnessOwnedAdapterResult {
   operation: AdapterOperationRow;
+  /** Exact durable row contains no execute attempt, including any previous intent. */
+  unissued: boolean;
   /** Absent when a previous intent was found or execute was never launched. Never raw stream bytes. */
   outcome?: RunResult;
   reply?: AdapterReply;
@@ -32,6 +34,7 @@ export interface HarnessAdapterPort {
     pageNo: number,
     admission: (key: string, method: AdapterMethod) => void,
     prepared: ReturnType<LocalOwnerPort['prepare']>,
+    withInvocation?: (method: AdapterMethod, invoke: () => Promise<AdapterReply>) => Promise<AdapterReply>,
   ): Promise<HarnessOwnedAdapterResult>;
   stop(projectPath: string, key: string): Promise<void>;
 }
