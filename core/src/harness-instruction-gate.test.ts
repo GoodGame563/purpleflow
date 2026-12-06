@@ -12,7 +12,9 @@ import type { CoreOptions } from './runtime.js';
 import type { CoreSettings, HarnessGraph, HarnessRun, HarnessWorkflow } from './types.js';
 
 async function fixture(t: TestContext, codex?: NonNullable<CoreOptions['runners']>['codex']) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-instruction-gate-'));
+  // Keep the fixture prefix short: the production lease path adds three UUIDs,
+  // and qualification may already supply a long Windows TEMP directory.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hig-'));
   const project = path.join(dir, 'project');
   fs.mkdirSync(project);
   const config = path.join(dir, 'gitconfig');
@@ -319,7 +321,7 @@ test('disclosure holds before the existing model callback, and owner answers nev
   };
   await f.core.saveHarnessWorkflow(f.project, workflow);
   const run = await f.core.harness.start(f.project, 'Change README', workflow);
-  assert.equal(run.status, 'waiting');
+  assert.equal(run.status, 'waiting', run.attempts[0]?.stages[0]?.message);
   assert.equal(semantic, 0);
   assert.equal(executions, 0);
   let questions = await f.core.getHarnessInstructionQuestions(f.project, run.id, 1);
@@ -511,7 +513,7 @@ test('agent receives the exact scoped owner exception while permanent instructio
   };
   await f.core.saveHarnessWorkflow(f.project, workflow);
   const run = await f.core.harness.start(f.project, 'Write owner-approved.txt', workflow);
-  assert.equal(run.status, 'waiting');
+  assert.equal(run.status, 'waiting', run.attempts[0]?.stages[0]?.message);
   assert.equal(executions, 0);
   const frozen = await f.core.getHarnessRunInstructions(f.project, run.id, 1);
   const questions = await f.core.getHarnessInstructionQuestions(f.project, run.id, 1);
@@ -626,7 +628,7 @@ test('checker receipt tolerates an unrelated document edit but rejects authority
       };
       await f.core.saveHarnessWorkflow(f.project, workflow);
       const run = await f.core.harness.start(f.project, 'Write revision-proof.txt', workflow);
-      assert.equal(checks, 1);
+      assert.equal(checks, 1, run.attempts[0]?.stages[0]?.message);
       assert.equal(run.status, edit === 'unrelated-document' ? 'passed' : 'blocked');
       assert.equal(actors, edit === 'unrelated-document' ? 1 : 0);
       const snapshot = await f.core.getHarnessRunInstructions(f.project, run.id, 1);
