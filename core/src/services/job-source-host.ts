@@ -21,6 +21,7 @@ import {
 import { hashJobValue } from './job-search-documents.js';
 import { jobReadPublicSchema, jobReadDraft, jobReadActualInput } from './job-source-read-draft.js';
 import type { Json } from '../model/adapters.js';
+import { controlApplySnapshot } from './job-control-apply-contract.js';
 
 type Candidate = {
   option: JobSourceOption;
@@ -74,6 +75,9 @@ export class JobSourceHost {
         identity: JobSourceOperationIdentity,
         kind: 'vacancy' | 'recruiter-message' | 'mail',
       ): JobSourceReadEvidence | null;
+      /** Lookup is pure. Only the separate explicit source command may call qualifyApply. */
+      applyProof?(projectId: string, candidate: Candidate): JobSourceQualificationResult;
+      qualifyApply?(projectId: string, candidate: Candidate): Promise<JobSourceQualificationResult>;
     },
   ) {}
 
@@ -97,6 +101,14 @@ export class JobSourceHost {
         if (jobSourceDestination(record.destination) !== descriptor.destination) continue;
         // A descriptor names a route. The accepted control contract additionally fixes the source address.
         const operation = snapshot.preview.manifest.operations.find((row) => row.id === descriptor.operationId)!;
+        let controlApply: ReturnType<typeof controlApplySnapshot> | null = null;
+        if (descriptor.jobOperation === 'apply' && jobSourceDestination(source.address) === descriptor.destination) {
+          try {
+            controlApply = controlApplySnapshot(snapshot, descriptor);
+          } catch {
+            /* Description alone is not verified. */
+          }
+        }
         let known = controlContract(descriptor) && jobSourceDestination(source.address) === descriptor.destination;
         if (known) {
           try {
@@ -118,7 +130,11 @@ export class JobSourceHost {
             right.operation === descriptor.operationId &&
             right.capability === descriptor.capability,
         );
-        const allowed = rights.length > 0 && rights.every((right) => right.mode === 'automatic' && right.allowedInputs?.length !== 0);
+        const allowed =
+          rights.length > 0 &&
+          rights.every(
+            (right) => (right.mode === 'automatic' || (!!controlApply && right.mode === 'ask')) && right.allowedInputs?.length !== 0,
+          );
         const identity: JobSourceOperationIdentity = {
           projectId,
           source: { id: source.id, version: source.version },
@@ -135,9 +151,9 @@ export class JobSourceHost {
             providerId: descriptor.providerId,
             accountId: record.accountId,
             verification: {
-              kind: 'anonymous',
-              basis: anonymous ? 'host-control-public-v1' : 'unverified-descriptive-account',
-              evidenceRefs: [],
+              kind: controlApply ? 'verified' : 'anonymous',
+              basis: controlApply?.basis ?? (anonymous ? 'host-control-public-v1' : 'unverified-descriptive-account'),
+              evidenceRefs: controlApply ? [controlApply.evidenceRef] : [],
             },
           },
           operation: descriptor.jobOperation,
@@ -158,27 +174,39 @@ export class JobSourceHost {
           policy: snapshot.policy,
           rights: record.rights,
           secretRefs: record.secretRefs,
+          ...(controlApply ? { recipientIdentity: controlApply.recipientIdentity } : {}),
         });
-        const state =
-          !known || descriptor.access !== 'read' ? 'prepared' : !anonymous ? 'unavailable' : !allowed ? 'needs_owner' : 'available';
+        const state = controlApply
+          ? !allowed
+            ? 'needs_owner'
+            : 'available'
+          : !known || descriptor.access !== 'read'
+            ? 'prepared'
+            : !anonymous
+              ? 'unavailable'
+              : !allowed
+                ? 'needs_owner'
+                : 'available';
         result.push({
           root,
           descriptorHash: read.hash,
           descriptor,
-          contour: known ? 'control' : null,
+          contour: known || controlApply ? 'control' : null,
           option: {
             optionId,
             operation: descriptor.jobOperation,
             identity,
             state,
             reason:
-              state === 'available'
-                ? 'Доступно проверочное чтение в контрольном контуре. Подтверждение требует результата страницы.'
-                : state === 'needs_owner'
-                  ? 'Для чтения требуется разрешение операции в настройках подключения.'
-                  : state === 'unavailable'
-                    ? 'Каноническая анонимная учётная запись контрольного контура не подтверждена.'
-                    : 'Описание установлено. Проверенный host-контракт этой операции или её контура пока недоступен.',
+              controlApply && state === 'available'
+                ? 'Локальный контроль откликов: только искусственные данные. Требуется отдельная явная проверка записи получателем.'
+                : state === 'available'
+                  ? 'Доступно проверочное чтение в контрольном контуре. Подтверждение требует результата страницы.'
+                  : state === 'needs_owner'
+                    ? 'Для чтения требуется разрешение операции в настройках подключения.'
+                    : state === 'unavailable'
+                      ? 'Каноническая анонимная учётная запись контрольного контура не подтверждена.'
+                      : 'Описание установлено. Проверенный host-контракт этой операции или её контура пока недоступен.',
             manualStep: state === 'needs_owner' ? { kind: 'configure', message: 'Проверьте права операции в подключении.' } : null,
           },
         });
@@ -209,6 +237,13 @@ export class JobSourceHost {
       !same(candidate.option.identity, authority.selection.identity)
     )
       return unavailable();
+    return candidate;
+  }
+  /** Private synchronous host assertion; never a source of renderer authority. */
+  selectedApply(projectId: string, source: JobSourceRef, optionId: string) {
+    const candidate = this.selected(projectId, source, 'apply', optionId);
+    const snapshot = this.ports.adapters().jobSourceConnection(candidate.root, candidate.option.identity!.connectionId);
+    controlApplySnapshot(snapshot, candidate.descriptor);
     return candidate;
   }
   private pins(projectId: string, source: JobSourceRef, candidate: Candidate): JobSourceReadPins {
@@ -307,6 +342,8 @@ export class JobSourceHost {
       const candidate = this.selected(projectId, source, operation, optionId);
       const identity = candidate.option.identity!;
       const kind = kindFor(operation);
+      if (operation === 'apply' && identity.connectionId === connectionId && this.ports.applyProof)
+        return this.ports.applyProof(projectId, this.selectedApply(projectId, source, optionId));
       if (identity.connectionId !== connectionId || !kind) return unavailable();
       const pins = this.pins(projectId, source, candidate);
       const evidence = this.ports.evidence(candidate.root, pins, identity, kind);
@@ -331,6 +368,30 @@ export class JobSourceHost {
       return {
         state: 'unavailable',
         reason: 'Точное успешное чтение с текущей областью источника и парной квитанцией ещё не подтверждено.',
+        manualStep: null,
+      };
+    }
+  }
+  /** Explicit owner command only. View/refresh call getQualifiedJobOperation and never reach this effect port. */
+  async qualifyJobOperation(
+    projectId: string,
+    source: JobSourceRef,
+    connectionId: string,
+    operation: JobSourceOperation,
+    optionId: string,
+  ): Promise<JobSourceQualificationResult> {
+    if (operation !== 'apply') return this.getQualifiedJobOperation(projectId, source, connectionId, operation, optionId);
+    try {
+      const before = this.selectedApply(projectId, source, optionId);
+      if (before.option.identity!.connectionId !== connectionId || !this.ports.qualifyApply) return unavailable();
+      const result = await this.ports.qualifyApply(projectId, before);
+      if (!same(this.selectedApply(projectId, source, optionId), before)) return unavailable();
+      return result;
+    } catch {
+      return {
+        state: 'unavailable',
+        reason:
+          'Контрольная запись не подтверждена. Проверьте прежнюю операцию и разрешения подключения; новая цель автоматически не создаётся.',
         manualStep: null,
       };
     }
