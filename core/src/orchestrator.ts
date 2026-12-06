@@ -355,8 +355,10 @@ export class Orchestrator implements CoreApi {
   }
 
   /** После перезапуска приложения: оборванные прогоны встают в очередь и продолжаются сами. */
-  recover(): Promise<void> {
-    return engine.recover(this.kernel);
+  async recover(): Promise<void> {
+    await engine.recover(this.kernel);
+    if (this.kernel.opts.background && fs.existsSync(path.join(this.kernel.opts.dataDir, 'adapters', 'operations')))
+      await this.adaptersService().recover();
   }
 
   /** Настройки поменялись (например, лимит одновременных прогонов) — может, кого-то пора запустить из очереди. */

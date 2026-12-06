@@ -15,6 +15,7 @@ import type { CoreSettings, HarnessRun, HarnessWorkflow, ProgramAdapterConnectio
 import type { AdapterMode } from './model/adapters.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { validateHarnessWorkflow } from './harness.js';
+import { AdapterJournal } from './adapters/journal.js';
 
 async function fixture(t: test.TestContext) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'program-adapters-'));
@@ -69,7 +70,7 @@ async function fixture(t: test.TestContext) {
       output: schema,
       secrets: { preflight: [], execute: [], status: [] },
       timeoutMs: 10000,
-      retry: { intervalMs: 1000, limit: 0 },
+      retry: { intervalMs: 1000, limit: mode === 'retry-once' || mode === 'slow-read' ? 2 : 0 },
       status: false,
       events: [],
       idempotency: 'none',
@@ -95,7 +96,17 @@ async function fixture(t: test.TestContext) {
           required: ['prefix', 'enabled'],
           additionalProperties: false,
         },
-        operations: [operation, { ...operation, id: 'write', title: 'Write', access: 'write', capability: 'generic.write' }],
+        operations: [
+          operation,
+          {
+            ...operation,
+            id: 'write',
+            title: 'Write',
+            access: 'write',
+            capability: 'generic.write',
+            ...(mode === 'pending-write' ? { status: true, idempotency: 'key', retry: { intervalMs: 1000, limit: 1 } } : {}),
+          },
+        ],
       }),
     );
     fs.writeFileSync(
@@ -105,6 +116,9 @@ const fs = require('node:fs');
 let raw='';process.stdin.setEncoding('utf8');process.stdin.on('data',x=>raw+=x);process.stdin.on('end',()=>{
  const r=JSON.parse(raw); fs.appendFileSync('calls.txt',r.method+'\\n');
  const common={protocol:1,method:r.method,key:r.key,operation:r.operation};
+ ${mode === 'slow-read' ? "if(r.method==='execute'){fs.writeFileSync('execute-started','x');setTimeout(()=>{fs.writeFileSync('execute-finished','x');process.stdout.write(JSON.stringify({...common,state:'succeeded',output:{text:'late'},artifacts:{}}));},3000);return;}" : ''}
+ ${mode === 'retry-once' ? "if(r.method==='execute'&&!fs.existsSync('failed-once')){fs.writeFileSync('failed-once','x');process.exit(1);return;}" : ''}
+ ${mode === 'pending-write' ? "if(r.method==='execute'&&r.operation==='write'){process.stdout.write(JSON.stringify({...common,state:'pending',externalId:'local-pending'}));return;}" : ''}
  process.stdout.write(JSON.stringify({...common,...(r.method==='preflight' ?
    ${mode === 'unavailable' ? "{state:'unavailable',reason:'access'}" : "{state:'ready',checked:['runtime','config','connection'],...(r.operation==='write'?{facts:{destination:r.destination,capability:'generic.write'}}:{})}"} :
    {state:'succeeded',output:${mode === 'bad-output' ? '{text:9}' : '{text:r.config.prefix+r.input.text}'},artifacts:{}})}));
@@ -383,6 +397,159 @@ test('forbidden operation and unavailable write stage never consume instruction 
     assert.match(blocked.attempts[0].stages[0].message ?? '', /ADAPTER_STAGE_WRITE_UNAVAILABLE/);
     assert.notEqual(blocked.attempts[0].stages[0].instructionGate?.state, 'consumed');
     assert.equal((await host.core.listProgramAdapterOperations(f.repo)).length, 0);
+    assert.equal(host.modelCalls(), 0);
+  } finally {
+    await host.close();
+  }
+});
+
+test('malformed public calls reject without poisoning or modifying the operation journal', async (t) => {
+  const f = await fixture(t);
+  const connection = await f.register(f.packageDir('strict-request-package'));
+  const call = { ...binding(connection.record), intent: 'valid-intent' };
+  const dir = path.join(f.dataDir, 'adapters', 'operations');
+  const before = fs.readdirSync(dir);
+  const invalid = [
+    { ...call, unexpected: true },
+    { ...call, context: { source: 'stage' } },
+    { ...call, intent: 7 },
+    { ...call, intent: '' },
+    { ...call, input: { text: undefined } },
+    { ...call, input: { text: () => 'no' } },
+    { ...call, input: { text: 'x'.repeat(1024 * 1024) } },
+    { ...call, connectionId: '../outside' },
+  ];
+  for (const candidate of invalid) await assert.rejects(f.service.submit(f.repo, candidate as never), /ADAPTER_BAD_REQUEST/);
+  await assert.rejects(f.service.preflight(f.repo, { ...binding(connection.record), unexpected: true } as never), /ADAPTER_BAD_REQUEST/);
+  assert.deepEqual(fs.readdirSync(dir), before);
+  assert.deepEqual(await f.service.history(f.repo), []);
+  assert.equal(fs.existsSync(path.join(f.dataDir, 'adapters', 'work')), false);
+  await f.service.close();
+  const reopened = f.open();
+  assert.deepEqual(await reopened.history(f.repo), []);
+  assert.equal((await reopened.submit(f.repo, call)).state, 'succeeded');
+});
+
+test('known missing execute-secret binding fails preflight with the exact code before any package invocation', async (t) => {
+  const f = await fixture(t);
+  const directory = f.packageDir('protected-package');
+  const file = path.join(directory, 'adapter.json');
+  const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+  manifest.secretNames = ['token'];
+  manifest.operations[0].secrets.execute = ['token'];
+  fs.writeFileSync(file, JSON.stringify(manifest));
+  const connection = await f.register(directory);
+  const code = (error: unknown) =>
+    Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'ADAPTER_SECRET_BINDING_UNAVAILABLE');
+  await assert.rejects(f.service.preflight(f.repo, binding(connection.record)), code);
+  await assert.rejects(f.service.submit(f.repo, { ...binding(connection.record), intent: 'missing-secret' }), code);
+  assert.equal((await f.service.history(f.repo)).length, 0);
+  assert.equal(fs.existsSync(path.join(f.dataDir, 'adapters', 'work')), false);
+});
+
+test('stopping an issued real Node read cancels the existing native process and retains an unknown outcome', async (t) => {
+  const f = await fixture(t);
+  const connection = await f.register(f.packageDir('slow-read-package', 'slow-read'));
+  const work = path.join(f.dataDir, 'adapters', 'work', connection.record.connectionId);
+  const submitted = f.service.submit(f.repo, { ...binding(connection.record), intent: 'slow-stop' });
+  const deadline = Date.now() + 15000;
+  while (!fs.existsSync(path.join(work, 'execute-started'))) {
+    assert.ok(Date.now() < deadline, 'Actual execute must start');
+    await delay(25);
+  }
+  const row = (await f.service.history(f.repo))[0];
+  const stopped = await f.service.action(f.repo, row.key, row.seq, 'stop');
+  assert.equal(stopped.state, 'unknown');
+  assert.equal(stopped.code, 'OUTCOME_UNKNOWN');
+  assert.notEqual(stopped.code, 'STOPPED_BEFORE_SEND');
+  assert.equal((await submitted).state, 'unknown');
+  await delay(3200);
+  assert.equal(fs.existsSync(path.join(work, 'execute-finished')), false);
+  await f.service.close();
+  const reopened = f.open();
+  assert.equal((await reopened.history(f.repo))[0].state, 'unknown');
+  await reopened.recover();
+  await delay(1200);
+  const calls = fs.readFileSync(path.join(work, 'calls.txt'), 'utf8').trim().split('\n');
+  assert.equal(calls.filter((method) => method === 'execute').length, 1, 'Owner stop must not resume a read automatically after restart');
+});
+
+test('production Orchestrator recovery resumes an eligible persisted owner read without a model', async (t) => {
+  const f = await fixture(t);
+  const connection = await f.register(f.packageDir('retry-read-package', 'retry-once'));
+  const failed = await f.service.submit(f.repo, { ...binding(connection.record), intent: 'recover-read' });
+  assert.equal(failed.state, 'failed');
+  assert.equal(failed.code, 'EXIT');
+  await f.service.close();
+  const host = coreFor(f);
+  try {
+    await host.core.recover();
+    const deadline = Date.now() + 15000;
+    for (;;) {
+      const row = (await host.core.listProgramAdapterOperations(f.repo))[0];
+      if (row.state === 'succeeded') {
+        assert.equal(row.key, failed.key);
+        assert.deepEqual(row.output, { text: 'hello world' });
+        break;
+      }
+      assert.ok(Date.now() < deadline, `Persisted read must recover, current ${row.state}/${row.code}`);
+      await delay(50);
+    }
+    assert.equal(host.modelCalls(), 0);
+  } finally {
+    await host.close();
+  }
+});
+
+test('journal validates its serialized create and replacement before publishing unreadable records', async (t) => {
+  const f = await fixture(t);
+  const connection = await f.register(f.packageDir('journal-defense-package'));
+  const row = await f.service.submit(f.repo, { ...binding(connection.record), intent: 'valid-record' });
+  await f.service.close();
+  const file = path.join(f.dataDir, 'adapters', 'operations', `${row.key}.json`);
+  const before = fs.readFileSync(file, 'utf8');
+  const record = JSON.parse(before);
+  const journal = new AdapterJournal(f.dataDir, true);
+  try {
+    const newKey = randomUUID();
+    assert.throws(
+      () => journal.create({ ...record, row: { ...record.row, key: newKey, call: { ...record.row.call, unexpected: true } } }),
+      /JOURNAL_CORRUPT/,
+    );
+    assert.equal(fs.existsSync(path.join(path.dirname(file), `${newKey}.json`)), false);
+    assert.throws(() => journal.save({ ...record, row: { ...record.row, call: { ...record.row.call, intent: 7 } } }), /JOURNAL_CORRUPT/);
+    assert.equal(fs.readFileSync(file, 'utf8'), before);
+    assert.equal(journal.list().length, 1);
+  } finally {
+    journal.close();
+  }
+});
+
+test('production recovery reconciles a persisted pending write by the original key without repeating execute', async (t) => {
+  const f = await fixture(t);
+  const connection = await f.register(f.packageDir('pending-write-package', 'pending-write'), { read: 'automatic', write: 'automatic' });
+  const pending = await f.service.submit(f.repo, { ...binding(connection.record, 'write'), intent: 'pending-write' });
+  assert.equal(pending.state, 'pending');
+  await f.service.close();
+  const host = coreFor(f);
+  try {
+    await host.core.recover();
+    const deadline = Date.now() + 15000;
+    for (;;) {
+      const row = (await host.core.listProgramAdapterOperations(f.repo))[0];
+      if (row.state === 'succeeded') {
+        assert.equal(row.key, pending.key);
+        break;
+      }
+      assert.ok(Date.now() < deadline, `Pending write must reconcile, current ${row.state}/${row.code}`);
+      await delay(50);
+    }
+    const calls = fs
+      .readFileSync(path.join(f.dataDir, 'adapters', 'work', connection.record.connectionId, 'calls.txt'), 'utf8')
+      .trim()
+      .split('\n');
+    assert.equal(calls.filter((method) => method === 'execute').length, 1);
+    assert.equal(calls.filter((method) => method === 'status').length, 1);
     assert.equal(host.modelCalls(), 0);
   } finally {
     await host.close();

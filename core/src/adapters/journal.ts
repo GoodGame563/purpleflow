@@ -314,18 +314,22 @@ export class AdapterJournal {
     this.assertOpen();
     const full: AdapterJournalRecord = { version: 1, ...record };
     const file = this.recordPath(full.row.key);
+    const contents = JSON.stringify(full);
+    parseRecord(JSON.parse(contents), full.row.key);
     if (fs.existsSync(file)) throw new AdapterJournalError('JOURNAL_CORRUPT');
     const intent = intentIndexKey(full.row.context, full.row.call.intent);
     if ([...this.scan().values()].some((record) => intentIndexKey(record.row.context, record.row.call.intent) === intent))
       throw new AdapterJournalError('JOURNAL_CORRUPT');
-    this.writeRecord(file, JSON.stringify(full));
+    this.writeRecord(file, contents);
     return full;
   }
 
   save(record: AdapterJournalRecord): void {
     this.assertOpen();
     this.get(record.row.key);
-    this.writeRecord(this.recordPath(record.row.key), JSON.stringify(record));
+    const contents = JSON.stringify(record);
+    parseRecord(JSON.parse(contents), record.row.key);
+    this.writeRecord(this.recordPath(record.row.key), contents);
   }
 
   private assertOpen(): void {

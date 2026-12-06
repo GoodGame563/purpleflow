@@ -17,8 +17,14 @@ import type { HarnessAdapterExecution, HarnessAdapterPort } from './harness-adap
 
 const hash = (value: Json) => createHash('sha256').update(canonical(value)).digest('hex');
 const samePath = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+export class ProgramAdapterError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+    this.name = 'ProgramAdapterError';
+  }
+}
 const fail = (code: string): never => {
-  throw new Error(code);
+  throw new ProgramAdapterError(code);
 };
 function publicText(value: unknown): asserts value is string {
   if (typeof value !== 'string' || !value.trim() || value.length > 512 || value.includes('\0')) fail('ADAPTER_SCOPE_REQUIRED');
@@ -62,6 +68,8 @@ export class ProgramAdapters {
         }
       },
       invoke: transport,
+      cancel: (key) => killGroup(`adapter:${key}`),
+      canResume: (ctx) => ctx.source === 'owner',
       ...(ports.owner ? { invokeVerified: transport } : {}),
     });
   }
@@ -117,6 +125,7 @@ export class ProgramAdapters {
     const preview = this.metadata(record);
     const operation = preview.manifest.operations.find((operation) => operation.id === binding.operation);
     if (!operation || validate(operation.input, binding.input)) return fail('ADAPTER_INPUT_SCHEMA');
+    if (Object.values(operation.secrets).some((names) => names.length > 0)) return fail('ADAPTER_SECRET_BINDING_UNAVAILABLE');
     if (
       validate(preview.manifest.config, record.config) ||
       hash(record.config) !== record.configHash ||
@@ -192,7 +201,6 @@ export class ProgramAdapters {
 
   async stopStage(projectPath: string, key: string) {
     await this.operations.stop(this.context(projectPath), key);
-    await killGroup(`adapter:${key}`);
   }
 
   async inspect(projectPath: string, directory: string, runtimePath: string | null) {
@@ -303,9 +311,7 @@ export class ProgramAdapters {
     if (action === 'reconcile') return this.operations.reconcile(ctx, key);
     if (action === 'retry') return this.operations.retry(ctx, key, seq);
     if (action === 'stop') {
-      const stopped = await this.operations.stop(ctx, key);
-      await killGroup(`adapter:${key}`);
-      return stopped;
+      return this.operations.stop(ctx, key);
     }
     return fail('ADAPTER_ACTION');
   }

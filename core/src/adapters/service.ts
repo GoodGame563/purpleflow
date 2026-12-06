@@ -20,6 +20,7 @@ import { AdapterPolicyStore, type TradeScenarioPolicy } from './policy.js';
 import { unavailableRepairTrust, type RepairTrust } from './repair-trust.js';
 import { canonical, validate } from './schema.js';
 import { invoke as invokeTransport } from './transport.js';
+import { parseAdapterCall } from './validation.js';
 
 export type AdapterServiceErrorCode =
   | 'SERVICE_UNAVAILABLE'
@@ -76,6 +77,10 @@ export interface AdapterServicePorts {
   /** Accepted Windows owner executor. Writes remain blocked until one is injected. */
   invokeVerified?: typeof invokeTransport;
   invoke?: typeof invokeTransport;
+  /** Existing transport cancellation; invalidation is persisted before awaiting it. */
+  cancel?(key: string): Promise<void>;
+  /** Unsupported coordinators must never resume behind their run authority. */
+  canResume?(context: AdapterContext): boolean;
   clock?: AdapterServiceClock;
 }
 export interface AdapterTrustedRetryDetails {
@@ -738,6 +743,7 @@ export class AdapterService implements AdapterOperations {
   }
 
   private scheduleStatus(record: AdapterJournalRecord): void {
+    if (this.ports.canResume && !this.ports.canResume(record.row.context)) return;
     if (
       record.access !== 'write' ||
       !record.retry.status ||
@@ -751,6 +757,8 @@ export class AdapterService implements AdapterOperations {
   }
 
   private scheduleRead(record: AdapterJournalRecord): void {
+    if (this.ports.canResume && !this.ports.canResume(record.row.context)) return;
+    if (record.retryState?.read.lastCode === 'STOPPED') return;
     if (record.access !== 'read' || !['queued', 'failed', 'unknown'].includes(record.row.state)) return;
     const latest = record.attempts.at(-1);
     const lastCode = record.retryState?.read.lastCode ?? latest?.code;
@@ -1111,12 +1119,13 @@ export class AdapterService implements AdapterOperations {
   }
 
   submit(ctx: AdapterContext, call: AdapterCall): Promise<AdapterOperationRow> {
-    return this.track(() => this.begin(ctx, call));
+    return this.track(() => this.begin(ctx, parseAdapterCall(call, true)));
   }
 
   /** Readiness never executes the operation and never grants write authority. */
   preflight(ctx: AdapterContext, binding: AdapterBinding): Promise<AdapterReply> {
     return this.track(async () => {
+      binding = parseAdapterCall(binding);
       const connection = await this.connection(ctx, binding);
       this.decision(ctx, connection, binding.connectionId, binding.operation, binding.input);
       const request: AdapterRequest = {
@@ -1443,17 +1452,20 @@ export class AdapterService implements AdapterOperations {
     return this.track(async () => {
       const record = this.journal.get(key);
       const attempt = record.attempts.find((item) => item.id === record.activeAttemptId);
-      if (record.row.state === 'dispatching' || record.row.state === 'pending' || record.row.state === 'unknown') {
+      const issued = mayHaveSent(record);
+      if (issued && !['succeeded', 'rejected', 'denied'].includes(record.row.state)) {
         record.row.state = 'unknown';
-        record.row.code = 'LOCAL_STOP_UNVERIFIED';
-        if (attempt) attempt.localStop = 'unverified';
+        record.row.code = this.ports.cancel ? 'OUTCOME_UNKNOWN' : 'LOCAL_STOP_UNVERIFIED';
+        if (record.access === 'read' && record.retryState) record.retryState.read.lastCode = 'STOPPED';
+        if (attempt && !this.ports.cancel) attempt.localStop = 'unverified';
       } else if (record.row.state === 'queued' || record.row.state === 'ask') {
         record.row.state = 'blocked';
         record.row.code = 'STOPPED_BEFORE_SEND';
       }
       record.row.seq++;
       this.journal.save(record);
-      return projectRow(record);
+      await this.ports.cancel?.(key);
+      return projectRow(this.journal.get(key));
     });
   }
 

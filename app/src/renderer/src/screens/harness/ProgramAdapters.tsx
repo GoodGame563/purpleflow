@@ -13,12 +13,16 @@ import { Button, Field, Input } from '../../components/ui';
 import { Select } from '../../components/Dropdown';
 import { bridge, cleanErr } from '../../lib/api';
 import { SchemaForm } from './SchemaForm';
+import { adapterDiagnostic } from './program-adapter-diagnostics';
 
 const diagnostics: Record<string, string> = {
   ADAPTER_PROJECT_NOT_REGISTERED: 'Сначала подключите выбранную папку в разделе «Проекты». Затем обновите подключения.',
   ADAPTER_HOST_UNAVAILABLE: 'Перезапустите desktop-приложение: доверенный локальный исполнитель недоступен.',
   ADAPTER_CONFIG_SCHEMA: 'Настройки не соответствуют схеме. Исправьте указанное поле; адаптер не запущен.',
   ADAPTER_INPUT_SCHEMA: 'Вход операции не соответствует схеме. Исправьте поля перед повторным запуском.',
+  ADAPTER_BAD_REQUEST: 'Неверный формат запроса. Обновите приложение и повторите ввод; журнал не изменён.',
+  ADAPTER_STAGE_ACTION_UNAVAILABLE:
+    'Эта операция принадлежит этапу. Возобновление должно пройти через права и инструкции прогона; отдельное продолжение из истории пока недоступно.',
   ADAPTER_SECRET_BINDING_UNAVAILABLE:
     'Для операции нужен секрет. Защищённая привязка для этого пакета ещё не подключена; выполнение заблокировано.',
   ADAPTER_ACCESS: 'Подключение отозвано или версия изменилась. Выберите действующее подключение.',
@@ -38,8 +42,7 @@ const diagnostics: Record<string, string> = {
   SEQUENCE: 'Состояние уже изменилось. Обновите историю перед ответом.',
 };
 function diagnostic(code: string) {
-  const key = Object.keys(diagnostics).find((key) => code.includes(key));
-  return key ? `${diagnostics[key]} (${code})` : `${code}. Проверьте параметры, затем обновите состояние.`;
+  return adapterDiagnostic(code, diagnostics);
 }
 const stateTitles: Record<AdapterOperationRow['state'], string> = {
   queued: 'В очереди',
@@ -78,16 +81,20 @@ export function ProgramAdapters({
   const [destination, setDestination] = useState('');
   const [accountId, setAccountId] = useState('');
   const [modes, setModes] = useState<Record<string, AdapterMode>>({});
-  const [preflight, setPreflight] = useState<AdapterReply>();
+  const [preflight, setPreflight] = useState<{ binding: string; reply: AdapterReply }>();
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
   const alive = useRef(true);
+  const pendingRef = useRef(new Set<string>());
+  const [pending, setPending] = useState(new Set<string>());
+  const readEpoch = useRef(0);
   const submission = useRef<{ binding: string; intent: string } | undefined>(undefined);
   useEffect(() => {
     alive.current = true;
+    const epoch = ++readEpoch.current;
     void Promise.all([api.listProgramAdapters(projectPath), api.listProgramAdapterOperations(projectPath)])
       .then(([items, rows]) => {
-        if (alive.current) {
+        if (alive.current && epoch === readEpoch.current) {
           setConnections(items);
           setHistory(rows);
         }
@@ -116,8 +123,28 @@ export function ProgramAdapters({
       if (alive.current) setBusy(false);
     }
   }
-  const readAll = () => Promise.all([api.listProgramAdapters(projectPath), api.listProgramAdapterOperations(projectPath)]);
-  const applyAll = ([items, rows]: Awaited<ReturnType<typeof readAll>>) => {
+  async function performLong<T>(key: string, work: () => Promise<T>, apply: (result: T) => void) {
+    if (pendingRef.current.has(key)) return;
+    pendingRef.current.add(key);
+    setPending(new Set(pendingRef.current));
+    setError('');
+    try {
+      const result = await work();
+      if (alive.current) apply(result);
+    } catch (error) {
+      if (alive.current) setError(diagnostic(cleanErr(error)));
+    } finally {
+      pendingRef.current.delete(key);
+      if (alive.current) setPending(new Set(pendingRef.current));
+    }
+  }
+  const readAll = async () => {
+    const epoch = ++readEpoch.current;
+    const data = await Promise.all([api.listProgramAdapters(projectPath), api.listProgramAdapterOperations(projectPath)]);
+    return { epoch, data };
+  };
+  const applyAll = ({ epoch, data: [items, rows] }: Awaited<ReturnType<typeof readAll>>) => {
+    if (epoch !== readEpoch.current) return;
     setConnections(items);
     setHistory(rows);
   };
@@ -140,11 +167,16 @@ export function ProgramAdapters({
           input,
         }
       : null;
+  const checked = preflight?.binding === JSON.stringify(binding) ? preflight.reply : undefined;
   const act = (row: AdapterOperationRow, action: Parameters<ProgramAdaptersApi['actProgramAdapter']>[3]) =>
-    void perform(async () => {
-      await api.actProgramAdapter(projectPath, row.key, row.seq, action);
-      return readAll();
-    }, applyAll);
+    void performLong(
+      `${action}:${row.key}`,
+      async () => {
+        await api.actProgramAdapter(projectPath, row.key, row.seq, action);
+        return readAll();
+      },
+      applyAll,
+    );
   return (
     <section className="harness-workflow adapter-panel" aria-label="Программные адаптеры">
       <div className="harness-section-head">
@@ -159,6 +191,12 @@ export function ProgramAdapters({
       {error && (
         <p className="error" role="alert">
           {error}
+        </p>
+      )}
+      {pending.size > 0 && (
+        <p className="harness-note" role="status">
+          Операция выполняется. Можно обновлять историю и останавливать локальную работу по её ключу; остановка не подтверждает внешний
+          исход.
         </p>
       )}
       <fieldset className="harness-fieldset" disabled={busy}>
@@ -396,17 +434,27 @@ export function ProgramAdapters({
                 />
                 <div className="harness-schedule-actions">
                   <Button
+                    busy={pending.has('preflight')}
                     disabled={!binding || selected.record.revoked}
-                    onClick={() => binding && void perform(() => api.preflightProgramAdapter(projectPath, binding), setPreflight)}
+                    onClick={() =>
+                      binding &&
+                      void performLong(
+                        'preflight',
+                        () => api.preflightProgramAdapter(projectPath, binding),
+                        (reply) => setPreflight({ binding: JSON.stringify(binding), reply }),
+                      )
+                    }
                   >
                     Проверить подключение (preflight)
                   </Button>
                   <Button
                     tone="primary"
+                    busy={pending.has('submit')}
                     disabled={!binding || selected.record.revoked}
                     onClick={() =>
                       binding &&
-                      void perform(
+                      void performLong(
+                        'submit',
                         async () => {
                           const identity = JSON.stringify(binding);
                           if (submission.current?.binding !== identity)
@@ -458,13 +506,13 @@ export function ProgramAdapters({
                     чтения этого не разрешает.
                   </p>
                 )}
-                {preflight && (
+                {checked && (
                   <p role="status" className="harness-note">
-                    {preflight.state === 'ready'
-                      ? `Готово: ${preflight.checked.join(', ')}. Проверка не даёт разрешения записи.`
-                      : preflight.state === 'unavailable'
-                        ? `Не готово: ${preflight.reason}. Проверьте доступ и зависимости.`
-                        : `Статус проверки: ${preflight.state}`}
+                    {checked.state === 'ready'
+                      ? `Готово: ${checked.checked.join(', ')}. Проверка не даёт разрешения записи.`
+                      : checked.state === 'unavailable'
+                        ? `Не готово: ${checked.reason}. Проверьте доступ и зависимости.`
+                        : `Статус проверки: ${checked.state}`}
                   </p>
                 )}
               </>
