@@ -318,7 +318,8 @@ function scoped(
     return unavailable('Для операции записи требуется подтверждённый аккаунт');
 }
 
-/** Pure projections and trusted lookups only. The caller owns CAS, source version checks after
+/** Projections use read-only lookups; explicit qualification has its own optional host port.
+ * The caller owns CAS, source version checks after
  * awaits, append-only historical links and persistence in the existing JobSearchStore. */
 export class JobSourceWorkspaceService {
   /** Active-call coalescing only. Durable idempotency belongs to the existing host task owner. */
@@ -399,6 +400,29 @@ export class JobSourceWorkspaceService {
     optionId: string,
     operation: JobSourceOperation,
   ): Promise<JobSourceQualificationLink> {
+    return this.qualification(projectId, value, sourceRef, optionId, operation, this.deps.getQualifiedJobOperation.bind(this.deps));
+  }
+
+  /** Called by the explicit owner command only, never by projectView or readonly discovery. */
+  async qualifySourceOption(
+    projectId: string,
+    value: JobSourceWorkspaceData,
+    sourceRef: JobSourceRef,
+    optionId: string,
+    operation: JobSourceOperation,
+  ): Promise<JobSourceQualificationLink> {
+    const qualify = this.deps.qualifyJobOperation ?? this.deps.getQualifiedJobOperation;
+    return this.qualification(projectId, value, sourceRef, optionId, operation, qualify.bind(this.deps));
+  }
+
+  private async qualification(
+    projectId: string,
+    value: JobSourceWorkspaceData,
+    sourceRef: JobSourceRef,
+    optionId: string,
+    operation: JobSourceOperation,
+    lookup: JobSourceWorkspaceDependencies['getQualifiedJobOperation'],
+  ): Promise<JobSourceQualificationLink> {
     const data = validateJobSourceWorkspaceData(value);
     const source = current(data, ref(sourceRef));
     one(operation, JOB_SOURCE_OPERATIONS);
@@ -418,13 +442,12 @@ export class JobSourceWorkspaceService {
       canonical(option.identity) !== canonical(selected.identity)
     )
       return unavailable('Выбранной операции требуется действие владельца или повторная проверка');
-    const response = await this.deps.getQualifiedJobOperation(
-      projectId,
-      freeze(recordRef(source)),
-      option.identity.connectionId,
-      operation,
-      optionId,
-    );
+    let response: Awaited<ReturnType<typeof lookup>>;
+    try {
+      response = await lookup(projectId, freeze(recordRef(source)), option.identity.connectionId, operation, optionId);
+    } catch {
+      return unavailable('Не удалось получить подтверждение операции. Обновите состояние источника.');
+    }
     await this.deps.assertProject(projectId);
     if (response.state !== 'qualified') {
       object(response, ['state', 'reason', 'manualStep']);

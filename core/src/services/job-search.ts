@@ -89,6 +89,7 @@ export class JobSearchService implements JobSearchApi {
         listSourceOptions: async (...args) => (deps.sources?.listSourceOptions ? deps.sources.listSourceOptions(...args) : unavailable),
         getQualifiedJobOperation: async (...args) =>
           deps.sources?.getQualifiedJobOperation ? deps.sources.getQualifiedJobOperation(...args) : unavailable,
+        ...(deps.sources?.qualifyJobOperation ? { qualifyJobOperation: deps.sources.qualifyJobOperation.bind(deps.sources) } : {}),
         prepareSourcePackage: async (id, request) => {
           await deps.assertProject(id);
           const current = this.store.read(id).data.sourceWorkspace;

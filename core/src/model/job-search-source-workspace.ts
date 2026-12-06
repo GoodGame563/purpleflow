@@ -135,6 +135,7 @@ export type JobSourceWorkspaceCommand =
 export type JobSourceWorkspaceDependencies = Readonly<{
   assertProject(projectId: string): void | Promise<void>;
   listSourceOptions(projectId: string, source: JobSourceRecord): Promise<JobSourceOptionsResult>;
+  /** Read an existing receipt only. View/refresh must never issue a qualification probe. */
   getQualifiedJobOperation(
     projectId: string,
     source: JobSourceRef,
@@ -142,6 +143,8 @@ export type JobSourceWorkspaceDependencies = Readonly<{
     operation: JobSourceOperation,
     optionId: string,
   ): Promise<JobSourceQualificationResult>;
+  /** Explicit qualifySource action only. Missing preserves the existing read-only lookup path. */
+  qualifyJobOperation?: JobSourceWorkspaceDependencies['getQualifiedJobOperation'];
   getSourceProposal(
     projectId: string,
     analysisKey: string,

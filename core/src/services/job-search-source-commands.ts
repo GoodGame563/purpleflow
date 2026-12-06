@@ -66,7 +66,7 @@ export class JobSourceCommands {
       raw.kind === 'selectSourceConnection'
         ? await this.service.selectOption(projectId, data, source, text(raw.optionId, 'Операция подключения'))
         : raw.kind === 'qualifySource'
-          ? await this.service.qualifyOption(
+          ? await this.service.qualifySourceOption(
               projectId,
               data,
               source,
