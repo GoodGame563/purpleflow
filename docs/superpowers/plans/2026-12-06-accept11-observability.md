@@ -4,6 +4,8 @@
 
 ### 1. Время, инструменты и артефакты (.01–.06)
 
+Дополнение согласованного lease Root/Astra: `core/src/agents/codex.ts` получает optional `CodexOptions.onToolObservation` и закрытую проекцию lifecycle `id/operation/phase/ok`. Исходные `item.started/completed` различаются; `item.updated`, display text и произвольный stdout началом не считаются. Адресный тест — `core/src/codex-tool-observation.test.ts`. Существующий `onStep` и запуск без нового callback сохраняются; completion-only даёт неизвестную длительность. Это отдельный небольшой коммит перед общей наблюдаемостью.
+
 - [ ] Sol 11 создаёт `core/src/services/harness-observability.ts`, `core/src/harness-observability.test.ts`, `app/src/renderer/src/screens/harness/RunObservability.tsx`; ему переданы `RunDetails.tsx` там же и участок onStep в `core/src/services/harness-purpleflow-codex.ts`. Sol 05 добавляет optional наблюдение к `core/src/model/harness.ts`, передачу typed callback и вызов `updateHarnessObservation(run, at, processEpoch)` перед сохранением в `core/src/harness.ts`. Старые записи читаются как частичные.
 - [ ] В новом helper определить `observedTimes(active: [number,number][], waiting: [number,number][]): {activeMs:number;waitOnlyMs:number}`; сначала тест границ:
   ```ts
