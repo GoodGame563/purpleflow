@@ -1,13 +1,19 @@
-import { useState } from 'react';
-import type { HarnessEvidence, HarnessRun, HarnessStageResult } from '@purpleflow/core';
+import { useRef, useState } from 'react';
+import {
+  indexHarnessExecutions,
+  projectHarnessRun,
+  type HarnessEvidence,
+  type HarnessRun,
+  type HarnessStageResult,
+} from '@purpleflow/core';
 import { RotateCcw } from 'lucide-react';
 import { Button, Field, TextArea } from '../../components/ui';
 import { cleanErr } from '../../lib/api';
-import { duration } from '../../lib/format';
 import { parseEvidence, ROLE_OPTIONS } from './draft';
 import { hasUnlimitedCycles, hasUnknownAdapterOutcome, isOrdinaryRun } from './operations';
 import { RunInstructions } from './Instructions';
 import { InstructionQuestions, type AnswerInstruction } from './InstructionQuestions';
+import { RunObservability, StageObservability } from './RunObservability';
 
 export const STATUS: Record<HarnessRun['status'] | HarnessStageResult['status'], string> = {
   pending: 'В очереди',
@@ -121,6 +127,7 @@ export function RunDetails({
   stop,
   submit,
   answerInstruction,
+  openArtifact,
 }: {
   run: HarnessRun;
   busy: boolean;
@@ -129,14 +136,22 @@ export function RunDetails({
   stop?: () => void;
   submit: (stageId: string, evidence: HarnessEvidence) => Promise<void>;
   answerInstruction: AnswerInstruction;
+  openArtifact?: (cycle: number, executionId: string, artifactIndex: number) => Promise<void>;
 }) {
   const ordinaryRun = isOrdinaryRun(run);
+  const observations = projectHarnessRun(run);
+  const references = indexHarnessExecutions(run);
+  const stagesById = new Map(run.workflow.stages.map((stage) => [stage.id, stage]));
+  const observationsByPosition = new Map(observations.rows.map((row) => [`${row.cycle}:${row.index}`, row]));
+  const [artifactError, setArtifactError] = useState('');
+  const currentRun = useRef(run.id);
+  currentRun.current = run.id;
   const quarantineRows = run.quarantineReason
     ? run.attempts.flatMap((attempt) =>
         attempt.stages.map((result) => ({
           attempt,
           result,
-          stage: run.workflow.stages.find((item) => item.id === result.stageId),
+          stage: stagesById.get(result.stageId),
         })),
       )
     : [];
@@ -159,6 +174,12 @@ export function RunDetails({
         )}
       </div>
       <p className="harness-request">{run.request}</p>
+      <RunObservability key={run.id} run={run} view={observations} />
+      {artifactError && (
+        <p className="harness-error" role="alert">
+          {artifactError}
+        </p>
+      )}
       <p className="harness-meta">
         {run.joint ? `Совместный набор · проверка ${run.joint.checkExecutionId}` : 'Одиночная ревизия (single)'}
       </p>
@@ -262,8 +283,7 @@ export function RunDetails({
           <ul className="harness-run-graph-edges">
             {run.workflow.edges.map((edge, index) => (
               <li key={`${index}:${edge.from}:${edge.to}`}>
-                {run.workflow.stages.find((stage) => stage.id === edge.from)?.title ?? edge.from} →{' '}
-                {run.workflow.stages.find((stage) => stage.id === edge.to)?.title ?? edge.to} ·{' '}
+                {stagesById.get(edge.from)?.title ?? edge.from} → {stagesById.get(edge.to)?.title ?? edge.to} ·{' '}
                 {'maxReturns' in edge
                   ? `возврат после отказа, до ${edge.maxReturns} раз`
                   : edge.on === 'pass'
@@ -288,9 +308,10 @@ export function RunDetails({
           />
           <ol className="harness-timeline">
             {attempt.stages.map((result, resultIndex) => {
-              const stage = run.workflow.stages.find((s) => s.id === result.stageId);
+              const stage = stagesById.get(result.stageId);
               const rowId = result.executionId ?? result.stageId;
-              const pass = attempt.stages.slice(0, resultIndex + 1).filter((row) => row.stageId === result.stageId).length;
+              const artifactExecution = references.get(attempt.cycle, resultIndex);
+              const pass = references.ordinal(attempt.cycle, resultIndex) ?? 0;
               const awaitingExternal =
                 attempt.cycle === run.cycle &&
                 !run.stop &&
@@ -299,7 +320,11 @@ export function RunDetails({
                 (run.status === 'waiting' || (run.workflow.version === 2 && run.status === 'running'));
               const canSubmit = awaitingExternal && !run.quarantineReason;
               return (
-                <li className={`harness-result is-${result.status}`} key={`${result.stageId}:${rowId}`}>
+                <li
+                  className={`harness-result is-${result.status}`}
+                  key={`${result.stageId}:${rowId}`}
+                  id={`harness-stage-${run.id}-${attempt.cycle}-${resultIndex}`}
+                >
                   <div className="harness-section-head">
                     <div>
                       <h4>{stage?.title ?? result.stageId}</h4>
@@ -343,16 +368,6 @@ export function RunDetails({
                       <dt>Завершение</dt>
                       <dd>{date(result.finishedAt)}</dd>
                     </div>
-                    <div>
-                      <dt>Длительность</dt>
-                      <dd>
-                        {result.durationMs != null
-                          ? `${(result.durationMs / 1000).toLocaleString('ru-RU')} с`
-                          : result.startedAt
-                            ? duration(result.startedAt, result.finishedAt)
-                            : '—'}
-                      </dd>
-                    </div>
                     {stage && stage.kind !== 'program' && (
                       <div>
                         <dt>Профиль</dt>
@@ -363,6 +378,10 @@ export function RunDetails({
                       </div>
                     )}
                   </dl>
+                  <StageObservability
+                    row={observationsByPosition.get(`${attempt.cycle}:${resultIndex}`)!}
+                    executor={stage?.kind === 'program' ? 'Программа' : stage?.kind === 'agent' ? 'Codex CLI' : 'Внешний отчёт'}
+                  />
                   {result.exitCode != null && (
                     <div className="harness-meta">
                       Код выхода: <span className="mono">{result.exitCode}</span>
@@ -423,24 +442,11 @@ export function RunDetails({
                               ? 'Изменений в рабочей копии нет'
                               : 'без изменений'}
                       </div>
-                      <div>
-                        Токены: вход {result.agentExecution.usage.input} · выход {result.agentExecution.usage.output}
-                      </div>
                       <div className="mono harness-wrap">Сессия Codex: {result.agentExecution.sessionId}</div>
                       {ordinaryRun && <div>Проверка результата выполняется отдельно</div>}
                       <div>Строгая граница чтения не подтверждена · V2</div>
                     </div>
                   )}
-                  <div className="harness-meta harness-wrap">
-                    Инструменты:{' '}
-                    {result.tools.length
-                      ? result.tools.join(', ')
-                      : ordinaryRun && result.events?.length
-                        ? 'См. журнал выполнения Codex'
-                        : ordinaryRun
-                          ? 'Журнал событий Codex пуст'
-                          : 'нет зарегистрированных событий'}
-                  </div>
                   {!!result.artifacts.length && (
                     <div className="harness-artifacts">
                       <span className="harness-meta">Артефакты</span>
@@ -448,6 +454,22 @@ export function RunDetails({
                         {result.artifacts.map((artifact, i) => (
                           <li className="mono" key={i}>
                             {artifact}
+                            <Button
+                              disabled={!openArtifact || !artifactExecution || !selectionReady || busy}
+                              onClick={() => {
+                                setArtifactError('');
+                                if (openArtifact && artifactExecution)
+                                  void openArtifact(attempt.cycle, artifactExecution, i).catch((error) => {
+                                    if (currentRun.current === run.id) setArtifactError(cleanErr(error));
+                                  });
+                              }}
+                            >
+                              Показать артефакт
+                            </Button>
+                            {!openArtifact && (
+                              <span className="harness-meta"> Открытие недоступно: проверка области артефакта не подключена.</span>
+                            )}
+                            {!artifactExecution && <span className="harness-meta"> Точная попытка отсутствует или неоднозначна.</span>}
                           </li>
                         ))}
                       </ul>

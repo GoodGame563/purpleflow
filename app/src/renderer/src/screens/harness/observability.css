@@ -1,0 +1,34 @@
+.harness-observation-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 16px 0;
+}
+.harness-observation-filters .field {
+  min-width: 180px;
+  flex: 1;
+}
+.harness-observation-table {
+  overflow-x: auto;
+  margin: 16px 0;
+}
+.harness-observation-table table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 13px;
+}
+.harness-observation-table th,
+.harness-observation-table td {
+  padding: 8px;
+  border-bottom: 1px solid var(--line-2);
+  vertical-align: top;
+}
+.harness-observation-table caption {
+  text-align: left;
+  padding-bottom: 8px;
+}
+.harness-observation-table .mono {
+  overflow-wrap: anywhere;
+  max-width: 240px;
+}
