@@ -28,6 +28,15 @@ export class JobSourceWorkspaceError extends Error {
     super(message);
   }
 }
+/** Only constructed from a closed, validated trusted-port response, never a transport exception. */
+class QualificationUnavailable extends JobSourceWorkspaceError {
+  constructor(
+    message: string,
+    readonly manualStep: JobSourceManualStep | null,
+  ) {
+    super('unavailable', message);
+  }
+}
 const invalid = (message = 'Некорректные данные рабочего пространства источников'): never => {
   throw new JobSourceWorkspaceError('invalid', message);
 };
@@ -312,6 +321,9 @@ function scoped(
 /** Pure projections and trusted lookups only. The caller owns CAS, source version checks after
  * awaits, append-only historical links and persistence in the existing JobSearchStore. */
 export class JobSourceWorkspaceService {
+  /** Active-call coalescing only. Durable idempotency belongs to the existing host task owner. */
+  private readonly preparing = new Map<string, Promise<JobSourceTaskLink>>();
+
   constructor(private readonly deps: JobSourceWorkspaceDependencies) {}
 
   private async options(projectId: string, source: JobSourceRecord) {
@@ -416,7 +428,8 @@ export class JobSourceWorkspaceService {
     await this.deps.assertProject(projectId);
     if (response.state !== 'qualified') {
       object(response, ['state', 'reason', 'manualStep']);
-      return unavailable(text(response.reason, 1000));
+      one(response.state, ['unavailable']);
+      throw new QualificationUnavailable(text(response.reason, 1000), freeze(manual(response.manualStep)));
     }
     object(response, ['state', 'receipt']);
     const proof = receipt(response.receipt);
@@ -432,7 +445,16 @@ export class JobSourceWorkspaceService {
       canonical(proof.identity) !== canonical(fresh.identity)
     )
       return unavailable('Свидетельство проверки или текущая привязка устарели');
-    return freeze({ kind: 'qualification', source: recordRef(source), operation, optionId, receipt: proof });
+    const qualified: JobSourceQualificationLink = freeze({
+      kind: 'qualification',
+      source: recordRef(source),
+      operation,
+      optionId,
+      receipt: proof,
+    });
+    // Apply the durable invariant before publishing a host reply, including contour/evidence/time.
+    validateJobSourceWorkspaceData({ ...data, links: [...data.links, qualified] });
+    return qualified;
   }
 
   async linkSourceProposal(
@@ -490,11 +512,41 @@ export class JobSourceWorkspaceService {
 
   async preparePackage(projectId: string, value: JobSourceWorkspaceData, reservation: JobSourceTaskLink): Promise<JobSourceTaskLink> {
     const data = validateJobSourceWorkspaceData(value);
-    const reserved = link(reservation) as JobSourceTaskLink;
-    if (reserved.kind !== 'task') return invalid();
-    const source = current(data, reserved.source, true);
-    if (!data.links.some((item) => canonical(item) === canonical(reserved)))
+    const supplied = link(reservation);
+    if (supplied.kind !== 'task') return invalid();
+    if (!data.links.some((item) => canonical(item) === canonical(supplied)))
       return invalid('Сохраните ключ запроса через CAS рабочего пространства до начала подготовки');
+    const reserved = data.links
+      .filter(
+        (item): item is JobSourceTaskLink =>
+          item.kind === 'task' && sameRef(item.source, supplied.source) && item.requestKey === supplied.requestKey,
+      )
+      .at(-1)!;
+    const source = current(data, reserved.source, true);
+    const key = canonical([projectId, reserved.source, reserved.requestKey]);
+    const running = this.preparing.get(key);
+    if (running) {
+      // Each caller still needs its own final authorization check before receiving a reference.
+      await this.deps.assertProject(projectId);
+      const result = await running;
+      await this.deps.assertProject(projectId);
+      return result;
+    }
+    const pending = this.prepareReservedPackage(projectId, data, source, reserved);
+    this.preparing.set(key, pending);
+    try {
+      return await pending;
+    } finally {
+      if (this.preparing.get(key) === pending) this.preparing.delete(key);
+    }
+  }
+
+  private async prepareReservedPackage(
+    projectId: string,
+    data: JobSourceWorkspaceData,
+    source: JobSourceRecord,
+    reserved: JobSourceTaskLink,
+  ): Promise<JobSourceTaskLink> {
     await this.deps.assertProject(projectId);
     const known = await this.deps.lookupSourcePackageTask(projectId, reserved.source, reserved.requestKey);
     await this.deps.assertProject(projectId);
@@ -612,7 +664,14 @@ export class JobSourceWorkspaceService {
                   receipt: qualified.receipt,
                   evidenceRefs: qualified.receipt.evidenceRefs,
                 };
-              } catch {
+              } catch (error) {
+                if (error instanceof QualificationUnavailable)
+                  return {
+                    ...base,
+                    state: error.manualStep ? 'needs_owner' : 'unavailable',
+                    reason: error.message,
+                    manualStep: error.manualStep,
+                  };
                 return { ...base, state: 'unavailable', reason: 'Нет действующего доверенного свидетельства этой операции' };
               }
             }

@@ -476,3 +476,151 @@ test('trusted recovery lookup receives an immutable validated source ref across 
   assert.deepEqual(seen, ref);
   assert.ok(Object.isFrozen(seen));
 });
+
+test('historical requested reservation cannot reissue after a later unknown or linked task', async () => {
+  const f = fixture();
+  const reserved = f.service.reservePackage(f.data, ref, 'stable-request', 'Prepare');
+  const data = { ...f.data, links: [reserved] };
+  f.state.loseReply = true;
+  const unknown = await f.service.preparePackage(projectId, data, reserved);
+  assert.equal(unknown.state, 'unknown');
+  assert.equal(f.state.prepareCalls, 1);
+  f.state.lookup = { state: 'missing', reason: 'No visible task does not prove no launch' };
+  const retained = { ...data, links: [reserved, unknown] };
+  assert.equal((await f.service.preparePackage(projectId, retained, reserved)).state, 'unknown');
+  const restarted = new JobSourceWorkspaceService(f.deps);
+  assert.equal((await restarted.preparePackage(projectId, retained, reserved)).state, 'unknown');
+  assert.equal(f.state.prepareCalls, 1);
+  f.state.lookup = { state: 'linked', task: { kind: 'chat', id: 'existing', state: 'running', resultSha: null } };
+  const linked = await f.service.recoverPackage(projectId, retained, ref, reserved.requestKey);
+  f.state.lookup = { state: 'missing', reason: 'Temporary discovery failure' };
+  const recovered = await restarted.preparePackage(projectId, { ...retained, links: [...retained.links, linked] }, reserved);
+  assert.equal(recovered.state, 'unknown');
+  assert.equal(recovered.task?.id, 'existing');
+  assert.equal(f.state.prepareCalls, 1);
+});
+
+test('simultaneous prepare calls for one active owner coalesce one host start', async () => {
+  const f = fixture();
+  const reserved = f.service.reservePackage(f.data, ref, 'concurrent-request', 'Prepare');
+  const data = { ...f.data, links: [reserved] };
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let started!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  const service = new JobSourceWorkspaceService({
+    ...f.deps,
+    async prepareSourcePackage(project, request) {
+      const result = await f.deps.prepareSourcePackage(project, request);
+      started();
+      await waiting;
+      return result;
+    },
+  });
+  const first = service.preparePackage(projectId, data, reserved);
+  const second = service.preparePackage(projectId, data, reserved);
+  await entered;
+  assert.equal(f.state.prepareCalls, 1);
+  release();
+  const results = await Promise.all([first, second]);
+  assert.deepEqual(results[0], results[1]);
+  assert.equal(results[0].task?.id, 'ordinary-purpleflow-chat');
+  assert.equal(f.state.prepareCalls, 1);
+});
+
+test('restart with only requested history relies on the mandatory idempotent host task identity', async () => {
+  const f = fixture();
+  const reserved = f.service.reservePackage(f.data, ref, 'restart-request', 'Prepare');
+  const data = { ...f.data, links: [reserved] };
+  let hostCalls = 0;
+  let actualStarts = 0;
+  let existingTask: JobSourceTaskLookup | null = null;
+  const deps: JobSourceWorkspaceDependencies = {
+    ...f.deps,
+    async lookupSourcePackageTask() {
+      return { state: 'missing', reason: 'Discovery cannot confirm' };
+    },
+    async prepareSourcePackage(_project, request) {
+      hostCalls++;
+      assert.equal(request.requestKey, reserved.requestKey);
+      if (!existingTask) {
+        actualStarts++;
+        existingTask = { state: 'linked', task: { kind: 'chat', id: 'same-durable-task', state: 'running', resultSha: null } };
+        throw new Error('Host reply lost before caller persisted unknown');
+      }
+      return existingTask;
+    },
+  };
+  assert.equal((await new JobSourceWorkspaceService(deps).preparePackage(projectId, data, reserved)).state, 'unknown');
+  const result = await new JobSourceWorkspaceService(deps).preparePackage(projectId, data, reserved);
+  assert.equal(result.task?.id, 'same-durable-task');
+  assert.equal(hostCalls, 2, 'restart may invoke the idempotent host with the same retained key');
+  assert.equal(actualStarts, 1, 'host contract must retain task identity beyond the leaf instance');
+});
+
+test('known receipt IDs cannot change contour, evidence or time before qualification is displayed', async () => {
+  const f = fixture();
+  const selected = await f.service.selectOption(projectId, f.data, ref, 'option-search');
+  const original = await f.service.qualifyOption(projectId, { ...f.data, links: [selected] }, ref, 'option-search', 'search');
+  const data = { ...f.data, links: [selected, original] };
+  for (const changed of [
+    { ...original.receipt, contour: 'live' as const, evidenceRefs: ['distinct-live-witness'] },
+    { ...original.receipt, evidenceRefs: ['different-proof'] },
+    { ...original.receipt, checkedAt: '2026-12-06T01:00:00.000Z' },
+  ]) {
+    f.state.qualification = { state: 'qualified', receipt: changed };
+    await assert.rejects(f.service.qualifyOption(projectId, data, ref, 'option-search', 'search'), /неизменяемое/);
+    const row = (await f.service.projectView(projectId, data)).sources[0].operations[0];
+    assert.equal(row.state, 'unavailable');
+    assert.equal(row.receipt, null);
+    assert.deepEqual(row.evidenceRefs, []);
+  }
+  f.state.qualification = {
+    state: 'qualified',
+    receipt: { ...original.receipt, id: 'new-live-receipt', contour: 'live', evidenceRefs: ['new-witness'] },
+  };
+  const row = (await f.service.projectView(projectId, data)).sources[0].operations[0];
+  assert.equal(row.state, 'qualified');
+  assert.equal(row.receipt?.contour, 'live', 'a genuinely new qualification must use its own ID');
+});
+
+test('validated qualification reason and manual step survive projection, while malformed or transport errors do not', async () => {
+  const f = fixture();
+  const selected = await f.service.selectOption(projectId, f.data, ref, 'option-search');
+  const data = { ...f.data, links: [selected] };
+  const action = { kind: 'login' as const, message: 'Откройте защищённую настройку подключения' };
+  f.state.qualification = { state: 'unavailable', reason: 'Требуется вход владельца', manualStep: action };
+  let row = (await f.service.projectView(projectId, data)).sources[0].operations[0];
+  assert.equal(row.state, 'needs_owner');
+  assert.equal(row.reason, 'Требуется вход владельца');
+  assert.deepEqual(row.manualStep, action);
+  assert.equal(row.receipt, null);
+  assert.ok(Object.isFrozen(row.manualStep));
+  f.state.qualification = { state: 'unavailable', reason: 'Площадка временно недоступна', manualStep: null };
+  row = (await f.service.projectView(projectId, data)).sources[0].operations[0];
+  assert.equal(row.state, 'unavailable');
+  assert.equal(row.reason, 'Площадка временно недоступна');
+  f.state.qualification = {
+    state: 'unavailable',
+    reason: 'unvalidated-private-reason',
+    manualStep: { ...action, secretRefs: {} },
+  } as unknown as JobSourceQualificationResult;
+  row = (await f.service.projectView(projectId, data)).sources[0].operations[0];
+  assert.equal(row.state, 'unavailable');
+  assert.equal(row.manualStep, null);
+  assert.ok(!JSON.stringify(row).includes('unvalidated-private-reason'));
+  const failing = new JobSourceWorkspaceService({
+    ...f.deps,
+    async getQualifiedJobOperation() {
+      throw new Error('private-transport-diagnostic');
+    },
+  });
+  row = (await failing.projectView(projectId, data)).sources[0].operations[0];
+  assert.equal(row.state, 'unavailable');
+  assert.equal(row.manualStep, null);
+  assert.ok(!JSON.stringify(row).includes('private-transport-diagnostic'));
+});
