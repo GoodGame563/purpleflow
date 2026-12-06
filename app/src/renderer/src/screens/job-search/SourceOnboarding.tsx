@@ -4,6 +4,7 @@ import type {
   JobSourceOperation,
   JobSourceOperationView,
   JobSourceRef,
+  JobSourceTaskRef,
   JobSourceWorkspaceCommand,
   JobSourceWorkspaceData,
   JobSourceWorkspaceView,
@@ -12,6 +13,8 @@ import type { JobVersionRef } from '../../../../../../core/src/model/job-search.
 import { JOB_SOURCE_OPERATIONS } from '../../../../../../core/src/model/job-search-source-workspace.js';
 import { Button, Field, Input, TextArea } from '../../components/ui';
 import { JobDraftConflicts, useJobDraft } from './useJobDraft';
+
+export type JobSourceTaskTarget = Pick<JobSourceTaskRef, 'kind' | 'id'>;
 
 const operationLabels: Record<JobSourceOperation, string> = {
   search: 'Поиск вакансий',
@@ -65,6 +68,7 @@ export function SourceOnboarding({
   onPropose,
   onOpenConnections,
   onOpenRead,
+  onOpenTask,
 }: {
   workspace: JobSourceWorkspaceView;
   proposals: readonly { key: string; label: string; address: string; operations: readonly JobSourceOperation[] }[];
@@ -73,6 +77,7 @@ export function SourceOnboarding({
   onPropose(source: JobSourceRef): Promise<void>;
   onOpenConnections?: (connectionId: string | null) => void;
   onOpenRead?: (source: JobSourceRef, optionId: string) => void;
+  onOpenTask?: (task: JobSourceTaskTarget) => void;
 }) {
   const state = useJobDraft<JobSourceInput>(blankSource);
   const { draft, setDraft, chooseDraft } = state;
@@ -323,6 +328,7 @@ export function SourceOnboarding({
                 item={selected}
                 busy={busy || staleSource}
                 command={runSourceCommand}
+                onOpenTask={onOpenTask}
               />
               <Button
                 type="button"
@@ -476,16 +482,18 @@ function PackageAction({
   item,
   busy,
   command,
+  onOpenTask,
 }: {
   item: JobSourceWorkspaceView['sources'][number];
   busy: boolean;
   command(value: JobSourceWorkspaceCommand): Promise<void>;
+  onOpenTask?: (task: JobSourceTaskTarget) => void;
 }) {
   const task = item.taskRef;
   const preparation = item.taskPreparation;
   const [reason, setReason] = useState('Новая площадка');
   const taskLabel = task
-    ? `${task.kind === 'chat' ? 'Чат' : 'Задача Harness'} ${task.id} · ${task.state === 'running' ? 'выполняется' : task.state === 'ready' ? 'результат готов, нужна проверка' : task.state === 'unknown' ? 'исход неизвестен' : 'завершилась с ошибкой'}${task.resultSha ? ` · ${task.resultSha}` : ''}`
+    ? `${task.kind === 'chat' ? 'Чат' : 'Задача подготовки'} ${task.id} · ${task.state === 'running' ? 'выполняется' : task.state === 'ready' ? 'результат готов, нужна проверка' : task.state === 'unknown' ? 'исход неизвестен' : 'завершилась с ошибкой'}${task.resultSha ? ` · ${task.resultSha}` : ''}`
     : null;
   return (
     <div>
@@ -496,6 +504,17 @@ function PackageAction({
         <p className={task?.state === 'unknown' ? 'job-alert' : 'job-muted'}>
           {taskLabel}. Используется та же подготовка; готовый текст или пакет сами по себе не дают квалификацию.
         </p>
+      )}
+      {task && (
+        <>
+          <Button type="button" disabled={busy || !onOpenTask} onClick={() => !busy && onOpenTask?.({ kind: task.kind, id: task.id })}>
+            Открыть задачу подготовки
+          </Button>
+          <p className="job-muted">
+            Откроется сохранённая ссылка. Наличие задачи и доступ проверяются при открытии; новая подготовка не запускается.
+          </p>
+          {!onOpenTask && <p className="job-alert">Открытие задачи подготовки пока не подключено.</p>}
+        </>
       )}
       {preparation && (
         <p className={preparation.state === 'unknown' ? 'job-alert' : 'job-muted'}>

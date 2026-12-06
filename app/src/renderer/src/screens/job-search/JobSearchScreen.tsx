@@ -15,7 +15,7 @@ import { TemplateEditor } from './TemplateEditor';
 import { executeJobCommand } from './operations';
 import { AnalysisPanel } from './AnalysisPanel';
 import { ApplicationPanel } from './Applications';
-import { SourceOnboarding, SourceHistory } from './SourceOnboarding';
+import { SourceOnboarding, SourceHistory, type JobSourceTaskTarget } from './SourceOnboarding';
 import './job-search.css';
 
 export type JobApply = (command: JobCommandInput) => Promise<JobVersionRef | null>;
@@ -52,11 +52,12 @@ type WorkspaceProps = {
   api: JobSearchApi;
   onOpenConnections?: (connectionId: string | null) => void;
   onOpenSourceRead?: (source: JobSourceRef, optionId: string) => void;
+  onOpenSourceTask?: (task: JobSourceTaskTarget) => void;
 };
 export function JobSearchScreen(props: WorkspaceProps) {
   return <Workspace key={props.projectId} {...props} />;
 }
-function Workspace({ projectId, api, onOpenConnections, onOpenSourceRead }: WorkspaceProps) {
+function Workspace({ projectId, api, onOpenConnections, onOpenSourceRead, onOpenSourceTask }: WorkspaceProps) {
   const [view, setView] = useState<JobWorkspaceView | null>(null);
   const [tab, setTab] = useState<Tab>('profile');
   const [pendingProposal, setPendingProposal] = useState<{ id: string; request: number }>();
@@ -229,6 +230,7 @@ function Workspace({ projectId, api, onOpenConnections, onOpenSourceRead }: Work
                   onPropose={proposeSource}
                   onOpenConnections={onOpenConnections}
                   onOpenRead={onOpenSourceRead}
+                  onOpenTask={onOpenSourceTask}
                 />
                 <section className="job-panel">
                   <h2>Подключения</h2>
