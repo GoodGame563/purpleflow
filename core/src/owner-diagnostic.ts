@@ -20,6 +20,18 @@ const osCodes = [
   'OTHER',
 ] as const;
 export type OwnerOsCode = (typeof osCodes)[number];
+const admissionReasons = [
+  'target-before',
+  'binary-before',
+  'callback',
+  'binding',
+  'cwd',
+  'target-after',
+  'ready-deadline',
+  'binary-after',
+  'helper-error',
+] as const;
+export type OwnerAdmissionReason = (typeof admissionReasons)[number];
 /** Observed transport progress only. Neither START nor this diagnostic proves a send, absence or local stop. */
 export interface OwnerDiagnostic {
   version: 1;
@@ -27,6 +39,8 @@ export interface OwnerDiagnostic {
   startSent: boolean;
   osCode?: OwnerOsCode;
   failure?: 'OWNER_BAD_OPTIONS' | 'OWNER_UNAVAILABLE' | 'OWNER_OTHER';
+  /** First failed admission guard only; never a passed check or authority to replay. */
+  reason?: OwnerAdmissionReason;
 }
 /** Do not read a message/path/errno/syscall or invoke an untrusted code getter. */
 export function ownerOsCode(error: unknown): OwnerOsCode | undefined {
@@ -50,7 +64,7 @@ export function projectOwnerDiagnostic(value: unknown): OwnerDiagnostic | undefi
     const descriptors = Object.getOwnPropertyDescriptors(value),
       keys = Reflect.ownKeys(value);
     if (
-      keys.some((key) => typeof key !== 'string' || !['version', 'phase', 'startSent', 'osCode', 'failure'].includes(key)) ||
+      keys.some((key) => typeof key !== 'string' || !['version', 'phase', 'startSent', 'osCode', 'failure', 'reason'].includes(key)) ||
       Object.values(descriptors).some((property) => !property.enumerable || !Object.hasOwn(property, 'value'))
     )
       return;
@@ -62,7 +76,13 @@ export function projectOwnerDiagnostic(value: unknown): OwnerDiagnostic | undefi
       typeof row.startSent !== 'boolean' ||
       (row.osCode !== undefined && (typeof row.osCode !== 'string' || !osCodes.includes(row.osCode))) ||
       (row.failure !== undefined &&
-        (typeof row.failure !== 'string' || !['OWNER_BAD_OPTIONS', 'OWNER_UNAVAILABLE', 'OWNER_OTHER'].includes(row.failure)))
+        (typeof row.failure !== 'string' || !['OWNER_BAD_OPTIONS', 'OWNER_UNAVAILABLE', 'OWNER_OTHER'].includes(row.failure))) ||
+      (row.reason !== undefined &&
+        (typeof row.reason !== 'string' ||
+          !admissionReasons.includes(row.reason) ||
+          row.phase !== 'admission' ||
+          row.startSent !== false ||
+          row.failure === undefined))
     )
       return;
     if (
@@ -76,6 +96,7 @@ export function projectOwnerDiagnostic(value: unknown): OwnerDiagnostic | undefi
       startSent: row.startSent,
       ...(row.osCode !== undefined ? { osCode: row.osCode } : {}),
       ...(row.failure !== undefined ? { failure: row.failure } : {}),
+      ...(row.reason !== undefined ? { reason: row.reason } : {}),
     });
   } catch {
     return undefined;

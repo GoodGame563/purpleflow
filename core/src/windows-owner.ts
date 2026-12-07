@@ -606,12 +606,21 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
     if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
     diagnostic.phase = 'admission';
     if (pinnedOwned) {
-      verifyOwnedTarget(pinnedOwned.target, pinnedCwd);
-      if (!ownerBinaryMatches(pinnedOwned.binary)) throw ownerFailure('OWNER_UNAVAILABLE');
+      try {
+        verifyOwnedTarget(pinnedOwned.target, pinnedCwd);
+      } catch (error) {
+        diagnostic.reason ??= 'target-before';
+        throw error;
+      }
+      if (!ownerBinaryMatches(pinnedOwned.binary)) {
+        diagnostic.reason ??= 'binary-before';
+        throw ownerFailure('OWNER_UNAVAILABLE');
+      }
       let callbackResult: unknown;
       try {
         callbackResult = pinnedOwned.beforeSpawn();
       } catch {
+        diagnostic.reason ??= 'callback';
         throw ownerFailure('OWNER_CALLBACK_FAILED');
       }
       let thenable = false;
@@ -625,6 +634,7 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
       }
       if (thenable) {
         void Promise.resolve(callbackResult).catch(() => undefined);
+        diagnostic.reason ??= 'callback';
         throw ownerFailure('OWNER_CALLBACK_FAILED');
       }
       if (originalOwned) {
@@ -640,12 +650,30 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
         } catch {
           /* Treat mutated or hostile getters as a failed binding check. */
         }
-        if (!bindingMatches) throw ownerFailure('OWNER_UNAVAILABLE');
+        if (!bindingMatches) {
+          diagnostic.reason ??= 'binding';
+          throw ownerFailure('OWNER_UNAVAILABLE');
+        }
       }
-      if (options.cwd !== pinnedCwd) throw ownerFailure('OWNER_BAD_OPTIONS');
+      if (options.cwd !== pinnedCwd) {
+        diagnostic.reason ??= 'cwd';
+        throw ownerFailure('OWNER_BAD_OPTIONS');
+      }
       if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
-      verifyOwnedTarget(pinnedOwned.target, pinnedCwd);
-      if (Date.now() > readyDeadline || !ownerBinaryMatches(pinnedOwned.binary)) throw ownerFailure('OWNER_UNAVAILABLE');
+      try {
+        verifyOwnedTarget(pinnedOwned.target, pinnedCwd);
+      } catch (error) {
+        diagnostic.reason ??= 'target-after';
+        throw error;
+      }
+      if (Date.now() > readyDeadline) {
+        diagnostic.reason ??= 'ready-deadline';
+        throw ownerFailure('OWNER_UNAVAILABLE');
+      }
+      if (!ownerBinaryMatches(pinnedOwned.binary)) {
+        diagnostic.reason ??= 'binary-after';
+        throw ownerFailure('OWNER_UNAVAILABLE');
+      }
     }
     if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
     // Calling write is the admission point; do it synchronously after READY and the final checks.
@@ -760,7 +788,10 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
     if (!(error instanceof OwnedProcessError)) diagnostic.osCode ??= ownerOsCode(error);
     const callbackError = callbackFailed || (error instanceof OwnedProcessError && error.callbackError);
     if (options.signal?.aborted) throw ownerFailure(startSent ? 'OWNER_ABORT_UNVERIFIED' : 'OWNER_ABORTED', callbackError);
-    if (helperSpawnError) throw ownerFailure('OWNER_UNAVAILABLE', callbackError);
+    if (helperSpawnError) {
+      if (diagnostic.phase === 'admission' && !diagnostic.startSent) diagnostic.reason ??= 'helper-error';
+      throw ownerFailure('OWNER_UNAVAILABLE', callbackError);
+    }
     if (error instanceof OwnedProcessError) throw ownerFailure(error.code, callbackError);
     // The underlying process error can include data that must not appear in owner diagnostics.
     throw ownerFailure(outerDeadlineExpired ? 'OWNER_OUTER_DEADLINE' : 'OWNER_FAILED', callbackError);
