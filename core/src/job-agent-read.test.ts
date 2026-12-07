@@ -76,6 +76,8 @@ test('list/get are exact, scoped forwarding with closed projections', async () =
     next: null,
     truncated: false,
   });
+  f.hooks.getReply = { ...vacancy, ref: 'other' };
+  assert.deepEqual(await dispatchJobAgentRead(req({ action: 'get', ref: 'vac-1' }), f.ports), { ok: false, code: 'unavailable' });
   f.hooks.getReply = null;
   assert.deepEqual(await dispatchJobAgentRead(req({ action: 'get', ref: 'foreign' }), f.ports), { ok: false, code: 'forbidden' });
 });
@@ -96,32 +98,24 @@ test('all supported row kinds project only documented fields', async () => {
     { kind: 'queue', ref: 'q1', title: 'Next', status: 'ready', nextStep: null, secret: 'x' },
     { kind: 'rules', ref: 'r1', ruleVersion: 1, recordKind: 'vacancy', category: 'fit', nextStep: 'review', debug: 3 },
   ];
-  for (const row of rows) {
+  const collections = ['recruiter-message', 'mail', 'queue', 'rules'] as const;
+  for (const [index, row] of rows.entries()) {
     const single = fixture();
     single.hooks.listReply = page([row]);
     assert.equal(
-      (await dispatchJobAgentRead(req({ action: 'list', collection: 'mail' }), single.ports)).ok,
+      (await dispatchJobAgentRead(req({ action: 'list', collection: collections[index] }), single.ports)).ok,
       true,
       String((row as { kind: string }).kind),
     );
   }
-  f.hooks.listReply = page(rows);
+  f.hooks.listReply = page([rows[1], rows[0]]);
+  const mixed = await dispatchJobAgentRead(req({ action: 'list', collection: 'mail' }), f.ports);
+  assert.deepEqual(mixed, { ok: false, code: 'unavailable' });
+  f.hooks.listReply = page([rows[1]]);
   const result = await dispatchJobAgentRead(req({ action: 'list', collection: 'mail' }), f.ports);
   assert.deepEqual(result, {
     ok: true,
-    rows: [
-      {
-        kind: 'recruiter-message',
-        ref: 'm1',
-        title: 'Recruiter',
-        direction: 'incoming',
-        updatedAt: '2026-12-07T10:20:30.000Z',
-        text: 'Hi',
-      },
-      { kind: 'mail', ref: 'm2', title: 'Mail', direction: 'unknown', updatedAt: null },
-      { kind: 'queue', ref: 'q1', title: 'Next', status: 'ready', nextStep: null },
-      { kind: 'rules', ref: 'r1', ruleVersion: 1, recordKind: 'vacancy', category: 'fit', nextStep: 'review' },
-    ],
+    rows: [{ kind: 'mail', ref: 'm2', title: 'Mail', direction: 'unknown', updatedAt: null }],
     next: null,
     truncated: false,
   });
@@ -152,6 +146,8 @@ test('bad pages and unsafe allowed values fail closed while unrelated host field
     { ...vacancy, ref: '../x' },
     { kind: 'queue', ref: 'q', title: 'x', status: 's', nextStep: 2 },
     { kind: 'rules', ref: 'r', ruleVersion: 0, recordKind: 'mail', category: 'x' },
+    { kind: 'rules', ref: 'r', ruleVersion: 1, recordKind: ['mail'], category: 'x' },
+    { kind: 'mail', ref: 'm', title: 'x', direction: ['incoming'], updatedAt: null },
     { kind: 'mail', ref: 'm', title: 'x', direction: 'incoming', updatedAt: 'yesterday' },
   ];
   for (const row of invalidRows) {

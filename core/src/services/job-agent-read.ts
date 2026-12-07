@@ -185,7 +185,7 @@ function rowProjection(value: unknown): JobAgentReadRow {
   }
   if (kind === 'recruiter-message' || kind === 'mail') {
     const title = safeString(row.title, 512);
-    if (!['incoming', 'outgoing', 'unknown'].includes(String(row.direction))) throw new Invalid();
+    if (typeof row.direction !== 'string' || !['incoming', 'outgoing', 'unknown'].includes(row.direction)) throw new Invalid();
     const updatedAt = row.updatedAt;
     if (
       updatedAt !== null &&
@@ -218,7 +218,8 @@ function rowProjection(value: unknown): JobAgentReadRow {
     if (
       !Number.isSafeInteger(row.ruleVersion) ||
       (row.ruleVersion as number) < 1 ||
-      !['vacancy', 'recruiter-message', 'mail'].includes(String(row.recordKind))
+      typeof row.recordKind !== 'string' ||
+      !['vacancy', 'recruiter-message', 'mail'].includes(row.recordKind)
     )
       throw new Invalid();
     if (Object.hasOwn(row, 'nextStep') && row.nextStep !== null && typeof row.nextStep !== 'string') throw new Invalid();
@@ -263,6 +264,9 @@ function pageProjection(value: unknown, maxRows: number): JobAgentReadPage {
   };
   if (Buffer.byteLength(JSON.stringify(result), 'utf8') > MAX_BYTES) throw new Invalid();
   return result;
+}
+function collectionKind(collection: JobAgentCollection): JobAgentReadRow['kind'] {
+  return collection;
 }
 function responseFailure(code: 'invalid' | 'forbidden' | 'unavailable' | 'unknown', intent?: string): JobAgentReadResponse {
   return { ok: false, code, ...(intent === undefined ? {} : { intent }) };
@@ -342,11 +346,18 @@ export async function dispatchJobAgentRead(raw: string, ports: JobAgentReadPorts
     }
     assertCurrent(authority);
     let result: JobAgentReadResponse;
-    if (parsed.action === 'list') result = { ok: true, ...pageProjection(value, parsed.limit!) };
-    else if (parsed.action === 'get')
-      result =
-        value === null ? responseFailure('forbidden') : { ok: true, ...pageProjection({ rows: [value], next: null, truncated: false }, 1) };
-    else result = adapterOperation(value as JobAgentJsonResponse, parsed.intent);
+    if (parsed.action === 'list') {
+      const page = pageProjection(value, parsed.limit!);
+      if (page.rows.some((item) => item.kind !== collectionKind(parsed.collection))) throw new Invalid();
+      result = { ok: true, ...page };
+    } else if (parsed.action === 'get') {
+      if (value === null) result = responseFailure('forbidden');
+      else {
+        const page = pageProjection({ rows: [value], next: null, truncated: false }, 1);
+        if (page.rows[0]?.ref !== parsed.ref) throw new Invalid();
+        result = { ok: true, ...page };
+      }
+    } else result = adapterOperation(value as JobAgentJsonResponse, parsed.intent);
     if (Buffer.byteLength(JSON.stringify(result), 'utf8') > MAX_BYTES) throw new Invalid();
     assertCurrent(authority);
     return result;
