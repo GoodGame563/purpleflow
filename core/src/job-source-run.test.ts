@@ -11,7 +11,16 @@ import { start, launchQueued } from './engine.js';
 import type { CoreSettings, RunFile, StartRunInput } from './types.js';
 import type { Tools } from './runtime.js';
 import type { JobSourceRunStart } from './model/job-search-source-run.js';
-import { JobSourceRunError } from './services/job-source-run.js';
+import {
+  JobSourceRunError,
+  parseJobSourceRunIdentity,
+  parseSourcePackageRunIdentity,
+  parseSourcePackageRunStart,
+} from './services/job-source-run.js';
+import type { SourcePackageRunStart } from './model/source-package-run.js';
+import { assignedPackageDirectory, captureSourcePackageCheck } from './services/job-source-package-check.js';
+import { compileSiteTask } from './sites/automation-task-plan.js';
+import { readCommittedSourcePackage } from './services/source-package-commit.js';
 
 function fixture(t: { after(callback: () => void): void }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'source-run-'));
@@ -109,6 +118,213 @@ function dummyRun(f: ReturnType<typeof fixture>): RunFile {
     totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
   };
 }
+
+const siteStart = (f: ReturnType<typeof fixture>): SourcePackageRunStart => ({
+  id: f.source.id,
+  identity: {
+    version: 2,
+    kind: 'site-automation',
+    projectId: f.source.identity.projectId,
+    automationId: 'site-brief',
+    briefRevision: 1,
+    purpose: 'create',
+    requestKey: f.source.identity.requestKey,
+    requestHash: f.source.identity.requestHash,
+    authorityHash: f.source.identity.authorityHash,
+  },
+});
+test('site assignment uses the existing queued engine/profile identity and cannot swap with a job assignment or resume without authority', async (t) => {
+  const f = fixture(t),
+    assigned = siteStart(f);
+  f.k.store.save(dummyRun(f));
+  let admissions = 0;
+  f.k.sourcePackageAuthority = (run) => {
+    admissions++;
+    assert.deepEqual(run.sourcePackage, assigned.identity);
+  };
+  assert.deepEqual(await Promise.all([start(f.k, f.input, assigned), start(f.k, f.input, assigned)]), [assigned.id, assigned.id]);
+  assert.equal(admissions, 1);
+  const saved = new RunStore(f.dataDir).readProfileRun(assigned.id);
+  assert.ok(saved.state === 'found');
+  assert.deepEqual(saved.run.sourcePackage, assigned.identity);
+  assert.equal(saved.run.status, 'queued');
+  assert.equal(fs.existsSync(saved.run.worktreePath), false);
+  await assert.rejects(
+    start(f.k, f.input, f.source),
+    (error) => error instanceof JobSourceRunError && error.code === 'SOURCE_TASK_UNKNOWN',
+  );
+  assert.throws(() => f.k.store.save({ ...saved.run, sourcePackage: f.source.identity }), /SOURCE_TASK_UNKNOWN/);
+  f.k.sourcePackageAuthority = undefined;
+  await launchQueued(f.k, saved.run);
+  const denied = f.k.store.readProfileRun(assigned.id);
+  assert.ok(denied.state === 'found');
+  assert.equal(denied.run.status, 'stopped');
+  assert.equal(fs.existsSync(saved.run.worktreePath), false);
+  assert.equal(f.models(), 0);
+  const publicId = await start(f.k, { ...f.input, id: assigned.id, sourcePackage: assigned.identity } as StartRunInput);
+  assert.notEqual(publicId, assigned.id);
+  const ordinary = f.k.store.readProfileRun(publicId);
+  assert.ok(ordinary.state === 'found');
+  assert.equal(ordinary.run.sourcePackage, undefined);
+});
+test('site tagged metadata is strict, v1 parser remains job-only and malformed v2 is never migrated', (t) => {
+  const f = fixture(t),
+    assigned = siteStart(f);
+  assert.deepEqual(parseSourcePackageRunStart(assigned), assigned);
+  assert.deepEqual(parseSourcePackageRunIdentity(f.source.identity), parseJobSourceRunIdentity(f.source.identity));
+  assert.throws(() => parseJobSourceRunIdentity(assigned.identity));
+  for (const bad of [
+    { ...assigned.identity, kind: 'job' },
+    { ...assigned.identity, source: f.source.identity.source },
+    { ...assigned.identity, briefRevision: 0 },
+    { ...assigned.identity, purpose: 'unknown' },
+    { ...assigned.identity, authorityHash: 'A'.repeat(64) },
+  ])
+    assert.throws(() => parseSourcePackageRunIdentity(bad));
+  let getterCalls = 0;
+  const getter = { ...assigned.identity };
+  Object.defineProperty(getter, 'automationId', {
+    enumerable: true,
+    get: () => {
+      getterCalls++;
+      return 'forged';
+    },
+  });
+  assert.throws(() => parseSourcePackageRunIdentity(getter));
+  assert.equal(getterCalls, 0);
+  const extra = { ...assigned.identity };
+  Object.defineProperty(extra, 'unknown', { value: true });
+  assert.throws(() => parseSourcePackageRunIdentity(extra));
+  const run = { ...dummyRun(f), id: assigned.id, sourcePackage: assigned.identity };
+  f.k.store.save(run);
+  const backup = path.join(f.dataDir, 'runs', `${run.id}.json`);
+  const original = fs.readFileSync(backup, 'utf8');
+  fs.writeFileSync(backup, JSON.stringify({ ...run, sourcePackage: { ...assigned.identity, briefRevision: '1' } }));
+  assert.equal(f.k.store.readProfileRun(run.id).state, 'corrupt');
+  fs.writeFileSync(backup, original);
+  assert.equal(f.k.store.readProfileRun(run.id).state, 'found');
+  assert.equal(f.models(), 0);
+});
+test('site capture uses compiler directory and site descriptor with exact binary/text blobs, never requires job-source.json', async (t) => {
+  const f = fixture(t),
+    assigned = siteStart(f);
+  const identity = assigned.identity;
+  assert.ok(identity.version === 2);
+  const plan = compileSiteTask({
+    version: 1,
+    projectId: identity.projectId,
+    automationId: identity.automationId,
+    briefRevision: identity.briefRevision,
+    url: 'https://control.example.invalid/',
+    goal: 'Read a local control',
+    operations: [{ id: 'read', title: 'Read', access: 'read' }],
+  });
+  assert.equal(assignedPackageDirectory(identity), plan.directory);
+  const worktreePath = f.repo,
+    directory = path.join(worktreePath, plan.directory);
+  fs.mkdirSync(directory, { recursive: true });
+  const empty = { type: 'object', properties: {}, required: [], additionalProperties: false };
+  fs.writeFileSync(
+    path.join(directory, 'adapter.json'),
+    JSON.stringify({
+      protocol: 1,
+      id: 'site-capture-control',
+      version: '1.0.0',
+      title: 'Site',
+      runtime: 'node',
+      entry: 'main.cjs',
+      files: ['main.cjs', 'site-automation.json', 'data.bin'],
+      args: [],
+      dependencies: [],
+      secretNames: [],
+      config: empty,
+      operations: [
+        {
+          id: 'read',
+          title: 'Read',
+          access: 'read',
+          capability: 'site.read',
+          input: empty,
+          output: empty,
+          secrets: { preflight: [], execute: [], status: [] },
+          timeoutMs: 1000,
+          retry: { intervalMs: 1000, limit: 0 },
+          status: false,
+          events: [],
+          idempotency: 'none',
+          cancelOperation: null,
+          artifacts: [],
+        },
+      ],
+    }),
+  );
+  fs.writeFileSync(path.join(directory, 'main.cjs'), '// Not executed by this byte capture control\n');
+  fs.writeFileSync(path.join(directory, 'source.test.cjs'), '// Not executed\n');
+  fs.writeFileSync(path.join(directory, 'site-automation.json'), JSON.stringify({ version: 1, inputHash: plan.inputHash, operations: [] }));
+  fs.writeFileSync(path.join(directory, 'data.bin'), Buffer.from([0, 255, 254, 1]));
+  const run = { ...dummyRun(f), sourcePackage: identity, worktreePath, testCommand: plan.testCommand };
+  const proof = captureSourcePackageCheck(run, plan.testCommand);
+  assert.ok(proof);
+  assert.equal(
+    proof.files.some((file) => file.path === 'job-source.json'),
+    false,
+  );
+  assert.equal(
+    proof.files.some((file) => file.path === 'site-automation.json'),
+    true,
+  );
+  assert.deepEqual(captureSourcePackageCheck(run, plan.testCommand), proof);
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-C', f.repo, ...args], { env: f.k.opts.env, windowsHide: true, encoding: 'utf8' }).trim();
+  git('add', '.');
+  git('commit', '-qm', 'Commit tested site package');
+  run.commit = git('rev-parse', 'HEAD');
+  run.tests = [
+    {
+      passed: true,
+      exitCode: 0,
+      timedOut: false,
+      command: `lint && ${plan.testCommand}`,
+      checks: [{ kind: 'test', command: plan.testCommand, passed: true, exitCode: 0, timedOut: false, sourcePackage: proof }],
+    },
+  ] as RunFile['tests'];
+  const originalSha = run.commit;
+  const committed = await readCommittedSourcePackage(f.k, run, () => undefined);
+  assert.ok(committed, 'A legitimate aggregate pipeline still uses its exact successful test check');
+  assert.deepEqual(Buffer.from(committed.files.find((file) => file.path === 'data.bin')!.bytes), Buffer.from([0, 255, 254, 1]));
+  fs.writeFileSync(path.join(directory, 'data.bin'), Buffer.from([0, 255, 254, 2]));
+  assert.notDeepEqual(captureSourcePackageCheck(run, plan.testCommand), proof);
+  git('add', '.');
+  git('commit', '-qm', 'Change package after successful check');
+  const changedSha = git('rev-parse', 'HEAD');
+  run.commit = changedSha;
+  assert.equal(await readCommittedSourcePackage(f.k, run, () => undefined), null, 'Untested committed bytes are not qualified');
+  const changedProof = captureSourcePackageCheck(run, plan.testCommand)!;
+  run.tests[0].checks![0].sourcePackage = changedProof;
+  run.commit = originalSha;
+  git('replace', originalSha, changedSha);
+  assert.equal(await readCommittedSourcePackage(f.k, run, () => undefined), null, 'Replacement refs do not rewrite the committed evidence');
+  git('replace', '-d', originalSha);
+  run.commit = changedSha;
+  let checks = 0;
+  assert.equal(
+    await readCommittedSourcePackage(f.k, run, () => {
+      if (++checks === 3) throw Error('revoked');
+    }),
+    null,
+  );
+  assert.equal(await readCommittedSourcePackage(f.k, run, (() => false) as unknown as () => void), null);
+  assert.equal(
+    await readCommittedSourcePackage(f.k, run, async () => {
+      throw Error('revoked async provider');
+    }),
+    null,
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  fs.linkSync(path.join(directory, 'data.bin'), path.join(directory, 'linked-data'));
+  assert.equal(captureSourcePackageCheck(run, plan.testCommand), null);
+  assert.equal(f.models(), 0);
+});
 
 test('assigned source run is saved once before workspace creation and duplicate/concurrent starts only discover the same ID', async (t) => {
   const f = fixture(t);

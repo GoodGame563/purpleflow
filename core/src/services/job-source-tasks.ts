@@ -7,16 +7,15 @@ import type { JobSourcePackageRequest, JobSourceRef, JobSourceTaskLookup, JobSou
 import type { JobSearchService } from './job-search.js';
 import type { ProjectMembersService } from './project-members.js';
 import type { JobSourceRunStart } from '../model/job-search-source-run.js';
-import { parseJobSourceRunStart, sameJobSourceRun, JobSourceRunError } from './job-source-run.js';
+import { parseJobSourceRunStart, sameJobSourceRun, JobSourceRunError, sourcePackageProjectAuthority } from './job-source-run.js';
 import { hashJobValue } from './job-search-documents.js';
 import { packageRequestHash } from './job-search-source-task-claim.js';
 import { start } from '../engine.js';
-import { which } from '../env.js';
-import { run } from '../proc.js';
-import { parseManifest, parseUniqueJson } from '../adapters/manifest.js';
+import { parseUniqueJson } from '../adapters/manifest.js';
 import { parseJobSourceDescriptor } from './job-source-descriptor.js';
 import { sourcePackageDirectory } from './job-source-package-check.js';
 export { sourcePackageDirectory } from './job-source-package-check.js';
+import { readCommittedSourcePackage } from './source-package-commit.js';
 
 const unknown = (): JobSourceTaskLookup => ({
   state: 'unknown',
@@ -28,12 +27,7 @@ const sameRoot = (a: string, b: string) =>
 export class JobSourceTasks {
   constructor(private readonly ports: { kernel: Kernel; members(): ProjectMembersService; workspace(): JobSearchService }) {}
   private scope(projectId: string) {
-    const members = this.ports.members().getMembers(projectId);
-    if (members.members.length !== 1) throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
-    for (const member of members.members) this.ports.members().verifyMember(member);
-    const access = this.ports.members().getProjectAccess(projectId);
-    if (access.memberVersion !== members.version) throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
-    return { root: members.members[0].root, authorityHash: hashJobValue({ members, access }) };
+    return sourcePackageProjectAuthority(this.ports.members(), projectId);
   }
   assertCurrent(run: RunFile, phase?: 'initial-save'): void {
     const source = parseJobSourceRunStart({ id: run.id, identity: run.sourcePackage });
@@ -151,68 +145,37 @@ export class JobSourceTasks {
     }
   }
   private async committedPackage(runFile: RunFile, source: JobSourceRef, requested: readonly string[]): Promise<boolean> {
-    const sha = runFile.commit;
-    const latest = runFile.tests.at(-1);
-    const checked = latest?.checks?.find(
-      (check) => check.kind === 'test' && check.command === runFile.testCommand && check.passed && check.exitCode === 0 && !check.timedOut,
-    );
-    const proof = checked?.sourcePackage;
-    if (
-      !sha ||
-      !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha) ||
-      sha === runFile.baseCommit ||
-      runFile.testCommand !== `node --test ${sourcePackageDirectory(source)}/source.test.cjs` ||
-      !latest?.passed ||
-      latest.exitCode !== 0 ||
-      latest.timedOut ||
-      !proof ||
-      proof.version !== 1 ||
-      proof.directory !== sourcePackageDirectory(source)
-    )
-      return false;
-    const git = this.ports.kernel.opts.getSettings().toolPaths.git || which('git', this.ports.kernel.opts.env);
-    if (!git) return false;
-    const read = async (args: string[], maxBytes = 256 * 1024) => {
-      const result = await run(git, ['--no-replace-objects', '--no-optional-locks', '-C', runFile.projectPath, ...args], {
-        cwd: runFile.projectPath,
-        env: { ...this.ports.kernel.opts.env, GIT_OPTIONAL_LOCKS: '0' },
-        timeoutMs: 10000,
-        maxBytes,
+    const assigned = parseJobSourceRunStart({ id: runFile.id, identity: runFile.sourcePackage });
+    // Lookup verifies the full Git association before and after this read. Recheck cheap current
+    // membership/access, directory identity and the exact durable claim at every intermediate await.
+    const assertReadCurrent = () => {
+      const projects = this.ports.members(),
+        members = projects.getMembers(assigned.identity.projectId);
+      const access = projects.getProjectAccess(assigned.identity.projectId);
+      for (const member of members.members) projects.verifyMemberPhysical(member);
+      const claim = this.ports.workspace().readJobSourceTaskClaim(assigned.identity.projectId, {
+        source: assigned.identity.source,
+        requestKey: assigned.identity.requestKey,
       });
       if (
-        result.code !== 0 ||
-        result.signal ||
-        result.timedOut ||
-        result.killed ||
-        result.limitExceeded ||
-        result.encodingError ||
-        result.spawnError
+        members.members.length !== 1 ||
+        !sameRoot(members.members[0].root, runFile.projectPath) ||
+        hashJobValue({ members, access }) !== assigned.identity.authorityHash ||
+        claim.state !== 'assigned' ||
+        claim.task.kind !== 'harness' ||
+        claim.task.id !== runFile.id ||
+        claim.requestHash !== assigned.identity.requestHash
       )
-        throw new Error('unavailable');
-      return result.stdout;
+        throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
     };
-    const directory = sourcePackageDirectory(source);
-    const bytes = Buffer.from(await read(['show', `${sha}:${directory}/adapter.json`]));
-    const manifest = parseManifest(bytes);
-    if (!manifest.files.includes('job-source.json')) return false;
-    const descriptor = parseJobSourceDescriptor(parseUniqueJson(await read(['show', `${sha}:${directory}/job-source.json`])), { manifest });
-    if (requested.some((operation) => !descriptor.operations.some((item) => item.jobOperation === operation))) return false;
-    const tree = await read(['ls-tree', '-r', '-z', sha, '--', `:(literal)${directory}`], 1024 * 1024);
-    const tracked = new Map(
-      tree
-        .split('\0')
-        .filter(Boolean)
-        .map((line) => {
-          const row = /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t(.+)$/.exec(line);
-          return row ? [row[3], row[2]] : ['', ''];
-        }),
-    );
-    const paths = [...new Set([...manifest.files, 'adapter.json', 'source.test.cjs'])].sort();
-    if (hashJobValue(paths) !== hashJobValue(proof.files.map((file) => file.path).sort())) return false;
-    return proof.files.every((file) => {
-      const oid = tracked.get(`${directory}/${file.path}`);
-      return !!oid && oid === (oid.length === 40 ? file.blobSha1 : file.blobSha256);
+    const result = await readCommittedSourcePackage(this.ports.kernel, runFile, assertReadCurrent);
+    if (!result || result.directory !== sourcePackageDirectory(source)) return false;
+    const bytes = result.files.find((file) => file.path === 'job-source.json')?.bytes;
+    if (!bytes) return false;
+    const descriptor = parseJobSourceDescriptor(parseUniqueJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes)), {
+      manifest: result.manifest,
     });
+    return requested.every((operation) => descriptor.operations.some((item) => item.jobOperation === operation));
   }
   async lookupSourcePackageTask(projectId: string, source: JobSourceRef, requestKey: string): Promise<JobSourceTaskLookup> {
     try {

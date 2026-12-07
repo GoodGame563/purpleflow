@@ -4,14 +4,28 @@ import { createHash } from 'node:crypto';
 import type { RunFile } from '../model/run.js';
 import type { JobSourceRef } from '../model/job-search-source-workspace.js';
 import type { JobSourcePackageCheck } from '../model/job-search-source-run.js';
+import type { SourcePackageRunIdentity } from '../model/source-package-run.js';
+import { hashSiteTaskValue } from '../sites/automation-task-plan.js';
+import { parseSourcePackageRunIdentity } from './job-source-run.js';
 import { parseManifest } from '../adapters/manifest.js';
 import { hashJobValue } from './job-search-documents.js';
 
 export const sourcePackageDirectory = (source: JobSourceRef) => `integrations/source-${hashJobValue(source).slice(0, 20)}`;
+export function assignedPackageDirectory(identity: SourcePackageRunIdentity): string {
+  const parsed = parseSourcePackageRunIdentity(identity);
+  return parsed.version === 1
+    ? sourcePackageDirectory(parsed.source)
+    : `integrations/site-${hashSiteTaskValue([parsed.projectId, parsed.automationId]).slice(0, 24)}`;
+}
 /** Read-only observation of the exact test inputs. Missing/unsafe/changed inputs cannot certify readiness. */
 export function captureSourcePackageCheck(run: RunFile, command: string): JobSourcePackageCheck | null {
   if (!run.sourcePackage) return null;
-  const directory = sourcePackageDirectory(run.sourcePackage.source);
+  let directory: string;
+  try {
+    directory = assignedPackageDirectory(run.sourcePackage);
+  } catch {
+    return null;
+  }
   if (command !== `node --test ${directory}/source.test.cjs`) return null;
   let total = 0;
   const read = (relative: string): Buffer => {
@@ -58,7 +72,8 @@ export function captureSourcePackageCheck(run: RunFile, command: string): JobSou
   try {
     const manifestBytes = read('adapter.json'),
       manifest = parseManifest(manifestBytes);
-    const paths = [...new Set(['adapter.json', 'job-source.json', 'source.test.cjs', ...manifest.files])].sort();
+    const descriptor = run.sourcePackage.version === 1 ? 'job-source.json' : 'site-automation.json';
+    const paths = [...new Set(['adapter.json', descriptor, 'source.test.cjs', ...manifest.files])].sort();
     const files = paths.map((relative) => {
       const bytes = relative === 'adapter.json' ? manifestBytes : read(relative);
       const header = Buffer.from(`blob ${bytes.length}\0`);
