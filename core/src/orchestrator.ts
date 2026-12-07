@@ -415,11 +415,16 @@ export class Orchestrator implements CoreApi {
     if (!current || current.chat.agent !== 'codex' || !current.chat.projectPath || !this.kernel.jobAgentTurns)
       return { state: 'unavailable', reason: 'Выберите чат Codex в зарегистрированном проекте с квалифицированными источниками.' };
     const root = current.chat.projectPath;
-    const result = await this.jobAgentHost().catalog(root);
+    const prepared = await this.jobAgentHost().prepareCatalog(root);
     const latest = chat.getChat(this.kernel, id);
     if (!latest || latest.chat.agent !== 'codex' || latest.chat.projectPath !== root)
       return { state: 'unavailable', reason: 'Область чата изменилась. Обновите источники.' };
-    return result;
+    try {
+      prepared.assertCurrent();
+      return prepared.catalog;
+    } catch {
+      return { state: 'unavailable', reason: 'Область чата или источников изменилась. Обновите источники.' };
+    }
   }
   private jobRequest<T>(action: () => Promise<T>): Promise<T> {
     if (this.closingBackground) return Promise.reject(new Error('JOB_SEARCH_CLOSING'));

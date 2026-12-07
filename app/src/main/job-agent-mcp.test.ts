@@ -245,4 +245,20 @@ test('public Core send → actual chat answer → private Core bearer route → 
   assert.equal(fs.readFileSync(path.join(dir, 'chats', `${chat.id}.json`), 'utf8').includes(oldToken), false);
   await core.sendChat(chat.id, 'Next answer without sources');
   assert.equal(calls, 2);
+  let catalogCurrent = true;
+  const catalog = { state: 'ready', choices: [{ accountLabel: 'Must not publish after revoke' }] };
+  const assertCatalogCurrent = () => {
+    if (!catalogCurrent) throw Error('revoked before public return');
+  };
+  Reflect.set(core, 'jobAgentBroker', {
+    async catalog() {
+      queueMicrotask(() => (catalogCurrent = false));
+      return catalog;
+    },
+    async prepareCatalog() {
+      queueMicrotask(() => (catalogCurrent = false));
+      return { catalog, assertCurrent: assertCatalogCurrent };
+    },
+  });
+  assert.equal((await core.getChatJobReadCatalog(chat.id)).state, 'unavailable', 'Final public publication rechecks the captured lease');
 });

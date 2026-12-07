@@ -342,6 +342,16 @@ for (const ruleVersion of ['v1', '01', '1'])
     const catalog = await host.catalog(projectId);
     assert.equal(catalog.state, 'ready');
     assert.equal(invokes, 0);
+    const preparedCatalog = await host.prepareCatalog(projectId);
+    assert.equal(preparedCatalog.catalog.state, 'ready');
+    allowed = false;
+    assert.throws(preparedCatalog.assertCurrent);
+    allowed = true;
+    const originalCheckedAt = authority.qualification.checkedAt;
+    authority.qualification.checkedAt = '2026-12-07T01:00:00.000Z';
+    assert.throws(preparedCatalog.assertCurrent, 'A changed persisted proof cannot publish an earlier catalog');
+    authority.qualification.checkedAt = originalCheckedAt;
+    preparedCatalog.assertCurrent();
     const turns = new JobAgentTurns({ endpoint: () => 'http://127.0.0.1:1234/mcp/jobs', capture: (request) => host.capture(request) });
     const turn = await turns.begin({
       chatId: 'chat',

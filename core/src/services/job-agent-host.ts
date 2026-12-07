@@ -103,11 +103,22 @@ export class JobAgentHost {
   }
   /** Explicit owner introspection only; never probes, imports or starts a model. */
   async catalog(root: string): Promise<JobChatReadCatalog> {
+    const prepared = await this.prepareCatalog(root);
+    try {
+      prepared.assertCurrent();
+      return prepared.catalog;
+    } catch {
+      return { state: 'unavailable', reason: 'Текущие квалифицированные источники этого проекта не подтверждены.' };
+    }
+  }
+  /** Private publication lease carried across the outer Core await, never sent through IPC. */
+  async prepareCatalog(root: string): Promise<{ catalog: JobChatReadCatalog; assertCurrent(): void }> {
     try {
       const project = this.project(root),
         access = this.ports.members().getProjectAccess(project.projectId);
       const records = await this.ports.workspace().listCurrentJobSources(project.projectId);
       const choices: Extract<JobChatReadCatalog, { state: 'ready' }>['choices'][number][] = [];
+      const pins: { choice: (typeof choices)[number]; snapshot: Snapshot }[] = [];
       for (const record of records) {
         const options = await this.ports.sources().listSourceOptions(project.projectId, record);
         if (options.state !== 'ready') continue;
@@ -125,7 +136,7 @@ export class JobAgentHost {
             const current = this.ports
               .sources()
               .agentRead(project.projectId, record, operation, option.optionId, authority.qualification.id);
-            choices.push({
+            const choice = {
               source: { id: record.id, version: record.version },
               optionId: option.optionId,
               receiptId: authority.qualification.id,
@@ -133,16 +144,44 @@ export class JobAgentHost {
               accountLabel: current.identity.account.accountId,
               operation,
               schema: current.schema,
-            });
+            };
+            choices.push(choice);
+            pins.push({ choice, snapshot: current });
           } catch {
             /* An unselected/unqualified option grants nothing. */
           }
         }
       }
       if (!same(project, this.project(root)) || !same(access, this.ports.members().getProjectAccess(project.projectId))) return denied();
-      return { state: 'ready', choices };
+      const assertCurrent = () => {
+        this.ports.assertOpen();
+        const current = this.ports.members().getMembers(project.projectId);
+        if (!same(project, current) || !same(access, this.ports.members().getProjectAccess(project.projectId))) return denied();
+        for (const member of current.members) this.ports.members().verifyMemberPhysical(member);
+        for (const { choice, snapshot } of pins) {
+          const authority = this.ports.workspace().readJobSourceAuthority(project.projectId, {
+            kind: 'qualified',
+            source: choice.source,
+            operation: choice.operation,
+            optionId: choice.optionId,
+            receiptId: choice.receiptId,
+          });
+          if (
+            hashJobValue({ source: authority.source, selection: authority.selection, qualification: authority.qualification }) !==
+              snapshot.authorityHash ||
+            this.ports.adapters().jobAgentConnectionGeneration(project.projectId, snapshot.identity.connectionId) !==
+              snapshot.connectionHash
+          )
+            return denied();
+        }
+      };
+      assertCurrent();
+      return { catalog: { state: 'ready', choices }, assertCurrent };
     } catch {
-      return { state: 'unavailable', reason: 'Текущие квалифицированные источники этого проекта не подтверждены.' };
+      return {
+        catalog: { state: 'unavailable', reason: 'Текущие квалифицированные источники этого проекта не подтверждены.' },
+        assertCurrent: () => this.ports.assertOpen(),
+      };
     }
   }
   async capture(turn: JobAgentTurnRequest): Promise<JobAgentTurnCapture> {
