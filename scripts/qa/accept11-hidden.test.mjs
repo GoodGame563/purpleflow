@@ -20,7 +20,7 @@ import {
   capturePng,
 } from './accept11-hidden.mjs';
 
-const root = 'D:/CodexAcceptance/h11-hidden-bd2d9f4-24b80130-c51a-4388-aa7b-fc0117b3f58b';
+const root = 'D:/CodexAcceptance/h11-hidden-ef75c57-e9638be7-c5c6-40da-a311-d22f4191af62';
 const original = 'D:/CodexAcceptance/h11-gui-0acf0fc/trial-1';
 
 test('default CLI and module import have no SDK/product/profile effects; run requires the exact explicit source GO', () => {

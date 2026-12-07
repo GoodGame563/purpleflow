@@ -8,8 +8,8 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { closeObserved } from './accept09-selected-run.mjs';
 
-export const SOURCE = 'bd2d9f4e6f40ae574003cdea23611f2ee36c475d';
-const PRODUCT = 'D:/CodexAcceptance/h06-h09-build-bd2d9f4/product';
+export const SOURCE = 'ef75c57f0d86bb69c6b80dad9d82b595147a1cba';
+const PRODUCT = 'D:/CodexAcceptance/h09-h11-build-ef75c57/product';
 const ORIGINAL = 'D:/CodexAcceptance/h11-gui-0acf0fc/trial-1';
 const OLD_PRODUCT = 'D:/CodexAcceptance/h11-build-0acf0fc/product';
 const NODE = 'C:/Users/radio/.codex/tools/node-v22.23.5-win-x64/node.exe';
@@ -18,8 +18,8 @@ const PYTHON = 'C:/Python312/python.exe';
 const marker = 'H11_PRIVATE_REQUEST_MARKER_NEVER_EXPORT';
 const expectedCounts = { left: 1, right: 1, join: 2, 'after-report': 0 };
 const hashes = {
-  seal: '6962b473d53f39f7fac431844257cbc701a95a96328766800d75b70028e90c06',
-  artifacts: 'b0f6b817fc5c2c1548703b2a393763ed69d3052d867989b516ff950e87a92af8',
+  seal: 'dce328e9075f9c3ba018552a74d1aa81f178317da8c1d4617b6af51d1721ffcd',
+  artifacts: '1d8f6de73677669cb6800b1af74ea2630a3f9202d6ad086397b198e5392bfd5a',
   node: '247e9693d316da9857e44990e5e11709f596f18112251b8026ec6eed80bdf38a',
   git: '055d45062709673dae69f5de1e46b8279aa77a5807c07171d70aa54f9c8cb0d3',
   python: 'ca60cf785b2314a6d6599eced15bdf094e6db171bec996b97a70b995942c3c37',
@@ -95,7 +95,7 @@ export function options(args) {
 export function paths(root) {
   assert.match(
     root.replaceAll('\\', '/'),
-    /^D:\/CodexAcceptance\/h11-hidden-bd2d9f4-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/,
+    /^D:\/CodexAcceptance\/h11-hidden-ef75c57-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/,
   );
   return Object.fromEntries(['project', 'profile', 'home', 'temp', 'evidence'].map((name) => [name, path.join(root, name)]));
 }
