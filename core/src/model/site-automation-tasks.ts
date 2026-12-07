@@ -11,17 +11,18 @@ export interface SiteTaskInput {
   readonly operations: readonly Readonly<SiteRequestedOperation>[];
 }
 /** Host-only assignment. The renderer cannot choose a run, authority hash or request key. */
-export interface SiteTaskIdentity {
+interface SiteTaskIdentityBase {
   readonly version: 2;
   readonly kind: 'site-automation';
   readonly projectId: string;
   readonly automationId: string;
   readonly briefRevision: number;
-  readonly purpose: 'create';
   readonly requestKey: string;
   readonly requestHash: string;
   readonly authorityHash: string;
 }
+export type SiteTaskIdentity = SiteTaskIdentityBase &
+  (Readonly<{ purpose: 'create' }> | Readonly<{ purpose: 'repair'; incidentId: string; cycle: number; basePinHash: string }>);
 /** The existing engine assignment seam remains create-only even when private history adds repair. */
 export type SiteCreateTaskIdentity = Extract<SiteTaskIdentity, { purpose: 'create' }>;
 export interface SiteTaskClaim {

@@ -2,7 +2,7 @@ import path from 'node:path';
 import type { Kernel } from '../kernel.js';
 import type { RunFile, StartRunInput } from '../types.js';
 import type { SiteBrief } from '../model/site-automation.js';
-import type { SiteTaskClaim, SiteTaskIdentity, SiteTaskRef, SiteTerminalObservation } from '../model/site-automation-tasks.js';
+import type { SiteTaskClaim, SiteCreateTaskIdentity, SiteTaskRef, SiteTerminalObservation } from '../model/site-automation-tasks.js';
 import type { ProjectMembersService } from './project-members.js';
 import type { SiteTaskClaims } from '../sites/automation-task-claims.js';
 import type { SiteCodeCandidate } from '../sites/automation-package-check.js';
@@ -65,7 +65,7 @@ export class SiteAutomationTasks {
       kernel: Kernel;
       members(): ProjectMembersService;
       claims(): SiteTaskClaims;
-      startAssigned?: (input: StartRunInput, assigned: { id: string; identity: SiteTaskIdentity }) => Promise<string>;
+      startAssigned?: (input: StartRunInput, assigned: { id: string; identity: SiteCreateTaskIdentity }) => Promise<string>;
     },
   ) {}
   private scope(projectId: string) {
@@ -165,6 +165,8 @@ export class SiteAutomationTasks {
       const scope = this.scope(project),
         reserved = this.ports.claims().reserve(project, automation, revision, scope.authorityHash, assertCurrent),
         claim = reserved.claim;
+      const identity = claim.identity;
+      if (identity.purpose !== 'create') throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
       if (reserved.dispatch) {
         const plan = compileSiteTask(claim.input);
         const input: StartRunInput = {
@@ -180,7 +182,7 @@ export class SiteAutomationTasks {
         try {
           assertPreparationCurrent(assertCurrent);
           if (this.scope(project).authorityHash !== scope.authorityHash) throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
-          const assigned = { id: claim.assignedRunId, identity: claim.identity };
+          const assigned = { id: claim.assignedRunId, identity };
           if (this.ports.startAssigned) await this.ports.startAssigned(input, assigned);
           else await start(this.ports.kernel, input, assigned);
         } catch {
@@ -206,7 +208,7 @@ export class SiteAutomationTasks {
         ref = ownRef(value),
         scope = this.scope(project),
         claim = this.ports.claims().read(project, ref);
-      if (!claim) return unknown();
+      if (!claim || claim.identity.purpose !== 'create') return unknown();
       const stored = this.ports.kernel.store.readProfileRun(claim.assignedRunId);
       if (stored.state !== 'found') return linked(claim, 'unknown');
       const assigned = parseSourcePackageRunStart({ id: stored.run.id, identity: stored.run.sourcePackage });
