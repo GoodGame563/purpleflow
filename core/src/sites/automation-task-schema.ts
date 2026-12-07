@@ -14,7 +14,7 @@ const createRepair = `CREATE TABLE site_repair_incidents(project TEXT NOT NULL,i
   CREATE UNIQUE INDEX site_repair_one_open ON site_repair_incidents(project,automation,operation) WHERE state='open';
   CREATE TABLE site_repair_events(project TEXT NOT NULL,incident_id TEXT NOT NULL,event_key TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(project,incident_id,event_key));
   CREATE TABLE site_repair_cycles(project TEXT NOT NULL,incident_id TEXT NOT NULL,cycle INTEGER NOT NULL,request_key TEXT NOT NULL,
-  event_key TEXT NOT NULL,PRIMARY KEY(project,incident_id,cycle),UNIQUE(project,request_key));`;
+  event_key TEXT NOT NULL,checkpoint TEXT,PRIMARY KEY(project,incident_id,cycle),UNIQUE(project,request_key));`;
 function normalizedSql(sql: string): string {
   let result = '',
     literal = false;
@@ -57,7 +57,7 @@ function tableColumns(db: DatabaseSync, table: string, expected: readonly (reado
   )
     fail('CORRUPT');
 }
-function validate(db: DatabaseSync, version: 1 | 2 | 3 | 4) {
+function validate(db: DatabaseSync, version: 1 | 2 | 3 | 4 | 5) {
   const expected: (readonly [string, string, number, number])[] =
     version === 1
       ? [
@@ -139,7 +139,7 @@ function validate(db: DatabaseSync, version: 1 | 2 | 3 | 4) {
       ['base_hash', 'TEXT', 1, 0],
       ['state', 'TEXT', 1, 0],
       ['payload', 'TEXT', 1, 0],
-      ...(version === 4
+      ...(version >= 4
         ? ([
             ['current_event_key', 'TEXT', 0, 0],
             ['observation_revision', 'INTEGER', 1, 0, '0'],
@@ -159,6 +159,7 @@ function validate(db: DatabaseSync, version: 1 | 2 | 3 | 4) {
       ['cycle', 'INTEGER', 1, 3],
       ['request_key', 'TEXT', 1, 0],
       ['event_key', 'TEXT', 1, 0],
+      ...(version === 5 ? ([['checkpoint', 'TEXT', 0, 0]] as const) : []),
     ]);
     const cycleUnique = db
       .prepare('PRAGMA index_list(site_repair_cycles)')
@@ -173,7 +174,7 @@ function validate(db: DatabaseSync, version: 1 | 2 | 3 | 4) {
     if (!cycleUnique.some((key) => JSON.stringify(key) === JSON.stringify(['project', 'request_key']))) fail('CORRUPT');
   }
 }
-function schemaVersion(db: DatabaseSync): 1 | 2 | 3 | 4 {
+function schemaVersion(db: DatabaseSync): 1 | 2 | 3 | 4 | 5 {
   const versions = db.prepare('SELECT version FROM site_task_schema').all();
   const marker = db.prepare('PRAGMA table_info(site_task_schema)').all();
   if (
@@ -184,10 +185,10 @@ function schemaVersion(db: DatabaseSync): 1 | 2 | 3 | 4 {
     marker[0].pk !== 1 ||
     marker[0].dflt_value !== null ||
     versions.length !== 1 ||
-    ![1, 2, 3, 4].includes(versions[0].version as number)
+    ![1, 2, 3, 4, 5].includes(versions[0].version as number)
   )
     fail('CORRUPT');
-  return versions[0].version as 1 | 2 | 3 | 4;
+  return versions[0].version as 1 | 2 | 3 | 4 | 5;
 }
 /** Read-only validation on the caller's transaction; never initializes or migrates a schema. */
 export function assertSiteTaskSchema(db: DatabaseSync): void {
@@ -196,9 +197,9 @@ export function assertSiteTaskSchema(db: DatabaseSync): void {
     .prepare("SELECT name FROM sqlite_master WHERE type='table'")
     .all()
     .map((row) => row.name);
-  if (!['site_briefs', 'site_task_schema', 'site_task_claims'].every((name) => tables.includes(name)) || schemaVersion(db) !== 4)
+  if (!['site_briefs', 'site_task_schema', 'site_task_claims'].every((name) => tables.includes(name)) || schemaVersion(db) !== 5)
     fail('CORRUPT');
-  validate(db, 4);
+  validate(db, 5);
 }
 /** Migrate only this store's tables, retaining each historical payload byte-for-byte. */
 export function ensureSiteTaskSchema(db: DatabaseSync): void {
@@ -211,7 +212,7 @@ export function ensureSiteTaskSchema(db: DatabaseSync): void {
       .map((row) => row.name);
     if (!tables.includes('site_briefs') || tables.includes('site_task_schema') !== tables.includes('site_task_claims')) fail('CORRUPT');
     if (!tables.includes('site_task_schema')) {
-      db.exec('CREATE TABLE site_task_schema(version INTEGER NOT NULL PRIMARY KEY); INSERT INTO site_task_schema(version) VALUES(4);');
+      db.exec('CREATE TABLE site_task_schema(version INTEGER NOT NULL PRIMARY KEY); INSERT INTO site_task_schema(version) VALUES(5);');
       db.exec(createClaims);
       db.exec(createRepair);
     } else {
@@ -223,17 +224,20 @@ export function ensureSiteTaskSchema(db: DatabaseSync): void {
         db.exec(createClaims);
         db.exec(`INSERT INTO site_task_claims(project,automation,brief_revision,request_key,run_id,payload,terminal,purpose,incident_id,cycle,base_hash)
           SELECT project,automation,brief_revision,request_key,run_id,payload,${version === 1 ? 'NULL' : 'terminal'},'create',NULL,NULL,NULL FROM site_task_claims_previous;
-          DROP TABLE site_task_claims_previous; UPDATE site_task_schema SET version=4;`);
+          DROP TABLE site_task_claims_previous; UPDATE site_task_schema SET version=5;`);
         db.exec(createRepair);
       } else if (version === 3) {
         // Historical insertion order does not prove which execution was last confirmed.
         // Retain every old row and require fresh trusted observation before first issuance.
         db.exec(`ALTER TABLE site_repair_incidents ADD COLUMN current_event_key TEXT;
           ALTER TABLE site_repair_incidents ADD COLUMN observation_revision INTEGER NOT NULL DEFAULT 0;
-          UPDATE site_task_schema SET version=4;`);
+          ALTER TABLE site_repair_cycles ADD COLUMN checkpoint TEXT;
+          UPDATE site_task_schema SET version=5;`);
+      } else if (version === 4) {
+        db.exec('ALTER TABLE site_repair_cycles ADD COLUMN checkpoint TEXT; UPDATE site_task_schema SET version=5;');
       }
     }
-    validate(db, 4);
+    validate(db, 5);
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');

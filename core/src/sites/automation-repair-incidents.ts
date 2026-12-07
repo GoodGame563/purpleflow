@@ -2,7 +2,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import type { SiteDriftPorts, SiteDriftRef, SiteDriftObservation, SiteRepairIncident } from '../model/site-automation-repair.js';
+import type {
+  SiteDriftPorts,
+  SiteDriftRef,
+  SiteDriftObservation,
+  SiteRepairIncident,
+  SiteRepairCycleRef,
+  SiteRepairCycleSnapshot,
+  SiteRepairCheckpointDraft,
+  SiteRepairCheckpoint,
+} from '../model/site-automation-repair.js';
 import type { SiteTaskClaim } from '../model/site-automation-tasks.js';
 import { parseUniqueJson } from '../adapters/manifest.js';
 import {
@@ -15,7 +24,14 @@ import {
 } from './automation-task-plan.js';
 import { ensureSiteTaskSchema } from './automation-task-schema.js';
 import { insertSiteTaskClaim, readSiteTaskInput, readSiteTaskRecord, type ClaimRow } from './automation-task-claims.js';
-import { ownSiteDriftRef, parseSiteDriftObservation, siteRepairBaseHash, siteRepairBindingHash } from './automation-repair-values.js';
+import {
+  ownSiteDriftRef,
+  ownSiteRepairCycleRef,
+  parseSiteRepairCheckpoint,
+  parseSiteDriftObservation,
+  siteRepairBaseHash,
+  siteRepairBindingHash,
+} from './automation-repair-values.js';
 type Held = 'unknown' | 'unavailable' | 'not-drift';
 type ObserveResult = Readonly<{ state: Held }> | Readonly<{ state: 'drift'; incident: SiteRepairIncident }>;
 type ReserveResult =
@@ -354,6 +370,131 @@ export class SiteRepairIncidents {
       this.db.exec('COMMIT');
       const incident = this.read(project, id);
       return Object.freeze({ state: 'assigned', incident, claim, dispatch: true });
+    } catch (error) {
+      return this.rollback(error);
+    }
+  }
+  private cycleSnapshot(project: string, key: SiteRepairCycleRef): SiteRepairCycleSnapshot {
+    const incident = this.view(project, key.incidentId);
+    const cycle = this.db
+      .prepare('SELECT * FROM site_repair_cycles WHERE project=? AND incident_id=? AND cycle=?')
+      .get(project, key.incidentId, key.cycle);
+    if (!cycle || cycle.request_key !== key.requestKey || !incident.claim || incident.claim.identity.requestKey !== key.requestKey)
+      return fail('STALE');
+    const row = this.db.prepare('SELECT * FROM site_task_claims WHERE project=? AND request_key=?').get(project, key.requestKey) as
+      ClaimRow | undefined;
+    if (!row) return fail('STALE');
+    const record = readSiteTaskRecord(row);
+    if (
+      record.claim.identity.purpose !== 'repair' ||
+      record.claim.identity.incidentId !== key.incidentId ||
+      record.claim.identity.cycle !== key.cycle
+    )
+      return fail('STALE');
+    const binding = Object.freeze({
+      projectId: project,
+      key,
+      automationId: incident.automationId,
+      connectionId: incident.connectionId,
+      operationId: incident.operationId,
+      base: incident.base,
+      claim: record.claim,
+      terminal: record.terminal,
+    });
+    try {
+      if (cycle.checkpoint !== null && typeof cycle.checkpoint !== 'string') return fail('CORRUPT');
+      return Object.freeze({
+        binding,
+        checkpoint: cycle.checkpoint === null ? null : parseSiteRepairCheckpoint(parseUniqueJson(cycle.checkpoint as string), binding),
+      });
+    } catch {
+      return fail('CORRUPT');
+    }
+  }
+  readCycle(projectId: string, value: SiteRepairCycleRef): SiteRepairCycleSnapshot {
+    const project = siteTaskId(projectId),
+      key = ownSiteRepairCycleRef(value);
+    this.guard(project);
+    const result = this.snapshot(() => this.cycleSnapshot(project, key));
+    this.guard(project);
+    return result;
+  }
+  /** Same-handle reference/progress CAS only. It never grants rights or executes a trust action. */
+  checkpoint(
+    projectId: string,
+    value: SiteRepairCycleRef,
+    expectedRevision: number,
+    draft: SiteRepairCheckpointDraft,
+    assertCurrent: () => void,
+  ): Readonly<{ checkpoint: SiteRepairCheckpoint; changed: boolean }> {
+    const project = siteTaskId(projectId),
+      key = ownSiteRepairCycleRef(value);
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) return fail('INVALID');
+    const owned = structuredClone(draft);
+    const guard = () => {
+      this.guard(project);
+      try {
+        const result: unknown = assertCurrent();
+        if (result !== undefined) {
+          void Promise.resolve(result).catch(() => undefined);
+          fail('ACCESS');
+        }
+      } catch {
+        fail('ACCESS');
+      }
+    };
+    guard();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = this.cycleSnapshot(project, key),
+        previous = current.checkpoint;
+      const previousRaw = this.db
+        .prepare('SELECT checkpoint FROM site_repair_cycles WHERE project=? AND incident_id=? AND cycle=? AND request_key=?')
+        .get(project, key.incidentId, key.cycle, key.requestKey)?.checkpoint;
+      const next = parseSiteRepairCheckpoint({ ...owned, version: 1, revision: (previous?.revision ?? 0) + 1 }, current.binding);
+      const immutable = (value: SiteRepairCheckpoint) =>
+        hashSiteTaskValue({
+          bindingHash: value.bindingHash,
+          boundsHash: value.boundsHash,
+          repairRef: value.repairRef,
+          probeId: value.probeId,
+        });
+      if (previous && immutable(previous) !== immutable(next)) fail('STALE');
+      if (previous && previous.receiptId !== null && previous.receiptId !== next.receiptId) fail('STALE');
+      if ((previous?.revision ?? 0) !== expectedRevision) {
+        if (!previous) return fail('STALE');
+        guard();
+        this.db.exec('COMMIT');
+        guard();
+        return Object.freeze({ checkpoint: previous, changed: false });
+      }
+      if (previous) {
+        const transitions: Record<SiteRepairCheckpoint['phase'], readonly SiteRepairCheckpoint['phase'][]> = {
+          prepared: ['activate-issued', 'probe-ready', 'settled'],
+          'activate-issued': ['probe-ready', 'settled'],
+          'probe-ready': ['probe-issued', 'settled'],
+          'probe-issued': ['settled'],
+          settled: [],
+        };
+        if (previous.phase === next.phase && previous.receiptId === next.receiptId) {
+          guard();
+          this.db.exec('COMMIT');
+          guard();
+          return Object.freeze({ checkpoint: previous, changed: false });
+        }
+        if (!transitions[previous.phase].includes(next.phase)) fail('STALE');
+      } else if (next.phase !== 'prepared' || next.receiptId !== null) fail('INVALID');
+      guard();
+      const updated = this.db
+        .prepare(
+          'UPDATE site_repair_cycles SET checkpoint=? WHERE project=? AND incident_id=? AND cycle=? AND request_key=? AND checkpoint IS ?',
+        )
+        .run(JSON.stringify(next), project, key.incidentId, key.cycle, key.requestKey, previousRaw ?? null);
+      if (updated.changes !== 1) fail('STALE');
+      guard();
+      this.db.exec('COMMIT');
+      guard();
+      return Object.freeze({ checkpoint: next, changed: true });
     } catch (error) {
       return this.rollback(error);
     }

@@ -539,7 +539,7 @@ test('the locked owner save reads all repair purposes through the known schema4 
       assertTerminalCurrent() {},
     });
     assert.equal((await owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1)).revision, 2);
-    assert.equal(db.prepare('SELECT version FROM site_task_schema').get()?.version, 4);
+    assert.equal(db.prepare('SELECT version FROM site_task_schema').get()?.version, 5);
     assert.throws(() => claims.reserve('project-a', brief.id, 2, 'a'.repeat(64)), /HELD/);
     assert.deepEqual(claims.read('project-a', ref), assigned.claim);
   } finally {
