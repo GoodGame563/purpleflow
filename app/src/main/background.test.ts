@@ -4,10 +4,33 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { backgroundLogin, backgroundProfileId, trustedBackgroundOwner, type LoginItemPort } from './background';
+import { backgroundLogin, backgroundProfileId, nativeBackgroundEnabled, trustedBackgroundOwner, type LoginItemPort } from './background';
 import { createBackgroundTimer, type BackgroundTimerCore } from './background-timer';
 const LOGIN_PROFILE = 'C:\\Users\\fixture\\AppData\\Roaming\\Harness';
 const LOGIN_ARGS = ['--background', '--background-profile=' + LOGIN_PROFILE];
+
+test('native background test opt-in is limited to hidden unpackaged Windows', () => {
+  const enabled = new Set([
+    'win32|visible|development|off',
+    'win32|visible|development|on',
+    'win32|visible|packaged|off',
+    'win32|visible|packaged|on',
+    'win32|hidden|development|on',
+  ]);
+  let cases = 0;
+  for (const platform of ['win32', 'linux', 'darwin'] as const) {
+    for (const hidden of [false, true]) {
+      for (const packaged of [false, true]) {
+        for (const testOptIn of [false, true]) {
+          const key = [platform, hidden ? 'hidden' : 'visible', packaged ? 'packaged' : 'development', testOptIn ? 'on' : 'off'].join('|');
+          assert.equal(nativeBackgroundEnabled(platform, hidden, packaged, testOptIn), enabled.has(key), key);
+          cases++;
+        }
+      }
+    }
+  }
+  assert.equal(cases, 24);
+});
 
 function loginFixture() {
   const executable = 'C:\\Program Files\\Harness\\Harness.exe';

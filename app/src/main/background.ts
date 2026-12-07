@@ -13,6 +13,11 @@ export interface LoginItemPort {
   };
   set(options: { openAtLogin: boolean; enabled: boolean; path: string; args: string[] }): void;
 }
+
+export function nativeBackgroundEnabled(platform: NodeJS.Platform, hidden: boolean, packaged: boolean, testOptIn: boolean): boolean {
+  return platform === 'win32' && (!hidden || (!packaged && testOptIn));
+}
+
 /** Reads the exact current-user EXE/args, including Windows startup approval. Never registers on startup. */
 export function backgroundLogin(platform: NodeJS.Platform, packaged: boolean, executable: string, port: LoginItemPort, profile: string) {
   const loginArgs = backgroundLoginArgs(profile, platform);
