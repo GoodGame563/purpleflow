@@ -20,6 +20,12 @@
 
 SOURCE-passed getter 17 `71d0b18a` объединён отдельно: возвращает точное наблюдение, выданное циклу, после появления новых записей и повторного открытия. [SOURCE](D:/codex-evidence/accept17-assigned-observation-review-71d0b18/source-review.md), SHA-256 `c5c9cceff859ff857c65fba1520426348033231e7a36d6caabf858a961c76071`. Это не production host и не весь17; исходная frozen ef75 сборка неизменна. Новых accepted после06 нет: **72/180, 6/19**. Продолжаются только09/11/17.
 
+### Результат единственного selected-MCP вызова QA3
+
+Модель `gpt-6.1-sol/low` завершила ответ, но сообщила, что `purpleflow-jobs/jobs_read` недоступен. **Это не PASS ACCEPT-09.04.** [turn-result](D:/CodexAcceptance/accept09-selected-mcp-ef75c57-qa3/evidence/turn-result.json), SHA-256 `a7b2752e07eedc7cb6b0b45bead3d9af4e0d3e39e43d3d508fb935e04a9140d2`: chat `chat-mxdhsax9-a0d865`, answer `2861ceec-db5a-4866-8b91-98b09a38c0c5`, session `01a2515c-f163-7690-b284-87757118d3a9`, completed без Stop. В main наблюдались шесть MCP HTTP POST со статусами 200/202; они не доказывают tools/call. Журнал назначенного answer содержит ноль операций. Все шесть прежних операций setup остались succeeded, нового adapter execute нет. Close fulfilled: wrapper13988 exit0, main31732 observed absent. Повторных модельных вызовов не сделано; причины разбираются по коду и точной локальной сессии, без вывода секретов.
+
+Фактический usage этого одного ответа: input49604, output166, cacheRead41216, cacheWrite0. Денежная стоимость не установлена. Эти значения не распространяются на всю разработку. Для независимого GUI документов Root сохранил [закрытый handoff QA3](D:/codex-evidence/accept09-gui-handoff-qa3.json), SHA-256 `57ba146345abdfb7580deee1b3bccf35a1048e53b8b58812dd288ec1e77bf93b`: тот же synthetic профиль/проект, exact build и оба checkpoint. Он разрешает подготовку оператора, а не новый запуск до SOURCE/Root GO, изменение подключений или обход незавершённой приёмки MCP. Личные данные владельца не запрашиваются.
+
 ## Последующий метод: проверка 06 без Computer Use
 
 По прямому запросу владельца основной маршрут 06 переводится на публичный Core API в новом синтетическом профиле. Действия тестового владельца register/approve/deny/revoke выполняются программно только в этом профиле. Контрольный адресат остаётся локальной фикстурой; рабочий GUI-профиль, его подключения и история не изменяются. Реальные Node/Windows ProcessOwner, подтверждение принятия, аварийное завершение принадлежащего тесту процесса, восстановление и независимые счётчики не заменяются заглушками.
