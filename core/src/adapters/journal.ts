@@ -5,6 +5,7 @@ import type { AdapterCall, AdapterContext, AdapterOperationRow, AdapterOperation
 import { canonical } from './schema.js';
 import type { StopRef } from '../windows-receipts.js';
 import { parseAdapterControlProbe, type AdapterControlProbe } from './control-probe.js';
+import { projectOwnerDiagnostic, type OwnerDiagnostic } from '../owner-diagnostic.js';
 
 export type JournalErrorCode = 'SERVICE_UNAVAILABLE' | 'PROFILE_BUSY' | 'JOURNAL_CORRUPT' | 'OPERATION_NOT_FOUND';
 export class AdapterJournalError extends Error {
@@ -29,6 +30,8 @@ export interface AdapterAttempt {
   code?: string;
   result?: string;
   localStop?: 'unverified';
+  /** Private observation only; never authorizes a stop, absent result or replay. */
+  ownerDiagnostic?: OwnerDiagnostic;
 }
 export interface AdapterJournalRecord {
   version: 1;
@@ -188,6 +191,7 @@ function parseRecord(value: unknown, key: string): AdapterJournalRecord {
         !['preflight', 'execute', 'status'].includes(attempt.method) ||
         typeof attempt.startedAt !== 'string' ||
         (attempt.mayHaveSent !== undefined && typeof attempt.mayHaveSent !== 'boolean') ||
+        (attempt.ownerDiagnostic !== undefined && !projectOwnerDiagnostic(attempt.ownerDiagnostic)) ||
         (attempt.ownedRef !== undefined &&
           (attempt.method !== 'execute' ||
             !attempt.ownedRef ||
@@ -386,6 +390,11 @@ export class AdapterJournal {
         ((old.ownedRef || next.ownedRef) && old.id !== next.id) ||
         ((old.nativeWriteRef || next.nativeWriteRef) && old.id !== next.id) ||
         canonical((old.ownedRef ?? null) as never) !== canonical((next.ownedRef ?? null) as never)
+      )
+        throw new AdapterJournalError('JOURNAL_CORRUPT');
+      if (
+        old.ownerDiagnostic !== undefined &&
+        canonical(old.ownerDiagnostic as never) !== canonical((next.ownerDiagnostic ?? null) as never)
       )
         throw new AdapterJournalError('JOURNAL_CORRUPT');
       if (canonical((old.nativeWriteRef ?? null) as never) !== canonical((next.nativeWriteRef ?? null) as never)) {

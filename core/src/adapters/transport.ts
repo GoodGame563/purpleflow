@@ -15,6 +15,7 @@ import { parseUniqueJson } from './manifest.js';
 import { canonical, validate } from './schema.js';
 import { verifyInstalledPackage } from './packages.js';
 import type { LocalOwnerPort, StopRef } from '../windows-receipts.js';
+import { projectOwnerDiagnostic, type OwnerDiagnostic } from '../owner-diagnostic.js';
 
 /** Private capability supplied by the existing graph owner for one reserved read execution. */
 export interface AdapterOwnedInvocation {
@@ -79,12 +80,15 @@ const SAFE_NATIVE_CODES = new Set([
   'OWNER_INTERNAL',
 ]);
 export class AdapterTransportError extends Error {
+  readonly ownerDiagnostic?: OwnerDiagnostic;
   constructor(
     readonly code: string,
     readonly localStop?: 'unverified',
+    ownerDiagnostic?: OwnerDiagnostic,
   ) {
     super(messages[code] ?? 'Вызов адаптера не выполнен.');
     this.name = 'AdapterTransportError';
+    this.ownerDiagnostic = projectOwnerDiagnostic(ownerDiagnostic);
   }
 }
 const fail = (code: string, localStop?: 'unverified'): never => {
@@ -546,6 +550,10 @@ export async function invoke(
     }
     reply = validateReply(parsed, request, preview.manifest, secrets);
     return reply;
+  } catch (error) {
+    const diagnostic = projectOwnerDiagnostic(result.ownerDiagnostic);
+    if (error instanceof AdapterTransportError && diagnostic) throw new AdapterTransportError(error.code, error.localStop, diagnostic);
+    throw error;
   } finally {
     if (ownedInvocation) {
       // Do not retain native stream bytes, including malformed output or an echoed secret.

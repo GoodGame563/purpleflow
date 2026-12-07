@@ -462,6 +462,48 @@ test('ordinary write preparation is bound to the exact active attempt before fin
   }
 });
 
+test('safe owner failure diagnostics persist on the exact private attempt without changing unknown hold or public rows', async (t) => {
+  const f = fixture(t, 'automatic');
+  await f.service.close();
+  const diagnostic = { version: 1, phase: 'ready', startSent: false, osCode: 'ENOENT', failure: 'OWNER_UNAVAILABLE' } as const;
+  const service = f.createService({
+    invokeVerified: async (preview, request, group, events, admission) => {
+      if (request.method !== 'execute') return f.invoke(preview, request, group, events, admission);
+      admission();
+      throw new AdapterTransportError('OWNER_UNAVAILABLE', 'unverified', diagnostic);
+    },
+  });
+  t.after(() => service.close());
+  const row = await service.submit(owner, {
+    connectionId: id,
+    revision: 'r1',
+    operation: 'reply',
+    input: { text: 'synthetic' },
+    intent: 'safe-owner-diagnostic',
+  });
+  assert.equal(row.state, 'unknown');
+  assert.equal(JSON.stringify(row).includes('ownerDiagnostic'), false);
+  const file = path.join(f.profile, 'adapters', 'operations', `${row.key}.json`),
+    record = JSON.parse(fs.readFileSync(file, 'utf8')) as AdapterJournalRecord;
+  const attempt = record.attempts.find((attempt) => attempt.method === 'execute')!;
+  assert.deepEqual(attempt.ownerDiagnostic, diagnostic);
+  assert.equal(attempt.mayHaveSent, true);
+  assert.equal(attempt.localStop, 'unverified');
+  assert.equal(record.attempts.filter((attempt) => attempt.method === 'execute').length, 1);
+  await service.close();
+  const journal = new AdapterJournal(f.profile, true);
+  t.after(() => journal.close());
+  assert.equal(journal.get(row.key).row.state, 'unknown');
+  assert.deepEqual(
+    journal.get(row.key).attempts.find((attempt) => attempt.id === record.attempts.find((a) => a.method === 'execute')?.id)
+      ?.ownerDiagnostic,
+    diagnostic,
+  );
+  const changed = journal.get(row.key);
+  changed.attempts.find((a) => a.method === 'execute')!.ownerDiagnostic = { ...diagnostic, phase: 'running', startSent: true };
+  assert.throws(() => journal.save(changed), { code: 'JOURNAL_CORRUPT' });
+});
+
 test('service deduplicates owner intent and consumes one Ask before one effect', async (t) => {
   const f = fixture(t, 'ask');
   const call = { connectionId: id, revision: 'r1', operation: 'reply', input: { text: 'hello' }, intent: 'daily-reply' };

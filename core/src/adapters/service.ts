@@ -19,7 +19,7 @@ import { writeArtifact } from './artifacts.js';
 import { AdapterPolicyStore, type TradeScenarioPolicy } from './policy.js';
 import { unavailableRepairTrust, type RepairTrust } from './repair-trust.js';
 import { canonical, validate } from './schema.js';
-import { invoke as invokeTransport, type AdapterOwnedInvocation } from './transport.js';
+import { invoke as invokeTransport, AdapterTransportError, type AdapterOwnedInvocation } from './transport.js';
 import { parseAdapterCall } from './validation.js';
 import type { StopRef } from '../windows-receipts.js';
 import { parseAdapterControlProbe, type AdapterControlProbe } from './control-probe.js';
@@ -734,6 +734,7 @@ export class AdapterService implements AdapterOperations {
           if (attempt) {
             attempt.endedAt = new Date().toISOString();
             attempt.code = safeFailureCode(error);
+            if (error instanceof AdapterTransportError && error.ownerDiagnostic) attempt.ownerDiagnostic = error.ownerDiagnostic;
             if (typeof error === 'object' && error !== null && 'localStop' in error)
               attempt.localStop = (error as { localStop: 'unverified' }).localStop;
           }

@@ -56,6 +56,26 @@ test('journal rejects non-string external identity metadata before public projec
   assert.equal(journal.list().length, 0);
 });
 
+test('private owner diagnostics reject unknown fields and enums while legacy attempts remain readable', (t) => {
+  const journal = new AdapterJournal(temp(t), true);
+  t.after(() => journal.close());
+  const legacy = journal.create(pendingRecord(randomUUID()));
+  assert.equal(journal.get(legacy.row.key).attempts[0].ownerDiagnostic, undefined);
+  const valid = { version: 1, phase: 'ready', startSent: false, osCode: 'EACCES', failure: 'OWNER_UNAVAILABLE' } as const;
+  for (const diagnostic of [
+    { ...valid, path: 'private' },
+    { ...valid, phase: ['ready'] },
+    { ...valid, osCode: 'private' },
+    { ...valid, startSent: 'false' },
+  ]) {
+    const record = pendingRecord(randomUUID());
+    record.row.call.intent = record.row.key;
+    record.attempts[0].ownerDiagnostic = diagnostic as never;
+    assert.throws(() => journal.create(record), { code: 'JOURNAL_CORRUPT' });
+  }
+  assert.equal(journal.list().length, 1);
+});
+
 test('native WRITE ref can be attached only to a currently active explicitly unissued write attempt', (t) => {
   const dir = temp(t),
     journal = new AdapterJournal(dir, true);

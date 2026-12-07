@@ -6,6 +6,7 @@ import treeKill from 'tree-kill';
 import { trace } from './trace.js';
 import { OwnedProcessError, runWindowsOwned } from './windows-owner.js';
 import type { OwnedLaunch } from './windows-receipts.js';
+import { projectOwnerDiagnostic, type OwnerDiagnostic } from './owner-diagnostic.js';
 
 export interface RunOptions {
   cwd: string;
@@ -52,6 +53,7 @@ export interface RunResult {
   callbackError?: boolean;
   localStop?: 'verified' | 'unverified';
   stopReason?: 'TIMEOUT' | 'LIMIT' | 'STOP' | 'EOF' | 'CONTROL_ERROR';
+  ownerDiagnostic?: OwnerDiagnostic;
 }
 
 const MAX_BUFFER = 4 * 1024 * 1024;
@@ -400,6 +402,7 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
           ...(r.stopReason === 'LIMIT' && r.limitStream ? { limitExceeded: r.limitStream } : {}),
           ...(r.localStop ? { localStop: r.localStop } : {}),
           ...(r.stopReason ? { stopReason: r.stopReason } : {}),
+          ...(projectOwnerDiagnostic(r.ownerDiagnostic) ? { ownerDiagnostic: projectOwnerDiagnostic(r.ownerDiagnostic) } : {}),
           ...(encodingError ? { encodingError: true } : {}),
           ...(callbackError || r.callbackError ? { callbackError: true } : {}),
         };
@@ -421,6 +424,9 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
           killed: killedByUs.has(helper!),
           durationMs: Date.now() - started,
           spawnError: failure?.code ?? 'OWNER_FAILED',
+          ...(projectOwnerDiagnostic(failure?.ownerDiagnostic)
+            ? { ownerDiagnostic: projectOwnerDiagnostic(failure?.ownerDiagnostic) }
+            : {}),
           ...(failure?.code === 'OWNER_ABORTED' ? { localStop: 'verified' as const } : { localStop: 'unverified' as const }),
           ...(callbackError || failure?.callbackError ? { callbackError: true } : {}),
           ...(encodingError ? { encodingError: true } : {}),

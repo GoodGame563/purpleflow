@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ownerBinaryMatches, type OwnedLaunch } from './windows-receipts.js';
+import { ownerOsCode, projectOwnerDiagnostic, type OwnerDiagnostic } from './owner-diagnostic.js';
 
 const READY = 4;
 const STDOUT = 5;
@@ -58,11 +59,13 @@ const STOP_REASONS = new Set(['TIMEOUT', 'LIMIT', 'STOP', 'EOF', 'CONTROL_ERROR'
 export class OwnedProcessError extends Error {
   readonly code: string;
   readonly callbackError: boolean;
+  readonly ownerDiagnostic?: OwnerDiagnostic;
 
-  constructor(code: string, callbackError = false) {
+  constructor(code: string, callbackError = false, ownerDiagnostic?: OwnerDiagnostic) {
     super(code);
     this.code = code;
     this.callbackError = callbackError;
+    this.ownerDiagnostic = projectOwnerDiagnostic(ownerDiagnostic);
   }
 }
 
@@ -241,6 +244,7 @@ export interface OwnedProcessResult {
   stderr: Buffer;
   errorCode?: string;
   callbackError?: boolean;
+  ownerDiagnostic?: OwnerDiagnostic;
 }
 
 class ByteReader {
@@ -410,6 +414,22 @@ function parseDone(bytes: Buffer, requestId: string, receiptMode: boolean): Done
  * The helper is deliberately a separate process so KILL_ON_JOB_CLOSE remains effective if this host dies.
  */
 export async function runWindowsOwned(options: OwnedProcessOptions): Promise<OwnedProcessResult> {
+  const diagnostic: OwnerDiagnostic = { version: 1, phase: 'options', startSent: false };
+  try {
+    const result = await runWindowsOwnedInternal(options, diagnostic);
+    if (result.errorCode)
+      diagnostic.failure =
+        result.errorCode === 'OWNER_UNAVAILABLE' || result.errorCode === 'OWNER_BAD_OPTIONS' ? result.errorCode : 'OWNER_OTHER';
+    return { ...result, ownerDiagnostic: projectOwnerDiagnostic(diagnostic) };
+  } catch (error) {
+    const failure = error instanceof OwnedProcessError ? error : new OwnedProcessError('OWNER_FAILED');
+    if (!(error instanceof OwnedProcessError)) diagnostic.osCode ??= ownerOsCode(error);
+    diagnostic.failure = failure.code === 'OWNER_UNAVAILABLE' || failure.code === 'OWNER_BAD_OPTIONS' ? failure.code : 'OWNER_OTHER';
+    throw new OwnedProcessError(failure.code, failure.callbackError, projectOwnerDiagnostic(diagnostic));
+  }
+}
+
+async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic: OwnerDiagnostic): Promise<OwnedProcessResult> {
   if (process.platform !== 'win32') throw ownerFailure('OWNER_WINDOWS_ONLY');
   if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
   const pinnedCwd = options.cwd;
@@ -476,9 +496,11 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
     inputFrame = frame(2, input);
   } catch (error) {
     if (error instanceof OwnedProcessError) throw error;
+    diagnostic.osCode ??= ownerOsCode(error);
     throw ownerFailure('OWNER_BAD_OPTIONS');
   }
   let child: ChildProcess;
+  diagnostic.phase = 'helper-spawn';
   try {
     const args = pinnedOwned
       ? ['--receipt-v1', pinnedOwned.target.root, pinnedOwned.target.ref.profileId, pinnedOwned.target.ref.ownerId]
@@ -490,7 +512,8 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
-  } catch {
+  } catch (error) {
+    diagnostic.osCode ??= ownerOsCode(error);
     throw ownerFailure('OWNER_UNAVAILABLE');
   }
   if (!child.stdout || !child.stdin) {
@@ -518,8 +541,9 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
   let startSent = false;
   let stopSent = false;
   let callbackFailed = false;
-  child.on('error', () => {
+  child.on('error', (error) => {
     helperSpawnError = true;
+    diagnostic.osCode ??= ownerOsCode(error);
   });
   try {
     options.onHelper?.(child);
@@ -527,14 +551,17 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
     helperSpawnError = true;
     helperRegistrationFailed = true;
   }
-  child.stdin?.on('error', () => {
+  child.stdin?.on('error', (error) => {
     streamError = true;
+    diagnostic.osCode ??= ownerOsCode(error);
   });
-  child.stdout?.on('error', () => {
+  child.stdout?.on('error', (error) => {
     streamError = true;
+    diagnostic.osCode ??= ownerOsCode(error);
   });
-  child.stderr?.on('error', () => {
+  child.stderr?.on('error', (error) => {
     streamError = true;
+    diagnostic.osCode ??= ownerOsCode(error);
   });
   child.stderr?.resume();
   let resolved = false;
@@ -556,6 +583,7 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
     if (!child.killed) child.kill();
   }, overallBudget);
   try {
+    diagnostic.phase = 'ready';
     const readyDeadline = Date.now() + READY_TIMEOUT_MS;
     const readyHeader = await readWithin(reader, 5, READY_TIMEOUT_MS, () => {
       if (!child.killed) child.kill();
@@ -576,6 +604,7 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
     if (readyVersion[0] !== 1) throw ownerFailure('OWNER_NOT_READY');
     if (helperRegistrationFailed) throw ownerFailure('OWNER_UNAVAILABLE');
     if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
+    diagnostic.phase = 'admission';
     if (pinnedOwned) {
       verifyOwnedTarget(pinnedOwned.target, pinnedCwd);
       if (!ownerBinaryMatches(pinnedOwned.binary)) throw ownerFailure('OWNER_UNAVAILABLE');
@@ -620,17 +649,23 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
     }
     if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
     // Calling write is the admission point; do it synchronously after READY and the final checks.
+    diagnostic.phase = 'start';
     const control = child.stdin;
     if (!control || control.destroyed) throw ownerFailure('OWNER_CONTROL_CLOSED');
     startSent = true;
+    diagnostic.startSent = true;
     if (!control.write(startFrame))
       await new Promise<void>((ok, fail) => {
         control.once('drain', ok);
         control.once('error', fail);
       });
     if (options.signal?.aborted) stop();
-    else await writeFrame(child, inputFrame);
+    else {
+      diagnostic.phase = 'input';
+      await writeFrame(child, inputFrame);
+    }
 
+    diagnostic.phase = 'running';
     const remainingOverall = () => Math.max(0, overallDeadline - Date.now());
     while (true) {
       const header = await readWithin(reader, 5, remainingOverall(), () => {
@@ -694,6 +729,7 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
         chunks.push(payload);
         continue;
       }
+      diagnostic.phase = 'terminal';
       const done = parseDone(payload, requestId, pinnedOwned !== undefined);
       const terminalDeadline = Math.min(Date.now() + 1000, overallDeadline);
       const remaining = () => Math.max(0, terminalDeadline - Date.now());
@@ -721,6 +757,7 @@ export async function runWindowsOwned(options: OwnedProcessOptions): Promise<Own
     }
   } catch (error) {
     if (!child.killed) child.kill();
+    if (!(error instanceof OwnedProcessError)) diagnostic.osCode ??= ownerOsCode(error);
     const callbackError = callbackFailed || (error instanceof OwnedProcessError && error.callbackError);
     if (options.signal?.aborted) throw ownerFailure(startSent ? 'OWNER_ABORT_UNVERIFIED' : 'OWNER_ABORTED', callbackError);
     if (helperSpawnError) throw ownerFailure('OWNER_UNAVAILABLE', callbackError);
