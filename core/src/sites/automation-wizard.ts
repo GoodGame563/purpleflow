@@ -13,6 +13,17 @@ export class SiteAutomationError extends Error {
 const fail = (code: SiteAutomationError['code']): never => {
   throw new SiteAutomationError(code);
 };
+function assertSynchronous(guard: () => void): void {
+  try {
+    const result: unknown = guard();
+    if (result !== undefined) {
+      void Promise.resolve(result).catch(() => undefined);
+      fail('ACCESS');
+    }
+  } catch {
+    fail('ACCESS');
+  }
+}
 const object = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return fail('INVALID');
   return value as Record<string, unknown>;
@@ -140,7 +151,7 @@ export class SiteAutomationWizard implements SiteAutomationApi {
   private readonly db: DatabaseSync;
   constructor(
     dataDir: string,
-    private readonly ports: { assertProject(projectId: string): void; now?: () => string },
+    private readonly ports: { assertProject(projectId: string): void; now?: () => string; holdOpenAssignments?: boolean },
   ) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(path.join(dataDir, 'site-automations.sqlite'));
@@ -160,18 +171,31 @@ export class SiteAutomationWizard implements SiteAutomationApi {
     }
   }
   private assertProject(projectId: string): void {
+    assertSynchronous(() => this.ports.assertProject(projectId));
+  }
+  private assertNoOpenAssignment(projectId: string, automationId: string): void {
+    if (!this.ports.holdOpenAssignments) return;
+    let active: unknown;
     try {
-      // This synchronous private host guard must check current members/access generations.
-      // Thenables and predicate results are not authority, and are never awaited.
-      const result: unknown = this.ports.assertProject(projectId);
-      if (result !== undefined) {
-        // Observe an invalid async guard's failure without granting access or yielding.
-        void Promise.resolve(result).catch(() => undefined);
-        fail('ACCESS');
+      // The claims owner initializes/validates its schema. Never silently treat a missing
+      // or incompatible production table as an empty assignment set.
+      if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='site_task_claims'").get()) fail('CORRUPT');
+      const columns = this.db.prepare('PRAGMA table_info(site_task_claims)').all() as { name: string; type: string; notnull: number }[];
+      for (const [name, notnull] of [
+        ['project', 1],
+        ['automation', 1],
+        ['terminal', 0],
+      ] as const) {
+        if (!columns.some((column) => column.name === name && column.type.toUpperCase() === 'TEXT' && column.notnull === notnull))
+          fail('CORRUPT');
       }
+      active = this.db
+        .prepare('SELECT 1 FROM site_task_claims WHERE project=? AND automation=? AND terminal IS NULL LIMIT 1')
+        .get(projectId, automationId);
     } catch {
-      fail('ACCESS');
+      fail('CORRUPT');
     }
+    if (active) fail('CONFLICT');
   }
   async listSiteAutomations(projectId: string): Promise<SiteBrief[]> {
     identity(projectId);
@@ -185,18 +209,30 @@ export class SiteAutomationWizard implements SiteAutomationApi {
     this.assertProject(projectId);
     return briefs;
   }
-  async saveSiteAutomation(projectId: string, value: SiteBriefInput, expectedRevision: number): Promise<SiteBrief> {
+  async saveSiteAutomation(
+    projectId: string,
+    value: SiteBriefInput,
+    expectedRevision: number,
+    assertCurrent?: () => void,
+  ): Promise<SiteBrief> {
     identity(projectId);
-    this.assertProject(projectId);
+    const guard = () => {
+      this.assertProject(projectId);
+      if (assertCurrent) assertSynchronous(assertCurrent);
+    };
+    guard();
     const input = parseInput(value);
     if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || (!input.id && expectedRevision !== 0)) fail('INVALID');
     this.db.exec('BEGIN IMMEDIATE');
+    let saved: SiteBrief;
     try {
       const id = input.id ?? randomUUID();
       const prior = this.db
         .prepare('SELECT revision,payload FROM site_briefs WHERE project=? AND id=? ORDER BY revision DESC LIMIT 1')
         .get(projectId, id) as { revision: number; payload: string } | undefined;
       if ((prior?.revision ?? 0) !== expectedRevision || (input.id && !prior)) fail('CONFLICT');
+      guard();
+      this.assertNoOpenAssignment(projectId, id);
       if (prior) {
         const current = readBrief(prior.payload, projectId, id, prior.revision);
         if (current.incidentId || (current.task && ['running', 'unknown'].includes(current.task.state))) fail('CONFLICT');
@@ -213,17 +249,19 @@ export class SiteAutomationWizard implements SiteAutomationApi {
         incidentId: null,
       };
       readBrief(JSON.stringify(brief), projectId, id, brief.revision);
-      this.assertProject(projectId);
+      guard();
       this.db
         .prepare('INSERT INTO site_briefs(project,id,revision,payload) VALUES(?,?,?,?)')
         .run(projectId, id, brief.revision, JSON.stringify(brief));
-      this.assertProject(projectId);
+      guard();
       this.db.exec('COMMIT');
-      return brief;
+      saved = brief;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
+    guard();
+    return saved;
   }
   close(): void {
     this.db.close();
