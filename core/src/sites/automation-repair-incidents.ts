@@ -11,6 +11,7 @@ import type {
   SiteRepairCycleSnapshot,
   SiteRepairCheckpointDraft,
   SiteRepairCheckpoint,
+  SiteAssignedRepairObservation,
 } from '../model/site-automation-repair.js';
 import type { SiteTaskClaim } from '../model/site-automation-tasks.js';
 import { parseUniqueJson } from '../adapters/manifest.js';
@@ -416,6 +417,39 @@ export class SiteRepairIncidents {
       key = ownSiteRepairCycleRef(value);
     this.guard(project);
     const result = this.snapshot(() => this.cycleSnapshot(project, key));
+    this.guard(project);
+    return result;
+  }
+  /** Read-only host input from the issued cycle, never from the latest poll selector. */
+  readAssignedObservation(projectId: string, value: SiteRepairCycleRef): SiteAssignedRepairObservation | null {
+    const project = siteTaskId(projectId),
+      key = ownSiteRepairCycleRef(value);
+    this.guard(project);
+    const result = this.snapshot(() => {
+      const incident = this.view(project, key.incidentId);
+      const cycle = this.db
+        .prepare('SELECT event_key,request_key FROM site_repair_cycles WHERE project=? AND incident_id=? AND cycle=?')
+        .get(project, key.incidentId, key.cycle);
+      if (!cycle) return null;
+      if (cycle.request_key !== key.requestKey) return fail('STALE');
+      const { binding } = this.cycleSnapshot(project, key);
+      const eventKey = siteTaskHash(cycle.event_key),
+        observation = incident.observations.find((value) => hashSiteTaskValue(value) === eventKey),
+        identity = binding.claim.identity;
+      if (
+        !observation ||
+        identity.purpose !== 'repair' ||
+        observation.projectId !== project ||
+        observation.automationId !== binding.automationId ||
+        observation.connectionId !== binding.connectionId ||
+        observation.operationId !== binding.operationId ||
+        observation.briefRevision !== identity.briefRevision ||
+        observation.authorityHash !== identity.authorityHash ||
+        siteRepairBaseHash(observation) !== identity.basePinHash
+      )
+        return fail('CORRUPT');
+      return Object.freeze({ eventKey, observation });
+    });
     this.guard(project);
     return result;
   }
