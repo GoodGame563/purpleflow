@@ -10,7 +10,7 @@ const checkpoint = () => ({
   phaseClaimed: true,
   state: 'PASS',
   root: pins.root,
-  build: '220ad98a2572d930902a478d1299c98727f7db1f',
+  build: 'ef75c57f0d86bb69c6b80dad9d82b595147a1cba',
   exit: {
     close: 'fulfilled',
     wrapper: { pid: 101, state: 'observed', code: 0, signal: null },

@@ -19,7 +19,7 @@ const git = 'C:/Program Files/Git/bin/git.exe';
 export function checkGlue() {
   assert.equal(
     sha(new URL('./accept09-selected-turn.mjs', import.meta.url)),
-    '5bba84f39b8f1ed784892bd09d2ebab9399d48a035d663383e299ffc83c77e45',
+    '6b12324b13b9ddfff6d48e8eaf9909dff76c33279500dd258a2b249e1a87faf6',
   );
   const sealFile = path.join(pins.build, 'evidence/handoff-freeze.json');
   assert.equal(sha(sealFile), pins.seal);
@@ -35,7 +35,7 @@ export function assertSetup(checkpoint) {
   assert.equal(checkpoint.phaseClaimed, true);
   assert.equal(checkpoint.state, 'PASS');
   assert.equal(checkpoint.root, pins.root);
-  assert.equal(checkpoint.build, '220ad98a2572d930902a478d1299c98727f7db1f');
+  assert.equal(checkpoint.build, 'ef75c57f0d86bb69c6b80dad9d82b595147a1cba');
   assert.equal(checkpoint.exit.close, 'fulfilled');
   assert.equal(checkpoint.exit.main?.state, 'not-running-observed');
   assert.ok(Number.isSafeInteger(checkpoint.exit.main.pid) && checkpoint.exit.main.pid > 0);
@@ -171,7 +171,7 @@ export function agentEvidence(result, io = fs, ownProfile = profile) {
 }
 
 export async function executePhase(phase, progress = { claimed: false }) {
-  const checked = checkGlue(); // Critical sealed identities only; unchanged 1313-file SOURCE evidence is reused.
+  const checked = checkGlue(); // Critical sealed identities only; qualified build index evidence is reused.
   let checkpoint,
     setupSha = null;
   if (phase === 'turn') {
