@@ -43,7 +43,14 @@ function ProjectSites({ projectId, active }: { projectId: string; active: boolea
   return (
     <>
       <div hidden={Boolean(target)}>
-        <SiteAutomationWizard projectId={projectId} api={bridge.core} onPrepare={prepare} onLookup={lookup} onOpenTask={open} />
+        <SiteAutomationWizard
+          projectId={projectId}
+          active={active}
+          api={bridge.core}
+          onPrepare={prepare}
+          onLookup={lookup}
+          onOpenTask={open}
+        />
       </div>
       {active && target && <SiteTask key={target.key} projectId={projectId} target={target} back={() => setTarget(null)} />}
     </>
