@@ -8,13 +8,14 @@ import { fileURLToPath } from 'node:url';
 
 export const tools = {
   node: 'C:\\Users\\radio\\.codex\\tools\\node-v22.23.5-win-x64\\node.exe',
+  runtimePath: 'C:/Users/radio/.codex/tools/node-v22.23.5-win-x64/node.exe',
   nodeHash: '247e9693d316da9857e44990e5e11709f596f18112251b8026ec6eed80bdf38a',
   git: 'C:/Program Files/Git/cmd/git.exe',
   gitHash: '055d45062709673dae69f5de1e46b8279aa77a5807c07171d70aa54f9c8cb0d3',
   owner: 'D:/CodexWorktrees/accept04-astra-gate-c0921d1/app/native-bin/win32-x64/ProcessOwner.exe',
   ownerHash: 'ae767ba57d330cb74179dc4d74debbdb44ade824da753d4bdda0c7bc23b6d114',
   package: 'D:/CodexAcceptance/h6-recovery-ba43c6d/packages/recovery-control-v1.0.1',
-  packageDigest: '0acb14bc84dca49b2d92c6ab06cf36f38fa21a0f1ac9b7d4b35f2b232569ff60',
+  packageDigest: 'd89a2f1137eca794dbeb920b34127045f9acac975b1247c79707aa29655610a6',
 };
 const endpointParent = 'D:/CodexAcceptance/h6-recovery-ba43c6d/endpoints';
 const worker = fileURLToPath(new URL('./accept06-api-worker.mjs', import.meta.url));
@@ -107,6 +108,105 @@ export function checkedPins(file) {
   return p;
 }
 
+export function closeOwnedActor(owned, request, timeoutMs = 75000) {
+  if (owned.closePromise) return owned.closePromise;
+  owned.closing = true;
+  owned.closePromise = (async () => {
+    let exit;
+    const exited = owned.exited.then((value) => {
+      exit = value;
+      return value;
+    });
+    const bounded = async (promise, ms) => {
+      let timer;
+      try {
+        return await Promise.race([
+          promise,
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('CLOSE_TIMEOUT')), ms);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    try {
+      await bounded(request(), timeoutMs);
+      const observed = await bounded(exited, Math.min(timeoutMs, 5000));
+      assert.equal(observed.code, 0);
+      assert.equal(observed.signal, null);
+      return { exited: true, graceful: true, exit: observed };
+    } catch {
+      if (!exit)
+        try {
+          owned.child.kill('SIGKILL');
+        } catch {
+          /* Still require an observed exit below. */
+        }
+      try {
+        return { exited: true, graceful: false, exit: await bounded(exited, Math.min(timeoutMs, 5000)) };
+      } catch {
+        return { exited: false, graceful: false };
+      }
+    }
+  })();
+  return owned.closePromise;
+}
+export function assertRevokedConnection(connection, expected) {
+  assert.equal(connection.record.connectionId, expected.connectionId);
+  assert.equal(connection.record.revision, expected.revision);
+  assert.equal(connection.record.revoked, true);
+  assert.equal(connection.record.trusted, false);
+}
+export function assertRevokedOutcome(connection, row, expected) {
+  assertRevokedConnection(connection, expected);
+  assert.equal(row.call.connectionId, expected.connectionId);
+  assert.equal(row.call.revision, expected.revision);
+  assert.equal(row.call.operation, 'reply');
+  assert.equal(row.state, 'unknown');
+  assert.equal(row.code, 'STATUS_ADAPTER_ACCESS');
+}
+export function assertEndpointSnapshot(snapshot, cases, readinessKey, final = false) {
+  const known = new Map(cases.map((item) => [item.key, item]));
+  assert.equal(known.size, cases.length);
+  const count = (values, key) => values.filter((value) => value === key).length;
+  for (const [field, budget] of [
+    ['execute', 'execute'],
+    ['effects', 'execute'],
+    ['started', 'execute'],
+    ['status', 'status'],
+  ]) {
+    assert.ok(
+      snapshot[field].every((key) => known.has(key)),
+      'UNKNOWN_ENDPOINT_KEY',
+    );
+    for (const item of cases)
+      assert.ok(
+        final ? count(snapshot[field], item.key) === item[budget] : count(snapshot[field], item.key) <= item[budget],
+        'ENDPOINT_BUDGET',
+      );
+  }
+  for (const call of snapshot.calls) {
+    assert.ok(['preflight', 'execute', 'status'].includes(call.method));
+    assert.ok(known.has(call.key) || (call.method === 'preflight' && call.key === readinessKey), 'UNKNOWN_CALL_KEY');
+  }
+  for (const item of cases)
+    for (const method of ['execute', 'status']) {
+      const n = snapshot.calls.filter((call) => call.key === item.key && call.method === method).length;
+      assert.ok(final ? n === item[method] : n <= item[method], 'CALL_BUDGET');
+    }
+  assert.ok(snapshot.acks.every((ack) => known.has(ack.key) && known.get(ack.key).execute === 1 && ack.accepted === true));
+  if (final)
+    assert.deepEqual(
+      snapshot.acks.map((ack) => ack.key).sort(),
+      cases
+        .filter((item) => item.execute)
+        .map((item) => item.key)
+        .sort(),
+    );
+}
+export const assertEndpointUnchanged = (before, after) => assert.deepEqual(after, before, 'LATE_ENDPOINT_ACTIVITY');
+
 async function main() {
   const [mode, pinsFile] = process.argv.slice(2);
   assert.ok(['--preflight', '--run'].includes(mode));
@@ -168,11 +268,31 @@ async function main() {
     requestId = 0,
     sequence = 0,
     failure = null,
-    project;
+    project,
+    readinessKey,
+    beforeClose;
   const states = {},
     processes = [],
     pending = new Map(),
     lastRows = new Map();
+  const approved = new Set();
+  const statusCases = new Set(['dropped', 'unavailable', 'revoked']);
+  const caseBudgets = () =>
+    Object.entries(states)
+      .filter(([, key]) => typeof key === 'string')
+      .map(([label, key]) => ({ key, execute: approved.has(key) ? 1 : 0, status: approved.has(key) && statusCases.has(label) ? 1 : 0 }));
+  const endpointSnapshot = () => ({
+    calls: lines(path.join(endpoint, 'calls.jsonl')).map(JSON.parse),
+    execute: lines(path.join(endpoint, 'execute.log')),
+    effects: lines(path.join(endpoint, 'effects.log')),
+    started: lines(path.join(endpoint, 'started.log')),
+    status: lines(path.join(endpoint, 'status.log')),
+    acks: fs
+      .readdirSync(endpoint)
+      .filter((file) => /^[a-f0-9-]{36}\.json$/.test(file))
+      .sort()
+      .map((file) => read(path.join(endpoint, file))),
+  });
   const record = (value) => append(path.join(p.evidence, 'api.jsonl'), { utc: new Date().toISOString(), ...value });
   function rpc(method, args = {}) {
     if (!actor?.child.connected || actor.child.exitCode !== null || actor.child.signalCode !== null)
@@ -244,11 +364,12 @@ async function main() {
     });
   }
   async function close() {
-    if (!actor || actor.closing) return;
-    actor.closing = true;
-    await rpc('close');
-    await actor.exited;
-    actor = null;
+    if (!actor) return;
+    const owned = actor;
+    const outcome = await closeOwnedActor(owned, () => rpc('close'));
+    processes.find((item) => item.serial === owned.serial).close = outcome;
+    if (outcome.exited) actor = null;
+    if (!outcome.graceful) throw new Error('CLOSE_UNVERIFIED');
   }
   async function restart() {
     await close();
@@ -339,6 +460,7 @@ async function main() {
     return proof;
   }
   async function submit(label, behavior, operation = 'reply', connection = states.primary) {
+    assertEndpointSnapshot(endpointSnapshot(), caseBudgets(), readinessKey);
     const value = await rpc('submit', {
       call: {
         connectionId: connection.record.connectionId,
@@ -354,7 +476,9 @@ async function main() {
     return value.key;
   }
   async function act(key, action) {
+    assertEndpointSnapshot(endpointSnapshot(), caseBudgets(), readinessKey);
     const current = await row(key);
+    if (action === 'approve') approved.add(key);
     return rpc('act', { key, seq: current.seq, action });
   }
   function events(proof) {
@@ -381,6 +505,7 @@ async function main() {
       },
     });
     assert.equal(ready.state, 'ready');
+    readinessKey = ready.key;
     save(path.join(p.evidence, 'public-preflight.json'), ready);
     const complete = await submit('complete', 'complete');
     await restart();
@@ -458,10 +583,14 @@ async function main() {
         counters(value.key).status === 1 && evidence(value).attempts.some((attempt) => attempt.method === 'status' && attempt.endedAt),
     );
     const connection = (await rpc('connections')).find((item) => item.record.connectionId === states.revokedConnection.record.connectionId);
-    await rpc('revoke', { connectionId: connection.record.connectionId, epoch: connection.record.epoch });
+    const revokedConnection = await rpc('revoke', { connectionId: connection.record.connectionId, epoch: connection.record.epoch });
+    assertRevokedConnection(revokedConnection, connection.record);
+    assert.ok(revokedConnection.record.epoch > connection.record.epoch);
     await restart();
     const finalRevoked = await checkpoint('revoked-recovered', revoked, { execute: 1, effect: 1, started: 1, status: 1 }, 'unknown');
-    assert.ok(finalRevoked.row.code);
+    const persistedRevoked = (await rpc('connections')).find((item) => item.record.connectionId === connection.record.connectionId);
+    assertRevokedOutcome(persistedRevoked, finalRevoked.row, connection.record);
+    assert.equal(persistedRevoked.record.epoch, revokedConnection.record.epoch);
     for (const [label, expectedState, execute, status] of [
       ['complete', 'succeeded', 1, 0],
       ['denied', 'denied', 0, 0],
@@ -484,6 +613,8 @@ async function main() {
     }
     save(path.join(p.evidence, 'public-rows.json'), await rpc('rows'));
     save(path.join(p.evidence, 'public-connections.json'), await rpc('connections'));
+    beforeClose = endpointSnapshot();
+    assertEndpointSnapshot(beforeClose, caseBudgets(), readinessKey, true);
   } catch (error) {
     failure = { code: error.code ?? error.message, name: error.name };
     try {
@@ -499,13 +630,16 @@ async function main() {
     } catch {
       failure ??= { code: 'CLOSE_UNVERIFIED' };
     }
-    save(path.join(p.evidence, 'endpoint-observations.json'), {
-      calls: lines(path.join(endpoint, 'calls.jsonl')).map(JSON.parse),
-      execute: lines(path.join(endpoint, 'execute.log')),
-      effects: lines(path.join(endpoint, 'effects.log')),
-      started: lines(path.join(endpoint, 'started.log')),
-      status: lines(path.join(endpoint, 'status.log')),
-    });
+    const finalEndpoint = endpointSnapshot();
+    save(path.join(p.evidence, 'endpoint-observations.json'), finalEndpoint);
+    if (!failure)
+      try {
+        assert.ok(processes.every((item) => item.exit));
+        assertEndpointSnapshot(finalEndpoint, caseBudgets(), readinessKey, true);
+        assertEndpointUnchanged(beforeClose, finalEndpoint);
+      } catch {
+        failure = { code: 'FINAL_ENDPOINT_CLOSURE_FAILED' };
+      }
     save(path.join(p.evidence, 'result.json'), {
       state: failure ? 'STOP' : 'PASS',
       failure,

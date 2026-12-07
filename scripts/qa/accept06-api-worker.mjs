@@ -64,13 +64,13 @@ process.on('message', async ({ id, method, args = {} }) => {
         value = project;
         break;
       case 'inspect':
-        value = await core.inspectProgramAdapter(projectRoot(), tools.package, tools.node);
+        value = await core.inspectProgramAdapter(projectRoot(), tools.package, tools.runtimePath);
         break;
       case 'register':
         assert.ok(['h6-test-owner', 'h6-revoked-owner'].includes(args.accountId));
         value = await core.registerProgramAdapter(projectRoot(), {
           directory: tools.package,
-          runtimePath: tools.node,
+          runtimePath: tools.runtimePath,
           digest: tools.packageDigest,
           trust: true,
           destination: 'h6-local-control',
@@ -111,6 +111,11 @@ process.on('message', async ({ id, method, args = {} }) => {
       if (closed) process.disconnect();
     });
   } catch (error) {
-    process.send({ id, ok: false, code: /^[A-Z0-9_]+$/.test(error.code ?? '') ? error.code : 'WORKER_COMMAND_FAILED', agentCalls });
+    process.send({ id, ok: false, code: /^[A-Z0-9_]+$/.test(error.code ?? '') ? error.code : 'WORKER_COMMAND_FAILED', agentCalls }, () => {
+      if (closed) {
+        process.disconnect();
+        process.exit(1);
+      }
+    });
   }
 });
