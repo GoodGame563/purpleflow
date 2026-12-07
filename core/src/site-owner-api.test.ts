@@ -9,6 +9,9 @@ import test from 'node:test';
 import { Orchestrator } from './orchestrator.js';
 import type { CoreSettings, RunFile } from './types.js';
 import type { SiteAutomationWizard } from './sites/automation-wizard.js';
+import { compileSiteTask } from './sites/automation-task-plan.js';
+import { runChecks } from './stages/checks.js';
+import { stageFinish } from './stages/finish.js';
 
 const input = () => ({
   url: 'https://fixture.example/items',
@@ -20,7 +23,13 @@ async function fixture(t: { after(callback: () => Promise<void>): void }) {
     repo = path.join(root, 'repo'),
     peer = path.join(root, 'peer'),
     dataDir = path.join(root, 'profile');
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: path.join(root, 'gitconfig'), GIT_CONFIG_NOSYSTEM: '1' };
+  const env = {
+    ...process.env,
+    PATH: `${path.dirname(process.execPath)}${path.delimiter}${process.env.PATH ?? ''}`,
+    GIT_CONFIG_GLOBAL: path.join(root, 'gitconfig'),
+    GIT_CONFIG_NOSYSTEM: '1',
+  };
+  delete (env as NodeJS.ProcessEnv).NODE_TEST_CONTEXT;
   fs.writeFileSync(env.GIT_CONFIG_GLOBAL, '[user]\nname=Site Owner Control\nemail=fixture@example.invalid\n');
   for (const directory of [repo, peer]) {
     fs.mkdirSync(directory);
@@ -174,5 +183,126 @@ test('owner Save carries its captured authority into the real SQLite commit, not
   }
   await denied;
   assert.equal((await f.core.listSiteAutomations(f.project.projectId))[0].revision, brief.revision);
+  assert.equal(f.models(), 0);
+});
+
+test('owner lookup exposes checked committed code through Core without claiming an installed package or releasing the assignment', async (t) => {
+  const f = await fixture(t),
+    brief = await f.core.saveSiteAutomation(f.project.projectId, input(), 0),
+    assigned = await f.core.prepareSiteAutomation(f.project.projectId, brief.id, brief.revision);
+  assert.equal(assigned.state, 'linked');
+  if (assigned.state !== 'linked') assert.fail();
+  const saved = f.core.kernel.store.readProfileRun(assigned.task.runId);
+  assert.equal(saved.state, 'found');
+  if (saved.state !== 'found') assert.fail();
+  const run = saved.run,
+    plan = compileSiteTask({
+      version: 1,
+      projectId: f.project.projectId,
+      automationId: brief.id,
+      briefRevision: brief.revision,
+      ...input(),
+    });
+  execFileSync('git', ['-C', f.repo, 'worktree', 'add', '-b', run.branch, run.worktreePath, run.baseCommit], {
+    env: f.core.kernel.opts.env,
+    windowsHide: true,
+  });
+  run.workspacePending = false;
+  // Replay the existing finish stage's already-archived path, so no OpenSpec or model is invoked.
+  run.archivedPath = path.join(run.worktreePath, 'openspec', 'changes', 'archive', run.changeId, 'run.json');
+  fs.mkdirSync(path.dirname(run.archivedPath), { recursive: true });
+  f.core.kernel.store.save(run);
+  const at = path.join(run.worktreePath, ...plan.directory.split('/'));
+  fs.mkdirSync(path.join(at, 'sites'), { recursive: true });
+  const item = { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false };
+  const rows = { type: 'object', properties: { items: { type: 'array', items: item } }, required: ['items'], additionalProperties: false };
+  const empty = { type: 'object', properties: {}, required: [], additionalProperties: false };
+  fs.writeFileSync(
+    path.join(at, 'adapter.json'),
+    JSON.stringify({
+      protocol: 1,
+      id: 'site-qa',
+      version: '1.0.0',
+      title: 'Site QA',
+      runtime: 'node',
+      entry: 'adapter.cjs',
+      files: ['adapter.cjs', 'site-automation.json', 'sites/collect.json', 'payload.bin'],
+      args: [],
+      dependencies: [],
+      secretNames: [],
+      config: empty,
+      operations: [
+        {
+          id: 'collect',
+          title: 'Collect',
+          access: 'read',
+          capability: 'site.read',
+          input: rows,
+          output: rows,
+          secrets: { preflight: [], execute: [], status: [] },
+          timeoutMs: 1000,
+          retry: { intervalMs: 1000, limit: 0 },
+          status: false,
+          events: [],
+          idempotency: 'none',
+          cancelOperation: null,
+          artifacts: [],
+        },
+      ],
+    }),
+  );
+  fs.writeFileSync(
+    path.join(at, 'site-automation.json'),
+    JSON.stringify({ version: 1, inputHash: plan.inputHash, operations: [{ id: 'collect', script: 'sites/collect.json' }] }),
+  );
+  fs.writeFileSync(
+    path.join(at, 'sites', 'collect.json'),
+    JSON.stringify({
+      version: 1,
+      operation: 'collect',
+      access: 'read',
+      capability: 'site.read',
+      routes: [{ id: 'items', origin: 'https://fixture.example', path: '/items', method: 'GET', effect: 'read' }],
+      steps: [
+        { kind: 'request', route: 'items', next: 1 },
+        { kind: 'assert', check: 'ready', next: 2 },
+        { kind: 'extract', field: 'items', next: 3 },
+        { kind: 'done' },
+      ],
+    }),
+  );
+  fs.writeFileSync(path.join(at, 'payload.bin'), Buffer.from([0, 255, 128, 1]));
+  fs.writeFileSync(
+    path.join(at, 'adapter.cjs'),
+    `let text='';process.stdin.setEncoding('utf8');process.stdin.on('data',v=>text+=v);process.stdin.on('end',()=>{const r=JSON.parse(text),base={protocol:1,method:r.method,key:r.key,operation:r.operation};process.stdout.write(JSON.stringify(r.method==='preflight'?{...base,state:'ready',checked:['runtime','config','connection']}:{...base,state:'succeeded',output:{items:[...new Map(r.input.items.map(x=>[x.id,x])).values()]},artifacts:{}}));});\n`,
+  );
+  fs.writeFileSync(
+    path.join(at, 'source.test.cjs'),
+    `const{test}=require('node:test'),a=require('node:assert/strict'),{spawnSync}=require('node:child_process'),path=require('node:path');function call(method,items=[]){const r={protocol:1,method,key:'qa-key',operation:'collect',destination:'https://fixture.example',config:{},input:{items},secrets:{}};const p=spawnSync(process.execPath,[path.join(__dirname,'adapter.cjs')],{input:JSON.stringify(r),encoding:'utf8'});a.equal(p.status,0,p.stderr);return JSON.parse(p.stdout)}test('local protocol preflight',()=>a.deepEqual(call('preflight').checked,['runtime','config','connection']));test('duplicate items do not multiply records',()=>a.deepEqual(call('execute',[{id:'a'},{id:'a'},{id:'b'}]).output.items,[{id:'a'},{id:'b'}]));\n`,
+  );
+  run.lintCommand = `"${process.execPath}" -e "process.exit(0)"`;
+  const checks = await runChecks(f.core.kernel, run);
+  assert.equal(checks.result.passed, true, checks.result.output);
+  assert.ok(checks.result.checks?.find((check) => check.kind === 'test')?.sourcePackage);
+  run.tests.push(checks.result);
+  f.core.kernel.store.save(run);
+  await stageFinish(f.core.kernel, run);
+  assert.equal(run.status, 'finished');
+  assert.ok(run.commit);
+  assert.notEqual(run.commit, run.baseCommit);
+  const checked = await f.core.lookupSiteAutomationTask(f.project.projectId, assigned.ref);
+  assert.equal(checked.state, 'linked');
+  if (checked.state !== 'linked') assert.fail();
+  assert.equal(checked.task.state, 'ready');
+  assert.ok(checked.candidate);
+  assert.deepEqual(Object.keys(checked.candidate).sort(), ['bundleHash', 'directory', 'evidenceHash', 'gitSha']);
+  assert.equal(checked.candidate.gitSha, run.commit);
+  assert.equal(checked.candidate.directory, plan.directory);
+  assert.equal((await f.core.listSiteAutomations(f.project.projectId))[0].package, null);
+  // Finished metadata is not the independent terminal verifier that releases a retained claim.
+  await assert.rejects(
+    f.core.saveSiteAutomation(f.project.projectId, { ...input(), id: brief.id, goal: 'New goal' }, brief.revision),
+    /CONFLICT/,
+  );
   assert.equal(f.models(), 0);
 });
