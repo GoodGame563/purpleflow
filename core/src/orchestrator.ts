@@ -22,7 +22,7 @@ import { decide } from './gates.js';
 import { detectTools, which } from './env.js';
 import { Git } from './git.js';
 import { run as runProc } from './proc.js';
-import { ProjectMembersService } from './services/project-members.js';
+import { ProjectMembersService, ProjectMemberUnavailableError } from './services/project-members.js';
 import { SnapshotsService } from './services/snapshots.js';
 import { Kernel } from './kernel.js';
 import { HarnessService, validateHarnessWorkflow } from './harness.js';
@@ -89,6 +89,13 @@ target/
 Thumbs.db
 .idea/
 `;
+
+class NotificationProjectUnavailable extends HarnessNotificationAuthorityDenied {
+  constructor() {
+    super();
+    this.message = 'NOTIFICATION_PROJECT_UNAVAILABLE';
+  }
+}
 
 export class Orchestrator implements CoreApi {
   readonly kernel: Kernel;
@@ -232,8 +239,8 @@ export class Orchestrator implements CoreApi {
       if (typeof projectPath !== 'string' || !path.isAbsolute(projectPath)) throw new HarnessNotificationAuthorityDenied();
       const same = (left: string, right: string) =>
         process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
-      const actual = fs.realpathSync.native(projectPath);
-      if (!same(actual, path.resolve(projectPath))) throw new HarnessNotificationAuthorityDenied();
+      // Resolve the registered spelling here; notificationAuthority separately checks current physical identity.
+      const actual = path.resolve(projectPath);
       const roots = this.projectMembersService()
         .listProjectMembers()
         .flatMap((project) => project.members.map((member) => member.root))
@@ -254,20 +261,17 @@ export class Orchestrator implements CoreApi {
     const members = this.projectMembersService();
     const current = () => {
       try {
-        if (!forProjection && [...this.notificationProjectionFaults.values()].includes(projectPath))
-          throw new Error('PARTICIPATION_PROJECTION_UNAVAILABLE');
         if (typeof projectPath !== 'string' || !path.isAbsolute(projectPath)) throw new HarnessNotificationAuthorityDenied();
-        const actual = fs.realpathSync.native(projectPath),
-          proposed = path.resolve(projectPath);
-        if (process.platform === 'win32' ? actual.toLowerCase() !== proposed.toLowerCase() : actual !== proposed)
-          throw new HarnessNotificationAuthorityDenied();
         const matches = members.listProjectMembers().filter((project) => project.members.some((member) => member.root === projectPath));
         if (!matches.length) throw new HarnessNotificationAuthorityDenied();
         if (matches.length !== 1) throw new Error('NOTIFICATION_PROJECT_UNAVAILABLE');
         const project = matches[0];
         for (const member of project.members) members.verifyMemberPhysical(member);
+        if (!forProjection && [...this.notificationProjectionFaults.values()].includes(projectPath))
+          throw new Error('PARTICIPATION_PROJECTION_UNAVAILABLE');
         return { project, access: members.getProjectAccess(project.projectId) };
       } catch (error) {
+        if (error instanceof ProjectMemberUnavailableError) throw new NotificationProjectUnavailable();
         if (error instanceof HarnessNotificationAuthorityDenied) throw error;
         // eslint-disable-next-line preserve-caught-error -- Keep private filesystem/registry diagnostics inside the owner boundary.
         throw new Error('NOTIFICATION_PROJECT_UNAVAILABLE');

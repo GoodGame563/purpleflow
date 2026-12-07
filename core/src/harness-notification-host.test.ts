@@ -288,3 +288,99 @@ test('one unreadable run is isolated, never sends, and re-enters notification pr
   assert.equal(f.sent.length, 1);
   assert.equal(f.models(), 0);
 });
+
+test('the real outer timer preserves A deadline while B is locally offline; storage errors remain observable', async (t) => {
+  const { createBackgroundTimer } = await import(new URL('../../app/src/main/background-timer.ts', import.meta.url).href);
+  const f = await fixture(t),
+    core = f.open();
+  await core.recoverBackground();
+  await core.tickBackground();
+  fs.writeFileSync(path.join(f.project, 'script.py'), 'print("not executed")\n');
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: f.project, windowsHide: true, stdio: 'ignore' });
+  git('add', 'script.py');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'future timer');
+  const interpreter = path.join(f.root, 'python.exe');
+  fs.writeFileSync(interpreter, 'never executed');
+  await core.saveHarnessWorkflow(f.project, {
+    version: 2,
+    name: 'future',
+    stages: [
+      {
+        id: 'p',
+        title: 'program',
+        role: 'checks',
+        kind: 'program',
+        command: interpreter,
+        args: ['script.py'],
+        isolation: 'trusted-host',
+        timeoutMs: 1000,
+      },
+    ],
+    edges: [],
+  });
+  const preview = await core.previewBackgroundSchedule(f.project, 'future'),
+    due = Date.now() + 600000;
+  await core.saveBackgroundSchedule(
+    f.project,
+    { id: randomUUID(), revision: 1, enabled: true, firstDue: due, periodMs: 60000, timeZone: 'UTC' },
+    null,
+    preview,
+    'allowExact',
+  );
+  const other = path.join(f.root, 'other');
+  execFileSync('git', ['clone', '-q', '--local', f.project, other], { windowsHide: true, stdio: 'ignore' });
+  await f.members.attachProject(other);
+  const service = new HarnessService(f.dataDir, process.env),
+    otherRun = await service.start(other, 'other wait', f.saved.workflow);
+  for (let n = 0; n < 100; n++) {
+    if ((await service.get(otherRun.id))?.status === 'waiting') break;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  await core.recoverBackground();
+  await core.configureHarnessNotifications(other, 0, { center: true, windows: true, telegramEnabled: false, telegramConnectionId: null });
+  const timers = new Map<number, number>(),
+    reports: unknown[] = [];
+  let sequence = 0;
+  const timer = createBackgroundTimer(
+    core,
+    {
+      now: Date.now,
+      set: (ms: number) => {
+        timers.set(++sequence, ms);
+        return sequence;
+      },
+      clear: (id: number) => timers.delete(id),
+    },
+    (error: unknown) => reports.push(error),
+  );
+  await timer.start();
+  assert.equal(timers.size, 1);
+  const moved = path.join(f.root, 'other-offline');
+  fs.renameSync(other, moved);
+  await core.recoverBackground();
+  timer.changed();
+  assert.equal(timers.size, 1);
+  assert.equal(reports.length, 0);
+  assert.ok([...timers.values()][0] > 0);
+  await core.tickBackground();
+  assert.equal(f.sent.length, 0);
+  assert.equal((await core.getHarnessNotifications(f.project)).requests.length, 1);
+  await assert.rejects(core.getHarnessNotifications(other), /UNAVAILABLE/);
+  fs.renameSync(moved, other);
+  await core.recoverBackground();
+  const store = (core as unknown as { notificationJournal: { notifications: HarnessNotificationStore } }).notificationJournal.notifications;
+  const original = store.settings;
+  store.settings = (project) => {
+    if (project === other) throw new Error('injected SQLite read failure');
+    return original(project);
+  };
+  assert.throws(() => core.nextBackgroundDue(), /NOTIFICATION_COORDINATOR_UNAVAILABLE/);
+  timer.changed();
+  assert.equal(reports.length, 1);
+  store.settings = original;
+  timer.changed();
+  assert.equal(timers.size, 1);
+  await timer.close();
+  assert.equal(timers.size, 0);
+  assert.equal(f.models(), 0);
+});

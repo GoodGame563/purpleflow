@@ -11,6 +11,13 @@ type RegistryFile = { version: 1; projects: StoredProject[] };
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
+/** A successfully identified local directory loss/replacement; registry and storage errors are not this denial. */
+export class ProjectMemberUnavailableError extends Error {
+  constructor() {
+    super('PROJECT_MEMBER_UNAVAILABLE');
+  }
+}
+
 function canonical(p: string): string {
   return fs.realpathSync.native(path.resolve(p));
 }
@@ -332,10 +339,23 @@ export class ProjectMembersService {
 
   /** Cheap directory identity only. A caller must separately verify Git association before publishing data or effects. */
   verifyMemberPhysical(member: ProjectMember): void {
-    const root = physicalRoot(member.root),
-      commonDir = canonical(member.commonDir);
-    if (root !== member.root || commonDir !== member.commonDir || memberPhysicalIdentity(root, commonDir) !== member.identity)
-      throw new Error(`Участник ${member.repoId} перемещён или заменён; требуется явная перепривязка`);
+    try {
+      const root = canonical(member.root),
+        commonDir = canonical(member.commonDir);
+      if (
+        root !== member.root ||
+        commonDir !== member.commonDir ||
+        !fs.statSync(root).isDirectory() ||
+        !fs.statSync(commonDir).isDirectory() ||
+        memberPhysicalIdentity(root, commonDir) !== member.identity
+      )
+        throw new ProjectMemberUnavailableError();
+    } catch (error) {
+      if (error instanceof ProjectMemberUnavailableError) throw error;
+      if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException)?.code ?? ''))
+        throw new ProjectMemberUnavailableError();
+      throw error;
+    }
   }
 
   listProjectMembers(): ProjectMembers[] {
