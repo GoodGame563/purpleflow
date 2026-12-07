@@ -344,11 +344,30 @@ async function captureFrame(page, article, file, block) {
       target,
       viewport,
       clip,
-      fullTargetVisible: box.left >= clip.left && box.top >= clip.top && box.right <= clip.right && box.bottom <= clip.bottom,
+      intersectionArea:
+        Math.max(0, Math.min(box.right, clip.right) - Math.max(box.left, clip.left)) *
+        Math.max(0, Math.min(box.bottom, clip.bottom) - Math.max(box.top, clip.top)),
+      fullTargetVisible:
+        box.width > 0 &&
+        box.height > 0 &&
+        box.left >= clip.left &&
+        box.top >= clip.top &&
+        box.right <= clip.right &&
+        box.bottom <= clip.bottom,
     };
   }, block);
+  if (!(geometry.target.width > 0 && geometry.target.height > 0)) throw new Error('Target has no positive area');
   await page.screenshot({ path: file, animations: 'disabled' });
   return { ...artifact(file), method: 'page.screenshot', scrollBlock: block, ...geometry };
+}
+function requireCaptureCoverage(frames) {
+  if (!frames.some((frame) => Number.isFinite(frame.intersectionArea) && frame.intersectionArea > 0))
+    throw new Error('No target pixels in captured frames');
+}
+async function closeApplication(app) {
+  if (!app) return null;
+  await app.close();
+  return true;
 }
 async function inspect(app, page, checked, cycle) {
   const { handoff, rows, connections, out } = checked;
@@ -422,6 +441,7 @@ async function inspect(app, page, checked, cycle) {
     const frames = [await captureFrame(page, article, path.join(out, `${cycle}-${item.id}.png`), 'start')];
     if (!frames[0].fullTargetVisible) frames.push(await captureFrame(page, article, path.join(out, `${cycle}-${item.id}-end.png`), 'end'));
     fs.writeFileSync(path.join(out, `${cycle}-${item.id}.capture.json`), JSON.stringify(frames, null, 2), { flag: 'wx' });
+    requireCaptureCoverage(frames);
     observations.push({ ...observation, frames });
   }
   physicalDirectory(out);
@@ -464,12 +484,14 @@ async function run(input, checked) {
       osMainProcessExit: false,
     },
   };
-  let app;
+  let app,
+    closeResolved = null;
   try {
     for (const cycle of ['initial', 'restart']) {
       // Revalidate files and closed actor handoff immediately before each launch. Never relocate the profile.
       const fresh = check(input, checked, true);
       const env = launchEnvironment(fresh.handoff.root, runtimeTemp, fresh.nodePath);
+      closeResolved = null; // No application object or close acknowledgement for this attempt yet.
       app = await _electron.launch({
         executablePath,
         cwd: path.join(product, 'app'),
@@ -477,13 +499,14 @@ async function run(input, checked) {
         timeout: 60_000,
         env,
       });
+      closeResolved = false;
       await app.evaluate(beginWindowObservation);
       const page = await app.firstWindow();
       await hidden(app, fresh.handoff.profileRoot);
       page.setDefaultTimeout(30_000);
       page.on('pageerror', (error) => result.pageErrors.push(error.message));
       const observed = await inspect(app, page, fresh, cycle);
-      await app.close();
+      closeResolved = await closeApplication(app);
       app = undefined;
       const afterClose = check(input, checked, true);
       result.cycles.push({ cycle, ...observed, postCloseEvidence: afterClose.evidence });
@@ -496,16 +519,17 @@ async function run(input, checked) {
   } finally {
     if (app) {
       try {
-        await app.close();
+        closeResolved = await closeApplication(app);
         app = undefined;
       } catch (error) {
+        closeResolved = false;
         result.closeError = String(error);
       }
     }
-    result.finalPlaywrightCloseResolved = !app;
+    result.finalPlaywrightCloseResolved = closeResolved;
     // App.close resolves the Playwright wrapper; it is not an OS main-PID exit proof.
     try {
-      assert.equal(result.finalPlaywrightCloseResolved, true, 'Playwright close unresolved');
+      assert.notEqual(result.finalPlaywrightCloseResolved, false, 'Playwright close unresolved');
       result.finalEvidence = check(input, checked, true).evidence;
     } catch (error) {
       result.state = 'STOP';
@@ -656,12 +680,40 @@ async function selfTest() {
     const clipped = await captureFrame(fakePage, fakeArticle, path.join(regular, 'capture-end-pure.bin'), 'end');
     assert.equal(clipped.fullTargetVisible, false, 'Clipped target is not claimed complete');
     assert.equal(clipped.clip.bottom, 60);
+    assert.ok(clipped.intersectionArea > 0);
+    requireCaptureCoverage([clipped]); // Honest partial coverage remains valid.
+    fakeElement.parentElement.clientHeight = 1;
+    const emptyFrame = await captureFrame(fakePage, fakeArticle, path.join(regular, 'capture-empty-pure.bin'), 'end');
+    assert.equal(emptyFrame.intersectionArea, 0);
+    assert.throws(() => requireCaptureCoverage([emptyFrame, emptyFrame]), /No target pixels/);
+    requireCaptureCoverage([emptyFrame, clipped]);
+    fakeElement.getBoundingClientRect = () => ({ x: 10, y: 30, left: 10, top: 30, right: 10, bottom: 30, width: 0, height: 0 });
+    await assert.rejects(captureFrame(fakePage, fakeArticle, path.join(regular, 'capture-zero-pure.bin'), 'start'), /positive area/);
   } finally {
     for (const [key, descriptor] of dimensions) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else Reflect.deleteProperty(globalThis, key);
     }
   }
+  let closeCalls = 0;
+  assert.equal(await closeApplication(undefined), null, 'No app is not a successful close');
+  assert.equal(
+    await closeApplication({
+      async close() {
+        closeCalls++;
+      },
+    }),
+    true,
+  );
+  assert.equal(closeCalls, 1);
+  await assert.rejects(
+    closeApplication({
+      async close() {
+        throw new Error('synthetic close failure');
+      },
+    }),
+    /synthetic close failure/,
+  );
   console.log(
     'PASS: CLI, seven distinct keys, whitelist env, immutable evidence, new-window observer and physical directory controls; no SDK import/launch',
   );
