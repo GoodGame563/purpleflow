@@ -21,6 +21,12 @@ test('canonical retained inputs compile identically despite object key order, wi
   assert.match(a.directory, /^integrations\/site-[a-f0-9]{24}$/);
   assert.equal(a.testCommand, `node --test ${a.directory}/source.test.cjs`);
   assert.ok(a.prompt.includes('It grants no permissions'));
+  assert.ok(a.prompt.includes('include site-automation.json in manifest.files'));
+  assert.ok(
+    a.prompt.includes(
+      JSON.stringify({ version: 1, inputHash: a.inputHash, operations: [{ id: 'collect', script: 'sites/collect.json' }] }, null, 2),
+    ),
+  );
   for (const change of [
     { goal: 'A different goal' },
     { url: 'https://api.example.org/items' },
