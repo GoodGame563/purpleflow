@@ -22,7 +22,7 @@ export type JobAgentReadRow =
   | {
       kind: 'rules';
       ref: string;
-      ruleVersion: number;
+      ruleVersion: number | string;
       recordKind: 'vacancy' | 'recruiter-message' | 'mail';
       category: string;
       status?: string;
@@ -216,8 +216,8 @@ function rowProjection(value: unknown): JobAgentReadRow {
   }
   if (kind === 'rules') {
     if (
-      !Number.isSafeInteger(row.ruleVersion) ||
-      (row.ruleVersion as number) < 1 ||
+      (!(typeof row.ruleVersion === 'number' && Number.isSafeInteger(row.ruleVersion) && row.ruleVersion > 0) &&
+        !(typeof row.ruleVersion === 'string' && opaque.test(row.ruleVersion))) ||
       typeof row.recordKind !== 'string' ||
       !['vacancy', 'recruiter-message', 'mail'].includes(row.recordKind)
     )
@@ -226,7 +226,7 @@ function rowProjection(value: unknown): JobAgentReadRow {
     return {
       kind,
       ref,
-      ruleVersion: row.ruleVersion as number,
+      ruleVersion: row.ruleVersion as number | string,
       recordKind: row.recordKind as 'vacancy' | 'recruiter-message' | 'mail',
       category: safeString(row.category, 128),
       ...(Object.hasOwn(row, 'status') ? { status: safeString(row.status, 128) } : {}),

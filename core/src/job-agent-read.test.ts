@@ -146,6 +146,14 @@ test('bad pages and unsafe allowed values fail closed while unrelated host field
     { ...vacancy, ref: '../x' },
     { kind: 'queue', ref: 'q', title: 'x', status: 's', nextStep: 2 },
     { kind: 'rules', ref: 'r', ruleVersion: 0, recordKind: 'mail', category: 'x' },
+    { kind: 'rules', ref: 'r', ruleVersion: -1, recordKind: 'mail', category: 'x' },
+    { kind: 'rules', ref: 'r', ruleVersion: 1.5, recordKind: 'mail', category: 'x' },
+    { kind: 'rules', ref: 'r', ruleVersion: Number.MAX_SAFE_INTEGER + 1, recordKind: 'mail', category: 'x' },
+    { kind: 'rules', ref: 'r', ruleVersion: '', recordKind: 'mail', category: 'x' },
+    { kind: 'rules', ref: 'r', ruleVersion: ' a', recordKind: 'mail', category: 'x' },
+    { kind: 'rules', ref: 'r', ruleVersion: 'a/b', recordKind: 'mail', category: 'x' },
+    { kind: 'rules', ref: 'r', ruleVersion: 'a\0b', recordKind: 'mail', category: 'x' },
+    { kind: 'rules', ref: 'r', ruleVersion: 'v'.repeat(129), recordKind: 'mail', category: 'x' },
     { kind: 'rules', ref: 'r', ruleVersion: 1, recordKind: ['mail'], category: 'x' },
     { kind: 'mail', ref: 'm', title: 'x', direction: ['incoming'], updatedAt: null },
     { kind: 'mail', ref: 'm', title: 'x', direction: 'incoming', updatedAt: 'yesterday' },
@@ -172,6 +180,35 @@ test('bad pages and unsafe allowed values fail closed while unrelated host field
   });
   f.hooks.listReply = page([accessor]);
   assert.deepEqual(await dispatchJobAgentRead(req({ action: 'list', collection: 'vacancy' }), f.ports), { ok: false, code: 'unavailable' });
+});
+
+test('rule versions preserve exact legacy integers and opaque strings across list/get', async () => {
+  const versions: (number | string)[] = [1, 'v1', '01', '1'];
+  const rows = versions.map((ruleVersion, index) => ({
+    kind: 'rules',
+    ref: `rule-${index}`,
+    ruleVersion,
+    recordKind: 'vacancy',
+    category: 'version-check',
+  }));
+  const f = fixture();
+  f.hooks.listReply = page(rows);
+  const listed = await dispatchJobAgentRead(req({ action: 'list', collection: 'rules' }), f.ports);
+  assert.deepEqual(listed, {
+    ok: true,
+    rows,
+    next: null,
+    truncated: false,
+  });
+  for (const [index, row] of rows.entries()) {
+    f.hooks.getReply = row;
+    assert.deepEqual(await dispatchJobAgentRead(req({ action: 'get', ref: `rule-${index}` }), f.ports), {
+      ok: true,
+      rows: [row],
+      next: null,
+      truncated: false,
+    });
+  }
 });
 
 test('adapter read forwards exact host-issued values and accepts only safe operation and page', async () => {
