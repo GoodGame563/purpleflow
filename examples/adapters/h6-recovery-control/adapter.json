@@ -1,0 +1,156 @@
+{
+  "protocol": 1,
+  "id": "h6-recovery-control",
+  "version": "1.0.1",
+  "title": "ACCEPT-06: локальный контроль восстановления",
+  "runtime": "node",
+  "entry": "adapter.cjs",
+  "files": [
+    "adapter.cjs",
+    "endpoint.cjs"
+  ],
+  "args": [],
+  "dependencies": [],
+  "secretNames": [],
+  "config": {
+    "type": "object",
+    "properties": {
+      "endpointRoot": {
+        "type": "string",
+        "title": "Папка локального контрольного адресата"
+      }
+    },
+    "required": [
+      "endpointRoot"
+    ],
+    "additionalProperties": false
+  },
+  "operations": [
+    {
+      "id": "reply",
+      "title": "Контрольная запись со сверкой",
+      "access": "write",
+      "capability": "site.reply",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": "string",
+            "title": "Метка контрольного запроса"
+          },
+          "behavior": {
+            "type": "string",
+            "title": "Контрольный исход",
+            "enum": [
+              "complete",
+              "hold-after-accepted",
+              "status-unavailable",
+              "pending"
+            ]
+          }
+        },
+        "required": [
+          "text",
+          "behavior"
+        ]
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "receipt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "receipt"
+        ],
+        "additionalProperties": false
+      },
+      "secrets": {
+        "preflight": [],
+        "execute": [],
+        "status": []
+      },
+      "timeoutMs": 60000,
+      "retry": {
+        "intervalMs": 1000,
+        "limit": 0
+      },
+      "status": true,
+      "events": [
+        "sent",
+        "accepted",
+        "started"
+      ],
+      "idempotency": "key",
+      "cancelOperation": null,
+      "artifacts": [
+        "receipt"
+      ]
+    },
+    {
+      "id": "reply-no-status",
+      "title": "Контрольная запись без сверки",
+      "access": "write",
+      "capability": "site.reply",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": "string",
+            "title": "Метка контрольного запроса"
+          },
+          "behavior": {
+            "type": "string",
+            "title": "Контрольный исход",
+            "enum": [
+              "complete",
+              "hold-after-accepted",
+              "status-unavailable",
+              "pending"
+            ]
+          }
+        },
+        "required": [
+          "text",
+          "behavior"
+        ]
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "receipt": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "receipt"
+        ],
+        "additionalProperties": false
+      },
+      "secrets": {
+        "preflight": [],
+        "execute": [],
+        "status": []
+      },
+      "timeoutMs": 60000,
+      "retry": {
+        "intervalMs": 1000,
+        "limit": 0
+      },
+      "status": false,
+      "events": [
+        "sent",
+        "accepted",
+        "started"
+      ],
+      "idempotency": "key",
+      "cancelOperation": null,
+      "artifacts": [
+        "receipt"
+      ]
+    }
+  ]
+}
