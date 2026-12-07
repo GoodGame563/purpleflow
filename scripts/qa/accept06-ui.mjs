@@ -319,6 +319,37 @@ async function navigate(page, repo) {
   await click(panel.getByRole('button', { name: 'Обновить подключения и историю', exact: true }));
   return panel;
 }
+// Page screenshot avoids Playwright's element stable/scroll wait in a hidden renderer.
+// These are ordinary real viewport frames; no stitching or DOM/layout replacement.
+async function captureFrame(page, article, file, block) {
+  const geometry = await article.evaluate((element, edge) => {
+    element.scrollIntoView({ block: edge, inline: 'nearest', behavior: 'instant' });
+    const box = element.getBoundingClientRect();
+    const target = { x: box.x, y: box.y, width: box.width, height: box.height };
+    const viewport = { width: globalThis.innerWidth, height: globalThis.innerHeight };
+    const clip = { left: 0, top: 0, right: viewport.width, bottom: viewport.height };
+    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+      const style = globalThis.getComputedStyle(parent),
+        rect = parent.getBoundingClientRect();
+      if (/hidden|clip|scroll|auto/.test(style.overflowX)) {
+        clip.left = Math.max(clip.left, rect.left + parent.clientLeft);
+        clip.right = Math.min(clip.right, rect.left + parent.clientLeft + parent.clientWidth);
+      }
+      if (/hidden|clip|scroll|auto/.test(style.overflowY)) {
+        clip.top = Math.max(clip.top, rect.top + parent.clientTop);
+        clip.bottom = Math.min(clip.bottom, rect.top + parent.clientTop + parent.clientHeight);
+      }
+    }
+    return {
+      target,
+      viewport,
+      clip,
+      fullTargetVisible: box.left >= clip.left && box.top >= clip.top && box.right <= clip.right && box.bottom <= clip.bottom,
+    };
+  }, block);
+  await page.screenshot({ path: file, animations: 'disabled' });
+  return { ...artifact(file), method: 'page.screenshot', scrollBlock: block, ...geometry };
+}
 async function inspect(app, page, checked, cycle) {
   const { handoff, rows, connections, out } = checked;
   const panel = await navigate(page, handoff.repo);
@@ -372,8 +403,6 @@ async function inspect(app, page, checked, cycle) {
     }
     await hidden(app, handoff.profileRoot);
     physicalDirectory(out);
-    const screenshot = path.join(out, `${cycle}-${item.id}.png`);
-    await article.screenshot({ path: screenshot, animations: 'disabled' });
     const observation = {
       id: item.id,
       key: item.key,
@@ -384,11 +413,16 @@ async function inspect(app, page, checked, cycle) {
       code: item.code,
       events: item.events.map(({ kind, at, externalId }) => ({ kind, at, externalId })),
       text,
+      call: actual.call,
       publicRowSha256: hash(JSON.stringify(row)),
-      screenshot: artifact(screenshot),
     };
-    fs.writeFileSync(path.join(out, `${cycle}-${item.id}.dom.json`), JSON.stringify(observation, null, 2));
-    observations.push(observation);
+    fs.writeFileSync(path.join(out, `${cycle}-${item.id}.dom.json`), JSON.stringify(observation, null, 2), { flag: 'wx' });
+    // The exact expanded details are already in the DOM proof. Fold only this normal UI disclosure.
+    await click(article.locator(':scope > details > summary'));
+    const frames = [await captureFrame(page, article, path.join(out, `${cycle}-${item.id}.png`), 'start')];
+    if (!frames[0].fullTargetVisible) frames.push(await captureFrame(page, article, path.join(out, `${cycle}-${item.id}-end.png`), 'end'));
+    fs.writeFileSync(path.join(out, `${cycle}-${item.id}.capture.json`), JSON.stringify(frames, null, 2), { flag: 'wx' });
+    observations.push({ ...observation, frames });
   }
   physicalDirectory(out);
   await page.screenshot({ path: path.join(out, `${cycle}-page.png`), fullPage: true, animations: 'disabled' });
@@ -427,6 +461,7 @@ async function run(input, checked) {
       eventIdsInDOM: false,
       startupBeforeWindowObserver: false,
       shutdownAfterLastWindowSnapshot: false,
+      osMainProcessExit: false,
     },
   };
   let app;
@@ -467,10 +502,10 @@ async function run(input, checked) {
         result.closeError = String(error);
       }
     }
-    result.finalShutdownConfirmed = !app;
-    // Also revalidate after shutdown on failure; never turn a failed final gate into PASS.
+    result.finalPlaywrightCloseResolved = !app;
+    // App.close resolves the Playwright wrapper; it is not an OS main-PID exit proof.
     try {
-      assert.equal(result.finalShutdownConfirmed, true, 'App shutdown unconfirmed');
+      assert.equal(result.finalPlaywrightCloseResolved, true, 'Playwright close unresolved');
       result.finalEvidence = check(input, checked, true).evidence;
     } catch (error) {
       result.state = 'STOP';
@@ -489,7 +524,7 @@ async function run(input, checked) {
     );
   }
 }
-function selfTest() {
+async function selfTest() {
   assert.equal(options(['--self-test']).selfTest, true);
   assert.throws(() => options(['--self-test', '--run']));
   assert.throws(() => options(['--run', '--handoff', 'h', '--seal', 's', '--artifacts', 'a', '--out', 'o']));
@@ -581,6 +616,52 @@ function selfTest() {
   fs.writeFileSync(proofFile, '{"value":"changed"}');
   assert.deepEqual(JSON.parse(bytes.toString('utf8')), { value: 'initial' }, 'Consume the same verified bytes');
   assert.throws(() => unchangedEvidence(evidenceFile(proofFile, bytes), artifact(proofFile)));
+  const captureCalls = [];
+  const fakePage = {
+    async screenshot(options) {
+      captureCalls.push(options);
+      fs.writeFileSync(options.path, 'pure fixture: not an image');
+    },
+  };
+  const dimensions = ['innerWidth', 'innerHeight', 'getComputedStyle'].map((key) => [
+    key,
+    Object.getOwnPropertyDescriptor(globalThis, key),
+  ]);
+  Object.assign(globalThis, { innerWidth: 800, innerHeight: 600, getComputedStyle: () => ({ overflowX: 'hidden', overflowY: 'auto' }) });
+  const fakeElement = {
+    parentElement: null,
+    scrollIntoView(options) {
+      captureCalls.push(options);
+    },
+    getBoundingClientRect: () => ({ x: 10, y: 30, left: 10, top: 30, right: 410, bottom: 130, width: 400, height: 100 }),
+  };
+  const fakeArticle = {
+    evaluate: async (callback, argument) => callback(fakeElement, argument),
+    screenshot: () => assert.fail('Element screenshot must not be used'),
+  };
+  try {
+    const frame = await captureFrame(fakePage, fakeArticle, path.join(regular, 'capture-pure.bin'), 'start');
+    assert.equal(frame.fullTargetVisible, true);
+    assert.equal(frame.method, 'page.screenshot');
+    assert.deepEqual(captureCalls[0], { block: 'start', inline: 'nearest', behavior: 'instant' });
+    assert.equal(captureCalls[1].animations, 'disabled');
+    fakeElement.parentElement = {
+      parentElement: null,
+      clientLeft: 0,
+      clientTop: 0,
+      clientWidth: 800,
+      clientHeight: 60,
+      getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    };
+    const clipped = await captureFrame(fakePage, fakeArticle, path.join(regular, 'capture-end-pure.bin'), 'end');
+    assert.equal(clipped.fullTargetVisible, false, 'Clipped target is not claimed complete');
+    assert.equal(clipped.clip.bottom, 60);
+  } finally {
+    for (const [key, descriptor] of dimensions) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
+  }
   console.log(
     'PASS: CLI, seven distinct keys, whitelist env, immutable evidence, new-window observer and physical directory controls; no SDK import/launch',
   );
@@ -588,7 +669,7 @@ function selfTest() {
 }
 
 const input = options(process.argv.slice(2));
-if (input.selfTest) selfTest();
+if (input.selfTest) await selfTest();
 else {
   const checked = check(input);
   if (input.run) await run(input, checked);
