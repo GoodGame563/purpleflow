@@ -4,6 +4,8 @@ import type { JobSourceOperationIdentity } from '../model/job-search-source-work
 import type { JobSourceReadPins } from '../model/job-search-qualification.js';
 import { validate } from '../adapters/schema.js';
 import { JobSourceQualificationError } from './job-source-descriptor.js';
+import { hashJobValue } from './job-search-documents.js';
+import type { SiteRule } from '../model/sites.js';
 
 const unavailable = (): never => {
   throw new JobSourceQualificationError('JOB_SOURCE_AUTHORITY_UNAVAILABLE');
@@ -66,6 +68,12 @@ export function jobReadDraft(
           ? 'recruiter-message'
           : null;
   if (!kind || identity.access !== 'read') return unavailable();
+  // The head is project-wide, so each supported read preserves the same complete default classification policy.
+  const rules: SiteRule[] = [
+    { id: 'source-vacancy', kind: 'vacancy', category: 'open', status: 'new' },
+    { id: 'source-recruiter-message', kind: 'recruiter-message', category: 'incoming', status: 'new' },
+    { id: 'source-mail', kind: 'mail', category: 'incoming', status: 'new' },
+  ];
   return {
     version: 2,
     name: 'Проверочное чтение источника',
@@ -87,8 +95,9 @@ export function jobReadDraft(
           accountId: identity.account.accountId,
           streamId: identity.streamId,
           job: {
-            ruleVersion: 'job-source-control-v1',
-            rules: [{ id: 'source', kind, category: kind === 'vacancy' ? 'open' : 'incoming', status: 'new' }],
+            // Versions are project-wide immutable identities; source/filters do not change the same rule content.
+            ruleVersion: `job-source-control-v1:${hashJobValue(rules)}`,
+            rules,
             qualification: structuredClone(pins),
           },
         },
