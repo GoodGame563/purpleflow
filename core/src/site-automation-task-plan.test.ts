@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { compileSiteTask, SiteTaskError } from './sites/automation-task-plan.js';
+import { compileSiteTask, parseSiteTaskInput, SiteTaskError } from './sites/automation-task-plan.js';
 
 const input = () => ({
   version: 1,
@@ -21,6 +21,12 @@ test('canonical retained inputs compile identically despite object key order, wi
   assert.match(a.directory, /^integrations\/site-[a-f0-9]{24}$/);
   assert.equal(a.testCommand, `node --test ${a.directory}/source.test.cjs`);
   assert.ok(a.prompt.includes('It grants no permissions'));
+  assert.ok(a.prompt.includes('include site-automation.json in manifest.files'));
+  assert.ok(
+    a.prompt.includes(
+      JSON.stringify({ version: 1, inputHash: a.inputHash, operations: [{ id: 'collect', script: 'sites/collect.json' }] }, null, 2),
+    ),
+  );
   for (const change of [
     { goal: 'A different goal' },
     { url: 'https://api.example.org/items' },
@@ -75,4 +81,17 @@ test('ambiguous, noncanonical or authority-bearing inputs are rejected before co
       () => compileSiteTask({ ...input(), ...change }),
       (e) => e instanceof SiteTaskError && e.code === 'INVALID' && e.message === 'INVALID',
     );
+});
+
+test('retained device-name operation IDs remain valid input but cannot produce an impossible package request', () => {
+  for (const id of ['aux', 'con', 'prn', 'nul', 'com1', 'lpt9']) {
+    const retained = parseSiteTaskInput({ ...input(), operations: [{ id, title: 'Collect', access: 'read' }] });
+    assert.equal(retained.operations[0].id, id);
+    assert.throws(
+      () => compileSiteTask(retained),
+      (error) => error instanceof SiteTaskError && error.code === 'NON_PORTABLE_OPERATION',
+    );
+  }
+  for (const id of ['auxiliary', 'console', 'com10', 'lpt0'])
+    assert.ok(compileSiteTask({ ...input(), operations: [{ id, title: 'Collect', access: 'read' }] }).prompt.includes(`sites/${id}.json`));
 });
