@@ -32,13 +32,18 @@ export function checkGlue() {
 
 export function assertSetup(checkpoint) {
   assert.equal(checkpoint.phase, 'setup');
+  assert.equal(checkpoint.phaseClaimed, true);
   assert.equal(checkpoint.state, 'PASS');
   assert.equal(checkpoint.root, pins.root);
   assert.equal(checkpoint.build, '220ad98a2572d930902a478d1299c98727f7db1f');
-  assert.equal(checkpoint.exit?.state, 'observed');
-  assert.equal(checkpoint.exit.code, 0);
-  assert.equal(checkpoint.exit.signal, null);
   assert.equal(checkpoint.exit.close, 'fulfilled');
+  assert.equal(checkpoint.exit.main?.state, 'not-running-observed');
+  assert.ok(Number.isSafeInteger(checkpoint.exit.main.pid) && checkpoint.exit.main.pid > 0);
+  assert.equal(checkpoint.exit.main.exitCode, null);
+  assert.equal(checkpoint.exit.wrapper?.state, 'observed');
+  assert.ok(Number.isSafeInteger(checkpoint.exit.wrapper.pid) && checkpoint.exit.wrapper.pid > 0);
+  assert.equal(checkpoint.exit.wrapper.code, 0);
+  assert.equal(checkpoint.exit.wrapper.signal, null);
   for (const key of ['projectId', 'connectionId']) assert.equal(typeof checkpoint.scope?.[key], 'string');
   assert.equal(typeof checkpoint.scope.source?.id, 'string');
   assert.ok(Number.isSafeInteger(checkpoint.scope.source.version) && checkpoint.scope.source.version >= 1);
@@ -46,38 +51,62 @@ export function assertSetup(checkpoint) {
   assert.ok(checkpoint.scope.selected.every((row) => typeof row.optionId === 'string' && row.optionId.length > 0));
 }
 
-/** Subscribe before close so a synchronous exit cannot be lost. Close acknowledgement alone never proves exit. */
-export async function closeObserved(app, waitMs = 30000) {
+/** Wrapper exit and actual main PID are different Windows observations; signal 0 never terminates a process. */
+export async function closeObserved(app, waitMs = 30000, exists = (pid) => process.kill(pid, 0)) {
   const child = app.process();
-  let state = { state: 'unverified', close: 'pending', code: null, signal: null };
+  const state = {
+    close: 'pending',
+    wrapper: { pid: child.pid, state: 'unverified', code: null, signal: null },
+    main: { pid: null, state: 'unverified', exitCode: null },
+  };
   let resolveExit;
   const exited = new Promise((resolve) => {
     resolveExit = resolve;
   });
   const onExit = (code, signal) => {
-    state = { ...state, state: 'observed', code, signal };
+    state.wrapper = { pid: child.pid, state: 'observed', code, signal };
     resolveExit();
   };
   child.once('exit', onExit);
   if (child.exitCode !== null || child.signalCode !== null) onExit(child.exitCode, child.signalCode);
-  const close = Promise.resolve()
-    .then(() => app.close())
-    .then(
-      () => {
-        state = { ...state, close: 'fulfilled' };
-      },
-      () => {
-        state = { ...state, close: 'rejected' };
-      },
-    );
-  let timer;
+  let timer,
+    elapsed = false;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      elapsed = true;
+      resolve(null);
+    }, waitMs);
+  });
   try {
-    await Promise.race([
-      Promise.all([close, exited]),
-      new Promise((resolve) => {
-        timer = setTimeout(resolve, waitMs);
-      }),
+    const pid = await Promise.race([
+      Promise.resolve()
+        .then(() => app.evaluate(() => process.pid))
+        .catch(() => null),
+      timeout,
     ]);
+    if (Number.isSafeInteger(pid) && pid > 0) state.main.pid = pid;
+    const close = Promise.resolve()
+      .then(() => app.close())
+      .then(
+        () => {
+          state.close = 'fulfilled';
+        },
+        () => {
+          state.close = 'rejected';
+        },
+      );
+    await Promise.race([Promise.all([close, exited]), timeout]);
+    if (state.main.pid !== null) {
+      for (;;) {
+        try {
+          state.main.state = exists(state.main.pid) === true ? 'running-observed' : 'unverified';
+        } catch (error) {
+          state.main.state = error.code === 'ESRCH' ? 'not-running-observed' : 'unverified';
+        }
+        if (state.main.state !== 'running-observed' || elapsed) break;
+        await new Promise((resolve) => setTimeout(resolve, Math.min(100, waitMs)));
+      }
+    }
   } finally {
     clearTimeout(timer);
     child.removeListener('exit', onExit);
@@ -116,14 +145,14 @@ function prepareFiles() {
   return runGit('rev-parse', 'HEAD');
 }
 
-function agentEvidence(result) {
+export function agentEvidence(result, io = fs, ownProfile = profile) {
   if (!result?.answerId) return { state: 'unavailable' };
   const principal = `jobs:${result.chatId}:${result.answerId}`;
-  const directory = path.join(profile, 'adapters/operations');
-  const rows = fs
+  const directory = path.join(ownProfile, 'data/adapters/operations');
+  const rows = io
     .readdirSync(directory)
     .filter((name) => /^[a-f0-9-]{36}\.json$/i.test(name))
-    .map((name) => read(path.join(directory, name)))
+    .map((name) => JSON.parse(io.readFileSync(path.join(directory, name), 'utf8')))
     .filter((record) => record.row.context.source === 'agent' && record.row.context.principalId === principal)
     .map((record) => ({
       key: record.row.key,
@@ -141,11 +170,14 @@ function agentEvidence(result) {
   return { state: 'observed-profile-records-only', principal, rows };
 }
 
-export async function executePhase(phase) {
+export async function executePhase(phase, progress = { claimed: false }) {
   const checked = checkGlue(); // Critical sealed identities only; unchanged 1313-file SOURCE evidence is reused.
-  let checkpoint;
+  let checkpoint,
+    setupSha = null;
   if (phase === 'turn') {
-    checkpoint = read(setupFile);
+    const bytes = fs.readFileSync(setupFile);
+    checkpoint = JSON.parse(bytes.toString('utf8'));
+    setupSha = createHash('sha256').update(bytes).digest('hex');
     assertSetup(checkpoint);
   } else assert.equal(phase, 'setup');
   if (phase === 'setup') {
@@ -153,7 +185,8 @@ export async function executePhase(phase) {
     fs.mkdirSync(evidence);
   } // Exclusive: never reuse/reset a failed root.
   const startFile = path.join(evidence, `${phase}-start.json`);
-  write(startFile, { phase, root: pins.root, at: new Date().toISOString(), setupSha: checkpoint ? sha(setupFile) : null });
+  write(startFile, { phase, root: pins.root, at: new Date().toISOString(), setupSha });
+  progress.claimed = true;
   const record = (event) =>
     fs.appendFileSync(path.join(evidence, `${phase}-calls.jsonl`), JSON.stringify({ at: new Date().toISOString(), ...event }) + '\n');
   let app,
@@ -194,10 +227,18 @@ export async function executePhase(phase) {
       }
     }
   }
-  const closed = exit.state === 'observed' && exit.code === 0 && exit.signal === null && exit.close === 'fulfilled';
+  const closed =
+    exit.close === 'fulfilled' &&
+    exit.main?.state === 'not-running-observed' &&
+    exit.wrapper?.state === 'observed' &&
+    Number.isSafeInteger(exit.wrapper.pid) &&
+    exit.wrapper.pid > 0 &&
+    exit.wrapper.code === 0 &&
+    exit.wrapper.signal === null;
   const pass = !failure && closed && (phase === 'setup' || (result?.state === 'completed' && !result.stopIssued));
   const output = {
     phase,
+    phaseClaimed: progress.claimed,
     root: pins.root,
     build: checked.build,
     head,
@@ -220,6 +261,16 @@ export async function executePhase(phase) {
   return output;
 }
 
+export async function runPhase(phase, execute = executePhase) {
+  const progress = { claimed: false };
+  try {
+    const output = await execute(phase, progress);
+    return { phase, state: output.state, phaseClaimed: progress.claimed, exit: output.exit };
+  } catch {
+    return { phase, state: 'STOP_UNVERIFIED', phaseClaimed: progress.claimed, exit: 'unverified', repeatAuthorized: false };
+  }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
   if (!args.length || (args.length === 1 && args[0] === '--check')) console.log(JSON.stringify(checkGlue(), null, 2));
@@ -229,13 +280,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       args.length === 3 && ['--setup', '--turn'].includes(args[0]) && args[1] === '--root-go' && args[2] === phase,
       'Use only the separately approved exact --setup --root-go setup or --turn --root-go turn command',
     );
-    try {
-      const output = await executePhase(phase);
-      console.log(JSON.stringify({ phase, state: output.state, exit: output.exit }));
-      process.exitCode = output.state === 'STOP' ? 1 : 0;
-    } catch {
-      console.log(JSON.stringify({ phase, state: 'STOP_BEFORE_PHASE', exit: 'unverified', repeatAuthorized: false }));
-      process.exitCode = 1;
-    }
+    const output = await runPhase(phase);
+    console.log(JSON.stringify(output));
+    process.exitCode = ['PASS', 'OBSERVED'].includes(output.state) ? 0 : 1;
   }
 }
