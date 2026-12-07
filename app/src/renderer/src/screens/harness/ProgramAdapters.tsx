@@ -15,7 +15,7 @@ import { bridge, cleanErr } from '../../lib/api';
 import { SchemaForm } from './SchemaForm';
 import { adapterDiagnostic } from './program-adapter-diagnostics';
 import { AdapterSecretForm } from './AdapterSecretForm';
-import { OperationRecovery } from './OperationRecovery';
+import { OperationRecovery, operationReconciliationAvailability } from './OperationRecovery';
 import { runOperationAction } from './operation-recovery-action';
 
 const diagnostics: Record<string, string> = {
@@ -555,79 +555,89 @@ export function ProgramAdapters({
         <h3>История операций</h3>
         {!history.length && <p className="harness-meta">Операций пока нет. Preflight не выполняет действие.</p>}
         <div className="adapter-history">
-          {history.map((row) => (
-            <article key={row.key} className="adapter-history-row">
-              <strong>
-                {row.call.operation} · {stateTitles[row.state]}
-              </strong>
-              <p className="harness-meta">
-                Ключ {row.key} · ревизия {row.call.revision} · источник {row.context.source}
-              </p>
-              {row.code && <p role="status">{diagnostic(row.code)}</p>}
-              <OperationRecovery
-                row={row}
-                connection={connections.find((connection) => connection.record.connectionId === row.call.connectionId)}
-              />
-              {row.output !== undefined && <pre aria-label={`Результат ${row.key}`}>{JSON.stringify(row.output, null, 2)}</pre>}
-              <details>
-                <summary>Точный вход и область операции</summary>
-                <pre>
-                  {JSON.stringify(
-                    {
-                      call: row.call,
-                      connection: connections.find((connection) => connection.record.connectionId === row.call.connectionId)?.record,
-                      facts: row.facts,
-                      context: row.context,
-                      externalId: row.externalId,
-                      url: row.url,
-                      artifactIds: row.artifactIds,
-                    },
-                    null,
-                    2,
+          {history.map((row) => {
+            const rowConnection = connections.find(
+              (connection) => connection.record.connectionId === row.call.connectionId && connection.record.revision === row.call.revision,
+            );
+            const reconciliationUnavailable = operationReconciliationAvailability(row, rowConnection) !== 'available';
+            return (
+              <article key={row.key} className="adapter-history-row">
+                <strong>
+                  {row.call.operation} · {stateTitles[row.state]}
+                </strong>
+                <p className="harness-meta">
+                  Ключ {row.key} · ревизия {row.call.revision} · источник {row.context.source}
+                </p>
+                {row.code && <p role="status">{diagnostic(row.code)}</p>}
+                <OperationRecovery row={row} connection={rowConnection} />
+                {row.output !== undefined && <pre aria-label={`Результат ${row.key}`}>{JSON.stringify(row.output, null, 2)}</pre>}
+                <details>
+                  <summary>Точный вход и область операции</summary>
+                  <pre>
+                    {JSON.stringify(
+                      {
+                        call: row.call,
+                        connection: rowConnection?.record,
+                        facts: row.facts,
+                        context: row.context,
+                        externalId: row.externalId,
+                        url: row.url,
+                        artifactIds: row.artifactIds,
+                      },
+                      null,
+                      2,
+                    )}
+                  </pre>
+                </details>
+                <div className="harness-schedule-actions">
+                  {row.context.source !== 'stage' && row.state === 'ask' && (
+                    <>
+                      <Button
+                        tone="approve"
+                        disabled={
+                          !connections.some(
+                            (connection) =>
+                              connection.record.connectionId === row.call.connectionId &&
+                              connection.record.revision === row.call.revision &&
+                              connection.record.trusted &&
+                              !connection.record.revoked,
+                          )
+                        }
+                        onClick={() => act(row, 'approve')}
+                      >
+                        Разрешить эту отправку
+                      </Button>
+                      <Button tone="danger" onClick={() => act(row, 'deny')}>
+                        Отклонить
+                      </Button>
+                    </>
                   )}
-                </pre>
-              </details>
-              <div className="harness-schedule-actions">
-                {row.context.source !== 'stage' && row.state === 'ask' && (
-                  <>
+                  {row.context.source !== 'stage' && ['unknown', 'pending', 'absent'].includes(row.state) && (
                     <Button
-                      tone="approve"
-                      disabled={
-                        !connections.some(
-                          (connection) =>
-                            connection.record.connectionId === row.call.connectionId &&
-                            connection.record.revision === row.call.revision &&
-                            connection.record.trusted &&
-                            !connection.record.revoked,
-                        )
-                      }
-                      onClick={() => act(row, 'approve')}
+                      disabled={reconciliationUnavailable}
+                      onClick={() => {
+                        if (operationReconciliationAvailability(row, rowConnection) === 'available') void act(row, 'reconcile');
+                      }}
                     >
-                      Разрешить эту отправку
+                      Сверить статус
                     </Button>
-                    <Button tone="danger" onClick={() => act(row, 'deny')}>
-                      Отклонить
-                    </Button>
-                  </>
-                )}
-                {row.context.source !== 'stage' && ['unknown', 'pending', 'absent'].includes(row.state) && (
-                  <Button onClick={() => act(row, 'reconcile')}>Сверить статус</Button>
-                )}
-                {row.context.source !== 'stage' && ['failed', 'absent'].includes(row.state) && (
-                  <Button onClick={() => act(row, 'retry')}>Проверить безопасный повтор</Button>
-                )}
-                {row.context.source === 'stage' && ['ask', 'unknown', 'pending', 'absent', 'failed'].includes(row.state) && (
-                  <p className="harness-meta">
-                    Операция принадлежит этапу. Отдельные повтор и сверка из этой истории пока недоступны; при неизвестном исходе новый цикл
-                    заблокирован.
-                  </p>
-                )}
-                {['queued', 'dispatching', 'pending', 'unknown'].includes(row.state) && (
-                  <Button onClick={() => act(row, 'stop')}>Остановить локальную работу</Button>
-                )}
-              </div>
-            </article>
-          ))}
+                  )}
+                  {row.context.source !== 'stage' && ['failed', 'absent'].includes(row.state) && (
+                    <Button onClick={() => act(row, 'retry')}>Проверить безопасный повтор</Button>
+                  )}
+                  {row.context.source === 'stage' && ['ask', 'unknown', 'pending', 'absent', 'failed'].includes(row.state) && (
+                    <p className="harness-meta">
+                      Операция принадлежит этапу. Отдельные повтор и сверка из этой истории пока недоступны; при неизвестном исходе новый
+                      цикл заблокирован.
+                    </p>
+                  )}
+                  {['queued', 'dispatching', 'pending', 'unknown'].includes(row.state) && (
+                    <Button onClick={() => act(row, 'stop')}>Остановить локальную работу</Button>
+                  )}
+                </div>
+              </article>
+            );
+          })}
         </div>
       </fieldset>
     </section>

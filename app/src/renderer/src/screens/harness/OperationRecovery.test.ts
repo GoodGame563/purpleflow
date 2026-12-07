@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { AdapterOperationRow, ProgramAdapterConnection } from '@purpleflow/core';
-import { OperationRecovery, operationRecovery } from './OperationRecovery';
+import { OperationRecovery, operationReconciliationAvailability, operationRecovery } from './OperationRecovery';
 import { runOperationAction } from './operation-recovery-action';
 
 const row: AdapterOperationRow = {
@@ -70,6 +70,25 @@ test('revoked or unsupported status presents an operation-bound manual next step
   const unsupported = operationRecovery({ ...row, code: 'STATUS_UNAVAILABLE' }, connection);
   assert.match(unsupported?.next ?? '', /вручную/);
   assert.doesNotMatch(unsupported?.next ?? '', /Нажмите «Сверить статус»/);
+});
+
+test('reconciliation action matches the saved connection and status facts', () => {
+  assert.equal(operationReconciliationAvailability(row, connection), 'available');
+  assert.equal(operationReconciliationAvailability(row, undefined), 'connection-unavailable');
+  assert.equal(
+    operationReconciliationAvailability(row, { ...connection, record: { ...connection.record, revision: 'r2' } }),
+    'connection-unavailable',
+  );
+  const mismatchedRevision = operationRecovery(row, { ...connection, record: { ...connection.record, revision: 'r2' } });
+  assert.match(mismatchedRevision?.reason ?? '', /сохранённой ревизии недоступно/);
+  assert.doesNotMatch(mismatchedRevision?.next ?? '', /Нажмите «Сверить статус»/);
+  assert.equal(operationReconciliationAvailability(row, { ...connection, record: { ...connection.record, revoked: true } }), 'revoked');
+  assert.equal(operationReconciliationAvailability(row, { ...connection, record: { ...connection.record, trusted: false } }), 'revoked');
+  assert.equal(
+    operationReconciliationAvailability(row, { ...connection, manifest: { operations: [{ id: 'reply', status: false }] } }),
+    'status-unavailable',
+  );
+  assert.equal(operationReconciliationAvailability({ ...row, code: 'STATUS_UNAVAILABLE' }, connection), 'status-unavailable');
 });
 
 test('Ask renders the exact operation, destination and input after a saved row is restored', () => {
