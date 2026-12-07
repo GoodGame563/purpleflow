@@ -5,11 +5,13 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { EventEmitter } from 'node:events';
 
 const source = '220ad98a2572d930902a478d1299c98727f7db1f';
 const product = 'D:/CodexAcceptance/h06-api-hidden-build-220ad98/product';
 const sealSha256 = 'a947b45574082fb522a1df619a5fead4813605cb50709cff20ee7357ea4ebe22';
 const artifactsSha256 = '9438495951c0b44df2ce607916b6429d080b18e866e847adca8647d876acd1e7';
+const git = { path: 'C:/Program Files/Git/cmd/git.exe', sha256: '055d45062709673dae69f5de1e46b8279aa77a5807c07171d70aa54f9c8cb0d3' };
 const stateTitles = {
   succeeded: 'Получен проверенный результат',
   denied: 'Отклонено владельцем',
@@ -27,7 +29,6 @@ const requiredCases = {
   revoked: 'unknown',
 };
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
-const json = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const samePath = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 function within(root, file) {
   const relative = path.relative(root, file);
@@ -43,6 +44,64 @@ function verifiedFile(file, digest, size) {
 function artifact(file) {
   const bytes = fs.readFileSync(file);
   return { path: file, size: bytes.length, sha256: hash(bytes) };
+}
+function physicalDirectory(directory) {
+  assert.ok(fs.lstatSync(directory).isDirectory(), `Expected physical directory: ${directory}`);
+  assert.ok(samePath(fs.realpathSync.native(directory), directory), `Directory redirects: ${directory}`);
+  return path.resolve(directory);
+}
+function physicalParent(directory) {
+  let parent = path.resolve(directory);
+  while (!fs.existsSync(parent)) {
+    const next = path.dirname(parent);
+    assert.notEqual(next, parent, 'No existing output parent');
+    parent = next;
+  }
+  return physicalDirectory(parent);
+}
+function outputDirectory(out, root, profile, exists) {
+  assert.match(out, /^[DF]:[\\/]/i);
+  assert.ok(!samePath(out, root) && !within(profile, out) && !within(product, out) && !within(out, root));
+  assert.equal(fs.existsSync(out), exists, exists ? 'Output disappeared' : 'Use a fresh output directory; no overwrites');
+  physicalParent(out);
+  if (exists) physicalDirectory(out);
+}
+function makeDirectory(directory) {
+  physicalParent(directory);
+  fs.mkdirSync(directory, { recursive: true });
+  physicalDirectory(directory);
+}
+function launchEnvironment(root, runtimeTemp, nodePath) {
+  const home = path.join(root, 'home');
+  return {
+    SystemRoot: 'C:\\Windows',
+    WINDIR: 'C:\\Windows',
+    COMSPEC: 'C:\\Windows\\System32\\cmd.exe',
+    PATH: [path.dirname(nodePath), path.dirname(git.path), 'C:\\Windows\\System32'].join(';'),
+    PATHEXT: '.COM;.EXE;.BAT;.CMD',
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: home,
+    LOCALAPPDATA: home,
+    TEMP: runtimeTemp,
+    TMP: runtimeTemp,
+    GIT_CONFIG_GLOBAL: path.join(runtimeTemp, 'empty.gitconfig'),
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_OPTIONAL_LOCKS: '0',
+    PURPLEFLOW_USER_DATA: path.join(root, 'profile'),
+    PURPLEFLOW_HIDDEN: '1',
+    PURPLEFLOW_E2E_NATIVE_BACKGROUND: '1',
+    PURPLEFLOW_MUTE: '1',
+    PURPLEFLOW_CHAT_BROWSER: 'off',
+    ELECTRON_DISABLE_SECURITY_WARNINGS: '1',
+  };
+}
+function evidenceFile(file, bytes) {
+  return { path: path.resolve(file), size: bytes.length, sha256: hash(bytes) };
+}
+function unchangedEvidence(initial, fresh) {
+  assert.deepEqual(fresh, initial, 'Initial handoff/public projections changed');
 }
 function options(args) {
   const result = { run: false, selfTest: false };
@@ -75,6 +134,8 @@ function validateCases(cases, rows, connections) {
   assert.ok(Array.isArray(connections));
   assert.equal(new Set(cases.map((item) => item.id)).size, cases.length);
   assert.equal(new Set(rows.map((item) => item.key)).size, rows.length);
+  assert.equal(new Set(cases.map((item) => item.key)).size, cases.length, 'Case operation keys must be distinct');
+  assert.deepEqual(new Set(cases.map((item) => item.key)), new Set(rows.map((item) => item.key)), 'Cases must cover every exact row');
   for (const item of cases) {
     assert.ok(Object.hasOwn(requiredCases, item.id), `Unexpected case ${item.id}`);
     assert.equal(item.state, requiredCases[item.id]);
@@ -102,16 +163,21 @@ function validateCases(cases, rows, connections) {
     if (item.id === 'revoked') assert.equal(connection.record.revoked, true);
   }
 }
-function check(input) {
-  const handoff = json(input.handoff);
+function check(input, baseline, outputExists = false) {
+  const handoffBytes = fs.readFileSync(input.handoff);
+  const handoffEvidence = evidenceFile(input.handoff, handoffBytes);
+  if (baseline) unchangedEvidence(baseline.evidence.handoff, handoffEvidence);
+  const handoff = JSON.parse(handoffBytes.toString('utf8'));
   assert.equal(handoff.version, 1);
   assert.equal(handoff.state, 'PASS', 'API actor must pass first');
   assert.equal(handoff.workerClosed, true, 'Never share a live worker profile');
   assert.equal(handoff.gui, false, 'Expected backend-only actor handoff');
-  const root = fs.realpathSync(handoff.root);
+  const root = physicalDirectory(handoff.root);
   assert.match(root, /^[DF]:[\\/]/i, 'QA root must be on D:/F:');
   assert.ok(samePath(handoff.profileRoot, path.join(root, 'profile')), 'Exact actor profile, no relocation');
   assert.ok(samePath(handoff.dataDir, path.join(handoff.profileRoot, 'data')));
+  const profile = physicalDirectory(handoff.profileRoot);
+  physicalDirectory(handoff.dataDir);
   assert.ok(within(root, fs.realpathSync(handoff.repo)), 'Actor project must belong to this fresh QA root');
   assert.ok(samePath(handoff.pins.product, product));
   assert.ok(samePath(handoff.buildRoot, product));
@@ -125,6 +191,7 @@ function check(input) {
   assert.equal(seal.source.commit, source);
   assert.ok(samePath(seal.product, product));
   for (const runtime of [seal.node, seal.electron, seal.native]) verifiedFile(runtime.path, runtime.sha256, runtime.size);
+  verifiedFile(git.path, git.sha256);
   assert.ok(samePath(process.execPath, seal.node.path), 'Run with the Node executable pinned by the build seal');
   assert.ok(samePath(seal.artifactIndex.path, input.artifacts));
   assert.equal(seal.artifactIndex.sha256.toLowerCase(), hash(artifactsBytes));
@@ -146,22 +213,23 @@ function check(input) {
     total += artifact.size;
   }
   assert.equal(artifacts.totalBytes, total);
-  for (const projection of [handoff.publicRows, handoff.publicConnections]) {
+  const projectionBytes = [handoff.publicRows, handoff.publicConnections].map((projection) => {
     assert.ok(within(root, fs.realpathSync(projection.file)), 'Public projection must stay inside actor QA root');
-    verifiedFile(projection.file, projection.sha256);
-  }
-  const rows = json(handoff.publicRows.file);
-  const connections = json(handoff.publicConnections.file);
+    return verifiedFile(projection.file, projection.sha256);
+  });
+  const evidence = {
+    handoff: handoffEvidence,
+    rows: evidenceFile(handoff.publicRows.file, projectionBytes[0]),
+    connections: evidenceFile(handoff.publicConnections.file, projectionBytes[1]),
+  };
+  if (baseline) unchangedEvidence(baseline.evidence, evidence);
+  const [rows, connections] = projectionBytes.map((bytes) => JSON.parse(bytes.toString('utf8')));
   validateCases(handoff.cases, rows, connections);
-  const profile = fs.realpathSync(handoff.profileRoot);
-  assert.ok(samePath(profile, handoff.profileRoot), 'Actor profile cannot redirect');
   assert.equal(fs.readFileSync(path.join(profile, 'background-profile-id'), 'utf8').trim(), handoff.profileId);
   assert.match(handoff.profileId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
   const out = path.resolve(input.out);
-  assert.match(out, /^[DF]:[\\/]/i);
-  assert.ok(!samePath(out, root) && !within(profile, out) && !within(product, out) && !within(out, root));
-  assert.equal(fs.existsSync(out), false, 'Use a fresh output directory; no overwrites');
-  return { handoff, rows, connections, out, electronPath: seal.electron.path, sealSha256: hash(fs.readFileSync(input.seal)) };
+  outputDirectory(out, root, profile, outputExists);
+  return { handoff, rows, connections, out, evidence, nodePath: seal.node.path, electronPath: seal.electron.path, sealSha256 };
 }
 
 // DOM events only, no Playwright desktop mouse/keyboard, BrowserWindow.show/focus or Core mutation.
@@ -178,17 +246,40 @@ async function click(locator) {
   assert.equal(await locator.isEnabled(), true);
   await locator.evaluate((element) => element.click());
 }
+// Installed as the earliest main-process evaluate after launch resolves, before firstWindow().
+// Startup before this boundary and events during process shutdown are not observable retroactively.
+function beginWindowObservation({ app: electronApp, BrowserWindow }) {
+  if (globalThis.__accept06WindowObservation) throw new Error('Window observer already installed');
+  const observation = {
+    startedAt: new Date().toISOString(),
+    startupBeforeBoundaryObserved: false,
+    shutdownAfterLastSnapshotObserved: false,
+    attached: [],
+    events: [],
+  };
+  globalThis.__accept06WindowObservation = observation;
+  const observed = new WeakSet();
+  const attach = (win, existedAtBoundary) => {
+    if (observed.has(win)) return;
+    observed.add(win);
+    observation.attached.push({
+      id: win.id,
+      attachedAt: new Date().toISOString(),
+      existedAtBoundary,
+      visible: win.isVisible(),
+      focused: win.isFocused(),
+    });
+    for (const kind of ['show', 'focus']) win.on(kind, () => observation.events.push({ id: win.id, kind, at: new Date().toISOString() }));
+  };
+  electronApp.on('browser-window-created', (_event, win) => attach(win, false));
+  for (const win of BrowserWindow.getAllWindows()) attach(win, true);
+  return observation;
+}
 async function hidden(app, expectedProfile) {
   const state = await app.evaluate(({ app: electronApp, BrowserWindow }, profile) => {
-    globalThis.__accept06WindowEvents ??= [];
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.__accept06Observed) {
-        win.__accept06Observed = true;
-        win.on('show', () => globalThis.__accept06WindowEvents.push({ id: win.id, kind: 'show' }));
-        win.on('focus', () => globalThis.__accept06WindowEvents.push({ id: win.id, kind: 'focus' }));
-      }
-    }
+    if (!globalThis.__accept06WindowObservation) throw new Error('Missing window observer');
     return {
+      snapshotAt: new Date().toISOString(),
       platform: process.platform,
       packaged: electronApp.isPackaged,
       profile: electronApp.getPath('userData'),
@@ -196,7 +287,7 @@ async function hidden(app, expectedProfile) {
       hidden: process.env.PURPLEFLOW_HIDDEN,
       nativeBackground: process.env.PURPLEFLOW_E2E_NATIVE_BACKGROUND,
       windows: BrowserWindow.getAllWindows().map((win) => ({ id: win.id, visible: win.isVisible(), focused: win.isFocused() })),
-      events: globalThis.__accept06WindowEvents,
+      observation: globalThis.__accept06WindowObservation,
     };
   }, expectedProfile);
   assert.equal(state.platform, 'win32');
@@ -209,7 +300,11 @@ async function hidden(app, expectedProfile) {
     state.windows.every((win) => !win.visible && !win.focused),
     'A window became visible/focused',
   );
-  assert.deepEqual(state.events, [], 'No window show/focus events permitted');
+  assert.ok(
+    state.observation.attached.every((win) => !win.visible && !win.focused),
+    'A window was visible/focused at attachment',
+  );
+  assert.deepEqual(state.observation.events, [], 'No window show/focus events permitted inside the observed interval');
   return state;
 }
 async function navigate(page, repo) {
@@ -276,6 +371,7 @@ async function inspect(app, page, checked, cycle) {
       assert.ok(text.includes('Подключение отозвано'));
     }
     await hidden(app, handoff.profileRoot);
+    physicalDirectory(out);
     const screenshot = path.join(out, `${cycle}-${item.id}.png`);
     await article.screenshot({ path: screenshot, animations: 'disabled' });
     const observation = {
@@ -294,6 +390,7 @@ async function inspect(app, page, checked, cycle) {
     fs.writeFileSync(path.join(out, `${cycle}-${item.id}.dom.json`), JSON.stringify(observation, null, 2));
     observations.push(observation);
   }
+  physicalDirectory(out);
   await page.screenshot({ path: path.join(out, `${cycle}-page.png`), fullPage: true, animations: 'disabled' });
   return { observations, hidden: await hidden(app, handoff.profileRoot) };
 }
@@ -303,35 +400,17 @@ async function run(input, checked) {
   const { _electron } = require('@playwright/test');
   const executablePath = require('electron');
   assert.ok(samePath(executablePath, checked.electronPath), 'Use the exact sealed Electron executable');
-  fs.mkdirSync(checked.out, { recursive: true });
+  makeDirectory(checked.out);
   const runtimeTemp = path.join(checked.out, 'runtime-temp');
-  fs.mkdirSync(runtimeTemp);
-  const env = { ...process.env };
-  for (const name of [
-    'PURPLEFLOW_E2E_SHOW',
-    'PURPLEFLOW_CAPTURE',
-    'ELECTRON_RUN_AS_NODE',
-    'ELECTRON_RENDERER_URL',
-    'PURPLEFLOW_E2E_PLAIN_STORAGE',
-  ])
-    delete env[name];
-  Object.assign(env, {
-    TEMP: runtimeTemp,
-    TMP: runtimeTemp,
-    NODE_COMPILE_CACHE: path.join(runtimeTemp, 'node-compile-cache'),
-    PURPLEFLOW_USER_DATA: checked.handoff.profileRoot,
-    PURPLEFLOW_HIDDEN: '1',
-    PURPLEFLOW_E2E_NATIVE_BACKGROUND: '1',
-    PURPLEFLOW_MUTE: '1',
-    PURPLEFLOW_CHAT_BROWSER: 'off',
-    ELECTRON_DISABLE_SECURITY_WARNINGS: '1',
-  });
+  makeDirectory(runtimeTemp);
+  makeDirectory(path.join(checked.handoff.root, 'home'));
+  fs.writeFileSync(path.join(runtimeTemp, 'empty.gitconfig'), '', { flag: 'wx' });
   const result = {
     source,
     product,
     profile: checked.handoff.profileRoot,
     sealSha256: checked.sealSha256,
-    handoff: artifact(input.handoff),
+    evidence: checked.evidence,
     publicRows: checked.handoff.publicRows,
     publicConnections: checked.handoff.publicConnections,
     state: 'STOP',
@@ -346,13 +425,16 @@ async function run(input, checked) {
       desktopInput: false,
       visualAcceptance: false,
       eventIdsInDOM: false,
+      startupBeforeWindowObserver: false,
+      shutdownAfterLastWindowSnapshot: false,
     },
   };
   let app;
   try {
     for (const cycle of ['initial', 'restart']) {
       // Revalidate files and closed actor handoff immediately before each launch. Never relocate the profile.
-      check({ ...input, out: path.join(checked.out, 'unused-check-path') });
+      const fresh = check(input, checked, true);
+      const env = launchEnvironment(fresh.handoff.root, runtimeTemp, fresh.nodePath);
       app = await _electron.launch({
         executablePath,
         cwd: path.join(product, 'app'),
@@ -360,14 +442,16 @@ async function run(input, checked) {
         timeout: 60_000,
         env,
       });
-      await app.firstWindow();
-      await hidden(app, checked.handoff.profileRoot);
+      await app.evaluate(beginWindowObservation);
       const page = await app.firstWindow();
+      await hidden(app, fresh.handoff.profileRoot);
       page.setDefaultTimeout(30_000);
       page.on('pageerror', (error) => result.pageErrors.push(error.message));
-      result.cycles.push({ cycle, ...(await inspect(app, page, checked, cycle)) });
+      const observed = await inspect(app, page, fresh, cycle);
       await app.close();
       app = undefined;
+      const afterClose = check(input, checked, true);
+      result.cycles.push({ cycle, ...observed, postCloseEvidence: afterClose.evidence });
     }
     assert.deepEqual(result.pageErrors, []);
     result.state = 'PASS';
@@ -375,10 +459,25 @@ async function run(input, checked) {
     result.error = error instanceof Error ? error.message : String(error);
     throw error;
   } finally {
-    if (app)
-      await app.close().catch((error) => {
+    if (app) {
+      try {
+        await app.close();
+        app = undefined;
+      } catch (error) {
         result.closeError = String(error);
-      });
+      }
+    }
+    result.finalShutdownConfirmed = !app;
+    // Also revalidate after shutdown on failure; never turn a failed final gate into PASS.
+    try {
+      assert.equal(result.finalShutdownConfirmed, true, 'App shutdown unconfirmed');
+      result.finalEvidence = check(input, checked, true).evidence;
+    } catch (error) {
+      result.state = 'STOP';
+      result.finalEvidenceError = String(error);
+      process.exitCode = 1;
+    }
+    physicalDirectory(checked.out);
     fs.writeFileSync(path.join(checked.out, 'result.json'), JSON.stringify(result, null, 2));
     const files = fs
       .readdirSync(checked.out)
@@ -419,6 +518,15 @@ function selfTest() {
     context: { source: 'owner' },
   }));
   validateCases(cases, rows, [{ record: { connectionId: 'fixture', revoked: true } }]);
+  assert.throws(
+    () =>
+      validateCases(
+        cases.map((item) => (item.id === 'dropped' ? { ...cases[0], id: item.id } : item)),
+        rows,
+        [{ record: { connectionId: 'fixture', revoked: true } }],
+      ),
+    /distinct/,
+  );
   assert.throws(() =>
     validateCases(
       cases,
@@ -427,7 +535,56 @@ function selfTest() {
     ),
   );
   assert.throws(() => validateCases(cases, rows, [{ record: { connectionId: 'fixture', revoked: false } }]));
-  console.log('PASS: CLI gate, path containment, exact saved rows/events, coverage cases and revoked binding; no SDK import/launch');
+  const env = launchEnvironment('D:/fixture', 'D:/fixture/temp', 'C:/tools/node.exe');
+  for (const key of ['CODEX_HOME', 'GEMINI_API_KEY', 'OPENAI_API_KEY', 'NODE_OPTIONS', 'NODE_COMPILE_CACHE', 'ELECTRON_RENDERER_URL'])
+    assert.equal(Object.hasOwn(env, key), false);
+  assert.equal(env.USERPROFILE, path.join('D:/fixture', 'home'));
+  assert.equal(env.APPDATA, env.USERPROFILE);
+  assert.equal(env.PURPLEFLOW_USER_DATA, path.join('D:/fixture', 'profile'));
+  assert.equal(env.PATH, [path.dirname('C:/tools/node.exe'), path.dirname(git.path), 'C:\\Windows\\System32'].join(';'));
+  const initial = { handoff: { sha256: 'a' }, rows: { sha256: 'b' }, connections: { sha256: 'c' } };
+  unchangedEvidence(initial, structuredClone(initial));
+  for (const key of Object.keys(initial)) assert.throws(() => unchangedEvidence(initial, { ...initial, [key]: { sha256: 'changed' } }));
+  const fakeApp = new EventEmitter();
+  const makeWindow = (id) => Object.assign(new EventEmitter(), { id, isVisible: () => false, isFocused: () => false });
+  const oldWindow = makeWindow(1),
+    newWindow = makeWindow(2);
+  const observation = beginWindowObservation({ app: fakeApp, BrowserWindow: { getAllWindows: () => [oldWindow] } });
+  try {
+    assert.equal(observation.startupBeforeBoundaryObserved, false);
+    assert.equal(observation.attached[0].existedAtBoundary, true);
+    fakeApp.emit('browser-window-created', {}, newWindow);
+    assert.equal(observation.attached[1].existedAtBoundary, false);
+    newWindow.emit('show');
+    newWindow.emit('focus');
+    assert.deepEqual(
+      observation.events.map(({ id, kind }) => ({ id, kind })),
+      [
+        { id: 2, kind: 'show' },
+        { id: 2, kind: 'focus' },
+      ],
+    );
+  } finally {
+    delete globalThis.__accept06WindowObservation;
+  }
+  const fixture = fs.mkdtempSync(path.join(physicalDirectory('D:/CodexTemp'), 'accept06-ui-r2-'));
+  const regular = path.join(fixture, 'regular'),
+    redirected = path.join(fixture, 'redirected');
+  makeDirectory(regular);
+  fs.symlinkSync(regular, redirected, 'junction');
+  assert.equal(physicalDirectory(regular), path.resolve(regular));
+  assert.throws(() => physicalDirectory(redirected));
+  assert.throws(() => physicalParent(path.join(redirected, 'new-output')));
+  const proofFile = path.join(regular, 'proof.json');
+  fs.writeFileSync(proofFile, '{"value":"initial"}');
+  const bytes = verifiedFile(proofFile, hash(Buffer.from('{"value":"initial"}')));
+  fs.writeFileSync(proofFile, '{"value":"changed"}');
+  assert.deepEqual(JSON.parse(bytes.toString('utf8')), { value: 'initial' }, 'Consume the same verified bytes');
+  assert.throws(() => unchangedEvidence(evidenceFile(proofFile, bytes), artifact(proofFile)));
+  console.log(
+    'PASS: CLI, seven distinct keys, whitelist env, immutable evidence, new-window observer and physical directory controls; no SDK import/launch',
+  );
+  console.log(JSON.stringify({ retainedPureFixture: fixture, sdkImported: false, launched: false }));
 }
 
 const input = options(process.argv.slice(2));
