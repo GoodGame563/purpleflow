@@ -15,6 +15,7 @@ const MAX_DONE = 4096;
 const MAX_OUTPUT_CHUNK = 65536;
 const MAX_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const READY_TIMEOUT_MS = 5000;
+const ADMISSION_TIMEOUT_MS = 5000;
 const CLEANUP_TIMEOUT_MS = 5000;
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const SAFE_HELPER_ERRORS = new Set([
@@ -576,7 +577,7 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
   };
   options.signal?.addEventListener('abort', stop, { once: true });
   if (options.signal?.aborted) stop();
-  const overallBudget = READY_TIMEOUT_MS + options.timeoutMs + CLEANUP_TIMEOUT_MS;
+  const overallBudget = READY_TIMEOUT_MS + (pinnedOwned ? ADMISSION_TIMEOUT_MS : 0) + options.timeoutMs + CLEANUP_TIMEOUT_MS;
   const overallDeadline = Date.now() + overallBudget;
   const overallTimer = setTimeout(() => {
     outerDeadlineExpired = true;
@@ -602,6 +603,10 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
       throw ownerFailure('OWNER_NOT_READY');
     }
     if (readyVersion[0] !== 1) throw ownerFailure('OWNER_NOT_READY');
+    // Buffered bytes can win readWithin(0); only a complete, timely READY admits the callback.
+    const readyAt = Date.now();
+    if (readyAt >= readyDeadline) throw ownerFailure('OWNER_READY_TIMEOUT');
+    const admissionDeadline = readyAt + ADMISSION_TIMEOUT_MS;
     if (helperRegistrationFailed) throw ownerFailure('OWNER_UNAVAILABLE');
     if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
     diagnostic.phase = 'admission';
@@ -614,6 +619,11 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
       }
       if (!ownerBinaryMatches(pinnedOwned.binary)) {
         diagnostic.reason ??= 'binary-before';
+        throw ownerFailure('OWNER_UNAVAILABLE');
+      }
+      if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
+      if (Date.now() >= admissionDeadline) {
+        diagnostic.reason ??= 'admission-deadline';
         throw ownerFailure('OWNER_UNAVAILABLE');
       }
       let callbackResult: unknown;
@@ -666,12 +676,14 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
         diagnostic.reason ??= 'target-after';
         throw error;
       }
-      if (Date.now() > readyDeadline) {
-        diagnostic.reason ??= 'ready-deadline';
-        throw ownerFailure('OWNER_UNAVAILABLE');
-      }
       if (!ownerBinaryMatches(pinnedOwned.binary)) {
         diagnostic.reason ??= 'binary-after';
+        throw ownerFailure('OWNER_UNAVAILABLE');
+      }
+      // Synchronous guards can outlive a timer callback. Bound the last hash as well as beforeSpawn.
+      const admittedAt = Date.now();
+      if (admittedAt >= admissionDeadline || admittedAt >= overallDeadline) {
+        diagnostic.reason ??= 'admission-deadline';
         throw ownerFailure('OWNER_UNAVAILABLE');
       }
     }
