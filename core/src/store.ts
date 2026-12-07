@@ -4,17 +4,30 @@ import { migrateRun } from './migrate.js';
 import { trace } from './trace.js';
 import type { ManagerMessage, ProjectConfig, RunFile, RunSummary } from './types.js';
 import { runProcessGroups } from './run-processes.js';
+import { JobSourceRunError, parseSourcePackageRunIdentity } from './services/job-source-run.js';
 
 interface IndexEntry {
   id: string;
   runJsonPath: string;
   createdAt: string;
+  /** Source tasks may never fall back to an agent-editable worktree copy. */
+  sourcePackage?: true;
 }
 
-export function writeAtomic(file: string, data: string) {
+export function writeAtomic(file: string, data: string, options: { flush?: boolean } = {}) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, data);
+  if (options.flush) {
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeFileSync(fd, data);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } else {
+    fs.writeFileSync(tmp, data);
+  }
   fs.renameSync(tmp, file);
 }
 
@@ -76,31 +89,187 @@ export class RunStore {
   }
 
   save(run: RunFile): void {
+    const index = this.readIndex(),
+      entry = index.find((item) => item.id === run.id);
+    const previous = this.readProfileRun(run.id);
+    const protectedSource = entry?.sourcePackage || (previous.state === 'found' && previous.run.sourcePackage);
+    if (run.sourcePackage || protectedSource) {
+      try {
+        const identity = parseSourcePackageRunIdentity(run.sourcePackage);
+        if (run.mode !== 'task' || run.workspace !== 'worktree' || !path.isAbsolute(run.projectPath) || !path.isAbsolute(run.worktreePath))
+          throw new Error('invalid');
+        if (previous.state === 'corrupt' || (protectedSource && previous.state !== 'found') || (entry && previous.state === 'missing'))
+          throw new Error('unknown');
+        if (previous.state === 'found') {
+          const old = previous.run;
+          const normalized = (value: string) => (process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value));
+          if (
+            !old.sourcePackage ||
+            JSON.stringify(parseSourcePackageRunIdentity(old.sourcePackage)) !== JSON.stringify(identity) ||
+            old.mode !== run.mode ||
+            old.workspace !== run.workspace ||
+            normalized(old.projectPath) !== normalized(run.projectPath) ||
+            normalized(old.worktreePath) !== normalized(run.worktreePath)
+          )
+            throw new Error('changed');
+        }
+      } catch {
+        throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+      }
+    }
+    const file = RunStore.inProject(run) ? RunStore.runJsonPath(run) : this.backupPath(run.id);
+    if (file !== this.backupPath(run.id)) {
+      // A legacy worker path is never a route into the host's authoritative run namespace.
+      const destination = this.physicalDestination(file),
+        reserved = path.dirname(this.physicalDestination(path.join(this.dataDir, 'runs', 'reserved')));
+      const relative = path.relative(reserved, destination);
+      if (relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative)))
+        throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+    }
     run.updatedAt = new Date().toISOString();
     const json = JSON.stringify(run, null, 2) + '\n';
     fs.mkdirSync(path.join(this.dataDir, 'runs'), { recursive: true });
-    writeAtomic(this.backupPath(run.id), json);
-    const file = RunStore.inProject(run) ? RunStore.runJsonPath(run) : this.backupPath(run.id);
+    if (run.sourcePackage) this.physicalDirectory(path.join(this.dataDir, 'runs'));
+    writeAtomic(this.backupPath(run.id), json, { flush: Boolean(run.sourcePackage) });
     if (file !== this.backupPath(run.id)) writeAtomic(file, json);
-    const index = this.readIndex();
-    const entry = index.find((e) => e.id === run.id);
-    if (entry) entry.runJsonPath = file;
-    else index.unshift({ id: run.id, runJsonPath: file, createdAt: run.createdAt });
+    if (entry) {
+      entry.runJsonPath = file;
+      if (run.sourcePackage) entry.sourcePackage = true;
+    } else
+      index.unshift({
+        id: run.id,
+        runJsonPath: file,
+        createdAt: run.createdAt,
+        ...(run.sourcePackage ? { sourcePackage: true as const } : {}),
+      });
     this.writeIndex(index);
   }
 
   load(id: string): RunFile | null {
     const entry = this.readIndex().find((e) => e.id === id);
-    if (!entry) return null;
+    if (!entry) {
+      const read = this.readProfileRun(id);
+      return read.state === 'found' && read.run.sourcePackage ? read.run : null;
+    }
     return this.readOf(entry);
+  }
+  /** Existing index evidence prevents assigning an already known ID again when its profile copy is lost. */
+  hasKnownRun(id: string): boolean {
+    return this.readIndex().some((entry) => entry.id === id);
   }
 
   /**
    * Сперва копия в данных приложения: save пишет её всегда, а файл в рабочей копии может править агент,
    * и из него нельзя брать команды и пути. Он — для старых прогонов, у которых копии ещё нет.
    */
-  private readOf(e: { id: string; runJsonPath: string }): RunFile | null {
-    return this.readFile(this.backupPath(e.id)) ?? this.readFile(e.runJsonPath);
+  private readOf(e: { id: string; runJsonPath: string; sourcePackage?: true }): RunFile | null {
+    if (e.sourcePackage) {
+      const read = this.readProfileRun(e.id);
+      return read.state === 'found' && read.run.sourcePackage ? read.run : null;
+    }
+    const run = this.readFile(this.backupPath(e.id)) ?? this.readFile(e.runJsonPath);
+    return run?.id === e.id ? run : null;
+  }
+
+  private physicalDirectory(dir: string): fs.Stats {
+    const stat = fs.lstatSync(dir);
+    const normalize = (value: string) => (process.platform === 'win32' ? value.toLowerCase() : value);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || normalize(fs.realpathSync.native(dir)) !== normalize(path.resolve(dir)))
+      throw new Error('SOURCE_TASK_UNKNOWN');
+    return stat;
+  }
+  private physicalDestination(file: string): string {
+    let parent = path.dirname(path.resolve(file));
+    const tail: string[] = [];
+    while (!fs.existsSync(parent)) {
+      const next = path.dirname(parent);
+      if (next === parent) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+      tail.unshift(path.basename(parent));
+      parent = next;
+    }
+    return path.join(fs.realpathSync.native(parent), ...tail, path.basename(file));
+  }
+
+  /** Host-only exact discovery, independent of index and worktree contents. No repair, migration write or fallback. */
+  readProfileRun(id: string): { state: 'missing' } | { state: 'corrupt' } | { state: 'found'; run: RunFile } {
+    if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(id)) return { state: 'corrupt' };
+    const dir = path.join(this.dataDir, 'runs'),
+      file = this.backupPath(id);
+    let fd: number | undefined;
+    try {
+      this.physicalDirectory(this.dataDir);
+      let folder: fs.Stats;
+      try {
+        folder = this.physicalDirectory(dir);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'missing' };
+        throw error;
+      }
+      let listed: fs.Stats;
+      try {
+        listed = fs.lstatSync(file);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        const current = this.physicalDirectory(dir);
+        return current.dev === folder.dev && current.ino === folder.ino ? { state: 'missing' } : { state: 'corrupt' };
+      }
+      const physical = (value: string) => (process.platform === 'win32' ? value.toLowerCase() : value);
+      if (
+        !folder.isDirectory() ||
+        folder.isSymbolicLink() ||
+        physical(fs.realpathSync.native(dir)) !== physical(path.resolve(dir)) ||
+        !listed.isFile() ||
+        listed.isSymbolicLink() ||
+        listed.nlink !== 1
+      )
+        return { state: 'corrupt' };
+      fd = fs.openSync(file, 'r');
+      const before = fs.fstatSync(fd);
+      if (before.dev !== listed.dev || before.ino !== listed.ino || before.size > 32 * 1024 * 1024) return { state: 'corrupt' };
+      const bytes = fs.readFileSync(fd);
+      const after = fs.fstatSync(fd),
+        current = fs.lstatSync(file),
+        folderAfter = fs.lstatSync(dir);
+      if (
+        before.dev !== after.dev ||
+        before.ino !== after.ino ||
+        before.size !== after.size ||
+        before.mtimeMs !== after.mtimeMs ||
+        before.ctimeMs !== after.ctimeMs ||
+        after.dev !== current.dev ||
+        after.ino !== current.ino ||
+        folder.dev !== folderAfter.dev ||
+        folder.ino !== folderAfter.ino ||
+        folderAfter.isSymbolicLink() ||
+        physical(fs.realpathSync.native(dir)) !== physical(path.resolve(dir)) ||
+        current.isSymbolicLink() ||
+        current.nlink !== 1 ||
+        bytes.length > 32 * 1024 * 1024
+      )
+        return { state: 'corrupt' };
+      const raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      if (
+        !raw ||
+        typeof raw !== 'object' ||
+        raw.id !== id ||
+        raw.version !== 2 ||
+        typeof raw.projectPath !== 'string' ||
+        !path.isAbsolute(raw.projectPath) ||
+        !Array.isArray(raw.attempts) ||
+        !['quick', 'bug', 'task', 'epic', 'refactor', 'review'].includes(raw.mode) ||
+        !['worktree', 'branch'].includes(raw.workspace)
+      )
+        return { state: 'corrupt' };
+      if (raw.sourcePackage !== undefined) {
+        parseSourcePackageRunIdentity(raw.sourcePackage);
+        if (raw.mode !== 'task' || raw.workspace !== 'worktree') return { state: 'corrupt' };
+      }
+      return { state: 'found', run: raw as RunFile };
+    } catch {
+      return { state: 'corrupt' };
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
   }
 
   /** Все сохранённые прогоны, даже если индекс битый или потерян. */

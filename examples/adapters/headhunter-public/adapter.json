@@ -1,0 +1,229 @@
+{
+  "protocol": 1,
+  "id": "headhunter-public",
+  "version": "1.0.0",
+  "title": "HeadHunter public vacancies (anonymous, read only)",
+  "runtime": "python",
+  "entry": "main.py",
+  "files": ["main.py"],
+  "args": [],
+  "dependencies": [],
+  "secretNames": [],
+  "config": {
+    "type": "object",
+    "properties": {
+      "projectContact": {
+        "type": "string",
+        "enum": ["https://github.com/GoodGame563/purpleflow"]
+      }
+    },
+    "required": ["projectContact"],
+    "additionalProperties": false
+  },
+  "operations": [
+    {
+      "id": "search",
+      "title": "Search public vacancy snippets",
+      "access": "read",
+      "capability": "site.read",
+      "input": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          },
+          "area": {
+            "type": "string"
+          },
+          "per_page": {
+            "type": "integer"
+          },
+          "date_from": {
+            "type": "string"
+          },
+          "date_to": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "firstPageOfPass": {
+            "type": "boolean"
+          }
+        },
+        "required": ["text", "per_page", "date_from", "firstPageOfPass"],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": ["vacancy"]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "revision": {
+                  "type": "string"
+                },
+                "fields": {
+                  "type": "object",
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    },
+                    "company": {
+                      "type": "string"
+                    },
+                    "location": {
+                      "type": "string"
+                    },
+                    "employment": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "url": {
+                      "type": "string"
+                    }
+                  },
+                  "required": ["title", "company", "location", "employment", "text", "url"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["kind", "id", "revision", "fields"],
+              "additionalProperties": false
+            }
+          },
+          "next": {
+            "type": "string"
+          },
+          "coverage": {
+            "type": "string",
+            "enum": ["partial"]
+          }
+        },
+        "required": ["items", "coverage"],
+        "additionalProperties": false
+      },
+      "secrets": {
+        "preflight": [],
+        "execute": [],
+        "status": []
+      },
+      "timeoutMs": 15000,
+      "retry": {
+        "intervalMs": 1000,
+        "limit": 0
+      },
+      "status": false,
+      "events": [],
+      "idempotency": "none",
+      "cancelOperation": null,
+      "artifacts": []
+    },
+    {
+      "id": "get",
+      "title": "Read exact public vacancy detail",
+      "access": "read",
+      "capability": "site.read",
+      "input": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          },
+          "firstPageOfPass": {
+            "type": "boolean"
+          }
+        },
+        "required": ["id", "firstPageOfPass"],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": ["vacancy"]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "revision": {
+                  "type": "string"
+                },
+                "fields": {
+                  "type": "object",
+                  "properties": {
+                    "title": {
+                      "type": "string"
+                    },
+                    "company": {
+                      "type": "string"
+                    },
+                    "location": {
+                      "type": "string"
+                    },
+                    "employment": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "url": {
+                      "type": "string"
+                    }
+                  },
+                  "required": ["title", "company", "location", "employment", "text", "url"],
+                  "additionalProperties": false
+                }
+              },
+              "required": ["kind", "id", "revision", "fields"],
+              "additionalProperties": false
+            }
+          },
+          "next": {
+            "type": "string"
+          },
+          "coverage": {
+            "type": "string",
+            "enum": ["partial"]
+          }
+        },
+        "required": ["items", "coverage"],
+        "additionalProperties": false
+      },
+      "secrets": {
+        "preflight": [],
+        "execute": [],
+        "status": []
+      },
+      "timeoutMs": 15000,
+      "retry": {
+        "intervalMs": 1000,
+        "limit": 0
+      },
+      "status": false,
+      "events": [],
+      "idempotency": "none",
+      "cancelOperation": null,
+      "artifacts": []
+    }
+  ]
+}

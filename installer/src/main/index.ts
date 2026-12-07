@@ -1,22 +1,31 @@
 import path from 'node:path';
+import os from 'node:os';
 import { BrowserWindow, app, clipboard, ipcMain, shell } from 'electron';
-import { loadLoginShellEnv } from '@core/env';
+import { loadLoginShellEnv, which } from '@core/env';
+import { run } from '@core/proc';
+import { installNpmGlobal } from '@core/services/setup';
 import { RELEASES_PAGE } from '../shared/manifest';
+import { selectedTools } from '../shared/tools';
 import type { ApplyRequest, ApplyResult, StepId, StepState } from '../shared/types';
-import type { WorkerResponse } from '../shared/connect';
-import * as account from './account';
-import { runWorker } from './connect';
 import { applyInstallerUpdate, checkInstallerUpdate, updatePage } from './selfupdate';
 import { checkGit, checkNode, ensureGit, ensureNode } from './environment';
-import { checkPurpleFlow, ensurePurpleFlow, launchPurpleFlow } from './purpleflow';
+import { checkHarness, ensureHarness, launchHarness } from './application';
+import { checkTools, installTools, type ToolRuntime } from './tools';
 
-// Окружение login-шелла: из Finder приложение получает урезанный PATH и не увидело бы уже стоящие node и claude.
-// Кладём его прямо в process.env: установки дописывают туда новые каталоги, а процесс настройки наследует
-// то же окружение — тот же PATH, SHELL, CLAUDE_CONFIG_DIR и CODEX_HOME, что у нового терминала.
 const env = Object.assign(process.env, loadLoginShellEnv());
 const steps = new Map<StepId, StepState>();
 let win: BrowserWindow | null = null;
 let applying: Promise<ApplyResult> | null = null;
+
+const tools: ToolRuntime = {
+  async version(command) {
+    const executable = which(command, env);
+    if (!executable) return undefined;
+    const result = await run(executable, ['--version'], { cwd: os.homedir(), env, timeoutMs: 15_000 });
+    return result.code === 0 ? result.stdout.trim().split('\n')[0] || undefined : undefined;
+  },
+  install: (command, pkg, args) => installNpmGlobal(command, pkg, env, args),
+};
 
 function emit(s: StepState) {
   steps.set(s.id, s);
@@ -24,57 +33,47 @@ function emit(s: StepState) {
 }
 
 async function check(): Promise<StepState[]> {
-  const list = await Promise.all([checkPurpleFlow(), checkNode(env), checkGit(env)]);
+  const [appState, node, git, cli] = await Promise.all([checkHarness(), checkNode(env), checkGit(env), checkTools(tools)]);
+  const list = [appState, node, git, ...cli];
   list.forEach(emit);
   return list;
 }
 
-const ids = (a: unknown) => (Array.isArray(a) ? a.filter((x): x is string => typeof x === 'string') : []);
-
-/**
- * Всё сразу и параллельно: PurpleFlow качается (самый долгий шаг), git на macOS ждёт системного окна,
- * а подключения ждут только Node.js — им нужен npm, чтобы поставить claude и codex.
- */
 async function apply(req: ApplyRequest): Promise<ApplyResult> {
-  const enable = ids(req?.enable);
-  const disable = ids(req?.disable);
-  let connect: WorkerResponse | undefined;
+  const selected = selectedTools(req?.tools);
   await Promise.all([
-    req?.purpleflow ? ensurePurpleFlow(emit) : Promise.resolve(true),
+    req?.harness === true ? ensureHarness(emit) : Promise.resolve(true),
     ensureGit(env, emit),
     (async () => {
-      await ensureNode(env, emit);
-      if (enable.length || disable.length) {
-        connect = await runWorker({ type: 'apply', apiKey: account.accountKey(), enable, disable }, (p) =>
-          win?.webContents.send('connect:progress', p),
+      if (await ensureNode(env, emit))
+        await installTools(
+          selected.map((t) => t.id),
+          tools,
+          emit,
         );
-        // Прокси не принял сохранённый ключ (отозван или удалён в кабинете) — забываем вход, окно попросит войти снова.
-        if (connect.type === 'apply' && connect.results.some((r) => r.needLogin)) account.logout();
-      }
+      else selected.forEach((tool) => emit({ id: tool.id, status: 'failed', detail: 'Сначала установите Node.js.' }));
     })(),
   ]);
-  return { steps: [...steps.values()], connect };
+  return { steps: [...steps.values()] };
 }
 
 function report(): string {
-  const lines = [
-    `Установщик PurpleFlow ${app.getVersion()}`,
+  return [
+    `Установщик Harness ${app.getVersion()}`,
     `${process.platform} ${process.arch}, ${process.getSystemVersion()}`,
     '',
     ...[...steps.values()].map((s) => `${s.id}: ${s.status}${s.detail ? ` — ${s.detail}` : ''}`),
-  ];
-  return lines.join('\n');
+  ].join('\n');
 }
 
 function createWindow() {
   win = new BrowserWindow({
-    width: 940,
-    height: 680,
-    resizable: false,
-    maximizable: false,
-    fullscreenable: false,
+    width: 800,
+    height: 780,
+    minWidth: 640,
+    minHeight: 600,
     show: false,
-    title: 'Установщик PurpleFlow',
+    title: 'Установщик Harness',
     backgroundColor: '#0a0b0d',
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
     autoHideMenuBar: true,
@@ -87,13 +86,8 @@ function createWindow() {
   });
   win.once('ready-to-show', () => win?.show());
   win.on('closed', () => (win = null));
-  // Ссылки (документы для согласия при регистрации) — во внешний браузер, окно никуда не уходит.
-  win.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https:\/\/(?:[\w-]+\.)*purpleschool\.ru\//.test(url)) void shell.openExternal(url);
-    return { action: 'deny' };
-  });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e) => e.preventDefault());
-
   if (process.env.ELECTRON_RENDERER_URL) win.loadURL(process.env.ELECTRON_RENDERER_URL);
   else win.loadFile(path.join(__dirname, '../renderer/index.html'));
 }
@@ -104,9 +98,9 @@ ipcMain.handle('installer:apply', (_e, req: ApplyRequest) => {
   return applying;
 });
 ipcMain.handle('installer:launch', async () => {
-  const r = await launchPurpleFlow();
-  if (r.ok) setTimeout(() => app.quit(), 1500);
-  return r;
+  const result = await launchHarness();
+  if (result.ok) setTimeout(() => app.quit(), 1500);
+  return result;
 });
 ipcMain.handle('installer:report', () => clipboard.writeText(report()));
 ipcMain.handle('selfupdate:check', () => checkInstallerUpdate());
@@ -115,27 +109,10 @@ ipcMain.handle('selfupdate:page', () => shell.openExternal(updatePage()));
 ipcMain.handle('installer:downloads', () => shell.openExternal(RELEASES_PAGE));
 ipcMain.on('installer:quit', () => app.quit());
 
-ipcMain.handle('connect:scan', () => runWorker({ type: 'scan' }));
-ipcMain.handle('account:state', () => account.accountState());
-ipcMain.handle('account:login', (_e, email: string, password: string) => account.login(String(email), String(password)));
-ipcMain.handle('account:register', (_e, p: { name: string; email: string; password: string; mailing: boolean }) =>
-  account.register({
-    name: String(p?.name ?? ''),
-    email: String(p?.email ?? ''),
-    password: String(p?.password ?? ''),
-    mailing: Boolean(p?.mailing),
-  }),
-);
-ipcMain.handle('account:restore', (_e, email: string) => account.restore(String(email)));
-ipcMain.handle('account:logout', () => account.logout());
-ipcMain.handle('connect:cabinet', () => shell.openExternal('https://app.purpleschool.ru/'));
-
-// Только для разработки: свой каталог данных — второй экземпляр для проверок рядом с открытым окном.
-if (!app.isPackaged && process.env.PURPLEFLOW_INSTALLER_USER_DATA) app.setPath('userData', process.env.PURPLEFLOW_INSTALLER_USER_DATA);
+if (!app.isPackaged && process.env.HARNESS_INSTALLER_USER_DATA) app.setPath('userData', process.env.HARNESS_INSTALLER_USER_DATA);
 if (!app.requestSingleInstanceLock()) app.quit();
 app.on('second-instance', () => win?.focus());
 app.whenReady().then(() => {
-  // В разработке Dock показывает значок Electron: подставляем свой. В сборке значок берётся из пакета.
   if (!app.isPackaged && process.platform === 'darwin') app.dock?.setIcon(path.join(__dirname, '../../build/icon-mac.png'));
   createWindow();
 });

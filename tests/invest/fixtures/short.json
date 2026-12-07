@@ -1,0 +1,212 @@
+{
+  "schema": 1,
+  "normalizer": "history-1",
+  "env": "sandbox",
+  "accounts": ["acct-short"],
+  "a": {
+    "at": "2026-01-01T00:00:00Z",
+    "cash": [
+      {
+        "ref": {
+          "id": "sa",
+          "source": "fixture",
+          "effective": "2026-01-01T00:00:00Z",
+          "received": "2026-01-01T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-short",
+        "currency": "RUB",
+        "amount": "500"
+      }
+    ],
+    "positions": [],
+    "marks": [
+      {
+        "ref": {
+          "id": "sma",
+          "source": "fixture",
+          "effective": "2026-01-01T00:00:00Z",
+          "received": "2026-01-01T00:00:00Z",
+          "digest": "1"
+        },
+        "uid": "share-short",
+        "currency": "RUB",
+        "price": "100"
+      }
+    ],
+    "bankNav": [
+      {
+        "ref": {
+          "id": "sna",
+          "source": "fixture",
+          "effective": "2026-01-01T00:00:00Z",
+          "received": "2026-01-01T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-short",
+        "currency": "RUB",
+        "amount": "500"
+      }
+    ]
+  },
+  "b": {
+    "at": "2026-01-02T00:00:00Z",
+    "cash": [
+      {
+        "ref": {
+          "id": "sb",
+          "source": "fixture",
+          "effective": "2026-01-02T00:00:00Z",
+          "received": "2026-01-02T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-short",
+        "currency": "RUB",
+        "amount": "610"
+      }
+    ],
+    "positions": [
+      {
+        "ref": {
+          "id": "spb",
+          "source": "fixture",
+          "effective": "2026-01-02T00:00:00Z",
+          "received": "2026-01-02T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-short",
+        "uid": "share-short",
+        "quantity": "-1"
+      }
+    ],
+    "marks": [
+      {
+        "ref": {
+          "id": "smb",
+          "source": "fixture",
+          "effective": "2026-01-02T00:00:00Z",
+          "received": "2026-01-02T00:00:00Z",
+          "digest": "1"
+        },
+        "uid": "share-short",
+        "currency": "RUB",
+        "price": "80"
+      }
+    ],
+    "bankNav": [
+      {
+        "ref": {
+          "id": "snb",
+          "source": "fixture",
+          "effective": "2026-01-02T00:00:00Z",
+          "received": "2026-01-02T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-short",
+        "currency": "RUB",
+        "amount": "530"
+      }
+    ]
+  },
+  "events": [
+    {
+      "ref": {
+        "id": "short-open",
+        "source": "fixture",
+        "effective": "2026-01-01T12:00:00Z",
+        "received": "2026-01-01T12:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-short",
+      "sequence": "1",
+      "currency": "RUB",
+      "kind": "fill",
+      "cash": "200",
+      "uid": "share-short",
+      "quantity": "-2",
+      "price": "100",
+      "shortConfirmed": true
+    },
+    {
+      "ref": {
+        "id": "short-cover",
+        "source": "fixture",
+        "effective": "2026-01-01T18:00:00Z",
+        "received": "2026-01-01T18:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-short",
+      "sequence": "2",
+      "currency": "RUB",
+      "kind": "fill",
+      "cash": "-90",
+      "uid": "share-short",
+      "quantity": "1",
+      "price": "90"
+    }
+  ],
+  "rates": [],
+  "coverage": [
+    {
+      "ref": {
+        "id": "cov-acct-short-events",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-short",
+      "stream": "events",
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-02T00:00:00Z",
+      "complete": true,
+      "opened": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-short-cash",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-short",
+      "stream": "cash",
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-02T00:00:00Z",
+      "complete": true,
+      "opened": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-short-positions",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-short",
+      "stream": "positions",
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-02T00:00:00Z",
+      "complete": true,
+      "opened": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-short-marks",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-short",
+      "stream": "marks",
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-02T00:00:00Z",
+      "complete": true,
+      "opened": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "issues": []
+}

@@ -1,8 +1,12 @@
+import './profile-startup';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   BrowserWindow,
+  Tray,
+  nativeImage,
+  powerMonitor,
   Menu,
   Notification,
   app,
@@ -18,49 +22,44 @@ import {
   type MenuItemConstructorOptions,
   type UtilityProcess,
 } from 'electron';
-import type { CoreCommand, CoreEvent, RunFile } from '@purpleflow/core';
-import type { CoreMethod, HostMessage, HostRequest, SettingsPatch } from '../shared/ipc';
+import type { CoreEvent } from '@purpleflow/core';
+import type { AdapterSecretInput, AdapterSecretOwnerCommand, AdapterSecretPreparation, AdapterSecretView } from '@purpleflow/core';
+import type { AdapterSecretHostMessage, AdapterSecretHostRequest } from '../shared/ipc';
+import type { HarnessOwnerHostRequest, HarnessWindowsHostMessage, JobAgentHostRequest } from '../shared/ipc';
+import type { JobAgentMcpPort } from './job-agent-mcp';
+import type { JobAgentReadResponse } from '../../../core/src/services/job-agent-read';
+import type { HarnessArtifactProof, HarnessNotificationTarget, HarnessOwnerCommand } from '@purpleflow/core';
+import { revealHarnessArtifact, showHarnessNotification } from './harness-owner-ui';
+import { HarnessNavigation } from './harness-navigation';
+import { randomUUID } from 'node:crypto';
+import { AdapterSecretBindings, AdapterSecretError } from './adapter-secret-bindings';
+import type { BackgroundDesktopStatus, CoreMethod, HostMessage, HostRequest, SettingsPatch } from '../shared/ipc';
 import { themeOf } from '../shared/themes';
 import { coreSettings, publicSettings, seenVersion, setSeenVersion, settingsReadable, updateSettings } from './settings';
 import { releases } from './releases';
 import { bugReportUrl } from '../shared/bugReport';
-import * as account from './account';
-import { proxyModels } from './models';
+import { account } from './account';
+import {
+  backgroundLogin,
+  backgroundProfileId,
+  nativeBackgroundEnabled,
+  qaOffscreenRenderingEnabled,
+  trustedBackgroundOwner,
+} from './background';
+declare const __HARNESS_OWNER_SHA256__: string | null;
 import { cancelDownload, dictationStatus, downloadModel, fakeMicFromEnv, micAccess, removeModel, transcribe } from './dictation';
 import { isSamePage, isWebUrl } from '../shared/urls';
 import type { UpdateState } from '../shared/update';
-import { errorReportingActive, initErrorReporting } from './error-reporting';
 import { chatWebBridge, registerChatTab, startChatWeb } from './chatweb';
 import { designBridge, flushDesigns, registerDesignIpc, startDesignMcp } from './design';
-import { fetchMedia, mediaModels } from './media';
 import { killAllTerminals, killTerminal, openTerminal, resizeTerminal, writeTerminal } from './terminal';
 import { ignoreClosedOutput } from './stdio';
-import {
-  flushUsageEvents,
-  recordRunStart,
-  recordSetup,
-  recordUsage,
-  recordUsageCommand,
-  recordUsageEvent,
-  startUsageEvents,
-  syncUsageEvents,
-  usageRecording,
-} from './usage-events';
 import { checkForUpdatesNow, downloadUpdate, installUpdate, reportInstallFailure, startUpdater, updateState } from './updater';
 
-// Отдельный профиль для тестов и разработки.
-if (process.env.PURPLEFLOW_USER_DATA) app.setPath('userData', path.resolve(process.env.PURPLEFLOW_USER_DATA));
-else {
-  // До переименования в PurpleFlow профиль жил в «PS Flow»: там настройки, история и worktree прогонов — остаёмся в нём.
-  const legacy = path.join(app.getPath('appData'), 'PS Flow');
-  if (fs.existsSync(legacy)) app.setPath('userData', legacy);
-}
 // e2e: микрофон из файла (PURPLEFLOW_FAKE_MIC) — до старта Chromium.
 fakeMicFromEnv();
 
-// После выбора профиля: настройка отчётов лежит в нём.
 ignoreClosedOutput();
-initErrorReporting();
 
 // Один экземпляр на профиль: второй при старте принял бы живые процессы прогонов первого за брошенные и убил их.
 const primary = app.requestSingleInstanceLock();
@@ -74,20 +73,121 @@ interface CoreHost {
   ready: Promise<void>;
   pending: Map<number, PendingCall>;
   stopping?: Promise<void>;
+  background: boolean;
+  secretSequence: number;
+  notificationSequence: number;
 }
 
 let win: BrowserWindow | null = null;
 let host: CoreHost | null = null;
 let startupError: Error | null = null;
 let seq = 0;
+let harnessRendererEpoch = 0;
+function currentHarnessRenderer() {
+  return win && !win.isDestroyed() && !win.webContents.isDestroyed() ? { token: win.webContents, epoch: harnessRendererEpoch } : null;
+}
+const harnessNavigation = new HarnessNavigation<HarnessNotificationTarget>({
+  currentHost: () => (host && !host.stopping && !quitting ? host : null),
+  currentRenderer: currentHarnessRenderer,
+  resolve: async (request, capturedHost) =>
+    (await callHarnessOwner({ action: 'notification', ...request }, capturedHost as CoreHost)) as HarnessNotificationTarget,
+  deliver: (renderer, subscription, message) => {
+    if (renderer.token !== win?.webContents || renderer.epoch !== harnessRendererEpoch) throw new Error('DELIVERY_FAILED');
+    win.webContents.send('harness:go', { ...message, epoch: renderer.epoch, subscription });
+  },
+  failed: (code) => console.error('[harness-navigation]', code),
+});
+function advertiseHarnessNavigation() {
+  if (currentHarnessRenderer()) win?.webContents.send('harness:navigation-need-ready');
+}
 
 /** Сквозные тесты: окно не показывается, не берёт фокус, без значка в доке и системных уведомлений. */
 const HIDDEN = Boolean(process.env.PURPLEFLOW_HIDDEN);
+const backgroundEnabled = nativeBackgroundEnabled(
+  process.platform,
+  HIDDEN,
+  app.isPackaged,
+  process.env.PURPLEFLOW_E2E_NATIVE_BACKGROUND === '1',
+);
+let backgroundStartup: Extract<HostRequest, { kind: 'init' }>['background'];
+let backgroundError: string | null = null;
+let backgroundReady = false;
+let tray: Tray | null = null;
+let trayError: string | null = null;
+const loginItem = backgroundLogin(
+  process.platform,
+  app.isPackaged,
+  process.execPath,
+  {
+    get: (options) => app.getLoginItemSettings(options),
+    set: (options) => app.setLoginItemSettings(options),
+  },
+  app.getPath('userData'),
+);
+const backgroundStatus = (): BackgroundDesktopStatus => ({
+  enabled: backgroundEnabled && backgroundReady && tray !== null,
+  trayAvailable: tray !== null,
+  error: [backgroundError, trayError].filter(Boolean).join('\n') || null,
+  login: loginItem.status(),
+});
+function prepareBackground() {
+  if (!backgroundEnabled) return;
+  if (process.arch !== 'x64') {
+    backgroundError = 'Фоновые программы поддерживаются в Harness для Windows x64';
+    return;
+  }
+  try {
+    const executable = app.isPackaged
+      ? path.join(process.resourcesPath, 'process-owner', 'win32-x64', 'ProcessOwner.exe')
+      : path.join(app.getAppPath(), 'native-bin', 'win32-x64', 'ProcessOwner.exe');
+    backgroundStartup = {
+      profileId: backgroundProfileId(app.getPath('userData')),
+      ownerBinary: trustedBackgroundOwner(executable, __HARNESS_OWNER_SHA256__),
+    };
+  } catch (error) {
+    backgroundError = error instanceof Error ? error.message : String(error);
+  }
+  try {
+    const image = nativeImage.createFromPath(
+      app.isPackaged ? path.join(process.resourcesPath, 'harness-tray.png') : path.join(app.getAppPath(), 'build', 'icon.png'),
+    );
+    if (image.isEmpty()) throw new Error('Не удалось загрузить значок трея');
+    tray = new Tray(image.resize({ width: 16, height: 16 }));
+    tray.setToolTip('Harness — фоновые сценарии');
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: 'Открыть Harness', click: () => focusWindow() },
+        { label: 'Выход', click: () => app.quit() },
+      ]),
+    );
+    tray.on('double-click', () => focusWindow());
+  } catch (error) {
+    tray?.destroy();
+    tray = null;
+    trayError = error instanceof Error ? error.message : String(error);
+    console.error('[background] tray', error);
+  }
+}
+const resumeBackground = () => {
+  if (!quitting && host && !host.stopping) {
+    try {
+      host.process.postMessage({ kind: 'background-resume' } satisfies HostRequest);
+    } catch (error) {
+      backgroundError = error instanceof Error ? error.message : String(error);
+      console.error('[background] resume', error);
+    }
+  }
+};
+
 // Сквозные тесты без звука: сигнал о готовности и звук сайта во вкладке «Браузер» глушит сам Chromium.
 if (process.env.PURPLEFLOW_MUTE || HIDDEN) app.commandLine.appendSwitch('mute-audio');
 
 function focusWindow() {
-  if (!win || HIDDEN) return;
+  if (HIDDEN || quitting) return;
+  if (!win) {
+    createWindow();
+    return;
+  }
   if (win.isMinimized()) win.restore();
   win.show();
   win.focus();
@@ -160,8 +260,8 @@ let restartWait: Promise<void> | null = null;
 function startHost(): CoreHost {
   if (host) return host;
   const startedAt = Date.now();
-  const proc = utilityProcess.fork(path.join(__dirname, 'coreHost.js'), errorReportingActive() ? ['--report-errors'] : [], {
-    serviceName: 'PurpleFlow Core',
+  const proc = utilityProcess.fork(path.join(__dirname, 'coreHost.js'), [], {
+    serviceName: 'Harness Core',
     stdio: 'inherit',
   });
   let markReady!: () => void;
@@ -170,7 +270,14 @@ function startHost(): CoreHost {
     markReady = resolve;
     failStart = reject;
   });
-  const current: CoreHost = { process: proc, ready, pending: new Map() };
+  const current: CoreHost = {
+    process: proc,
+    ready,
+    pending: new Map(),
+    background: Boolean(backgroundStartup),
+    secretSequence: 0,
+    notificationSequence: 0,
+  };
   host = current;
   startupError = null;
   let startupFailed = false;
@@ -194,20 +301,101 @@ function startHost(): CoreHost {
     () => failInit(`Ядро не запустилось за ${STARTUP_TIMEOUT_MS / 1000} секунд. Перезапустите приложение.`),
     STARTUP_TIMEOUT_MS,
   );
-  proc.on('message', (m: HostMessage) => {
+  proc.on('message', (m: HostMessage | AdapterSecretHostMessage | HarnessWindowsHostMessage) => {
     if (host !== current) return;
+    if (m.kind === 'harness-windows') {
+      void (async () => {
+        let result: boolean | 'delivered' | 'failed' | 'unknown';
+        try {
+          const expected = m.action === 'available' ? 'action,id,kind' : 'action,id,input,kind';
+          if (
+            Object.keys(m).sort().join(',') !== expected ||
+            !['available', 'send'].includes(m.action) ||
+            !Number.isSafeInteger(m.id) ||
+            m.id <= current.notificationSequence ||
+            startupFailed ||
+            current.stopping ||
+            !current.background ||
+            quitting
+          )
+            throw new Error('NOTIFICATION_HOST_UNAVAILABLE');
+          current.notificationSequence = m.id;
+          if (m.action === 'available') result = !HIDDEN && Notification.isSupported();
+          else
+            result = await showHarnessNotification(m.input, {
+              supported: () => !HIDDEN && host === current && !current.stopping && !quitting && Notification.isSupported(),
+              create: (options) => new Notification(options),
+              onClick: (requestId, requestVersion) => {
+                if (host !== current || current.stopping || quitting) return;
+                focusWindow();
+                harnessNavigation.enqueue({ requestId, requestVersion }, current);
+              },
+            });
+        } catch {
+          result = m.action === 'available' ? false : 'unknown';
+        }
+        if (host === current && !current.stopping && !quitting) {
+          try {
+            proc.postMessage({ kind: 'harness-windows-reply', id: m.id, result } satisfies HarnessOwnerHostRequest);
+          } catch {
+            /* The exited child receives no acknowledgement. */
+          }
+        }
+      })();
+      return;
+    }
+    if (m.kind === 'adapter-secret-resolve') {
+      let reply: AdapterSecretHostRequest;
+      try {
+        if (
+          startupFailed ||
+          current.stopping ||
+          !current.background ||
+          !Number.isSafeInteger(m.id) ||
+          m.id <= current.secretSequence ||
+          !m.request ||
+          !['preflight', 'execute', 'status'].includes(m.request.method) ||
+          !Array.isArray(m.request.scopes) ||
+          m.request.scopes.length > 200
+        )
+          throw new AdapterSecretError('ADAPTER_SECRET_HOST_UNAVAILABLE');
+        current.secretSequence = m.id;
+        const values: Record<string, string> = Object.create(null);
+        for (const scope of m.request.scopes) {
+          if (Object.hasOwn(values, scope.name)) throw new AdapterSecretError('ADAPTER_SECRET_SCOPE');
+          values[scope.name] = secretBindings().resolve(scope, m.request.method);
+        }
+        reply = { kind: 'adapter-secret-reply', id: m.id, ok: true, values };
+      } catch (error) {
+        reply = {
+          kind: 'adapter-secret-reply',
+          id: m.id,
+          ok: false,
+          code: error instanceof AdapterSecretError ? error.code : 'ADAPTER_SECRET_RESOLVE',
+        };
+      }
+      try {
+        if (host === current && !current.stopping) proc.postMessage(reply);
+      } catch {
+        /* The exited host receives no secret reply. */
+      }
+      return;
+    }
     if (m.kind === 'ready') {
       if (!finishStartup()) return;
       restartDelay = 0;
       markReady();
+      advertiseHarnessNavigation();
       void loadBadge();
+    } else if (m.kind === 'background-status') {
+      backgroundError = m.error;
+      backgroundReady = m.error === null;
     } else if (m.kind === 'init-failed') {
       failInit(`Не удалось запустить ядро: ${m.error}`);
     } else if (m.kind === 'event') {
       if (startupFailed) return;
       win?.webContents.send('core:event', m.event);
       attention(m.event);
-      recordUsageEvent(m.event);
     } else if (m.kind === 'reply') {
       const p = current.pending.get(m.id);
       if (!p) return;
@@ -220,7 +408,10 @@ function startHost(): CoreHost {
     const wasCurrent = host === current;
     // Падение при запуске — не окончательный отказ: ниже ядро перезапустится с задержкой, как после любого падения.
     if (finishStartup()) failStart(new Error(`Процесс ядра завершился при запуске (код ${code})`));
-    if (wasCurrent) host = null;
+    if (wasCurrent) {
+      host = null;
+      backgroundReady = false;
+    }
     const error = new Error(`Процесс ядра завершился (код ${code})`);
     for (const p of current.pending.values()) p.reject(error);
     current.pending.clear();
@@ -246,6 +437,7 @@ function startHost(): CoreHost {
     dataDir: path.join(app.getPath('userData'), 'data'),
     promptsDir: promptsDir(),
     settings: coreSettings(),
+    background: backgroundStartup,
     chatWeb: chatWebBridge() ?? undefined,
     design: designBridge() ?? undefined,
   };
@@ -280,6 +472,101 @@ async function callHost(method: CoreMethod, args: unknown[]): Promise<unknown> {
       reject(error);
     }
   });
+}
+
+let adapterSecretBindings: AdapterSecretBindings | undefined;
+function secretBindings() {
+  if (!backgroundStartup) throw new AdapterSecretError('ADAPTER_SECRET_HOST_UNAVAILABLE');
+  return (adapterSecretBindings ??= new AdapterSecretBindings(app.getPath('userData'), backgroundStartup.profileId, safeStorage));
+}
+async function callSecretHost(command: AdapterSecretOwnerCommand): Promise<unknown> {
+  if (startupError || installAttempt || quitting || host?.stopping) throw new AdapterSecretError('ADAPTER_SECRET_HOST_UNAVAILABLE');
+  if (!host && restartWait) await restartWait;
+  const current = host ?? startHost();
+  await current.ready;
+  if (host !== current || current.stopping || quitting) throw new AdapterSecretError('ADAPTER_SECRET_HOST_UNAVAILABLE');
+  const id = ++seq;
+  return new Promise((resolve, reject) => {
+    current.pending.set(id, { resolve, reject });
+    try {
+      current.process.postMessage({ kind: 'adapter-secret-owner', id, command } satisfies AdapterSecretHostRequest);
+    } catch {
+      current.pending.delete(id);
+      reject(new AdapterSecretError('ADAPTER_SECRET_HOST_UNAVAILABLE'));
+    }
+  });
+}
+
+async function callHarnessOwner(
+  command: HarnessOwnerCommand,
+  expected?: CoreHost,
+): Promise<HarnessArtifactProof | HarnessNotificationTarget> {
+  if (startupError || installAttempt || quitting || host?.stopping) throw new Error('HARNESS_OWNER_UNAVAILABLE');
+  if (expected && host !== expected) throw new Error('HARNESS_OWNER_UNAVAILABLE');
+  if (!host && restartWait) await restartWait;
+  const current = host ?? startHost();
+  await current.ready;
+  if (host !== current || (expected && current !== expected) || current.stopping || quitting) throw new Error('HARNESS_OWNER_UNAVAILABLE');
+  const id = ++seq;
+  const result = await new Promise<unknown>((resolve, reject) => {
+    current.pending.set(id, { resolve, reject });
+    try {
+      current.process.postMessage({ kind: 'harness-owner', id, command } satisfies HarnessOwnerHostRequest);
+    } catch {
+      current.pending.delete(id);
+      reject(new Error('HARNESS_OWNER_UNAVAILABLE'));
+    }
+  });
+  if (host !== current || current.stopping || quitting) throw new Error('HARNESS_OWNER_UNAVAILABLE');
+  return result as HarnessArtifactProof | HarnessNotificationTarget;
+}
+
+/** Captured utility host, not an owner API method or a renderer channel. Restart never transfers a bearer. */
+function captureJobAgentMcp(): JobAgentMcpPort | null {
+  const current = host;
+  if (!current) return null;
+  const assertCurrent = () => {
+    if (host !== current || current.stopping || quitting || startupError || installAttempt) throw new Error('JOB_AGENT_SCOPE_UNAVAILABLE');
+  };
+  return {
+    assertCurrent,
+    call: async (token, raw) => {
+      assertCurrent();
+      await current.ready;
+      assertCurrent();
+      const id = ++seq;
+      const result = await new Promise<unknown>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          current.pending.delete(id);
+          reject(new Error('JOB_AGENT_SCOPE_UNAVAILABLE'));
+        }, 10 * 60_000);
+        current.pending.set(id, {
+          resolve: (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          reject: (error) => {
+            clearTimeout(timer);
+            reject(error);
+          },
+        });
+        try {
+          current.process.postMessage({
+            kind: 'job-agent-read',
+            id,
+            token,
+            ...(raw === undefined ? {} : { raw }),
+          } satisfies JobAgentHostRequest);
+        } catch {
+          clearTimeout(timer);
+          current.pending.delete(id);
+          reject(new Error('JOB_AGENT_SCOPE_UNAVAILABLE'));
+        }
+      });
+      assertCurrent();
+      return result as boolean | JobAgentReadResponse;
+    },
+  };
 }
 
 type Material = 'vibrancy' | 'acrylic' | 'none';
@@ -373,6 +660,7 @@ function createWindow() {
       webviewTag: true,
       // Фоновое окно скриншотов не должно притормаживать отрисовку.
       backgroundThrottling: !process.env.PURPLEFLOW_CAPTURE && !HIDDEN,
+      offscreen: qaOffscreenRenderingEnabled(HIDDEN, app.isPackaged, process.env.PURPLEFLOW_E2E_OFFSCREEN === '1'),
     },
   });
   nativeTheme.themeSource = 'dark';
@@ -383,6 +671,11 @@ function createWindow() {
     else win?.show();
   });
   const { webContents } = win;
+  harnessRendererEpoch++;
+  webContents.on('did-navigate', () => {
+    harnessRendererEpoch++;
+    advertiseHarnessNavigation();
+  });
   webContents.setWindowOpenHandler(({ url }) => {
     if (isWebUrl(url)) void shell.openExternal(url);
     return { action: 'deny' };
@@ -413,29 +706,56 @@ const handle = (channel: string, fn: (e: IpcMainInvokeEvent, ...args: never[]) =
     return fn(e, ...(args as never[]));
   });
 
-const getRun = (id: string) => callHost('getRun', [id]).catch(() => null) as Promise<RunFile | null>;
-
-handle('core:call', async (_e, method: CoreMethod, args: unknown[]) => {
-  const cmd = method === 'dispatch' ? (args[0] as CoreCommand) : null;
-  // На каких воротах стоял прогон — узнаём до решения: после него прогон уже ушёл дальше.
-  const gate = cmd && cmd.type.startsWith('gate.') && 'runId' in cmd && usageRecording() ? (await getRun(cmd.runId))?.next : undefined;
-  const result = await callHost(method, args);
-  // После успеха: отклонённая команда в статистику не попадает.
-  if (cmd) {
-    recordUsageCommand(cmd, { gate });
-    // Агент, модель и пресет — по самому прогону: ядро могло пересадить роль с выключенного CLI.
-    if (cmd.type === 'run.start' && usageRecording())
-      void getRun((result as { runId: string }).runId).then((run) => run && recordRunStart(run, Boolean(coreSettings().proxy.baseUrl)));
-  }
-  return result;
+handle('core:call', (_e, method: CoreMethod, args: unknown[]) => callHost(method, args));
+handle('harness:navigation-state', () => harnessRendererEpoch);
+handle('harness:ready', (_e, epoch: number, subscription: number) => {
+  const renderer = currentHarnessRenderer();
+  if (renderer && renderer.epoch === epoch) harnessNavigation.ready(renderer, subscription);
 });
-// Шаги настройки из окна: проверку шага и причины делает usageFromSetup.
-ipcMain.on('usage:setup', (e, step: unknown, reason: unknown) => {
-  if (e.sender === win?.webContents) recordSetup(step, reason);
+handle('harness:unready', (_e, epoch: number, subscription: number) => {
+  const renderer = currentHarnessRenderer();
+  if (renderer && renderer.epoch === epoch) harnessNavigation.unready(renderer, subscription);
+});
+handle('harness:consumed', (_e, epoch: number, subscription: number, nonce: number) => {
+  const renderer = currentHarnessRenderer();
+  if (renderer && renderer.epoch === epoch) harnessNavigation.consumed(renderer, subscription, nonce);
+});
+handle('harness:artifact', async (_e, runId: string, cycle: number, executionId: string, artifactIndex: number) => {
+  const proof = await callHarnessOwner({ action: 'artifact', runId, cycle, executionId, artifactIndex });
+  revealHarnessArtifact(proof as HarnessArtifactProof, { reveal: (file) => shell.showItemInFolder(file) });
+});
+handle('adapter-secrets:list', async (_e, projectPath: string, connectionId: string) =>
+  callSecretHost({ action: 'list', projectPath, connectionId }),
+);
+handle('adapter-secrets:save', async (_e, input: AdapterSecretInput, value: string) => {
+  if (typeof value !== 'string' || !value || Buffer.byteLength(value) > 65536) throw new AdapterSecretError('ADAPTER_SECRET_SCOPE');
+  const prepared = (await callSecretHost({ action: 'prepare', input })) as AdapterSecretPreparation;
+  const scope = { ...prepared.scope, referenceId: randomUUID() };
+  secretBindings().save(scope, value);
+  const view = (await callSecretHost({ action: 'publish', input, scope })) as AdapterSecretView;
+  if (prepared.previousReferenceId) {
+    try {
+      secretBindings().remove(prepared.previousReferenceId);
+    } catch {
+      /* An unreachable encrypted blob cannot restore the old reference. */
+    }
+  }
+  return view;
+});
+handle('adapter-secrets:revoke', async (_e, input: AdapterSecretInput) => {
+  const result = (await callSecretHost({ action: 'revoke', input })) as { view: AdapterSecretView; previousReferenceId?: string };
+  if (result.previousReferenceId) {
+    try {
+      secretBindings().remove(result.previousReferenceId);
+    } catch {
+      /* Revocation remains committed if ciphertext cleanup fails. */
+    }
+  }
+  return result.view;
 });
 handle('settings:get', () => publicSettings());
 ipcMain.on('app:error-reports:get', (e) => {
-  e.returnValue = errorReportingActive();
+  e.returnValue = false;
 });
 ipcMain.on('app:material:get', (e) => {
   e.returnValue = material;
@@ -444,15 +764,12 @@ ipcMain.on('app:theme:get', (e) => {
   e.returnValue = publicSettings().windowTheme;
 });
 handle('settings:set', (_e, patch: SettingsPatch) => {
-  const firstSetup = patch.onboarded === true && !publicSettings().onboarded;
   const s = updateSettings(patch);
-  syncUsageEvents();
-  if (firstSetup) recordUsage('setup_completed');
   if ((patch.windowGlass !== undefined || patch.windowTheme !== undefined) && win) applyMaterial(win, materialFor(s.windowGlass));
   host?.process.postMessage({ kind: 'settings', settings: coreSettings() } satisfies HostRequest);
   return s;
 });
-// Аккаунт PurpleSchool. После смены ключа прокси ядро получает новые настройки.
+// Смена настроек ядра и восстановление нечитаемого профиля.
 const pushSettings = () => host?.process.postMessage({ kind: 'settings', settings: coreSettings() } satisfies HostRequest);
 
 // Файл настроек не прочитался (нет доступа и т.п.): ядро и окно получили значения по умолчанию.
@@ -485,7 +802,7 @@ handle('account:restore', (_e, email: unknown) => account.restore(str(email)));
 handle('account:logout', () => account.logout());
 handle('account:profile', () => account.profile());
 handle('account:keys', () => account.keys());
-handle('models:list', () => proxyModels());
+handle('models:list', () => null);
 handle('account:createKey', async () => {
   const r = await account.createKey();
   if (r.ok) pushSettings();
@@ -507,9 +824,9 @@ handle('account:requestEmailCode', () => account.requestEmailCode());
 handle('account:confirmEmailCode', (_e, code: unknown) => account.confirmEmailCode(str(code).trim()));
 handle('account:claimInitialBalance', () => account.claimInitialBalance());
 handle('account:trialModels', () => account.trialModels());
-handle('account:mediaModels', () => mediaModels());
+handle('account:mediaModels', () => account.mediaModels());
 handle('account:paidBalance', () => account.paidBalance());
-handle('media:fetch', (_e, url: string) => (typeof url === 'string' ? fetchMedia(url) : null));
+handle('media:fetch', () => null);
 // Картинка из чата — в файл: человек выбирает, куда сохранить (по умолчанию «Загрузки»). Пишем только то, что он выбрал.
 handle('media:save', async (_e, o: { data: Uint8Array; name: string }) => {
   if (!(o?.data instanceof Uint8Array) || typeof o.name !== 'string') return null;
@@ -686,13 +1003,17 @@ handle('cache:clear', async () => {
 });
 
 handle('shell:open', (_e, p: string) => shell.openPath(p).then(() => undefined));
+handle('background:status', () => backgroundStatus());
+handle('background:autostart', (_e, enabled: boolean) => ({ ...backgroundStatus(), login: loginItem.set(enabled) }));
 
 let quitting = false;
-/** «Стоп» для всего: убиваем деревья процессов агентов и тестов и само ядро. Зависшее ядро не держит выход дольше 5 секунд. */
+let quitConfirmed = false;
+/** Owned background shutdown waits for acknowledgement and exit; the legacy no-background path retains its five-second fallback. */
 function stopHost(): Promise<void> {
   const current = host;
   if (!current) return Promise.resolve();
-  current.stopping ??= new Promise((resolve) => {
+  if (current.stopping) return current.stopping;
+  const stopping = new Promise<void>((resolve, reject) => {
     const { process: proc, pending } = current;
     const id = ++seq;
     const finish = () => {
@@ -708,29 +1029,57 @@ function stopHost(): Promise<void> {
         console.error('[core-host] shutdown', error);
       }
     };
-    const timer = setTimeout(() => {
-      requestExit();
-      finish();
-    }, 5000);
+    // An owned background close must acknowledge and drain before utility exit.
+    const timer = current.background
+      ? undefined
+      : setTimeout(() => {
+          requestExit();
+          finish();
+        }, 5000);
+    const fail = (error: Error) => {
+      clearTimeout(timer);
+      pending.delete(id);
+      proc.off('exit', finish);
+      reject(error);
+    };
     // kill() только запрашивает завершение. Пока не пришёл exit, этот процесс остаётся текущим.
     proc.once('exit', finish);
-    pending.set(id, { resolve: requestExit, reject: () => {} });
+    pending.set(id, { resolve: requestExit, reject: fail });
     try {
       proc.postMessage({ kind: 'shutdown', id } satisfies HostRequest);
-    } catch {
-      pending.delete(id);
-      requestExit();
+    } catch (error) {
+      if (current.background) fail(error instanceof Error ? error : new Error(String(error)));
+      else {
+        pending.delete(id);
+        requestExit();
+      }
     }
   });
-  return current.stopping;
+  current.stopping = stopping;
+  void stopping.catch(() => {
+    if (current.stopping === stopping) current.stopping = undefined;
+  });
+  return stopping;
 }
 
 app.on('before-quit', (e) => {
-  if (quitting) return;
+  if (quitConfirmed) return;
   e.preventDefault();
+  if (quitting) return;
   quitting = true;
   flushDesigns();
-  void Promise.allSettled([stopHost(), flushUsageEvents()]).then(() => app.quit());
+  void stopHost()
+    .then(() => {
+      quitConfirmed = true;
+      app.quit();
+    })
+    .catch((error) => {
+      quitting = false;
+      quitConfirmed = false;
+      backgroundError = error instanceof Error ? error.message : String(error);
+      focusWindow();
+      dialog.showErrorBox('Фоновая работа не завершена', backgroundError);
+    });
 });
 
 // Некоторые установщики запрашивают выход асинхронно.
@@ -742,6 +1091,7 @@ function resumeAfterInstallFailure() {
   clearTimeout(installAttempt?.timer);
   installAttempt = undefined;
   quitting = false;
+  quitConfirmed = false;
   // Пока старый процесс завершает работу, перезапуск выполнит его обработчик exit.
   if (!host && !restartWait) startHost();
 }
@@ -749,6 +1099,8 @@ function resumeAfterInstallFailure() {
 app.on('will-quit', () => {
   clearTimeout(installAttempt?.timer);
   killAllTerminals();
+  tray?.destroy();
+  powerMonitor.off('resume', resumeBackground);
 });
 
 const onUpdateState = (u: UpdateState) => {
@@ -793,7 +1145,7 @@ handle('update:install', async () => {
     reportInstallFailure(update.version, message);
   };
   try {
-    await Promise.all([stopHost(), flushUsageEvents()]);
+    await Promise.all([stopHost()]);
     const current = updateState();
     // Пока останавливалось ядро, состояние обновления сменилось. Не молчим: сбой фоновой проверки окно уже показывает,
     // остальное сообщаем сами.
@@ -804,6 +1156,7 @@ handle('update:install', async () => {
     }
     // Успела скачаться более новая версия — ставим её: установщик берёт последнюю скачанную.
     attempt.timer = setTimeout(() => fail('Установщик не запросил перезапуск приложения'), INSTALL_QUIT_TIMEOUT_MS);
+    quitConfirmed = true;
     installUpdate();
   } catch (error) {
     fail(error instanceof Error ? error.message : String(error));
@@ -815,7 +1168,7 @@ handle('notify:test', () => {
   if (s.sound) win?.webContents.send('app:chime');
   if (s.notify && !HIDDEN && Notification.isSupported())
     new Notification({
-      title: 'PurpleFlow',
+      title: 'Harness',
       body: 'Так будут выглядеть уведомления, когда прогону нужно ваше внимание.',
       silent: true,
     }).show();
@@ -826,7 +1179,7 @@ app.whenReady().then(async () => {
   // Мост браузера чата — до ядра: ядру при старте нужен его адрес.
   await startChatWeb(() => (win && !win.isDestroyed() ? win.webContents : null)).catch((e) => console.error('[chatweb]', e));
   // MCP дизайна — тоже до ядра; живые макеты сессий дизайна — в этом процессе.
-  await startDesignMcp().catch((e) => console.error('[design]', e));
+  await startDesignMcp(captureJobAgentMcp).catch((e) => console.error('[design]', e));
   registerDesignIpc(() => (win && !win.isDestroyed() ? win.webContents : null));
   // Сквозные тесты на Linux-раннере: системного хранилища ключей нет, а без шифрования ключ и токен не сохранить.
   // Встроенный ключ — только для тестов; обычный запуск по-прежнему требует libsecret или KWallet.
@@ -835,16 +1188,17 @@ app.whenReady().then(async () => {
   session.fromPartition(PREVIEW_PARTITION).setPermissionRequestHandler((_wc, _p, cb) => cb(false));
   if ((process.env.PURPLEFLOW_CAPTURE || HIDDEN) && process.platform === 'darwin') app.dock?.hide();
   watchUnreadableSettings();
+  prepareBackground();
+  powerMonitor.on('resume', resumeBackground);
   startHost();
   setupMenu();
-  createWindow();
+  if (!process.argv.includes('--background') || !backgroundEnabled || !tray) createWindow();
   startUpdater(onUpdateState);
-  startUsageEvents();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  if (process.platform !== 'darwin' && !(backgroundEnabled && tray && !quitting)) app.quit();
 });

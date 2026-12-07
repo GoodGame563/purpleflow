@@ -1,0 +1,7 @@
+# Known successful job applications retain the target hold
+
+Follow-up to reviewed cbaca99 per the owner's original requirement to avoid duplicate applications. The existing private domainTargetKey represents a host-qualified canonical provider/account/vacancy. Its journal scan now includes known succeeded writes carrying that key, in addition to the prior unresolved holds. A new intent, CV/letter version, connection alias, project or qualification receipt cannot silently send another application to the same target. The original intent and read-only reconciliation remain available. No owner-repeat override, new state field or journal is added.
+
+Ordinary successful writes without a private qualified target key are not retrospectively classified as job applications. Unknown legacy rows retain the existing safe unavailable behavior. Public responses expose only JOB_TARGET_CONFLICT, without the foreign project's history or paths.
+
+Two targeted tests PASS: direct success plus restart/new CV/alias/project conflict, immutable key, same original intent and status; reconciled unknown-to-success also holds a new intent, while unrelated generic success does not block the first host-qualified application. Effects remain one per canonical qualified target. These are service controls with fixture transport, not real provider sends. The production resolver/account/write qualification remains a following integration step; this bounded journal behavior alone does not close JWS-05.

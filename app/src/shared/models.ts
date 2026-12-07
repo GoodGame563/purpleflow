@@ -1,5 +1,5 @@
 /**
- * Список моделей AI-прокси PurpleSchool (GET /public/ai-proxy/models, без ключа):
+ * Список моделей AI-прокси провайдера (GET /public/ai-proxy/models, без ключа):
  * anthropic — для claude, openai — для codex. Новые модели появляются в выпадающих списках без нового выпуска.
  */
 export interface ProxyModel {

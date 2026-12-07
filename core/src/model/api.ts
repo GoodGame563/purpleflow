@@ -1,6 +1,16 @@
+import type { HarnessDocumentInput } from '../services/harness-instructions.js';
+import type { InstructionDocument, InstructionProjection, InstructionQuestion, InstructionSnapshot } from '../services/instructions.js';
 // API ядра, доступное окну: каждый метод выполняется в utilityProcess и вызывается через IPC.
 // Orchestrator реализует этот интерфейс; список методов для моста — CORE_METHODS в app/src/shared/ipc.ts.
+import type { BackgroundApi } from './background.js';
+import type { ProgramAdaptersApi } from './program-adapters.js';
+import type { JobSearchApi } from './job-search.js';
+import type { HarnessNotificationsApi } from '../services/harness-notifications.js';
+import type { ParticipationRequestRef } from './background.js';
+import type { HarnessNotificationTarget } from './harness-owner.js';
 import type { ChatBrowserAction } from '../services/chatbrowser.js';
+import type { JobChatReadSelection, JobChatReadCatalog } from './job-agent-chat.js';
+import type { SiteAutomationOwnerApi } from './site-automation-owner.js';
 import type {
   ChatFile,
   ChatFileContent,
@@ -14,6 +24,7 @@ import type {
   SkillHit,
 } from './chat.js';
 import type { GitGraph } from './git.js';
+import type { HarnessEvidence, HarnessProducerSelection, HarnessRun, HarnessWorkflow } from './harness.js';
 import type { MergeCheck, PrDetails, PrStatus } from './pr.js';
 import type {
   AiCommands,
@@ -30,6 +41,9 @@ import type {
   ProjectListItem,
   ProjectOverview,
   ProjectStats,
+  NewProject,
+  ProjectMembers,
+  ProjectAccess,
 } from './project.js';
 import type { CoreCommand } from './protocol.js';
 import type { DiffFile, ManagerMessage, ModeSuggestion, PreviewState, RunFile, RunSummary } from './run.js';
@@ -51,7 +65,57 @@ export interface ChangeDocs {
   specs: { path: string; content: string }[];
 }
 
-export interface CoreApi {
+export interface CoreApi extends BackgroundApi, ProgramAdaptersApi, JobSearchApi, HarnessNotificationsApi, SiteAutomationOwnerApi {
+  openHarnessNotification(project: string, ref: ParticipationRequestRef): Promise<HarnessNotificationTarget>;
+  createProject(input: NewProject): Promise<ProjectMembers>;
+  attachProject(root: string): Promise<ProjectMembers>;
+  changeMembers(projectId: string, version: number, roots: string[]): Promise<ProjectMembers>;
+  getMembers(projectId: string): Promise<ProjectMembers>;
+  listProjectMembers(): Promise<ProjectMembers[]>;
+  getProjectAccess(projectId: string): Promise<ProjectAccess>;
+  saveProjectAccess(
+    projectId: string,
+    memberVersion: number,
+    accessVersion: number,
+    stages: ProjectAccess['stages'],
+  ): Promise<ProjectAccess>;
+  getHarnessInstructionDocuments(projectPath: string): Promise<{ revision: number; documents: InstructionDocument[] }>;
+  saveHarnessInstructionDocument(
+    projectPath: string,
+    revision: number,
+    input: HarnessDocumentInput,
+  ): Promise<{ rev: number; document: InstructionDocument }>;
+  previewHarnessInstructions(projectPath: string, request: string, workflow: HarnessWorkflow): Promise<InstructionProjection>;
+  getHarnessRunInstructions(projectPath: string, id: string, cycle: number): Promise<InstructionSnapshot | null>;
+  getHarnessInstructionQuestions(
+    projectPath: string,
+    id: string,
+    cycle: number,
+  ): Promise<{ revision: number; order: string; questions: InstructionQuestion[] }>;
+  answerHarnessInstructionQuestion(
+    projectPath: string,
+    id: string,
+    cycle: number,
+    executionId: string,
+    questionId: string,
+    revision: number,
+    allowOnce: boolean,
+  ): Promise<HarnessRun>;
+  getHarnessWorkflow(projectPath: string): Promise<HarnessWorkflow>;
+  previewHarnessWorkflow(workflow: HarnessWorkflow): Promise<string[]>;
+  saveHarnessWorkflow(projectPath: string, workflow: HarnessWorkflow): Promise<HarnessWorkflow>;
+  startHarnessRun(
+    projectPath: string,
+    request: string,
+    workflow?: HarnessWorkflow,
+    selection?: HarnessProducerSelection,
+    expectedInstructionDigest?: string,
+  ): Promise<HarnessRun>;
+  listHarnessRuns(projectPath: string, options?: { scope: 'project-members' }): Promise<HarnessRun[]>;
+  getHarnessRun(id: string): Promise<HarnessRun | null>;
+  stopHarnessRun(id: string): Promise<HarnessRun>;
+  recordHarnessEvidence(id: string, stageId: string, evidence: HarnessEvidence): Promise<HarnessRun>;
+  retryHarnessRun(id: string): Promise<HarnessRun>;
   dispatch(cmd: CoreCommand): Promise<{ runId: string }>;
   listRuns(): Promise<RunSummary[]>;
   getRun(id: string): Promise<RunFile | null>;
@@ -132,7 +196,8 @@ export interface CoreApi {
     patch: Partial<Pick<ChatFile, 'title' | 'agent' | 'model' | 'effort' | 'edits' | 'fullAccess' | 'dirs' | 'mockups'>>,
   ): Promise<ChatFile>;
   deleteChat(id: string): Promise<void>;
-  sendChat(id: string, text: string, files?: { name: string; data: Uint8Array }[]): Promise<void>;
+  getChatJobReadCatalog(id: string): Promise<JobChatReadCatalog>;
+  sendChat(id: string, text: string, files?: { name: string; data: Uint8Array }[], jobRead?: JobChatReadSelection): Promise<void>;
   /** Разрешить codex отклонённый инструмент MCP и попросить повторить вызов. */
   allowChatMcp(id: string, tool: { server: string; tool: string; always?: boolean }): Promise<void>;
   /** Песочница правок не пустила команду: полный доступ этому чату и просьба повторить. */

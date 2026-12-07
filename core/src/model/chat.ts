@@ -2,6 +2,7 @@
 
 import type { AgentKind } from './settings.js';
 import type { TokenUsage } from './run.js';
+import type { MemoryLabels } from './memory.js';
 
 /** Состояние вызова инструмента: выполняется, успешно, с ошибкой. */
 export type ToolStatus = 'running' | 'ok' | 'error';
@@ -43,7 +44,7 @@ export interface ChatToolPart {
   sandboxDenied?: boolean;
   /** Шаги субагента, запущенного этим вызовом. */
   sub?: ChatSubStep[];
-  /** Картинки, которые нарисовал MCP PurpleSchool (generate_image, get_image_task): ссылки на оригиналы — окно показывает их в ответе. */
+  /** Compatibility references from old chat history; no remote images are downloaded. */
   images?: string[];
 }
 
@@ -61,10 +62,7 @@ export type ChatPart =
   | ChatPermissionPart
   | ChatOfferPart;
 
-/**
- * Карточка-предложение под ответом: картинку не нарисовать без подписки (subscribe), без входа в PurpleSchool (signup)
- * или с выключенными картинками в настройках (enable).
- */
+/** Read-only compatibility for old chat history; no new offers are generated. */
 export interface ChatOfferPart {
   kind: 'offer';
   offer: 'subscribe' | 'signup' | 'enable';
@@ -132,6 +130,8 @@ export interface ChatMessage {
   turns?: number;
   durationMs?: number;
   info?: ChatTurnInfo;
+  /** Private kernel provenance for strict-session output; absent on legacy history. */
+  memoryLabels?: MemoryLabels;
 }
 
 /** Скилл или команда для «/» в чате. */
@@ -221,6 +221,8 @@ export interface ChatFile {
   titling?: boolean;
   /** Папка проекта; нет — чат без проекта, агент работает во временной папке чата. */
   projectPath?: string;
+  /** Strict routing is irreversible after protected input is used; absent means a legacy owner chat. */
+  memoryRoute?: { mode: 'strict'; attempt: string; protected: boolean };
   agent: AgentKind;
   /** Пусто — модель по умолчанию для этого агента из настроек. */
   model: string;

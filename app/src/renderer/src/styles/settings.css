@@ -253,3 +253,13 @@
   font-size: var(--fs-13);
   user-select: text;
 }
+.background-settings {
+  display: grid;
+  gap: 12px;
+}
+.background-settings-path {
+  overflow-wrap: anywhere;
+  user-select: text;
+  font-size: var(--fs-12);
+  margin-top: 8px;
+}

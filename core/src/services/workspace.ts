@@ -19,42 +19,54 @@ export function diffBase(k: Kernel, run: RunFile): string {
 }
 
 /** Рабочая копия прогона: worktree или новая ветка в проекте, OpenSpec, файлы окружения. Для очереди — в момент старта. */
-export async function prepareWorkspace(k: Kernel, run: RunFile) {
+export async function prepareWorkspace(k: Kernel, run: RunFile, beforeMutation?: () => void) {
   const tools = await k.tools(['git', 'openspec']);
+  beforeMutation?.();
   const git = new Git(tools.git, k.opts.env);
   if (run.workspace === 'branch') {
     // Чужие незакоммиченные правки попали бы в коммит прогона — поэтому только с чистой копией.
     const dirty = await git.dirtyFiles(run.projectPath);
+    beforeMutation?.();
     if (dirty.length) {
       throw new Error(
         `В рабочей копии есть незакоммиченные изменения (${dirty.slice(0, 3).join(', ')}${dirty.length > 3 ? '…' : ''}). Закоммитьте или спрячьте их (git stash) — или выберите отдельную копию (worktree).`,
       );
     }
     run.originalBranch = (await git.currentBranch(run.projectPath)) ?? undefined;
+    beforeMutation?.();
     await git.checkoutNewBranch(run.projectPath, run.branch, run.baseCommit);
+    beforeMutation?.();
   } else {
     // Ревью кода: рабочая копия — на проверяемом коде, дифф считается от базы (baseCommit).
     await git.addWorktree(run.projectPath, run.worktreePath, run.branch, run.review?.tip ?? run.baseCommit);
+    beforeMutation?.();
     await addRepoWorktrees(git, run).catch(async (e) => {
-      await undoWorkspace(git, run).catch(traced('prepareWorkspace: откат'));
+      beforeMutation?.();
+      await undoWorkspace(git, run, beforeMutation).catch(traced('prepareWorkspace: откат'));
       throw e;
     });
+    beforeMutation?.();
   }
   if (run.mode !== 'quick' && run.mode !== 'review') {
     await new OpenSpec(tools.openspec, k.opts.env).ensureInit(run.worktreePath, 'init').catch(async (e) => {
-      await undoWorkspace(git, run).catch(traced('prepareWorkspace: откат'));
+      beforeMutation?.();
+      await undoWorkspace(git, run, beforeMutation).catch(traced('prepareWorkspace: откат'));
       throw e;
     });
+    beforeMutation?.();
     linkOpenspec(run);
   }
   run.workspacePending = undefined;
   k.save(run);
+  beforeMutation?.();
   copyEnvFiles(k, run);
   // Ревью кода ничего не запускает — зависимости ему не нужны.
   if (run.mode !== 'review')
-    await cloneDeps(k, run).catch((e) =>
-      k.warn(run, `Не удалось скопировать зависимости — команда подготовки поставит их заново: ${(e as Error).message}`),
-    );
+    await cloneDeps(k, run, beforeMutation).catch((e) => {
+      beforeMutation?.();
+      k.warn(run, `Не удалось скопировать зависимости — команда подготовки поставит их заново: ${(e as Error).message}`);
+    });
+  beforeMutation?.();
   k.save(run);
   k.log(
     run,
@@ -76,14 +88,18 @@ export async function prepareWorkspace(k: Kernel, run: RunFile) {
  * Откат созданной рабочей копии: иначе проект остался бы на чужой ветке,
  * а следующая попытка упёрлась бы в «ветка уже есть». Копия была чистой — выбрасывать в ней нечего, кроме следов init.
  */
-async function undoWorkspace(git: Git, run: RunFile) {
+async function undoWorkspace(git: Git, run: RunFile, beforeMutation?: () => void) {
+  beforeMutation?.();
   if (run.workspace === 'branch') {
     await git.discardAll(run.projectPath);
+    beforeMutation?.();
     await git.checkout(run.projectPath, run.originalBranch ?? run.baseCommit);
   } else {
     await git.removeWorktree(run.projectPath, run.worktreePath);
+    beforeMutation?.();
     await removeRepoWorktrees(git, run, true);
   }
+  beforeMutation?.();
   await git.deleteBranch(run.projectPath, run.branch);
 }
 
@@ -135,13 +151,15 @@ const LOCKS = ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'bun.lockb', 
  * почти мгновенно, места не занимает, и копия независимая — установка пакетов в worktree не трогает проект.
  * Lock-файлы совпадают — установка пропускается; нет — команда подготовки доустановит поверх копии.
  */
-export async function cloneDeps(k: Kernel, run: RunFile) {
+export async function cloneDeps(k: Kernel, run: RunFile, beforeMutation?: () => void) {
   if (run.workspace === 'branch' || process.platform === 'win32') return;
   const t0 = Date.now();
   const cloned: string[] = [];
   let same = true;
   for (const slot of repoSlots(run)) {
-    const r = await cloneDepsIn(k, run, slot.path, slot.worktreePath);
+    beforeMutation?.();
+    const r = await cloneDepsIn(k, run, slot.path, slot.worktreePath, beforeMutation);
+    beforeMutation?.();
     cloned.push(...r.cloned.map((x) => inRepo(slot.rel, x)));
     // Репозиторий без node_modules не мешает пропустить установку: ставить в нём нечего.
     if (r.cloned.length && !r.same) same = false;
@@ -159,7 +177,13 @@ export async function cloneDeps(k: Kernel, run: RunFile) {
   }
 }
 
-async function cloneDepsIn(k: Kernel, run: RunFile, from: string, into: string): Promise<{ cloned: string[]; same: boolean }> {
+async function cloneDepsIn(
+  k: Kernel,
+  run: RunFile,
+  from: string,
+  into: string,
+  beforeMutation?: () => void,
+): Promise<{ cloned: string[]; same: boolean }> {
   const found: string[] = [];
   const walk = (rel: string, depth: number) => {
     let entries: fs.Dirent[];
@@ -178,11 +202,13 @@ async function cloneDepsIn(k: Kernel, run: RunFile, from: string, into: string):
   walk('', 0);
   const cloned: string[] = [];
   for (const rel of found) {
+    beforeMutation?.();
     const to = path.join(into, rel);
     if (fs.existsSync(to) || !fs.existsSync(path.dirname(to))) continue;
     const args = process.platform === 'darwin' ? ['-cR', path.join(from, rel), to] : ['-R', '--reflink=auto', path.join(from, rel), to];
     const r = await runProc('cp', args, { cwd: into, env: k.opts.env, timeoutMs: 5 * 60_000, group: run.id });
     k.checkStop(run);
+    beforeMutation?.();
     if (r.code === 0) cloned.push(rel);
     else fs.rmSync(to, { recursive: true, force: true });
   }

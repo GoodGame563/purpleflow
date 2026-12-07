@@ -1,3 +1,4 @@
+import { personalProxy, retiredConfigError, retiredReference } from '../retired-provider.js';
 import { run } from '../proc.js';
 import { StopSignal } from '../runtime.js';
 import { codexProxyBase } from './codex.js';
@@ -51,7 +52,7 @@ function proxyModelName(model: string | undefined): string | undefined {
  * (gpt-6-sol, как у codex) и пустое уходят в провайдер прокси; с префиксом — как есть, в провайдер пользователя.
  */
 export function opencodeModel(model: string | undefined, proxy: AgentRunOptions['proxy']): string | undefined {
-  if (proxy?.baseUrl) {
+  if (proxy?.baseUrl || proxy?.codexBaseUrl) {
     const name = proxyModelName(model);
     if (name) return `${PROXY_PROVIDER}/${name}`;
   }
@@ -101,18 +102,22 @@ export const LIMITED_BASH: Record<string, 'allow' | 'deny'> = {
  * и провайдер AI-прокси. Файлы конфигурации opencode PurpleFlow не меняет.
  */
 export function opencodeConfig(o: Pick<OpencodeOptions, 'readOnly' | 'limited' | 'proxy' | 'model' | 'mcp'>): string | undefined {
+  o = { ...o, proxy: personalProxy(o.proxy) };
   const cfg: Record<string, unknown> = {};
   // Доп. MCP (дизайн PurpleFlow) — только на этот запуск, поверх серверов пользователя.
-  if (o.mcp?.length) cfg.mcp = Object.fromEntries(o.mcp.map((m) => [m.name, { type: 'remote', url: m.url, enabled: true }]));
+  if (o.mcp?.length)
+    cfg.mcp = Object.fromEntries(
+      o.mcp.filter((m) => !retiredReference(JSON.stringify(m))).map((m) => [m.name, { type: 'remote', url: m.url, enabled: true }]),
+    );
   if (o.readOnly) cfg.permission = { edit: 'deny', bash: READ_ONLY_BASH };
   else if (o.limited) cfg.permission = { bash: LIMITED_BASH };
-  if (o.proxy?.baseUrl) {
+  if (o.proxy?.baseUrl || o.proxy?.codexBaseUrl) {
     const m = proxyModelName(o.model);
     cfg.provider = {
       [PROXY_PROVIDER]: {
-        // Прокси PurpleSchool говорит на OpenAI Responses API — тот же адрес, что у codex.
+        // Прокси провайдера говорит на OpenAI Responses API — тот же адрес, что у codex.
         npm: '@ai-sdk/openai',
-        name: 'PurpleSchool',
+        name: 'Custom proxy',
         options: { baseURL: codexProxyBase(o.proxy), apiKey: `{env:${KEY_ENV}}` },
         models: m ? { [m]: {} } : {},
       },
@@ -129,6 +134,7 @@ export function opencodeArgs(
   o: Pick<OpencodeOptions, 'cwd' | 'model' | 'proxy' | 'images' | 'userConfig' | 'resumeSession'>,
   major = 1,
 ): string[] {
+  o = { ...o, proxy: personalProxy(o.proxy) };
   // opencode 2: --dir и --pure убраны (папка — рабочая папка процесса и PWD); --standalone — свой сервер,
   // а не фоновый сервис: тот запущен раньше и не увидел бы OPENCODE_CONFIG_CONTENT (права «только чтение», прокси).
   const args = major >= 2 ? ['run', '--format', 'json', '--auto', '--standalone'] : ['run', '--format', 'json', '--auto', '--dir', o.cwd];
@@ -226,11 +232,14 @@ function errorMessage(ev: Record<string, unknown>): string {
 }
 
 export async function runOpencode(o: OpencodeOptions): Promise<AgentResult> {
+  const configError = retiredConfigError('opencode', o);
+  if (configError) return { ok: false, text: '', usage: emptyUsage(), error: configError };
+  o = { ...o, proxy: personalProxy(o.proxy) };
   const env = cleanEnv(o.env);
   const config = opencodeConfig(o);
   if (config) env.OPENCODE_CONFIG_CONTENT = config;
   else delete env.OPENCODE_CONFIG_CONTENT;
-  if (o.proxy?.baseUrl) env[KEY_ENV] = o.proxy.apiKey;
+  if (o.proxy?.baseUrl || o.proxy?.codexBaseUrl) env[KEY_ENV] = o.proxy.apiKey;
 
   let usage = emptyUsage();
   /** Ответ — текст последнего шага, в котором он был: до него шли вызовы инструментов. */
@@ -332,7 +341,7 @@ export async function runOpencode(o: OpencodeOptions): Promise<AgentResult> {
   // Ошибку модели или провайдера opencode присылает событием и выходит с кодом 0.
   if (r.code !== 0 || (errors.length && !text)) {
     const raw = [...errors, r.stderr].join('\n') || `код выхода ${r.code}`;
-    return { ok: false, text, usage, error: opencodeError(raw, model, Boolean(o.proxy?.baseUrl)) };
+    return { ok: false, text, usage, error: opencodeError(raw, model, Boolean(o.proxy?.baseUrl || o.proxy?.codexBaseUrl)) };
   }
   return { ok: true, text, usage };
 }

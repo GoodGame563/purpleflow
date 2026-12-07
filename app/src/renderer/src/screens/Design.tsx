@@ -1409,7 +1409,7 @@ function stripIds(n: RawNode): RawNode {
   return n;
 }
 
-/** Узлы из буфера: свои (скопированные в PurpleFlow) или просто JSON узла .pen. */
+/** Узлы из буфера: свои (скопированные в Harness) или просто JSON узла .pen. */
 function parseClip(text: string): RawNode[] | null {
   try {
     const v = JSON.parse(text) as { purpleflowPen?: RawNode[]; type?: string };

@@ -9,7 +9,7 @@ export interface DropOption<T extends string | number = string> {
   hint?: ReactNode;
   icon?: ReactNode;
   disabled?: boolean;
-  /** Короткая метка справа (например, «подписка PurpleSchool»); в ComboInput видна и в поле у выбранного значения. */
+  /** Короткая метка справа; в ComboInput видна и в поле у выбранного значения. */
   badge?: string;
   /** Пояснение к метке во всплывающей подсказке. */
   badgeTitle?: string;

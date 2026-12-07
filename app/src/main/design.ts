@@ -7,6 +7,7 @@
 // MCP: http://127.0.0.1:<порт>/mcp/<чат>/<ход>/<файл>/<подпись> — путь подписан ключом запуска, ядро строит его
 // само (core/src/designbridge.ts); «ход» — id ответа агента: по нему отменяются все правки этого хода.
 import crypto from 'node:crypto';
+import { handleJobAgentMcp, type JobAgentMcpPort } from './job-agent-mcp';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -1129,8 +1130,9 @@ async function rpc(ctx: Ctx, m: { id?: number | string; method: string; params?:
 }
 
 /** Поднять MCP-сервер дизайна (один на запуск) — до ядра: ядру при старте нужен его адрес. */
-export async function startDesignMcp(): Promise<void> {
+export async function startDesignMcp(jobAgent?: () => JobAgentMcpPort | null): Promise<void> {
   const server = http.createServer((req, res) => {
+    if (req.url === '/mcp/jobs') return handleJobAgentMcp(req, res, jobAgent ?? (() => null));
     const ctx = ctxOf(req.url);
     if (!ctx) return void res.writeHead(404).end();
     if (req.method !== 'POST') return void res.writeHead(405, { allow: 'POST' }).end();

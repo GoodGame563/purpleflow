@@ -1,0 +1,45 @@
+{
+  "protocol": 1,
+  "id": "telegram-notifications",
+  "version": "1.0.0",
+  "title": "Telegram: уведомления о запросах участия",
+  "runtime": "node",
+  "entry": "main.cjs",
+  "files": ["main.cjs"],
+  "args": [],
+  "dependencies": [],
+  "secretNames": ["botToken", "chatId"],
+  "config": { "type": "object", "properties": {}, "required": [], "additionalProperties": false },
+  "operations": [
+    {
+      "id": "notify",
+      "title": "Уведомить о необходимости участия",
+      "access": "write",
+      "capability": "generic.notify",
+      "input": {
+        "type": "object",
+        "properties": {
+          "requestId": { "type": "string" },
+          "requestVersion": { "type": "integer" },
+          "text": { "type": "string", "enum": ["Harness: требуется ваше участие. Откройте центр запросов."] }
+        },
+        "required": ["requestId", "requestVersion", "text"],
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "properties": { "accepted": { "type": "boolean" } },
+        "required": ["accepted"],
+        "additionalProperties": false
+      },
+      "secrets": { "preflight": [], "execute": ["botToken", "chatId"], "status": [] },
+      "timeoutMs": 15000,
+      "retry": { "intervalMs": 1000, "limit": 0 },
+      "status": false,
+      "events": [],
+      "idempotency": "none",
+      "cancelOperation": null,
+      "artifacts": []
+    }
+  ]
+}

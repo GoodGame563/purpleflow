@@ -1,6 +1,14 @@
 // Состояние обновления: main получает события electron-updater, окно рисует предложение обновиться.
+import { isLocalUrl } from './urls';
 
-export const RELEASES_URL = 'https://github.com/PurpleSchool/purpleflow/releases/latest';
+export const RELEASES_URL = 'https://github.com/GoodGame563/purpleflow/releases/latest';
+
+/** Development fixtures may use a loopback server, never an external release feed. */
+export function developmentUpdateFeed(value: string | undefined): string | undefined {
+  if (!value || !isLocalUrl(value)) return undefined;
+  const url = new URL(value);
+  return url.username || url.password ? undefined : url.href;
+}
 
 export type UpdateState =
   | { kind: 'idle' }

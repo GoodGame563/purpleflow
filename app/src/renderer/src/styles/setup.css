@@ -1,0 +1,475 @@
+/* Первый проект: полноэкранный мастер и знак сценария. */
+.app.app-onboard {
+  grid-template-columns: minmax(0, 1fr);
+}
+.onboard {
+  position: relative;
+  height: 100%;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+}
+.onboard-drag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 44px;
+  z-index: 5;
+}
+
+.onboard-logo {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 132px;
+  height: 132px;
+  border-radius: 36px;
+  background: var(--bg-3);
+  box-shadow:
+    inset 0 0 0 1px var(--line-2),
+    0 30px 70px -24px rgba(138, 116, 238, 0.55);
+}
+.onboard-logo::before {
+  content: '';
+  position: absolute;
+  inset: -36px;
+  border-radius: 50%;
+  background: rgba(138, 116, 238, 0.11);
+  filter: blur(48px);
+  z-index: -1;
+  pointer-events: none;
+}
+.onboard-logo > * {
+  position: relative;
+  z-index: 1;
+}
+.panel-actions {
+  display: flex;
+  gap: var(--s-2);
+  align-items: center;
+  flex: none;
+}
+
+/* ——— Быстрая настройка моделей ——— */
+.qs-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  padding: var(--s-8);
+  background: rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(6px);
+  animation: fadeIn 0.25s var(--ease) both;
+}
+.qs {
+  width: min(640px, 100%);
+  max-height: 100%;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-6);
+  padding: var(--s-8);
+  border-radius: 26px;
+  background: #131416;
+  box-shadow:
+    0 0 0 1px var(--line-2),
+    0 40px 80px -30px rgba(0, 0, 0, 0.8);
+  animation: dialogIn 0.4s var(--ease) both;
+}
+.qs-head {
+  display: flex;
+  gap: var(--s-4);
+  align-items: flex-start;
+  justify-content: space-between;
+}
+.qs-head h2 {
+  margin: 0;
+  font-size: var(--fs-20);
+  font-weight: 400;
+  letter-spacing: -0.025em;
+}
+.qs-head p {
+  margin: 8px 0 0;
+  color: var(--text-3);
+  font-size: var(--fs-13);
+  line-height: 1.6;
+}
+.qs-close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--text-3);
+  background: var(--bg-4);
+}
+.qs-close:hover {
+  color: var(--text-1);
+}
+.qs-section {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-4);
+}
+.qs-label {
+  color: var(--text-2);
+  font-size: var(--fs-13);
+  font-weight: 500;
+}
+.qs-agents button {
+  min-width: 96px;
+}
+.qs-agents em {
+  font-style: normal;
+  color: var(--text-4);
+}
+.qs-tiers {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+.qs-tiers p {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  line-height: 1.5;
+}
+.qs-tiers-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-2) var(--s-3);
+}
+.qs-tiers-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+}
+.qs-presets {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: var(--s-2);
+}
+.qs-preset {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: var(--s-4);
+  border-radius: var(--r-l);
+  background: var(--bg-2);
+  text-align: left;
+  box-shadow: inset 0 0 0 1px transparent;
+  transition:
+    background 0.25s var(--ease),
+    box-shadow 0.25s var(--ease);
+}
+.qs-preset:hover {
+  background: var(--bg-4);
+}
+.qs-preset.is-on {
+  background: var(--accent-wash);
+  box-shadow: inset 0 0 0 1px var(--line-on);
+}
+.qs-preset-icon {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  margin-bottom: 4px;
+  border-radius: 10px;
+  background: var(--bg-5);
+  color: var(--text-2);
+}
+.qs-preset.is-on .qs-preset-icon {
+  background: var(--accent);
+  color: #fff;
+}
+.qs-preset strong {
+  font-weight: 500;
+  font-size: var(--fs-13);
+}
+.qs-preset span:last-child {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  line-height: 1.5;
+}
+.qs-plan {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--s-3) var(--s-4);
+  border-radius: var(--r-l);
+  background: var(--bg-2);
+}
+.qs-row {
+  display: flex;
+  gap: var(--s-3);
+  align-items: center;
+  min-height: 34px;
+  font-size: var(--fs-13);
+  color: var(--text-2);
+}
+.qs-row code {
+  min-width: 140px;
+  padding: 0;
+  background: none;
+  text-align: right;
+  font: 450 12px/1 var(--font-code);
+  color: var(--text-1);
+}
+.qs-agent {
+  font: 450 11px/1 var(--font-code);
+  color: var(--text-3);
+}
+.qs-agent::before {
+  content: '';
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  margin-right: 6px;
+  vertical-align: 1px;
+  background: var(--accent);
+}
+.qs-agent-codex::before {
+  background: var(--text-2);
+}
+.qs-agent-opencode::before {
+  background: var(--ok);
+}
+.qs-note {
+  margin: var(--s-2) 0 var(--s-1);
+  color: var(--text-4);
+  font-size: var(--fs-12);
+  line-height: 1.5;
+}
+.qs-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--s-2);
+}
+@media (max-width: 720px) {
+  .qs-presets,
+  .qs-tiers-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ——— Окно настройки при первом запуске ——— */
+.setup {
+  width: min(600px, 100%);
+}
+.setup-rows {
+  display: flex;
+  flex-direction: column;
+}
+.setup-row {
+  display: grid;
+  grid-template-columns: 8px 110px minmax(0, 1fr);
+  gap: var(--s-3);
+  align-items: baseline;
+  padding: var(--s-3) 0;
+  font-size: var(--fs-13);
+}
+.setup-row + .setup-row {
+  border-top: 1px solid var(--line);
+}
+.setup-led {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-4);
+}
+.setup-row.is-ok .setup-led {
+  background: var(--ok);
+}
+.setup-row.is-bad .setup-led {
+  background: var(--err);
+}
+.setup-row.is-loading .setup-led {
+  animation: breathe 1s infinite;
+}
+.setup-row strong {
+  font-weight: 500;
+}
+.setup-state {
+  color: var(--text-3);
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.setup-row.is-bad .setup-state {
+  color: var(--err);
+}
+.setup-state code {
+  color: var(--text-2);
+}
+.setup-note,
+.setup-error {
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-12);
+  line-height: 1.6;
+}
+.setup-error {
+  color: var(--err);
+}
+/* «Что нового»: выпуски и состояние обновления */
+.qs.wn {
+  width: min(620px, 100%);
+  max-height: min(760px, 100%);
+  gap: var(--s-5);
+}
+.wn-update {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--bg-4);
+  font-size: var(--fs-13);
+  color: var(--text-1);
+}
+.wn-update.is-available,
+.wn-update.is-ready {
+  background: var(--accent-wash);
+  box-shadow: inset 0 0 0 1px var(--line-on);
+}
+.wn-update.is-failed,
+.wn-update.is-check-failed {
+  background: var(--err-wash);
+}
+.wn-update p {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+.wn-update-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.wn-note {
+  flex-basis: 100%;
+  color: var(--text-2);
+  font-size: var(--fs-12);
+  overflow-wrap: anywhere;
+}
+.wn-update-actions .wn-note {
+  flex-basis: auto;
+}
+.wn-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+  min-height: 0;
+}
+.wn-release {
+  padding: var(--s-4) var(--s-5);
+  border-radius: 16px;
+  background: var(--bg-2);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.wn-release.is-new {
+  box-shadow: inset 0 0 0 1px var(--line-on);
+}
+.wn-release > header {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  margin-bottom: var(--s-2);
+}
+.wn-release > header strong {
+  font-family: var(--font-code);
+  font-size: var(--fs-14);
+  font-weight: 500;
+}
+.wn-release time {
+  color: var(--text-3);
+  font-size: var(--fs-12);
+}
+.wn-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: var(--bg-5);
+  color: var(--text-2);
+  font-size: var(--fs-11);
+}
+.wn-tag.is-new {
+  background: var(--accent-wash);
+  color: var(--accent-hi);
+}
+.md.wn-notes {
+  padding: 0;
+  font-size: var(--fs-13);
+}
+.wn-notes > :first-child {
+  margin-top: 0;
+}
+.wn-notes > :last-child {
+  margin-bottom: 0;
+}
+.wn-notes ul {
+  padding-left: 18px;
+}
+.wn-notes h3 + ul {
+  margin-top: 0;
+}
+.wn-notes h3 {
+  margin: var(--s-3) 0 var(--s-1);
+  font-size: var(--fs-13);
+  font-weight: 500;
+  color: var(--text-2);
+}
+.wn-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--text-3);
+  font-size: var(--fs-13);
+}
+
+/* Плитка со знаком поставщика модели. */
+.vendor-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  background: var(--bg-5);
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--text-1);
+}
+.vendor-icon.is-s {
+  width: 32px;
+  height: 32px;
+  border-radius: 10px;
+}
+.vendor-icon b {
+  font-weight: 600;
+  font-size: var(--fs-13);
+}
+/* Значок поставщика в списке (выбор модели картинки). */
+.vendor-icon.is-xs {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+}
+.vendor-icon.is-xs svg {
+  width: 14px;
+  height: 14px;
+}

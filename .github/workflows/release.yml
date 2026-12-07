@@ -84,7 +84,7 @@ jobs:
           if [ "$RUNNER_OS" != macOS ]; then unset CSC_LINK CSC_KEY_PASSWORD; fi
           npx electron-builder --publish always "${args[@]}"
       # Установщик (installer/) — в тот же черновик. Имена файлов без версии, поэтому ссылки вида
-      # releases/latest/download/PurpleFlow-Installer-x64.exe всегда ведут на последний опубликованный выпуск.
+      # releases/latest/download/Harness-Installer-x64.exe всегда ведут на последний опубликованный выпуск.
       # Сам он не обновляется и latest*.yml не публикует — файлы автообновления PurpleFlow не задеты.
       - name: Установщик — сборка и загрузка в черновик
         shell: bash
@@ -98,8 +98,8 @@ jobs:
           npx electron-vite build
           node scripts/dist.mjs --publish never
           shopt -s nullglob
-          # Отдельные файлы под архитектуру; общий PurpleFlow-Installer.exe на обе — вдвое тяжелее, его не выкладываем.
-          files=(release/PurpleFlow-Installer-*.exe release/PurpleFlow-Installer-*.AppImage release/PurpleFlow-Installer-*.deb release/PurpleFlow-Installer-*.rpm)
+          # Отдельные файлы под архитектуру; общий Harness-Installer.exe на обе — вдвое тяжелее, его не выкладываем.
+          files=(release/Harness-Installer-*.exe release/Harness-Installer-*.AppImage release/Harness-Installer-*.deb release/Harness-Installer-*.rpm)
           if [ ${#files[@]} -eq 0 ]; then echo "::error::Установщик не собрался: нет файлов в installer/release"; exit 1; fi
           gh release upload "$TAG" "${files[@]}" --clobber
 
@@ -134,6 +134,6 @@ jobs:
           npx electron-vite build
           node scripts/dist.mjs --publish never
           shopt -s nullglob
-          files=(release/PurpleFlow-Installer-*.exe release/PurpleFlow-Installer-*.AppImage release/PurpleFlow-Installer-*.deb release/PurpleFlow-Installer-*.rpm)
+          files=(release/Harness-Installer-*.exe release/Harness-Installer-*.AppImage release/Harness-Installer-*.deb release/Harness-Installer-*.rpm)
           if [ ${#files[@]} -eq 0 ]; then echo "::error::Установщик не собрался: нет файлов в installer/release"; exit 1; fi
           gh release upload "$TAG" "${files[@]}" --clobber

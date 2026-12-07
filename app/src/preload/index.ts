@@ -1,8 +1,10 @@
-import '@sentry/electron/preload';
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { coreMethodNames, type CoreApi, type CoreMethod, type PurpleFlowBridge } from '../shared/ipc';
 import type { CoreEvent } from '@purpleflow/core';
 import type { UpdateState } from '../shared/update';
+
+let harnessSubscription = 0;
+let handledHarnessNonce = 0;
 
 const call =
   (method: CoreMethod) =>
@@ -10,8 +12,13 @@ const call =
     ipcRenderer.invoke('core:call', method, args);
 
 const bridge: PurpleFlowBridge = {
-  reportsErrors: ipcRenderer.sendSync('app:error-reports:get') === true,
+  reportsErrors: false,
   core: Object.fromEntries(coreMethodNames.map((m) => [m, call(m)])) as unknown as CoreApi,
+  adapterSecrets: {
+    list: (projectPath, connectionId) => ipcRenderer.invoke('adapter-secrets:list', projectPath, connectionId),
+    save: (input, value) => ipcRenderer.invoke('adapter-secrets:save', input, value),
+    revoke: (input) => ipcRenderer.invoke('adapter-secrets:revoke', input),
+  },
   onEvent(fn) {
     const h = (_: unknown, e: CoreEvent) => fn(e);
     ipcRenderer.on('core:event', h);
@@ -41,6 +48,8 @@ const bridge: PurpleFlowBridge = {
     get: () => ipcRenderer.invoke('settings:get'),
     set: (patch) => ipcRenderer.invoke('settings:set', patch),
     encryptionAvailable: () => ipcRenderer.invoke('settings:encryption'),
+    backgroundStatus: () => ipcRenderer.invoke('background:status'),
+    setBackgroundAutostart: (enabled) => ipcRenderer.invoke('background:autostart', enabled),
     onRecovered(fn) {
       const h = () => fn();
       ipcRenderer.on('settings:recovered', h);
@@ -148,8 +157,51 @@ const bridge: PurpleFlowBridge = {
     ipcRenderer.on('app:go', h);
     return () => ipcRenderer.removeListener('app:go', h);
   },
+  onHarnessGo(fn) {
+    const subscription = ++harnessSubscription;
+    let active = true;
+    let epoch: number | null = null;
+    let advertisement = 0;
+    const advertise = async () => {
+      const request = ++advertisement;
+      const current: unknown = await ipcRenderer.invoke('harness:navigation-state');
+      if (!active || request !== advertisement || !Number.isSafeInteger(current) || (current as number) < 0) return;
+      epoch = current as number;
+      await ipcRenderer.invoke('harness:ready', epoch, subscription);
+    };
+    const needReady = () => {
+      void advertise().catch(() => {});
+    };
+    const h = (_: unknown, message: { nonce: number; epoch: number; subscription: number; target: Parameters<typeof fn>[0] }) => {
+      if (
+        !active ||
+        !message ||
+        message.epoch !== epoch ||
+        message.subscription !== subscription ||
+        !Number.isSafeInteger(message.nonce) ||
+        message.nonce < 1
+      )
+        return;
+      if (message.nonce > handledHarnessNonce) {
+        fn(message.target);
+        handledHarnessNonce = message.nonce;
+      }
+      void ipcRenderer.invoke('harness:consumed', epoch, subscription, message.nonce).catch(() => {});
+    };
+    ipcRenderer.on('harness:go', h);
+    ipcRenderer.on('harness:navigation-need-ready', needReady);
+    needReady();
+    return () => {
+      active = false;
+      ipcRenderer.removeListener('harness:go', h);
+      ipcRenderer.removeListener('harness:navigation-need-ready', needReady);
+      if (epoch !== null) void ipcRenderer.invoke('harness:unready', epoch, subscription).catch(() => {});
+    };
+  },
+  revealHarnessArtifact: (runId, cycle, executionId, artifactIndex) =>
+    ipcRenderer.invoke('harness:artifact', runId, cycle, executionId, artifactIndex),
   testNotification: () => ipcRenderer.invoke('notify:test'),
-  setupStep: (step, reason) => ipcRenderer.send('usage:setup', step, reason),
+  setupStep: () => {},
   update: {
     state: () => ipcRenderer.invoke('update:state'),
     onState(fn) {

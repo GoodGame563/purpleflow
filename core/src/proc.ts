@@ -1,8 +1,12 @@
 import spawn from 'cross-spawn';
+import { spawn as directSpawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import type { Writable } from 'node:stream';
 import treeKill from 'tree-kill';
 import { trace } from './trace.js';
+import { OwnedProcessError, runWindowsOwned } from './windows-owner.js';
+import type { OwnedLaunch } from './windows-receipts.js';
+import { projectOwnerDiagnostic, type OwnerDiagnostic } from './owner-diagnostic.js';
 
 export interface RunOptions {
   cwd: string;
@@ -26,6 +30,11 @@ export interface RunOptions {
   group?: string;
   /** Сервер: шелл мог выйти, оставив приложение в фоне, — пока оно держит вывод, процесс считается живым. */
   waitForOutput?: boolean;
+  /** Максимум байт отдельно на stdin, stdout и stderr; включает строгую UTF-8 декодировку. */
+  maxBytes?: number;
+  /** Explicitly opt adapter calls into the Windows Job Object owner. */
+  mode?: 'adapter';
+  owned?: OwnedLaunch;
 }
 
 export interface RunResult {
@@ -39,6 +48,12 @@ export interface RunResult {
   killed: boolean;
   durationMs: number;
   spawnError?: string;
+  limitExceeded?: 'stdin' | 'stdout' | 'stderr';
+  encodingError?: boolean;
+  callbackError?: boolean;
+  localStop?: 'verified' | 'unverified';
+  stopReason?: 'TIMEOUT' | 'LIMIT' | 'STOP' | 'EOF' | 'CONTROL_ERROR';
+  ownerDiagnostic?: OwnerDiagnostic;
 }
 
 const MAX_BUFFER = 4 * 1024 * 1024;
@@ -94,6 +109,10 @@ async function startedAfter(pid: number, recordedAt: number): Promise<boolean> {
  * recordedAt — когда PID записан: за время простоя и после перезагрузки номер мог перейти к чужому процессу.
  */
 export async function killPid(pid: number, recordedAt?: number): Promise<void> {
+  if (process.platform === 'win32') {
+    trace('proc: Windows PID остановка пропущена без доказательства принадлежности инстанции', { pid, recordedAt });
+    return;
+  }
   try {
     process.kill(pid, 0);
   } catch {
@@ -106,7 +125,10 @@ export async function killPid(pid: number, recordedAt?: number): Promise<void> {
 /** Все живые дочерние процессы по группам — чтобы «Стоп» убивал деревья целиком. */
 const live = new Map<string, Set<ChildProcess>>();
 const killedByUs = new WeakSet<ChildProcess>();
+const ownedGroupStopRequested = new WeakSet<ChildProcess>();
 const serverControls = new WeakMap<ChildProcess, Writable>();
+const ownedAbort = new WeakMap<ChildProcess, AbortController>();
+const ownedCompletion = new WeakMap<ChildProcess, Promise<unknown>>();
 
 function closeOutput(child: ChildProcess) {
   child.stdout?.destroy();
@@ -114,6 +136,15 @@ function closeOutput(child: ChildProcess) {
 }
 
 function killTree(child: ChildProcess): Promise<void> {
+  const abort = ownedAbort.get(child);
+  if (abort) {
+    ownedGroupStopRequested.add(child);
+    abort.abort();
+    return (ownedCompletion.get(child) ?? Promise.resolve()).then(
+      () => undefined,
+      () => undefined,
+    );
+  }
   return new Promise((resolve) => {
     const pid = child.pid;
     if (pid == null) return resolve();
@@ -174,6 +205,269 @@ function append(buf: string, chunk: string): string {
 
 export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunResult> {
   const started = Date.now();
+  if (opts.owned && opts.mode !== 'adapter')
+    return Promise.resolve({
+      code: null,
+      signal: null,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      killed: false,
+      durationMs: 0,
+      spawnError: 'owned launch requires adapter mode',
+    });
+  if (process.platform === 'win32' && opts.mode === 'adapter') {
+    const maxBytes = opts.maxBytes;
+    if (
+      !opts.owned ||
+      typeof maxBytes !== 'number' ||
+      !Number.isSafeInteger(maxBytes) ||
+      maxBytes < 1 ||
+      maxBytes > 1024 * 1024 ||
+      opts.shell ||
+      opts.onStdin
+    )
+      return Promise.resolve({
+        code: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        killed: false,
+        durationMs: 0,
+        spawnError: 'OWNER_UNAVAILABLE',
+      });
+    if (Buffer.byteLength(opts.input ?? '', 'utf8') > maxBytes)
+      return Promise.resolve({
+        code: null,
+        signal: null,
+        stdout: '',
+        stderr: '',
+        timedOut: false,
+        killed: false,
+        durationMs: 0,
+        limitExceeded: 'stdin',
+      });
+    const controller = new AbortController();
+    let helper: ChildProcess | undefined;
+    const decoders = {
+      stdout: new TextDecoder('utf-8', { fatal: true }),
+      stderr: new TextDecoder('utf-8', { fatal: true }),
+    };
+    let stdoutText = '';
+    let stderrText = '';
+    let encodingError = false;
+    let callbackError = false;
+    let stdoutLinePending = '';
+    const invokeCallback = (callback: ((text: string) => unknown) | undefined, text: string) => {
+      if (!callback) return;
+      let value: unknown;
+      try {
+        value = callback(text);
+      } catch {
+        callbackError = true;
+        throw new Error('OWNER_CALLBACK_FAILED');
+      }
+      const thenable = (() => {
+        try {
+          return (
+            value !== null &&
+            (typeof value === 'object' || typeof value === 'function') &&
+            typeof (value as { then?: unknown }).then === 'function'
+          );
+        } catch {
+          return true;
+        }
+      })();
+      if (thenable) {
+        try {
+          void Promise.resolve(value).catch(() => undefined);
+        } catch {
+          // Promise assimilation itself is allowed to reject; never expose its value.
+        }
+        callbackError = true;
+        throw new Error('OWNER_CALLBACK_FAILED');
+      }
+    };
+    const decode = (channel: 'stdout' | 'stderr', bytes: Buffer) => {
+      if (encodingError || callbackError) return;
+      let chunk: string;
+      try {
+        chunk = decoders[channel].decode(bytes, { stream: true });
+      } catch {
+        encodingError = true;
+        controller.abort();
+        return;
+      }
+      if (!chunk) return;
+      if (channel === 'stdout') {
+        invokeCallback(opts.onStdout, chunk);
+        stdoutLinePending = append(stdoutLinePending, chunk);
+        let newline = stdoutLinePending.indexOf('\n');
+        while (newline >= 0) {
+          let line = stdoutLinePending.slice(0, newline);
+          stdoutLinePending = stdoutLinePending.slice(newline + 1);
+          if (line.endsWith('\r')) line = line.slice(0, -1);
+          if (line) invokeCallback(opts.onStdoutLine, line);
+          newline = stdoutLinePending.indexOf('\n');
+        }
+        stdoutText = append(stdoutText, chunk);
+      } else {
+        invokeCallback(opts.onStderr, chunk);
+        stderrText = append(stderrText, chunk);
+      }
+    };
+    const result = runWindowsOwned({
+      executable: cmd,
+      cwd: opts.cwd,
+      argv: args,
+      env: opts.env,
+      input: opts.input,
+      timeoutMs: opts.timeoutMs ?? 60_000,
+      maxBytes,
+      owned: opts.owned,
+      signal: controller.signal,
+      onStdout: (b) => decode('stdout', b),
+      onStderr: (b) => decode('stderr', b),
+      onHelper: (child) => {
+        helper = child;
+        const group = opts.group ?? '_default';
+        if (!live.has(group)) live.set(group, new Set());
+        live.get(group)!.add(child);
+        ownedAbort.set(child, controller);
+      },
+    });
+    if (helper) ownedCompletion.set(helper, result);
+    return result.then(
+      (r) => {
+        const group = opts.group ?? '_default';
+        const set = live.get(group);
+        if (helper) set?.delete(helper);
+        if (set && !set.size) live.delete(group);
+        if (!encodingError && !callbackError && !r.callbackError && r.stopReason === undefined) {
+          for (const channel of ['stdout', 'stderr'] as const) {
+            if (callbackError) break;
+            let tail: string;
+            try {
+              tail = decoders[channel].decode();
+            } catch {
+              encodingError = true;
+              continue;
+            }
+            if (!tail) continue;
+            try {
+              if (channel === 'stdout') {
+                invokeCallback(opts.onStdout, tail);
+                stdoutLinePending = append(stdoutLinePending, tail);
+                let newline = stdoutLinePending.indexOf('\n');
+                while (newline >= 0) {
+                  let line = stdoutLinePending.slice(0, newline);
+                  stdoutLinePending = stdoutLinePending.slice(newline + 1);
+                  if (line.endsWith('\r')) line = line.slice(0, -1);
+                  if (line) invokeCallback(opts.onStdoutLine, line);
+                  newline = stdoutLinePending.indexOf('\n');
+                }
+                if (stdoutLinePending && opts.onStdoutLine) {
+                  invokeCallback(opts.onStdoutLine, stdoutLinePending);
+                  stdoutLinePending = '';
+                }
+                stdoutText = append(stdoutText, tail);
+              } else {
+                invokeCallback(opts.onStderr, tail);
+                stderrText = append(stderrText, tail);
+              }
+            } catch {
+              callbackError = true;
+              break;
+            }
+          }
+          if (stdoutLinePending && opts.onStdoutLine) {
+            try {
+              invokeCallback(opts.onStdoutLine, stdoutLinePending);
+              stdoutLinePending = '';
+            } catch {
+              callbackError = true;
+            }
+          }
+        }
+        return {
+          code: r.code,
+          signal: null,
+          stdout: stdoutText,
+          stderr: stderrText,
+          timedOut: r.stopReason === 'TIMEOUT',
+          killed: !!helper && ownedGroupStopRequested.has(helper) && r.stopReason === 'STOP' && r.localStop === 'verified',
+          durationMs: Date.now() - started,
+          ...(r.errorCode ? { spawnError: r.errorCode } : callbackError || r.callbackError ? { spawnError: 'OWNER_CALLBACK_FAILED' } : {}),
+          ...(r.stopReason === 'LIMIT' && r.limitStream ? { limitExceeded: r.limitStream } : {}),
+          ...(r.localStop ? { localStop: r.localStop } : {}),
+          ...(r.stopReason ? { stopReason: r.stopReason } : {}),
+          ...(projectOwnerDiagnostic(r.ownerDiagnostic) ? { ownerDiagnostic: projectOwnerDiagnostic(r.ownerDiagnostic) } : {}),
+          ...(encodingError ? { encodingError: true } : {}),
+          ...(callbackError || r.callbackError ? { callbackError: true } : {}),
+        };
+      },
+      (error) => {
+        if (helper) {
+          const group = opts.group ?? '_default';
+          const set = live.get(group);
+          set?.delete(helper);
+          if (set && !set.size) live.delete(group);
+        }
+        const failure = error instanceof OwnedProcessError ? error : undefined;
+        return {
+          code: null,
+          signal: null,
+          stdout: '',
+          stderr: '',
+          timedOut: false,
+          killed: killedByUs.has(helper!),
+          durationMs: Date.now() - started,
+          spawnError: failure?.code ?? 'OWNER_FAILED',
+          ...(projectOwnerDiagnostic(failure?.ownerDiagnostic)
+            ? { ownerDiagnostic: projectOwnerDiagnostic(failure?.ownerDiagnostic) }
+            : {}),
+          ...(failure?.code === 'OWNER_ABORTED' ? { localStop: 'verified' as const } : { localStop: 'unverified' as const }),
+          ...(callbackError || failure?.callbackError ? { callbackError: true } : {}),
+          ...(encodingError ? { encodingError: true } : {}),
+        };
+      },
+    );
+  }
+  const inputBytes = opts.input == null ? 0 : Buffer.byteLength(opts.input, 'utf8');
+  if (opts.maxBytes != null && (!Number.isSafeInteger(opts.maxBytes) || opts.maxBytes < 0 || inputBytes > opts.maxBytes))
+    return Promise.resolve({
+      code: null,
+      signal: null,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      killed: false,
+      durationMs: 0,
+      limitExceeded: 'stdin',
+    });
+  if (opts.maxBytes != null && opts.shell)
+    return Promise.resolve({
+      code: null,
+      signal: null,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      killed: false,
+      durationMs: 0,
+      spawnError: 'shell is disabled for bounded processes',
+    });
+  if (opts.maxBytes != null && opts.onStdin)
+    return Promise.resolve({
+      code: null,
+      signal: null,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      killed: false,
+      durationMs: 0,
+      spawnError: 'streaming stdin is disabled for bounded processes',
+    });
   return new Promise((resolve) => {
     let child: ChildProcess;
     const superviseServer = process.platform !== 'win32' && opts.shell && opts.waitForOutput;
@@ -185,6 +479,9 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
           detached: true,
           stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
         });
+      } else if (opts.maxBytes != null) {
+        // Bounded adapter calls must never pass through cross-spawn or a shell wrapper.
+        child = directSpawn(cmd, args, { ...spawnOptions, shell: false });
       } else {
         child = opts.shell ? spawn(cmd, { ...spawnOptions, shell: true }) : spawn(cmd, args, spawnOptions);
       }
@@ -241,6 +538,13 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
     let timedOut = false;
     let idle = false;
     let spawnError: string | undefined;
+    let limitExceeded: 'stdin' | 'stdout' | 'stderr' | undefined;
+    let encodingError = false;
+    let callbackError = false;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutDecoder = opts.maxBytes != null ? new TextDecoder('utf-8', { fatal: true }) : null;
+    const stderrDecoder = opts.maxBytes != null ? new TextDecoder('utf-8', { fatal: true }) : null;
     let idleTimer: NodeJS.Timeout | null = null;
     let idlePaused = 0;
     const touch = () => {
@@ -256,26 +560,72 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
     };
     touch();
 
-    child.stdout?.setEncoding('utf8');
-    child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk: string) => {
+    if (opts.maxBytes == null) {
+      child.stdout?.setEncoding('utf8');
+      child.stderr?.setEncoding('utf8');
+    }
+    child.stdout?.on('data', (data: Buffer | string) => {
+      let chunk: string;
+      if (opts.maxBytes != null) {
+        const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        stdoutBytes += bytes.byteLength;
+        if (stdoutBytes > opts.maxBytes) {
+          limitExceeded = 'stdout';
+          void killTree(child);
+          return;
+        }
+        try {
+          chunk = stdoutDecoder!.decode(bytes, { stream: true });
+        } catch {
+          encodingError = true;
+          void killTree(child);
+          return;
+        }
+      } else chunk = String(data);
       stdout = append(stdout, chunk);
       touch();
-      opts.onStdout?.(chunk);
-      if (opts.onStdoutLine) {
-        pending += chunk;
-        let idx: number;
-        while ((idx = pending.indexOf('\n')) >= 0) {
-          const line = pending.slice(0, idx).replace(/\r$/, '');
-          pending = pending.slice(idx + 1);
-          if (line) opts.onStdoutLine(line);
+      try {
+        opts.onStdout?.(chunk);
+        if (opts.onStdoutLine) {
+          pending += chunk;
+          let idx: number;
+          while ((idx = pending.indexOf('\n')) >= 0) {
+            const line = pending.slice(0, idx).replace(/\r$/, '');
+            pending = pending.slice(idx + 1);
+            if (line) opts.onStdoutLine(line);
+          }
         }
+      } catch {
+        callbackError = true;
+        void killTree(child);
       }
     });
-    child.stderr?.on('data', (chunk: string) => {
+    child.stderr?.on('data', (data: Buffer | string) => {
+      let chunk: string;
+      if (opts.maxBytes != null) {
+        const bytes = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        stderrBytes += bytes.byteLength;
+        if (stderrBytes > opts.maxBytes) {
+          limitExceeded = 'stderr';
+          void killTree(child);
+          return;
+        }
+        try {
+          chunk = stderrDecoder!.decode(bytes, { stream: true });
+        } catch {
+          encodingError = true;
+          void killTree(child);
+          return;
+        }
+      } else chunk = String(data);
       stderr = append(stderr, chunk);
       touch();
-      opts.onStderr?.(chunk);
+      try {
+        opts.onStderr?.(chunk);
+      } catch {
+        callbackError = true;
+        void killTree(child);
+      }
     });
 
     child.stdin?.on('error', () => {
@@ -306,6 +656,14 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
     });
 
     child.on('close', (code, signal) => {
+      if (opts.maxBytes != null) {
+        try {
+          stdoutDecoder!.decode();
+          stderrDecoder!.decode();
+        } catch {
+          encodingError = true;
+        }
+      }
       if (timer) clearTimeout(timer);
       if (idleTimer) clearTimeout(idleTimer);
       if (graceTimer) clearTimeout(graceTimer);
@@ -313,7 +671,13 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
       set?.delete(child);
       if (set && !set.size) live.delete(group);
       if (pid != null) track(() => tracker?.remove(group, pid));
-      if (pending && opts.onStdoutLine) opts.onStdoutLine(pending);
+      if (pending && opts.onStdoutLine) {
+        try {
+          opts.onStdoutLine(pending);
+        } catch {
+          callbackError = true;
+        }
+      }
       resolve({
         code,
         signal,
@@ -324,6 +688,9 @@ export function run(cmd: string, args: string[], opts: RunOptions): Promise<RunR
         killed: killedByUs.has(child) && !timedOut,
         durationMs: Date.now() - started,
         spawnError,
+        limitExceeded,
+        encodingError: encodingError || undefined,
+        callbackError: callbackError || undefined,
       });
     });
   });

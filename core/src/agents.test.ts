@@ -117,6 +117,15 @@ test('codexArgs: новый запуск и продолжение; промпт
   assert.ok(!resumed.includes('sandbox_workspace_write.network_access=true'));
 });
 
+test('codexArgs: explicit userConfig false ignores user config without a proxy, fresh and resume', () => {
+  for (const resumeThread of [undefined, 'thread']) {
+    const base = { cwd: '/w', sandbox: 'read-only' as const, resumeThread };
+    assert.equal(codexArgs({ ...base, userConfig: false }, { lastFile: '/l' }).filter((a) => a === '--ignore-user-config').length, 1);
+    assert.ok(!codexArgs({ ...base, userConfig: true }, { lastFile: '/l' }).includes('--ignore-user-config'));
+    assert.ok(!codexArgs(base, { lastFile: '/l' }).includes('--ignore-user-config'));
+  }
+});
+
 test('effort: claude --effort, codex model_reasoning_effort; без уровня флага нет', () => {
   const c = claudeArgs({ model: 'opus', effort: 'xhigh' });
   assert.equal(c[c.indexOf('--effort') + 1], 'xhigh');
@@ -161,7 +170,7 @@ test('explainError: типовые сбои и запасной вариант',
   assert.match(explainError('claude', 'Invalid API key', 'login'), /не авторизован/);
   assert.match(explainError('claude', 'HTTP 401', 'env'), /ключ из окружения/);
   assert.match(explainError('claude', 'unauthorized', 'proxy'), /отклонил ключ/);
-  assert.match(explainError('claude', 'credit balance is too low'), /кредиты/);
+  assert.match(explainError('claude', 'credit balance is too low'), /баланс или квота/);
   assert.match(explainError('claude', 'Error 429 Too Many Requests'), /лимит/);
   assert.match(explainError('claude', 'model gpt-x not found'), /модель недоступна/);
   assert.match(explainError('claude', 'getaddrinfo ENOTFOUND'), /соединения/);
@@ -170,6 +179,29 @@ test('explainError: типовые сбои и запасной вариант',
   assert.match(explainError('claude', ''), /без сообщения/);
   // Код статуса — отдельным числом, а не цифры внутри порта или номера строки.
   assert.equal(explainError('claude', 'port 4010 busy at line 14290'), 'claude: port 4010 busy at line 14290');
+});
+
+test('explainError: Codex catalog failure names the selected CLI and retains the backend cause', () => {
+  for (const cause of [
+    'model_not_in_accessible_catalog: model gpt-6.2-astra is not available in the accessible catalog',
+    'The model gpt-6.2-astra is not supported when using Codex with a ChatGPT account.',
+  ]) {
+    const explained = explainError('codex', cause, 'login');
+    assert.match(explained, /выбранный CLI/);
+    assert.match(explained, /каталоге текущего входа/);
+    assert.ok(explained.includes(cause));
+    assert.doesNotMatch(explained, /^codex: модель недоступна\./);
+  }
+});
+
+test('explainError: custom Codex proxy model error refers to the configured provider and retains its cause', () => {
+  const cause = 'HTTP 404: unknown model "custom-model"';
+  const explained = explainError('codex', cause, 'proxy');
+  assert.match(explained, /настроенный прокси/);
+  assert.match(explained, /каталоге провайдера/);
+  assert.match(explained, /адрес прокси и ID модели/);
+  assert.ok(explained.includes(cause));
+  assert.doesNotMatch(explained, /версию CLI|аккаунта|ChatGPT|текущего входа/);
 });
 
 test('runClaude: события потока — итог, токены, шаги; промпт через stdin', unix, async (t) => {
@@ -599,6 +631,57 @@ const codexOpts = (bin: string, dir: string, p: Partial<CodexOptions> = {}) => {
   return { opts: o, steps };
 };
 
+test('runCodex: terminal observation distinguishes turn failure from ordinary chat text success', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-codex-terminal-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const script = path.join(dir, 'fixture.cjs');
+  const bin = path.join(dir, process.platform === 'win32' ? 'fixture.cmd' : 'fixture');
+  fs.writeFileSync(
+    bin,
+    process.platform === 'win32'
+      ? `@echo off\r\n"${process.execPath}" "${script}"\r\n`
+      : `#!/bin/sh\nexec '${process.execPath}' '${script}'\n`,
+    { mode: 0o700 },
+  );
+  for (const failed of [false, true]) {
+    fs.writeFileSync(
+      script,
+      `process.stdin.resume();process.stdin.on('end',()=>{for(const e of ${JSON.stringify([
+        { type: 'thread.started', thread_id: 'synthetic-terminal-session' },
+        { type: 'item.completed', item: { type: 'agent_message', text: 'synthetic response' } },
+        failed ? { type: 'turn.failed', error: { message: 'synthetic failure' } } : { type: 'turn.completed' },
+      ])})console.log(JSON.stringify(e));});`,
+    );
+    const observations: Parameters<NonNullable<CodexOptions['onTerminal']>>[0][] = [];
+    const result = await runCodex(codexOpts(bin, dir, { onTerminal: (o) => observations.push(o) }).opts);
+    assert.equal(result.ok, true, 'ordinary chat behavior remains unchanged even with failed turn and text');
+    assert.equal(observations.length, 1);
+    const observed = observations[0];
+    assert.equal(observed.code, 0);
+    assert.equal(observed.signal, null);
+    assert.equal(observed.turnCompleted, !failed);
+    assert.equal(observed.turnFailed, failed);
+    assert.equal(observed.killed, false);
+    assert.equal(observed.timedOut, false);
+    assert.ok(Date.parse(observed.finishedAt) >= Date.parse(observed.startedAt));
+    assert.ok(observed.durationMs >= 0);
+  }
+  fs.writeFileSync(
+    script,
+    `process.stdin.resume();process.stdin.on('end',()=>{console.log(JSON.stringify({type:'turn.completed'}));process.stdout.write(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'final pending response'}}));});`,
+  );
+  const flushed: Parameters<NonNullable<CodexOptions['onTerminal']>>[0][] = [];
+  const opts = codexOpts(bin, dir, { onTerminal: (o) => flushed.push(o) }).opts;
+  opts.onOutput = (text) => {
+    if (text.includes('final pending response')) throw new Error('synthetic final output callback failure');
+  };
+  await runCodex(opts);
+  assert.equal(flushed.length, 1);
+  assert.equal(flushed[0].code, 0);
+  assert.equal(flushed[0].turnCompleted, true);
+  assert.equal(flushed[0].callbackError, true);
+});
+
 test('runCodex: события потока — ответ, токены, шаги, ID сессии; системный промпт впереди', unix, async (t) => {
   const cli = fakeCli(t, [
     { type: 'thread.started', thread_id: 'th1' },
@@ -643,7 +726,7 @@ test('runCodex: сбои — turn.failed без ответа, ненулевой
   assert.match(missing.error ?? '', /не запустился/);
 });
 
-test('runCodex: без прокси сбой авторизации не сваливается на прокси PurpleSchool', unix, async (t) => {
+test('runCodex: без прокси сбой авторизации объясняет вход CLI', unix, async (t) => {
   const cli = fakeCli(t, [], { code: 1, stderr: '401 Unauthorized' });
   const own = await runCodex(codexOpts(cli.bin, cli.dir).opts);
   assert.doesNotMatch(own.error ?? '', /прокси/);
@@ -661,24 +744,14 @@ test('claudeInput: на Windows системный промпт — в stdin, в
   assert.deepEqual(claudeInput({ prompt: 'задача' }, 'win32'), { prompt: 'задача', systemPrompt: undefined });
 });
 
-test('MCP PurpleSchool для картинок: адрес — в аргументах claude и codex, ключ — только в окружении', () => {
-  const media = { url: 'https://app.purpleschool.ru/api-v2/mcp', key: 'ppk_secret' };
-  const args = claudeArgs({ media });
-  const cfg = JSON.parse(args[args.indexOf('--mcp-config') + 1]);
-  assert.deepEqual(cfg.mcpServers.purpleschool, {
-    type: 'http',
-    url: media.url,
-    headers: { Authorization: 'Bearer ${PURPLEFLOW_MEDIA_KEY}' },
-  });
-  assert.ok(!args.join(' ').includes('ppk_secret'), 'ключ не в аргументах — их видно в списке процессов');
-  assert.equal(claudeEnv({ env: {}, media }).PURPLEFLOW_MEDIA_KEY, 'ppk_secret');
-  assert.ok(!claudeArgs({}).includes('--mcp-config'));
-
+test('старые media-настройки не подключают MCP и не передают ключ агентам', () => {
+  const media = { url: 'https://retired.example/mcp', key: 'retired-secret' };
+  assert.ok(!claudeArgs({ media }).includes('--mcp-config'));
+  assert.equal(claudeEnv({ env: {}, media }).PURPLEFLOW_MEDIA_KEY, undefined);
   const cx = codexArgs({ cwd: '/w', sandbox: 'read-only', media }, { lastFile: '/l' }).join(' ');
-  assert.match(cx, /mcp_servers\.purpleschool\.url="https:\/\/app\.purpleschool\.ru\/api-v2\/mcp"/);
-  assert.match(cx, /mcp_servers\.purpleschool\.bearer_token_env_var="PURPLEFLOW_MEDIA_KEY"/);
-  assert.match(cx, /mcp_servers\.purpleschool\.tools\.generate_image\.approval_mode="approve"/);
-  assert.ok(!cx.includes('ppk_secret'));
+  assert.ok(!cx.includes('mcp_servers'));
+  assert.ok(!cx.includes(media.url));
+  assert.ok(!cx.includes(media.key));
 });
 
 test('MCP дизайна у всех агентов чата: claude — в --mcp-config и запрет правки макета, codex — -c без подтверждений, agy — ACP, opencode — конфиг', async () => {
@@ -695,4 +768,24 @@ test('MCP дизайна у всех агентов чата: claude — в --mc
   assert.match(codex, /mcp_servers\.purpleflow-design\.tools\.design_set\.approval_mode="approve"/);
   assert.deepEqual(acpMcp(mcp), [{ type: 'http', name: 'purpleflow-design', url: mcp[0].url, headers: [] }]);
   assert.deepEqual(JSON.parse(opencodeConfig({ mcp })!).mcp, { 'purpleflow-design': { type: 'remote', url: mcp[0].url, enabled: true } });
+});
+
+test('codexArgs: explicit Windows backend preserves restricted fresh/resume args without changing absent selection', () => {
+  for (const sandbox of ['read-only', 'workspace-write'] as const)
+    for (const resumeThread of [undefined, 'thread']) {
+      const base = { cwd: '/w', sandbox, userConfig: false, ...(resumeThread ? { resumeThread } : {}) };
+      const old = codexArgs(base, { lastFile: '/l' });
+      const selected = codexArgs({ ...base, windowsSandbox: 'elevated' }, { lastFile: '/l' });
+      const at = selected.indexOf('windows.sandbox="elevated"') - 1;
+      assert.deepEqual(selected.slice(at, at + 4), ['-c', 'windows.sandbox="elevated"', '-c', 'approval_policy="never"']);
+      selected.splice(at, 4);
+      assert.deepEqual(selected, old);
+      assert.ok(old.includes('--ignore-user-config'));
+      assert.ok(!old.some((arg) => arg.includes('windows.sandbox') || arg.includes('approval_policy')));
+    }
+  for (const value of [undefined, null, 'disabled', 'elevated\nmalicious=true'])
+    assert.throws(
+      () => codexArgs({ cwd: '/w', sandbox: 'read-only', windowsSandbox: value } as unknown as CodexOptions, { lastFile: '/l' }),
+      /Invalid Windows/,
+    );
 });

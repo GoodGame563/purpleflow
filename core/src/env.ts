@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { run } from './proc.js';
+import { detectCodexRuntime } from './codex-runtime.js';
 import { trace } from './trace.js';
 import type { ToolInfo, ToolName } from './types.js';
 
@@ -184,13 +185,32 @@ const VERSION_ARGS: Record<ToolName, string[]> = {
 };
 
 export async function detectTool(name: ToolName, env: NodeJS.ProcessEnv, manual?: string): Promise<ToolInfo> {
+  if (name === 'codex')
+    return detectCodexRuntime({ env, manual, pathCandidate: manual?.trim() ? null : which(name, env) }, (file) =>
+      probeTool(name, file, env),
+    );
   const p = manual?.trim() ? manual.trim() : which(name, env);
   if (!p) return { name, path: null, version: null, error: 'Не найден в PATH' };
   if (manual?.trim() && !fs.existsSync(p)) return { name, path: p, version: null, error: 'Файл не существует' };
+  return probeTool(name, p, env);
+}
+
+async function probeTool(name: ToolName, p: string, env: NodeJS.ProcessEnv): Promise<ToolInfo> {
   // Для node-скриптов (shebang) нужен node в PATH — добавляем каталог самого инструмента.
   const r = await run(p, VERSION_ARGS[name], { cwd: os.homedir(), env: prependPath(env, path.dirname(p)), timeoutMs: 15_000 });
-  if (r.spawnError || r.code !== 0) {
-    return { name, path: p, version: null, error: (r.spawnError || r.stderr || `код ${r.code}`).trim().slice(0, 300) };
+  if (r.spawnError || r.code !== 0 || r.timedOut || r.killed) {
+    return {
+      name,
+      path: p,
+      version: null,
+      error: (
+        r.spawnError ||
+        r.stderr ||
+        (r.timedOut ? 'Проверка версии превысила таймаут' : r.killed ? 'Проверка версии остановлена' : `код ${r.code}`)
+      )
+        .trim()
+        .slice(0, 300),
+    };
   }
   const line = (r.stdout || r.stderr).trim().split('\n')[0] ?? '';
   const m = line.match(/\d+\.\d+(?:\.\d+)?(?:[-+.\w]*)?/);

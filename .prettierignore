@@ -7,3 +7,6 @@ docs/screenshots
 *.md
 e2e-results
 e2e-report
+
+# Generated development dependency cache journal
+/.dependency-cache-attach/

@@ -511,7 +511,6 @@ html[data-material] .tab.is-on {
 .dictation-error,
 .inline-error,
 .actionbar-error,
-.auth-error,
 .setup-error,
 .imgdrop-error,
 .manager-error,
@@ -526,7 +525,6 @@ html[data-material] .tab.is-on {
 .side-run {
   animation: rise 0.3s var(--ease) both;
 }
-.trial-banner,
 .unstable-banner {
   animation: rise 0.45s var(--ease) both;
 }

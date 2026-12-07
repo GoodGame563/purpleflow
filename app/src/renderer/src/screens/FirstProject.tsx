@@ -22,14 +22,11 @@ import { useStore } from '../lib/store';
 import { enabledList } from '../lib/tools';
 import { CmdChips, NotRepoNote, type LoadedProject, loadProject, saveLoaded } from './projects/common';
 import { AgentSwitch } from './settings/parts';
-import { setupStep } from '../lib/setupUsage';
 
 type Job = 'idle' | 'busy' | 'done' | 'error';
 
 export function FirstProjectScreen({ mode = 'first' }: { mode?: 'first' | 'add' }) {
   const first = mode === 'first';
-  // Метрики онбординга — только для первого проекта.
-  const step = (...a: Parameters<typeof setupStep>) => first && setupStep(...a);
   const { state, go, saveSettings } = useStore();
   const enabled = enabledList(state.settings?.enabledAgents);
   const enabledAgentOf = (a: AgentKind) => (enabled.includes(a) ? a : enabled[0]);
@@ -50,11 +47,9 @@ export function FirstProjectScreen({ mode = 'first' }: { mode?: 'first' | 'add' 
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Папка уже подключена раньше — предлагаем просто открыть проект.
-  const [known, setKnown] = useState(false);
+  const known = Boolean(p?.cfg);
   // Сканирование, начатое для прошлой папки, не должно перезаписать команды новой.
   const current = useRef<string | null>(null);
-  // Первый проект — следующий шаг после настройки: здесь его подключают или откладывают.
-  useEffect(() => void step('project'), []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const pick = async () => {
     setPicking(true);
@@ -63,7 +58,6 @@ export function FirstProjectScreen({ mode = 'first' }: { mode?: 'first' | 'add' 
       const dir = await bridge.pickFolder('Папка проекта');
       if (dir) await open(dir);
     } catch (e) {
-      step('project', 'project');
       setError(cleanErr(e));
     } finally {
       setPicking(false);
@@ -74,15 +68,13 @@ export function FirstProjectScreen({ mode = 'first' }: { mode?: 'first' | 'add' 
     setError(null);
     try {
       current.current = dir;
-      const [x, list] = await Promise.all([loadProject(dir), bridge.core.listProjects().catch(() => [])]);
+      const x = await loadProject(dir);
       if (current.current !== dir) return;
       setP(x);
-      setKnown(Boolean(list.find((l) => l.path === dir)?.configured));
       setCmdJob('idle');
       setProfileJob('idle');
       setScanError(null);
     } catch (e) {
-      step('project', 'project');
       setError(cleanErr(e));
     }
   };
@@ -138,10 +130,8 @@ export function FirstProjectScreen({ mode = 'first' }: { mode?: 'first' | 'add' 
     setError(null);
     try {
       await saveLoaded({ ...p, path: p.info.path });
-      step('project_added');
       go(next === 'chat' ? { name: 'chat', project: p.info.path } : { name: 'new', project: p.info.path });
     } catch (e) {
-      step('project', 'project');
       setError(cleanErr(e));
     } finally {
       setConnecting(false);
@@ -294,7 +284,6 @@ export function FirstProjectScreen({ mode = 'first' }: { mode?: 'first' | 'add' 
           <button
             className="link fp-skip"
             onClick={() => {
-              setupStep('project_skipped');
               go({ name: 'new' });
             }}
           >

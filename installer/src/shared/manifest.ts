@@ -1,7 +1,7 @@
-// Какой файл выпуска PurpleFlow скачивать. Источник — latest*.yml, которые electron-builder кладёт в каждый релиз:
+// Какой файл выпуска Harness скачивать. Источник — latest*.yml, которые electron-builder кладёт в каждый релиз:
 // в них имена файлов и sha512, так что проверка целостности не зависит от отдельного файла сумм.
 
-export const REPO = 'PurpleSchool/purpleflow';
+export const REPO = 'GoodGame563/purpleflow';
 export const RELEASES_PAGE = `https://github.com/${REPO}/releases/latest`;
 
 export interface ManifestFile {
@@ -59,7 +59,7 @@ export function parseManifest(text: string): Manifest {
 
 export function pickAsset(m: Manifest, platform: string, arch: string): Asset | null {
   const find = (kind: AssetKind, test: (url: string) => boolean): Asset | null => {
-    const f = m.files.find((x) => test(x.url));
+    const f = m.files.find((x) => x.url.startsWith('Harness-') && !x.url.startsWith('Harness-Installer-') && test(x.url));
     return f ? { ...f, kind, version: m.version } : null;
   };
   if (platform === 'darwin') {
@@ -79,12 +79,12 @@ export function pickAsset(m: Manifest, platform: string, arch: string): Asset | 
 }
 
 /**
- * Ключ установки PurpleFlow в реестре Windows. Установщик NSIS от electron-builder пишет туда InstallLocation —
+ * Ключ установки Harness в реестре Windows. Установщик NSIS от electron-builder пишет туда InstallLocation —
  * настоящую папку, которая может отличаться от стандартной (выбрали при установке, «для всех пользователей»,
- * перенесённая папка программ). GUID — UUID v5 от appId ru.purpleschool.purpleflow, как его считает electron-builder;
+ * перенесённая папка программ). GUID — UUID v5 от appId dev.goodgame563.harness, как его считает electron-builder;
  * тест сверяет это при каждом прогоне.
  */
-export const PURPLEFLOW_WIN_GUID = 'a211f1fe-28a4-5d3d-9110-7a8aa8fd497e';
+export const HARNESS_WIN_GUID = 'df33c731-91b9-5659-a4a5-dcdd49e9f8ec';
 
 /** Значение из вывода `reg query … /v <name>`: «    InstallLocation    REG_SZ    C:\…». */
 export function parseRegValue(output: string, name: string): string | undefined {
@@ -100,14 +100,14 @@ export type LinuxPackage = 'appimage' | 'deb' | 'rpm';
 
 /** Имя файла установщика в релизе — то же, что в ссылках README. null — для этой системы сборки нет. */
 export function installerAssetName(platform: string, arch: string, linux: LinuxPackage = 'appimage'): string | null {
-  if (platform === 'darwin') return 'PurpleFlow-Installer.dmg';
-  if (platform === 'win32') return arch === 'x64' || arch === 'arm64' ? `PurpleFlow-Installer-${arch}.exe` : null;
+  if (platform === 'darwin') return 'Harness-Installer.dmg';
+  if (platform === 'win32') return arch === 'x64' || arch === 'arm64' ? `Harness-Installer-${arch}.exe` : null;
   if (platform === 'linux' && arch === 'x64') {
     return linux === 'deb'
-      ? 'PurpleFlow-Installer-amd64.deb'
+      ? 'Harness-Installer-amd64.deb'
       : linux === 'rpm'
-        ? 'PurpleFlow-Installer-x86_64.rpm'
-        : 'PurpleFlow-Installer-x86_64.AppImage';
+        ? 'Harness-Installer-x86_64.rpm'
+        : 'Harness-Installer-x86_64.AppImage';
   }
   return null;
 }

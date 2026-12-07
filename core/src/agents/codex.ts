@@ -1,3 +1,4 @@
+import { personalProxy, retiredConfigError, retiredReference } from '../retired-provider.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,9 +17,6 @@ import {
   type AgentRunOptions,
   type AgentStep,
   type McpTool,
-  MEDIA_KEY_ENV,
-  MEDIA_MCP_NAME,
-  MEDIA_TOOLS,
 } from './common.js';
 import { toolName } from './tools.js';
 import type { ChatTodo } from '../types.js';
@@ -26,6 +24,7 @@ import type { ChatTodo } from '../types.js';
 export interface CodexOptions extends AgentRunOptions {
   /** danger-full-access — визуальной проверке: браузер, кэш npm и скриншоты вне рабочей копии. */
   sandbox: 'read-only' | 'workspace-write' | 'danger-full-access';
+  windowsSandbox?: 'elevated';
   /** JSON Schema финального ответа (--output-schema). */
   outputSchema?: object;
   /** Сохранить сессию (без --ephemeral), чтобы продолжить её в следующем ходе чата. */
@@ -34,6 +33,48 @@ export interface CodexOptions extends AgentRunOptions {
   resumeThread?: string;
   /** MCP-инструменты, которые можно вызывать без подтверждения (codex exec отказывает в остальных без readOnlyHint). */
   mcpApprove?: McpTool[];
+  /** Observation of the ordinary runner, not proof that descendants have stopped. */
+  onTerminal?: (observation: CodexTerminalObservation) => void;
+  /** Safe facts from item.started/completed, separate from display steps and arbitrary stdout. */
+  onToolObservation?: (observation: CodexToolObservation) => void;
+}
+
+export type CodexToolObservation = {
+  id: string;
+  operation: 'shell' | 'file-change' | 'web-search' | 'mcp';
+  phase: 'started' | 'completed';
+  ok?: boolean;
+};
+
+/** Closed projection deliberately excludes tool display text, arguments, paths and output. */
+export function codexToolObservation(item: Record<string, unknown>, phase: 'started' | 'completed'): CodexToolObservation | null {
+  if (typeof item.id !== 'string' || !/^[\w-]{1,200}$/.test(item.id)) return null;
+  const operations = { command_execution: 'shell', file_change: 'file-change', web_search: 'web-search', mcp_tool_call: 'mcp' } as const;
+  if (typeof item.type !== 'string' || !Object.hasOwn(operations, item.type)) return null;
+  const operation = operations[item.type as keyof typeof operations];
+  let ok: boolean | undefined;
+  if (phase === 'completed') {
+    if (item.status === 'failed' || item.status === 'declined' || (operation === 'mcp' && item.error != null)) ok = false;
+    else if (operation === 'shell' && typeof item.exit_code === 'number') ok = item.exit_code === 0;
+    else if (item.status === 'completed') ok = true;
+  }
+  return { id: item.id, operation, phase, ...(ok === undefined ? {} : { ok }) };
+}
+
+export interface CodexTerminalObservation {
+  startedAt: string;
+  finishedAt: string;
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  durationMs: number;
+  killed: boolean;
+  timedOut: boolean;
+  spawnError?: string;
+  callbackError?: boolean;
+  encodingError?: boolean;
+  limitExceeded?: 'stdin' | 'stdout' | 'stderr';
+  turnCompleted: boolean;
+  turnFailed: boolean;
 }
 
 const KEY_ENV = 'PURPLEFLOW_OPENAI_API_KEY';
@@ -52,17 +93,34 @@ export function codexProxyBase(p: NonNullable<AgentRunOptions['proxy']>): string
 export function codexArgs(
   o: Pick<
     CodexOptions,
-    'cwd' | 'model' | 'effort' | 'sandbox' | 'proxy' | 'images' | 'userConfig' | 'persist' | 'resumeThread' | 'mcpApprove' | 'media' | 'mcp'
+    | 'cwd'
+    | 'model'
+    | 'effort'
+    | 'sandbox'
+    | 'windowsSandbox'
+    | 'proxy'
+    | 'images'
+    | 'userConfig'
+    | 'persist'
+    | 'resumeThread'
+    | 'mcpApprove'
+    | 'media'
+    | 'mcp'
   >,
   extra: { schemaFile?: string; lastFile: string },
 ): string[] {
+  if (Object.hasOwn(o, 'windowsSandbox') && (o.windowsSandbox !== 'elevated' || o.sandbox === 'danger-full-access'))
+    throw new Error('Invalid Windows sandbox selection');
+  o = { ...o, proxy: personalProxy(o.proxy) };
   // У resume нет -C и -s: папка — рабочая папка процесса, песочница — через -c.
   const args = o.resumeThread
     ? ['exec', 'resume', '--json', '--skip-git-repo-check', '-c', `sandbox_mode="${o.sandbox}"`]
     : ['exec', '--json', ...(o.persist ? [] : ['--ephemeral']), '--skip-git-repo-check', '--color', 'never', '-C', o.cwd, '-s', o.sandbox];
-  if (o.proxy?.baseUrl) {
+  if (o.windowsSandbox === 'elevated') args.push('-c', 'windows.sandbox="elevated"', '-c', 'approval_policy="never"');
+  if (o.userConfig === false) args.push('--ignore-user-config');
+  if (o.proxy?.baseUrl || o.proxy?.codexBaseUrl) {
     // С настройками пользователя его config.toml (MCP и прочее) остаётся, провайдер переопределяется поверх через -c.
-    if (!o.userConfig) args.push('--ignore-user-config');
+    if (o.userConfig === undefined) args.push('--ignore-user-config');
     args.push(
       '-c',
       'model_provider=purpleflow',
@@ -74,7 +132,7 @@ export function codexArgs(
       `model_providers.purpleflow.env_key=${KEY_ENV}`,
       '-c',
       'model_providers.purpleflow.wire_api=responses',
-      // Прокси PurpleSchool не поддерживает WebSocket-транспорт Responses API.
+      // Прокси провайдера не поддерживает WebSocket-транспорт Responses API.
       '-c',
       'model_providers.purpleflow.supports_websockets=false',
     );
@@ -83,19 +141,12 @@ export function codexArgs(
   if (o.sandbox === 'workspace-write') args.push('-c', 'sandbox_workspace_write.network_access=true');
   if (o.model) args.push('-m', o.model);
   if (o.effort) args.push('-c', `model_reasoning_effort="${o.effort}"`);
-  // MCP PurpleSchool (картинки): ключ — из окружения, его инструменты платные только по просьбе человека — вызывать без подтверждения.
-  if (o.media?.url) {
-    args.push(
-      '-c',
-      `mcp_servers.${MEDIA_MCP_NAME}.url=${JSON.stringify(o.media.url)}`,
-      '-c',
-      `mcp_servers.${MEDIA_MCP_NAME}.bearer_token_env_var="${MEDIA_KEY_ENV}"`,
-    );
-    for (const tool of MEDIA_TOOLS) args.push('-c', `mcp_servers.${MEDIA_MCP_NAME}.tools.${tool}.approval_mode="approve"`);
-  }
   for (const m of o.mcp ?? []) {
+    if (retiredReference(JSON.stringify(m))) continue;
     if (!MCP_NAME.test(m.name)) continue;
     args.push('-c', `mcp_servers.${m.name}.url=${JSON.stringify(m.url)}`);
+    if (m.bearerTokenEnv && /^[A-Z][A-Z0-9_]{0,127}$/.test(m.bearerTokenEnv))
+      args.push('-c', `mcp_servers.${m.name}.bearer_token_env_var=${JSON.stringify(m.bearerTokenEnv)}`);
     for (const tool of m.tools) if (MCP_NAME.test(tool)) args.push('-c', `mcp_servers.${m.name}.tools.${tool}.approval_mode="approve"`);
   }
   // Имя — ключ TOML без кавычек: пропускаем только безопасные.
@@ -186,6 +237,9 @@ export function codexItemSteps(item: Record<string, unknown>, done: boolean): Ag
 }
 
 export async function runCodex(o: CodexOptions): Promise<AgentResult> {
+  const configError = retiredConfigError('codex', o);
+  if (configError) return { ok: false, text: '', usage: emptyUsage(), error: configError };
+  o = { ...o, proxy: personalProxy(o.proxy) };
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'purpleflow-codex-'));
   const lastFile = path.join(tmp, 'last.txt');
   let schemaFile: string | undefined;
@@ -194,14 +248,16 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
     fs.writeFileSync(schemaFile, JSON.stringify(o.outputSchema));
   }
   const env = cleanEnv(o.env);
-  if (o.proxy?.baseUrl) env[KEY_ENV] = o.proxy.apiKey;
-  if (o.media?.key) env[MEDIA_KEY_ENV] = o.media.key;
+  if (o.proxy?.baseUrl || o.proxy?.codexBaseUrl) env[KEY_ENV] = o.proxy.apiKey;
 
   let usage = emptyUsage();
   let lastMessage = '';
   const errors: string[] = [];
   const out = (s: string) => o.onOutput(crlf(s));
   const prompt = o.systemPrompt ? `${o.systemPrompt}\n\n---\n\n${o.prompt}` : o.prompt;
+  const startedAt = new Date().toISOString();
+  let turnCompleted = false;
+  let turnFailed = false;
 
   const r = await run(o.bin, codexArgs(o, { schemaFile, lastFile }), {
     cwd: o.cwd,
@@ -229,6 +285,10 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
         case 'item.completed': {
           if (!item) break;
           const done = ev.type === 'item.completed';
+          if (ev.type === 'item.started' || done) {
+            const observation = codexToolObservation(item, done ? 'completed' : 'started');
+            if (observation) o.onToolObservation?.(observation);
+          }
           if (ev.type === 'item.started' && item.type === 'command_execution')
             out(c.violet('▸ ') + `shell ${c.dim(String(item.command ?? '').slice(0, 200))}` + '\n');
           if (done) {
@@ -253,6 +313,7 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
           break;
         }
         case 'turn.completed': {
+          turnCompleted = true;
           const u = (ev.usage ?? {}) as Record<string, number>;
           usage = addUsage(usage, {
             input: u.input_tokens ?? 0,
@@ -263,6 +324,7 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
           break;
         }
         case 'turn.failed':
+          turnFailed = true;
           errors.push(String((ev.error as { message?: string } | undefined)?.message ?? 'turn.failed'));
           break;
         case 'error':
@@ -282,6 +344,21 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
     /* остаётся lastMessage */
   }
   fs.rmSync(tmp, { recursive: true, force: true });
+  o.onTerminal?.({
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    code: r.code,
+    signal: r.signal,
+    durationMs: r.durationMs,
+    killed: r.killed,
+    timedOut: r.timedOut,
+    ...(r.spawnError ? { spawnError: r.spawnError } : {}),
+    ...(r.callbackError ? { callbackError: true } : {}),
+    ...(r.encodingError ? { encodingError: true } : {}),
+    ...(r.limitExceeded ? { limitExceeded: r.limitExceeded } : {}),
+    turnCompleted,
+    turnFailed,
+  });
 
   if (r.killed) return { ok: false, text, usage, stopped: true, error: 'Остановлено' };
   if (r.timedOut)
@@ -296,7 +373,7 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
     };
   if (r.spawnError) return { ok: false, text: '', usage, error: `codex не запустился: ${r.spawnError}` };
   if (r.code !== 0 || (errors.length && !text.trim())) {
-    const auth = o.proxy?.baseUrl ? 'proxy' : 'login';
+    const auth = o.proxy?.baseUrl || o.proxy?.codexBaseUrl ? 'proxy' : 'login';
     return { ok: false, text, usage, error: explainError('codex', [...errors, r.stderr].join('\n') || `код выхода ${r.code}`, auth) };
   }
   return { ok: true, text, usage };

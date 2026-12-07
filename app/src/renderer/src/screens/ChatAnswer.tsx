@@ -23,8 +23,6 @@ import {
   X,
 } from 'lucide-react';
 import type { ChatMessage, ChatPart, ChatPermissionPart, ChatQuestion, ChatToolPart, ToolStatus } from '@purpleflow/core';
-import { GeneratedMedia } from '../components/GeneratedMedia';
-import { MediaOfferCard } from '../components/MediaOfferCard';
 import { Markdown } from '../components/Markdown';
 import { Button } from '../components/ui';
 import { cleanErr } from '../lib/api';
@@ -69,8 +67,6 @@ export function AssistantMessage({
             return (
               <Fragment key={i}>
                 <ToolSteps items={b.items} live={live && isLast} />
-                {/* Нарисованные картинки — сразу видно, не в свёрнутом списке вызовов. */}
-                <GeneratedMedia items={b.items} />
               </Fragment>
             );
           case 'thinking':
@@ -90,10 +86,6 @@ export function AssistantMessage({
             return <Markdown key={i} className="md chat-md" source={b.text} />;
         }
       })}
-      {!live &&
-        blocks
-          .filter((b): b is Extract<typeof b, { kind: 'offer' }> => b.kind === 'offer')
-          .map((b) => <MediaOfferCard key={b.offer} offer={b.offer} />)}
       {refused.map((t) => (
         <McpApprovalCard
           key={`${t.server}/${t.tool}`}

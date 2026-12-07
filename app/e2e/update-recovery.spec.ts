@@ -52,7 +52,7 @@ sha512: ${sha}
       l.app.evaluate(({ app }) =>
         app
           .getAppMetrics()
-          .filter((entry) => entry.serviceName === 'PurpleFlow Core' || entry.name === 'PurpleFlow Core')
+          .filter((entry) => entry.serviceName === 'Harness Core' || entry.name === 'Harness Core')
           .map((entry) => entry.pid),
       );
     const state = () => l.page.evaluate(() => (window as unknown as AppWindow).purpleflow.update.state());

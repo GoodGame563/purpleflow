@@ -1,0 +1,276 @@
+{
+  "schema": 1,
+  "normalizer": "history-1",
+  "env": "sandbox",
+  "accounts": ["acct-a", "acct-b"],
+  "a": {
+    "at": "2026-01-01T00:00:00Z",
+    "cash": [
+      {
+        "ref": {
+          "id": "ta",
+          "source": "fixture",
+          "effective": "2026-01-01T00:00:00Z",
+          "received": "2026-01-01T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-a",
+        "currency": "RUB",
+        "amount": "400"
+      },
+      {
+        "ref": {
+          "id": "tb",
+          "source": "fixture",
+          "effective": "2026-01-01T00:00:00Z",
+          "received": "2026-01-01T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-b",
+        "currency": "RUB",
+        "amount": "0"
+      }
+    ],
+    "positions": [],
+    "marks": [],
+    "bankNav": [
+      {
+        "ref": {
+          "id": "tna",
+          "source": "fixture",
+          "effective": "2026-01-01T00:00:00Z",
+          "received": "2026-01-01T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-a",
+        "currency": "RUB",
+        "amount": "400"
+      },
+      {
+        "ref": {
+          "id": "tnb",
+          "source": "fixture",
+          "effective": "2026-01-01T00:00:00Z",
+          "received": "2026-01-01T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-b",
+        "currency": "RUB",
+        "amount": "0"
+      }
+    ]
+  },
+  "b": {
+    "at": "2026-01-02T00:00:00Z",
+    "cash": [
+      {
+        "ref": {
+          "id": "tba",
+          "source": "fixture",
+          "effective": "2026-01-02T00:00:00Z",
+          "received": "2026-01-02T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-a",
+        "currency": "RUB",
+        "amount": "300"
+      },
+      {
+        "ref": {
+          "id": "tbb",
+          "source": "fixture",
+          "effective": "2026-01-02T00:00:00Z",
+          "received": "2026-01-02T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-b",
+        "currency": "RUB",
+        "amount": "100"
+      }
+    ],
+    "positions": [],
+    "marks": [],
+    "bankNav": [
+      {
+        "ref": {
+          "id": "tne-a",
+          "source": "fixture",
+          "effective": "2026-01-02T00:00:00Z",
+          "received": "2026-01-02T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-a",
+        "currency": "RUB",
+        "amount": "300"
+      },
+      {
+        "ref": {
+          "id": "tne-b",
+          "source": "fixture",
+          "effective": "2026-01-02T00:00:00Z",
+          "received": "2026-01-02T00:00:00Z",
+          "digest": "1"
+        },
+        "account": "acct-b",
+        "currency": "RUB",
+        "amount": "100"
+      }
+    ]
+  },
+  "events": [
+    {
+      "ref": {
+        "id": "transfer-out",
+        "source": "fixture",
+        "effective": "2026-01-01T12:00:00Z",
+        "received": "2026-01-01T12:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-a",
+      "sequence": "1",
+      "currency": "RUB",
+      "kind": "transfer",
+      "cash": "-100",
+      "link": "internal-1"
+    },
+    {
+      "ref": {
+        "id": "transfer-in",
+        "source": "fixture",
+        "effective": "2026-01-01T12:00:00Z",
+        "received": "2026-01-01T12:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-b",
+      "sequence": "1",
+      "currency": "RUB",
+      "kind": "transfer",
+      "cash": "100",
+      "link": "internal-1"
+    }
+  ],
+  "rates": [],
+  "coverage": [
+    {
+      "ref": {
+        "id": "cov-acct-a-events",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-a",
+      "stream": "events",
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-02T00:00:00Z",
+      "complete": true,
+      "opened": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-a-cash",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-a",
+      "stream": "cash",
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-02T00:00:00Z",
+      "complete": true,
+      "opened": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-a-positions",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-a",
+      "stream": "positions",
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-02T00:00:00Z",
+      "complete": true,
+      "opened": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-a-marks",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-a",
+      "stream": "marks",
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-02T00:00:00Z",
+      "complete": true,
+      "opened": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-b-events",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-b",
+      "stream": "events",
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-02T00:00:00Z",
+      "complete": true,
+      "opened": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-b-cash",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-b",
+      "stream": "cash",
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-02T00:00:00Z",
+      "complete": true,
+      "opened": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-b-positions",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-b",
+      "stream": "positions",
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-02T00:00:00Z",
+      "complete": true,
+      "opened": "2026-01-01T00:00:00Z"
+    },
+    {
+      "ref": {
+        "id": "cov-acct-b-marks",
+        "source": "fixture",
+        "effective": "2026-01-01T00:00:00Z",
+        "received": "2026-01-02T00:00:00Z",
+        "digest": "1"
+      },
+      "account": "acct-b",
+      "stream": "marks",
+      "from": "2026-01-01T00:00:00Z",
+      "to": "2026-01-02T00:00:00Z",
+      "complete": true,
+      "opened": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "issues": []
+}

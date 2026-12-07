@@ -14,7 +14,7 @@ test('запрос установки без скачанного обновле
       l.app.evaluate(({ app }) =>
         app
           .getAppMetrics()
-          .filter((p) => p.serviceName === 'PurpleFlow Core' || p.name === 'PurpleFlow Core')
+          .filter((p) => p.serviceName === 'Harness Core' || p.name === 'Harness Core')
           .map((p) => p.pid),
       );
     await expect.poll(corePids).toHaveLength(1);

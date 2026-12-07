@@ -1,0 +1,9 @@
+# ACCEPT-09 owner workspace API and navigation
+
+This bounded wiring exposes the independently reviewed job workspace through its existing two methods: getJobSearchWorkspace(projectId) and applyJobSearchCommand(projectId, command). CoreApi, the closed IPC method list and renderer navigation use the same contract. The screen selects a stable registered project ID and injects the existing Core bridge into JobSearchScreen; no workspace path, binding, credential or permission object is accepted from that selector.
+
+The trusted Orchestrator validates registered project membership and physical repository identities on every service authorization. The owner workspace is separate from any future ACL-filtered agent projection. Its store closes during Core shutdown and a closed Core cannot reopen it. The model/source ports remain explicitly unavailable in this bounded wiring; opening profiles does not collect pages or invoke a model.
+
+The Core integration fixture attaches two real temporary Git projects, rejects a repository path used as an ID, saves a profile, confirms project separation, closes/reopens Core and verifies the same saved profile/history. Temporarily replacing the physical Git identity blocks access and restoring it recovers the existing profile. Model runner calls remain zero. Result: 1/1 PASS, `D:/CodexTemp/accept09-workspace-broker.log`, SHA-256 `9DC0A2D811FE8B40065ABE38C31EB413F2759F865EB7D62D6057C9E5F8B0A6B8`.
+
+Scoped Core test/app main/web/test types, lint/format and diff checks pass. No full build or product GUI acceptance was performed. The nearest user result is editing search preferences, notes, experience and immutable document versions inside Harness. Retained vacancies, actual existing Codex analysis, source onboarding and applications require their remaining trusted ports and combined qualification. No acceptance statuses are advanced here.

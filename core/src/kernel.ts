@@ -1,8 +1,10 @@
 // Ядро прогона: общее состояние и инфраструктура, на которую опираются стадии и сервисы —
 // события, run.json, лог, попытки стадий, поиск инструментов и запуск агентов.
 // Доменной логики здесь нет: она в engine.ts, stages/ и services/.
+import { personalEnv, personalProxy } from './retired-provider.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
+import fs from 'node:fs';
 import { runClaude } from './agents/claude.js';
 import { runCodex } from './agents/codex.js';
 import { runOpencode } from './agents/opencode.js';
@@ -14,9 +16,16 @@ import { Prompts } from './prompts.js';
 import { type BasePrep, type CoreOptions, type Listener, StopSignal, type Tools } from './runtime.js';
 import { STAGE_TITLES, isGate } from './stage-info.js';
 import { RunStore } from './store.js';
+import { createMemoryRegistry, type MemoryRuntime } from './services/memory.js';
+import { createInstructionService, type InstructionService } from './services/instructions.js';
+import { createSessionBroker, type Job, type SessionBroker, type StrictPort } from './services/memorySession.js';
+import { readChatTranscript } from './services/chat.js';
 import { setTraceFile } from './trace.js';
 import type { CoreEvent, FinishReason, PreviewState, ReviewItem, RunFile, StageAttempt, StageId } from './types.js';
 import { AGENT_KINDS, enabledAgents, type AgentKind } from './types.js';
+import { assertJobSourceRunAuthority } from './services/job-source-run.js';
+import type { JobAgentTurns } from './services/job-agent-turns.js';
+import { SiteTaskWork } from './services/site-task-work.js';
 
 /** Операции движка, которые нужны стадиям и сервисам; связываются в Orchestrator, чтобы модули не зависели от движка. */
 export interface EngineHooks {
@@ -63,8 +72,30 @@ export class Kernel {
   /** Очередь прогонов сейчас разбирается. */
   pumping = false;
   engine!: EngineHooks;
+  /** Private source-task admission, wired by the trusted host. Never accepted through StartRunInput. */
+  sourcePackageAuthority?: (run: RunFile, phase?: 'initial-save') => void;
+  readonly siteTaskWork = new SiteTaskWork();
+  /** Private natural-finish callback. A profile status alone cannot invoke it. */
+  onSiteCreateFinished?: (run: RunFile, assertSameDrive: () => void) => Promise<void>;
+  /** Private actual-chat turn capability; never supplied through renderer CoreOptions. */
+  jobAgentTurns?: JobAgentTurns;
 
-  constructor(readonly opts: CoreOptions) {
+  readonly opts: CoreOptions;
+  private memoryRuntime?: MemoryRuntime;
+  private instructionService?: InstructionService;
+  private memorySessionBroker?: SessionBroker;
+  /** Production P4 is not connected in Task 3a–3c. Test ports stay in service unit tests. */
+  private readonly strictPort: StrictPort | undefined = undefined;
+
+  constructor(opts: CoreOptions) {
+    this.opts = {
+      ...opts,
+      env: personalEnv(opts.env),
+      getSettings: () => {
+        const settings = opts.getSettings();
+        return { ...settings, proxy: personalProxy(settings.proxy), media: undefined, mediaOffer: undefined };
+      },
+    };
     this.store = new RunStore(opts.dataDir);
     setTraceFile(path.join(opts.dataDir, 'core.log'));
     this.prompts = new Prompts(opts.promptsDir);
@@ -77,6 +108,74 @@ export class Kernel {
           store.readPids(g).filter((p) => p !== pid),
         ),
     });
+  }
+
+  /** Presence gate before any lazy writer factory on an instruction polling path. */
+  hasExistingInstructionData(snapshotId?: string): boolean {
+    try {
+      const dir = path.join(this.opts.dataDir, 'instructions');
+      const marker = JSON.parse(fs.readFileSync(path.join(dir, '.initialized'), 'utf8'));
+      const state = JSON.parse(fs.readFileSync(path.join(dir, 'v1.json'), 'utf8'));
+      return (
+        marker?.schema === 1 &&
+        marker.initialized === true &&
+        state?.schema === 1 &&
+        Number.isSafeInteger(state.rev) &&
+        state.rev >= 0 &&
+        Array.isArray(state.snapshots) &&
+        (snapshotId === undefined || state.snapshots.some((entry: { id?: unknown }) => entry?.id === snapshotId))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Lazily opens the one memory/instruction pair owned by this Kernel. */
+  getMemoryServices(): { memory: MemoryRuntime; instructions: InstructionService } {
+    if (this.memoryRuntime && this.instructionService) {
+      return { memory: this.memoryRuntime, instructions: this.instructionService };
+    }
+    const memory = createMemoryRegistry({
+      dataDir: this.opts.dataDir,
+      readTranscript: (source, ids) => readChatTranscript(this, source, ids),
+    });
+    try {
+      const instructions = createInstructionService({ dataDir: this.opts.dataDir });
+      this.memoryRuntime = memory;
+      this.instructionService = instructions;
+      return { memory, instructions };
+    } catch (error) {
+      memory.close();
+      throw error;
+    }
+  }
+
+  /** A host may use this internal broker only after a trusted P4 port is supplied by a later integration. */
+  getMemorySessionBroker(loadJob: (attempt: string) => Job): SessionBroker {
+    if (this.memorySessionBroker) return this.memorySessionBroker;
+    const { memory, instructions } = this.getMemoryServices();
+    this.memorySessionBroker = createSessionBroker(memory, instructions, loadJob, this.strictPort);
+    return this.memorySessionBroker;
+  }
+
+  /** Guard before legacy chat persistence, attachment writes, queueing, or process launch. */
+  preflightStrictRoute(): never {
+    if (!this.strictPort) throw new Error('STRICT_UNAVAILABLE: no trusted P4 session port is configured');
+    throw new Error('STRICT_UNAVAILABLE: no saved P4 job binding is configured');
+  }
+
+  closeMemoryServices(): void {
+    this.jobAgentTurns?.close();
+    const instructions = this.instructionService;
+    const memory = this.memoryRuntime;
+    this.instructionService = undefined;
+    this.memoryRuntime = undefined;
+    this.memorySessionBroker = undefined;
+    try {
+      instructions?.close();
+    } finally {
+      memory?.close();
+    }
   }
 
   on(fn: Listener): () => void {
@@ -181,6 +280,7 @@ export class Kernel {
   }
 
   markStopped(run: RunFile, message: string, reason: FinishReason = 'user_stop') {
+    this.siteTaskWork.invalidate(run.id);
     for (const a of run.attempts)
       if (a.status === 'running' && !isGate(a.stage)) Object.assign(a, { status: 'stopped', endedAt: new Date().toISOString() });
     run.status = 'stopped';
@@ -191,6 +291,7 @@ export class Kernel {
   }
 
   fail(run: RunFile, error: string) {
+    this.siteTaskWork.invalidate(run.id);
     const stage = run.next;
     for (const a of run.attempts)
       if (a.status === 'running') Object.assign(a, { status: 'failed', endedAt: new Date().toISOString(), error });
@@ -270,19 +371,19 @@ export class Kernel {
 
   /** Запуск агентов — через них, чтобы тесты конвейера могли подменить claude и codex. */
   claude(o: Parameters<typeof runClaude>[0]) {
-    return (this.opts.runners?.claude ?? runClaude)(o);
+    return this.siteTaskWork.observeAgent(o.group, (this.opts.runners?.claude ?? runClaude)(o));
   }
 
   codex(o: Parameters<typeof runCodex>[0]) {
-    return (this.opts.runners?.codex ?? runCodex)(o);
+    return this.siteTaskWork.observeAgent(o.group, (this.opts.runners?.codex ?? runCodex)(o));
   }
 
   opencode(o: Parameters<typeof runOpencode>[0]) {
-    return (this.opts.runners?.opencode ?? runOpencode)(o);
+    return this.siteTaskWork.observeAgent(o.group, (this.opts.runners?.opencode ?? runOpencode)(o));
   }
 
   agy(o: Parameters<typeof runAgy>[0]) {
-    return (this.opts.runners?.agy ?? runAgy)(o);
+    return this.siteTaskWork.observeAgent(o.group, (this.opts.runners?.agy ?? runAgy)(o));
   }
 
   shell(run: RunFile, command: string, timeoutMin: number) {
@@ -295,14 +396,18 @@ export class Kernel {
    */
   exec(run: RunFile, bin: string, args: string[], timeoutMin: number, env: NodeJS.ProcessEnv = {}, shell = false, cwd?: string) {
     this.checkStop(run);
-    return runProc(bin, args, {
-      cwd: cwd ?? run.root?.dir ?? run.worktreePath,
-      env: { ...this.opts.env, CI: '1', FORCE_COLOR: '1', ...env },
-      shell,
-      timeoutMs: Math.max(1, timeoutMin) * 60_000,
-      group: run.id,
-      onStdout: (t) => this.log(run, crlf(t), false),
-      onStderr: (t) => this.log(run, crlf(t), false),
-    });
+    assertJobSourceRunAuthority(run, this.sourcePackageAuthority);
+    return this.siteTaskWork.observeProcess(
+      run.id,
+      runProc(bin, args, {
+        cwd: cwd ?? run.root?.dir ?? run.worktreePath,
+        env: { ...this.opts.env, CI: '1', FORCE_COLOR: '1', ...env },
+        shell,
+        timeoutMs: Math.max(1, timeoutMin) * 60_000,
+        group: run.id,
+        onStdout: (t) => this.log(run, crlf(t), false),
+        onStderr: (t) => this.log(run, crlf(t), false),
+      }),
+    );
   }
 }

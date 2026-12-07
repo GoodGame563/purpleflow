@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { RunStore } from './store.js';
+import { RunStore, writeAtomic } from './store.js';
 import type { RunFile } from './types.js';
 
 test('RunStore: битый runs.json не теряется молча — копия откладывается рядом', () => {
@@ -14,6 +14,16 @@ test('RunStore: битый runs.json не теряется молча — коп
   assert.deepEqual(store.list(), []);
   assert.ok(fs.readdirSync(dir).some((f) => f.startsWith(`${index}.broken-`)));
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('writeAtomic flushes opt-in metadata before atomically replacing its destination', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-store-flush-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const target = path.join(dir, 'metadata.json');
+  fs.writeFileSync(target, 'old');
+  writeAtomic(target, 'new metadata\n', { flush: true });
+  assert.equal(fs.readFileSync(target, 'utf8'), 'new metadata\n');
+  assert.deepEqual(fs.readdirSync(dir), ['metadata.json']);
 });
 
 test('RunStore: копия в данных приложения важнее файла в рабочей копии, который может править агент', (t) => {

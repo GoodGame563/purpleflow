@@ -1,6 +1,6 @@
-appId: ru.purpleschool.purpleflow
+appId: dev.goodgame563.harness
 electronVersion: 44.5.1
-productName: PurpleFlow
+productName: Harness
 directories:
   output: release
   buildResources: build
@@ -8,6 +8,10 @@ files:
   - out/**/*
   - package.json
 extraResources:
+  - from: ../LICENSE
+    to: LICENSE
+  - from: ../NOTICE
+    to: NOTICE
   - from: ../core/prompts
     to: prompts
   # Диктовка: whisper-cli из scripts/build-whisper.mjs (macOS — универсальный, Windows и Linux — x64).
@@ -20,7 +24,7 @@ npmRebuild: false
 # Канал обновлений: окно читает latest*.yml из опубликованного релиза. Черновики electron-updater не видит.
 publish:
   provider: github
-  owner: PurpleSchool
+  owner: GoodGame563
   repo: purpleflow
   # Теги версий без префикса: 0.1.1, а не v0.1.1.
   vPrefixedTagName: false
@@ -42,21 +46,27 @@ mac:
   notarize: true
   # Диктовка: без описания macOS не покажет запрос доступа к микрофону.
   extendInfo:
-    NSMicrophoneUsageDescription: PurpleFlow записывает голос только для диктовки — речь распознаётся на этом компьютере.
+    NSMicrophoneUsageDescription: Harness записывает голос только для диктовки — речь распознаётся на этом компьютере.
 dmg:
-  artifactName: PurpleFlow-${version}-${arch}.dmg
+  artifactName: Harness-${version}-${arch}.dmg
 win:
+  extraResources:
+    - from: native-bin/win32-x64
+      to: process-owner/win32-x64
+      filter: [ProcessOwner.exe, build.json]
+    - from: build/icon.png
+      to: harness-tray.png
   target:
     - target: nsis
       arch: [x64, arm64]
-  artifactName: PurpleFlow-Setup-${version}-${arch}.exe
+  artifactName: Harness-Setup-${version}-${arch}.exe
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
 linux:
-  executableName: purpleflow
+  executableName: harness
   syncDesktopName: true
   target: [AppImage, deb, rpm]
   category: Development
-  maintainer: PurpleSchool
-  artifactName: PurpleFlow-${version}-${arch}.${ext}
+  maintainer: GoodGame563
+  artifactName: Harness-${version}-${arch}.${ext}

@@ -12,6 +12,8 @@ import { commitExcludes, envFilesOf } from '../services/workspace.js';
 import { repoChangedFiles, repoDiffText, repoSlots } from '../services/repos.js';
 import type { CheckResult, ReviewResult, RunFile, TestResult } from '../types.js';
 import { reviewFeedback, reviewLoop, reviewPass } from './review.js';
+import { captureSourcePackageCheck } from '../services/job-source-package-check.js';
+import { hashJobValue } from '../services/job-search-documents.js';
 /**
  * Линтер и тесты в worktree. Общий для «Проверок», базовых проверок и воспроизведения бага.
  * hooks — ещё и хук pre-commit репозитория (только на стадии «Проверки»): первым, его автоисправления увидят линтер и тесты.
@@ -63,9 +65,15 @@ export async function runCheck(
   note = '',
 ): Promise<CheckResult> {
   k.log(run, c.sky(`$ ${command}`) + c.dim(`  # ${CHECK_NAME[kind]}${note ? `, ${note}` : ''}`) + '\n');
+  const before = kind === 'test' ? captureSourcePackageCheck(run, command) : null;
   const r = await k.shell(run, command, timeoutMin);
   k.checkStop(run);
-  return checkResult(k, run, kind, command, r);
+  const result = checkResult(k, run, kind, command, r);
+  if (result.passed && before && r.signal === null && !r.killed && !r.limitExceeded && !r.encodingError && !r.spawnError && !r.timedOut) {
+    const after = captureSourcePackageCheck(run, command);
+    if (after && hashJobValue(after) === hashJobValue(before)) result.sourcePackage = before;
+  }
+  return result;
 }
 
 /** Как запускается хук: так его и показываем в логе и в выводе для исполнителя. */
@@ -341,35 +349,38 @@ export function startBaseChecks(k: Kernel, run: RunFile, phase: 'clarify' | 'pla
   );
   const prep: BasePrep = { promise: Promise.resolve(), log: [] };
   const s = k.opts.getSettings();
-  prep.promise = k.logHold
-    .run(prep.log, async () => {
-      let prepared = run.prepared;
-      try {
-        if (setup) {
-          k.log(run, c.sky(`$ ${setup}`) + '\n');
-          const r = await k.shell(run, setup, s.testTimeoutMin);
-          k.checkStop(run);
-          if (r.code !== 0) throw new Error(`Команда подготовки «${setup}» завершилась с кодом ${r.code}${r.timedOut ? ' (таймаут)' : ''}`);
-          prepared = true;
+  prep.promise = k.siteTaskWork.track(run.id, 'baseline', () =>
+    k.logHold
+      .run(prep.log, async () => {
+        let prepared = run.prepared;
+        try {
+          if (setup) {
+            k.log(run, c.sky(`$ ${setup}`) + '\n');
+            const r = await k.shell(run, setup, s.testTimeoutMin);
+            k.checkStop(run);
+            if (r.code !== 0)
+              throw new Error(`Команда подготовки «${setup}» завершилась с кодом ${r.code}${r.timedOut ? ' (таймаут)' : ''}`);
+            prepared = true;
+          }
+          prep.result = { at: new Date().toISOString(), checks: await runBase(k, run, need), prepared };
+        } catch (e) {
+          const stopped = e instanceof StopSignal || k.stopping.has(run.id);
+          prep.result = {
+            at: new Date().toISOString(),
+            checks: [],
+            prepared,
+            error: stopped ? undefined : (e as Error).message || String(e),
+            stopped,
+          };
         }
-        prep.result = { at: new Date().toISOString(), checks: await runBase(k, run, need), prepared };
-      } catch (e) {
-        const stopped = e instanceof StopSignal || k.stopping.has(run.id);
-        prep.result = {
-          at: new Date().toISOString(),
-          checks: [],
-          prepared,
-          error: stopped ? undefined : (e as Error).message || String(e),
-          stopped,
-        };
-      }
-    })
-    .then(() => {
-      // Прогон сейчас никто не ведёт (ждёт человека) — записываем итог в свежую копию с диска.
-      if (k.basePrep.get(run.id) !== prep || k.driving.has(run.id)) return;
-      const fresh = k.store.load(run.id);
-      if (fresh) applyBase(k, fresh, prep);
-    });
+      })
+      .then(() => {
+        // Прогон сейчас никто не ведёт (ждёт человека) — записываем итог в свежую копию с диска.
+        if (k.basePrep.get(run.id) !== prep || k.driving.has(run.id)) return;
+        const fresh = k.store.load(run.id);
+        if (fresh) applyBase(k, fresh, prep);
+      }),
+  );
   k.basePrep.set(run.id, prep);
 }
 

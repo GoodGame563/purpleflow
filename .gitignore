@@ -9,3 +9,15 @@ e2e-results/
 e2e-report/
 app/whisper-bin/
 e2e-linux-results/
+
+# Локальные секреты и файлы Windows
+.env
+.env.*
+!.env.example
+!.env.*.example
+Thumbs.db
+Desktop.ini
+app/native-bin/
+
+# Generated development dependency cache journal
+/.dependency-cache-attach/

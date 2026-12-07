@@ -9,11 +9,13 @@ import { ProjectsScreen } from './screens/projects/ProjectsScreen';
 import { HomeScreen } from './screens/Home';
 import { RunScreen } from './screens/Run';
 import { SettingsScreen } from './screens/settings/SettingsScreen';
-import { WelcomeScreen } from './screens/Welcome';
 import { startDesignRenderService } from './lib/designRender';
 import { DesignScreen } from './screens/Design';
 import { ChatScreen } from './screens/Chat';
 import { FirstProjectScreen } from './screens/FirstProject';
+import { HarnessScreen } from './screens/harness/HarnessScreen';
+import { JobSearchWorkspaceScreen } from './screens/JobSearchWorkspace';
+import { SiteAutomationWorkspaceScreen } from './screens/SiteAutomationWorkspace';
 import { bridge } from './lib/api';
 import { ChatWebHost } from './components/ChatWebHost';
 import { dropChat, getAllChatWebIds, isRunOwner } from './lib/chatWeb';
@@ -71,9 +73,11 @@ export function App() {
   useEffect(() => {
     const offChime = bridge.onChime(chime);
     const offGo = bridge.onGo((runId) => go({ name: 'run', runId }));
+    const offHarnessGo = bridge.onHarnessGo((target) => go({ name: 'harness', target, navigation: Date.now() }));
     return () => {
       offChime();
       offGo();
+      offHarnessGo();
     };
   }, [go]);
 
@@ -88,11 +92,12 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // Экран входа при первом запуске — на всё окно, без боковой панели.
   // Онбординг первого проекта — так же на всё окно: при первом запуске это главный шаг.
-  if (v.name === 'welcome' || v.name === 'start') {
+  if (v.name === 'start') {
     return (
-      <div className={`app app-onboard os-${bridge.platform}`}>{v.name === 'welcome' ? <WelcomeScreen /> : <FirstProjectScreen />}</div>
+      <div className={`app app-onboard os-${bridge.platform}`}>
+        <FirstProjectScreen />
+      </div>
     );
   }
 
@@ -114,11 +119,16 @@ export function App() {
             />
           )}
           {v.name === 'home' && <HomeScreen />}
+          {v.name === 'harness' && (
+            <HarnessScreen initialProject={v.project ?? v.target?.projectPath} target={v.target} navigation={v.navigation} />
+          )}
+          {v.name === 'job-search' && <JobSearchWorkspaceScreen initialProjectId={v.projectId} />}
+          {v.name === 'site-automations' && <SiteAutomationWorkspaceScreen initialProjectId={v.projectId} />}
           {v.name === 'projects' && <ProjectsScreen />}
           {v.name === 'addProject' && <FirstProjectScreen mode="add" />}
           {v.name === 'project' && <ProjectScreen path={v.path} initialTab={v.tab} />}
           {v.name === 'run' && <RunScreen runId={v.runId} />}
-          {v.name === 'settings' && <SettingsScreen />}
+          {(v.name === 'settings' || v.name === 'welcome') && <SettingsScreen />}
           {v.name === 'chat' && <ChatScreen chatId={v.chatId} initialProject={v.project} initialText={v.text} />}
           {v.name === 'design' && <DesignScreen chatId={v.chatId} initialProject={v.project} />}
         </div>

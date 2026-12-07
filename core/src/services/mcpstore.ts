@@ -1,3 +1,4 @@
+import { explicitProxyUrl, retiredConfigError, retiredReference } from '../retired-provider.js';
 // MCP-серверы агентов: список из их настроек, установка из реестра MCP, удаление и копирование между агентами.
 // claude, codex и agy правят свои настройки сами — через `<cli> mcp add/remove`; у opencode — раздел mcp в opencode.json.
 // Значения переменных окружения и заголовков (там бывают ключи) в окно не уходят — только их имена.
@@ -20,7 +21,7 @@ export interface McpDef {
 }
 
 const NAME = /^[\w.-]{1,64}$/;
-const REGISTRY = process.env.PURPLEFLOW_MCP_REGISTRY_URL || 'https://registry.modelcontextprotocol.io/v0/servers';
+const registry = () => explicitProxyUrl(process.env.PURPLEFLOW_MCP_REGISTRY_URL || 'https://registry.modelcontextprotocol.io/v0/servers');
 /** У codex и agy серверы только глобальные: настроек проекта для MCP у них нет. */
 export const MCP_GLOBAL_ONLY: AgentKind[] = ['codex', 'agy'];
 
@@ -61,6 +62,7 @@ interface Found {
 }
 
 async function codexServers(k: Kernel): Promise<Found[]> {
+  if (retiredConfigError('codex', { env: k.opts.env, cwd: home() })) return [];
   const bin = (await k.tools(['codex'])).codex;
   const r = await run(bin, ['mcp', 'list', '--json'], { cwd: home(), env: k.opts.env, timeoutMs: 30_000 });
   if (r.code !== 0) return [];
@@ -130,6 +132,8 @@ export async function listMcp(k: Kernel, projectPath?: string): Promise<McpEntry
 }
 
 async function cli(k: Kernel, agent: 'claude' | 'codex' | 'agy', args: string[], cwd: string): Promise<void> {
+  const blocked = retiredConfigError(agent, { env: k.opts.env, cwd });
+  if (blocked) throw new Error(blocked);
   const bin = (await k.tools([agent]))[agent];
   const r = await run(bin, args, { cwd, env: k.opts.env, timeoutMs: 60_000 });
   if (r.spawnError) throw new Error(`${agent} не запустился: ${r.spawnError}`);
@@ -157,6 +161,7 @@ async function addTo(
   scope: McpScope | 'local',
   projectPath?: string,
 ): Promise<void> {
+  if (retiredReference(JSON.stringify(def))) throw new Error('Этот сервис или его ключ недоступен в персональной сборке.');
   const env = Object.entries(def.env ?? {});
   const headers = Object.entries(def.headers ?? {});
   const remote = def.transport !== 'stdio';
@@ -345,10 +350,12 @@ const INIT = JSON.stringify({
 
 /** Сами спрашиваем сервер initialize: удалённый — запросом, локальный — запуском (как это сделает агент). */
 async function probe(k: Kernel, def: McpDef, cwd: string): Promise<McpHealth> {
+  if (retiredReference(JSON.stringify(def))) return 'failed';
   if (def.transport !== 'stdio') {
     try {
       const res = await fetch(def.url!, {
         method: def.transport === 'sse' ? 'GET' : 'POST',
+        redirect: 'error',
         headers: {
           accept: 'application/json, text/event-stream',
           ...(def.transport === 'sse' ? {} : { 'content-type': 'application/json' }),
@@ -393,6 +400,7 @@ export async function checkMcp(k: Kernel, projectPath?: string): Promise<McpStat
   const cwd = projectPath ?? home();
   const claude = found.some((f) => f.entry.agent === 'claude')
     ? await (async () => {
+        if (retiredConfigError('claude', { env: k.opts.env, cwd })) return new Map<string, McpHealth>();
         const bin = (await k.tools(['claude'])).claude;
         const r = await run(bin, ['mcp', 'list'], { cwd, env: k.opts.env, timeoutMs: 90_000 });
         return parseClaudeList(r.stdout);
@@ -402,7 +410,8 @@ export async function checkMcp(k: Kernel, projectPath?: string): Promise<McpStat
   return Promise.all(
     found.map(async ({ entry: e, def }) => {
       let status: McpHealth;
-      if (e.disabled) status = 'unknown';
+      if (retiredReference(JSON.stringify(def))) status = 'failed';
+      else if (e.disabled) status = 'unknown';
       else if (e.agent === 'claude') status = claude.get(e.name) ?? 'unknown';
       else {
         const key = JSON.stringify(def);
@@ -422,7 +431,10 @@ export async function checkMcp(k: Kernel, projectPath?: string): Promise<McpStat
 export async function searchMcp(query: string): Promise<McpHit[]> {
   const q = query.trim();
   if (q.length < 2) return [];
-  const res = await fetch(`${REGISTRY}?${new URLSearchParams({ search: q, version: 'latest', limit: '30' })}`, {
+  const url = registry();
+  if (!url) throw new Error('Этот адрес реестра MCP недоступен в персональной сборке.');
+  const res = await fetch(`${url}?${new URLSearchParams({ search: q, version: 'latest', limit: '30' })}`, {
+    redirect: 'error',
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`Реестр MCP не ответил (HTTP ${res.status})`);

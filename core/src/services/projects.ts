@@ -15,6 +15,8 @@ import { killGroup, run as runProc } from '../proc.js';
 import { ARTIFACT_RE } from '../reviewdiff.js';
 import { projectStats as computeProjectStats } from '../stats.js';
 import { traced } from '../trace.js';
+import { StopSignal } from '../runtime.js';
+import { assertJobSourceRunAuthority } from './job-source-run.js';
 import type {
   AiCommands,
   EnvCheck,
@@ -40,6 +42,7 @@ import { service } from './agents.js';
 import { getChangeDocs } from './runs.js';
 import { prepareApp } from './workspace.js';
 import { realPath, reposBlock } from './repos.js';
+import { ProjectMembersService } from './project-members.js';
 export function knowledgeOf(k: Kernel, repo: string): ProjectKnowledge {
   return getProjectConfig(k, repo)?.knowledge ?? {};
 }
@@ -57,10 +60,15 @@ export function updateKnowledge(k: Kernel, repo: string, fn: (kn: ProjectKnowled
   k.store.writeProject(key, { ...cfg, knowledge: fn(cfg.knowledge ?? {}) });
 }
 
+const LESSON_CONTEXT_LIMIT = 40;
+
 /** Блок для системного промпта агентов. */
 export function knowledgeBlock(k: Kernel, run: RunFile): string {
   const kn = knowledgeOf(k, run.projectPath);
-  const lessons = kn.lessons?.map((l) => `- ${l.text}`).join('\n');
+  const lessons = kn.lessons
+    ?.slice(-LESSON_CONTEXT_LIMIT)
+    .map((l) => `- ${l.text}`)
+    .join('\n');
   const related = reposBlock(run) + relatedBlock(k, run.projectPath);
   if (!kn.profile && !lessons) return related;
   return (
@@ -114,15 +122,26 @@ function scanOptions(k: Kernel) {
   return { agent: s.agents?.scan, model: s.models.scan || undefined, fallback: true, tools: ['Read', 'Glob', 'Grep'] };
 }
 
-export async function profileFor(k: Kernel, repo: string, cwd: string, onOutput: (t: string) => void, group: string): Promise<AgentResult> {
-  return service(k, { ...scanOptions(k), prompt: k.prompts.raw('profile.md'), cwd, group, onOutput, timeoutMs: 10 * 60_000 });
+export async function profileFor(
+  k: Kernel,
+  repo: string,
+  cwd: string,
+  onOutput: (t: string) => void,
+  group: string,
+  owner?: { id: string; token: number },
+): Promise<AgentResult> {
+  return service(k, { ...scanOptions(k), prompt: k.prompts.raw('profile.md'), cwd, group, onOutput, timeoutMs: 10 * 60_000, owner });
 }
 
 /** Профиль проекта — один раз, перед первым планом. Сбой не останавливает прогон. */
 export async function ensureProfile(k: Kernel, run: RunFile, attempt: StageAttempt) {
   if (knowledgeOf(k, run.projectPath).profile) return;
   k.log(run, c.dim('Изучаю проект для профиля — один раз, дальше он достаётся всем агентам…') + '\n');
-  const res = await profileFor(k, run.projectPath, run.worktreePath, (t) => k.log(run, c.dim(t), false), run.id);
+  assertJobSourceRunAuthority(run, k.sourcePackageAuthority);
+  const owner = run.sourcePackage ? { id: run.id, token: k.backgroundToken(run.id) } : undefined;
+  const res = await profileFor(k, run.projectPath, run.worktreePath, (t) => k.log(run, c.dim(t), false), run.id, owner);
+  if (owner && !k.backgroundCurrent(owner.id, owner.token)) throw new StopSignal();
+  assertJobSourceRunAuthority(run, k.sourcePackageAuthority);
   attempt.tokens = addUsage(attempt.tokens ?? emptyUsage(), res.usage);
   run.totals = addUsage(run.totals, res.usage);
   k.checkStop(run);
@@ -228,7 +247,14 @@ export async function learn(k: Kernel, run: RunFile) {
   if (!digest.trim()) return;
   const known = knowledgeOf(k, run.projectPath).lessons ?? [];
   const res = await service(k, {
-    prompt: k.prompts.render('lessons.md', { known: known.map((l) => `- ${l.text}`).join('\n') || '(пока нет)', digest }),
+    prompt: k.prompts.render('lessons.md', {
+      known:
+        known
+          .slice(-LESSON_CONTEXT_LIMIT)
+          .map((l) => `- ${l.text}`)
+          .join('\n') || '(пока нет)',
+      digest,
+    }),
     group: `${run.id}:learn`,
     owner: { id: run.id, token },
     timeoutMs: 3 * 60_000,
@@ -242,10 +268,10 @@ export async function learn(k: Kernel, run: RunFile) {
   const fresh = lessons.map((t) => t.trim()).filter((t) => !seen.has(t.toLowerCase()));
   if (!fresh.length) return;
   const at = new Date().toISOString();
-  // Не больше 40 уроков: старые уходят первыми.
+  // Сохраняем полную историю; ограничиваем только контекст при построении промпта.
   updateKnowledge(k, run.projectPath, (kn) => ({
     ...kn,
-    lessons: [...(kn.lessons ?? []), ...fresh.map((text) => ({ text, at, runId: run.id }))].slice(-40),
+    lessons: [...(kn.lessons ?? []), ...fresh.map((text) => ({ text, at, runId: run.id }))],
   }));
   k.log(run, c.violet(`✦ уроки для следующих прогонов (+${fresh.length}):\n`) + fresh.map((t) => `  • ${t}`).join('\n') + '\n');
 }
@@ -272,6 +298,22 @@ export function listProjects(k: Kernel): ProjectListItem[] {
     if (r.status === 'running' || r.status === 'waiting' || r.status === 'queued') it.active++;
     if (!it.lastRunAt || r.createdAt > it.lastRunAt) it.lastRunAt = r.createdAt;
     map.set(p, it);
+  }
+  const gitBin = k.opts.getSettings().toolPaths.git || 'git';
+  for (const project of new ProjectMembersService(k.opts.dataDir, gitBin, k.opts.env).listProjectMembers()) {
+    for (const member of project.members) {
+      const item = map.get(member.root) ?? {
+        path: member.root,
+        configured: false,
+        exists: fs.existsSync(member.root),
+        runs: 0,
+        active: 0,
+        lastRunAt: null,
+      };
+      item.harnessProjectId = project.projectId;
+      item.registeredMembers = project.members.length;
+      map.set(member.root, item);
+    }
   }
   const at = (x: ProjectListItem) => x.lastRunAt ?? x.updatedAt ?? '';
   return [...map.values()].sort((a, b) => at(b).localeCompare(at(a)));

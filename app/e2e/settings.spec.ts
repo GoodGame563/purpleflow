@@ -33,7 +33,7 @@ test('временная ошибка чтения не стирает сохр�
     await expect(l.page.evaluate(() => (window as unknown as AppWindow).purpleflow.settings.get())).resolves.toMatchObject({
       unreadable: true,
     });
-    await expect(l.page.getByText('Настроим PurpleFlow')).toHaveCount(0);
+    await expect(l.page.getByText('Настроим Harness')).toHaveCount(0);
     await expect(l.page.evaluate(() => (window as unknown as AppWindow).purpleflow.settings.set({ sound: false }))).rejects.toThrow(
       /EACCES/,
     );

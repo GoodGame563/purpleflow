@@ -1,6 +1,6 @@
 // «Сообщить о проблеме»: новый issue на GitHub с версией и окружением. Без путей, проектов и данных пользователя.
 
-export const ISSUES_NEW_URL = 'https://github.com/PurpleSchool/purpleflow/issues/new';
+export const ISSUES_NEW_URL = 'https://github.com/GoodGame563/purpleflow/issues/new';
 
 export interface BugEnv {
   version: string;

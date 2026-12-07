@@ -12,6 +12,7 @@ import type { AgentKind, Role, RunFile } from '../types.js';
 import { AGENT_KINDS, DEFAULT_AGENTS, effortFor, enabledAgents } from '../types.js';
 import { knowledgeBlock, relatedRepos } from './projects.js';
 import { workDir } from './repos.js';
+import { assertJobSourceRunAuthority } from './job-source-run.js';
 
 type ServiceOptions = {
   prompt: string;
@@ -77,7 +78,7 @@ async function serviceOn(k: Kernel, agent: AgentKind, model: string | undefined,
     idleTimeoutMs: o.idleTimeoutMs,
     group: o.group,
     onOutput: o.onOutput ?? (() => {}),
-    proxy: s.proxy.baseUrl ? s.proxy : undefined,
+    proxy: s.proxy.baseUrl || s.proxy.codexBaseUrl ? s.proxy : undefined,
     userConfig: o.userConfig,
   };
   const images = o.images?.filter((f) => fs.existsSync(f)) ?? [];
@@ -126,6 +127,10 @@ async function serviceOn(k: Kernel, agent: AgentKind, model: string | undefined,
 
 function checkOwner(k: Kernel, o: ServiceOptions) {
   if (o.owner && !k.backgroundCurrent(o.owner.id, o.owner.token)) throw new StopSignal();
+  if (o.owner) {
+    const run = k.live.get(o.owner.id) ?? k.store.load(o.owner.id);
+    if (run?.sourcePackage) assertJobSourceRunAuthority(run, k.sourcePackageAuthority);
+  }
 }
 
 /** Кто выполняет служебные вызовы (сводка, профиль, уроки, менеджер): claude, за ним codex, затем opencode — первый включённый и найденный. */
@@ -192,6 +197,7 @@ export async function runRole(
 ): Promise<AgentResult> {
   const agent = run.agents[role];
   const tools = await k.tools(o.openspec ? [agent, 'openspec'] : [agent]);
+  assertJobSourceRunAuthority(run, k.sourcePackageAuthority);
   const base = {
     ...agentBase(k, run, tools[agent], o.openspec ? tools.openspec : undefined),
     ...(o.onOutput ? { onOutput: o.onOutput } : {}),
@@ -276,7 +282,7 @@ export function agentBase(k: Kernel, run: RunFile, bin: string, openspecBin?: st
     idleTimeoutMs: Math.max(1, s.agentTimeoutMin) * 60_000,
     group: run.id,
     onOutput: (text: string) => k.log(run, text, false),
-    proxy: s.proxy.baseUrl ? s.proxy : undefined,
+    proxy: s.proxy.baseUrl || s.proxy.codexBaseUrl ? s.proxy : undefined,
     claudeAuth: s.claudeAuth,
     userConfig: s.userConfig ?? true,
     addDirs: agentDirs(k, run),

@@ -30,7 +30,7 @@ test('ошибка запуска ядра возвращается в окно 
     await expect
       .poll(() =>
         l.app.evaluate(({ app }) =>
-          app.getAppMetrics().some((entry) => entry.serviceName === 'PurpleFlow Core' || entry.name === 'PurpleFlow Core'),
+          app.getAppMetrics().some((entry) => entry.serviceName === 'Harness Core' || entry.name === 'Harness Core'),
         ),
       )
       .toBe(false);

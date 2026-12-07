@@ -1,3 +1,4 @@
+import { personalProxy, retiredConfigError, retiredReference } from '../retired-provider.js';
 import path from 'node:path';
 import { run } from '../proc.js';
 import {
@@ -13,8 +14,6 @@ import {
   type AgentResult,
   type AgentRunOptions,
   type AgentStep,
-  MEDIA_KEY_ENV,
-  MEDIA_MCP_NAME,
 } from './common.js';
 import { questionsOf, todosOf, toolName, toolView } from './tools.js';
 
@@ -72,10 +71,8 @@ export function claudeArgs(
     settings.permissions = { ...perms, deny: [...(perms.deny ?? []), ...deny] };
   }
   if (Object.keys(settings).length) args.push('--settings', JSON.stringify(settings));
-  // MCP PurpleSchool (картинки): ключ — не в аргументах (их видно в списке процессов), а в окружении: claude подставит его сам.
   const servers: Record<string, unknown> = {};
-  if (o.media?.url) servers[MEDIA_MCP_NAME] = { type: 'http', url: o.media.url, headers: { Authorization: `Bearer \${${MEDIA_KEY_ENV}}` } };
-  for (const m of o.mcp ?? []) servers[m.name] = { type: 'http', url: m.url };
+  for (const m of o.mcp ?? []) if (!retiredReference(JSON.stringify(m))) servers[m.name] = { type: 'http', url: m.url };
   if (Object.keys(servers).length) args.push('--mcp-config', JSON.stringify({ mcpServers: servers }));
   // Сессию сохраняем только исполнителю — чтобы следующая попытка продолжила её, а не читала проект заново.
   if (o.resume) args.push('--resume', o.resume);
@@ -100,10 +97,10 @@ export function claudeInput(o: Pick<AgentRunOptions, 'prompt' | 'systemPrompt'>,
 }
 
 export function claudeEnv(o: Pick<AgentRunOptions, 'env' | 'proxy' | 'claudeAuth' | 'media'>): NodeJS.ProcessEnv {
+  o = { ...o, proxy: personalProxy(o.proxy) };
   const env = cleanEnv(o.env);
-  if (o.media?.key) env[MEDIA_KEY_ENV] = o.media.key;
   if (o.proxy?.baseUrl) {
-    // Прокси PurpleSchool проверяет ключ в заголовке x-api-key — его claude отправляет из ANTHROPIC_API_KEY.
+    // Прокси провайдера проверяет ключ в заголовке x-api-key — его claude отправляет из ANTHROPIC_API_KEY.
     env.ANTHROPIC_BASE_URL = o.proxy.baseUrl;
     env.ANTHROPIC_API_KEY = o.proxy.apiKey;
     delete env.ANTHROPIC_AUTH_TOKEN;
@@ -278,6 +275,9 @@ function readableTail(stdout: string): string {
 }
 
 export async function runClaude(o: AgentRunOptions): Promise<AgentResult> {
+  o = { ...o, proxy: personalProxy(o.proxy) };
+  const configError = retiredConfigError('claude', o);
+  if (configError) return { ok: false, text: '', usage: emptyUsage(), error: configError };
   let usage = emptyUsage();
   let finalText = '';
   let resultError: string | undefined;

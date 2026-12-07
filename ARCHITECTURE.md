@@ -1,6 +1,6 @@
-# Архитектура PurpleFlow
+# Архитектура личного Harness
 
-PurpleFlow — оркестратор: своих агентов у него нет, стадии выполняют установленные CLI `claude`, `codex`, `opencode` и `agy` (Antigravity CLI; адаптеры — `core/src/agents/`). Код делится на ядро (`core/`, чистый TypeScript без Electron) и приложение (`app/`, Electron + React).
+Harness — оркестратор на основе PurpleFlow: своих агентов у него нет, стадии выполняют установленные CLI `claude`, `codex`, `opencode` и `agy` (Antigravity CLI; адаптеры — `core/src/agents/`). Код делится на ядро (`core/`, чистый TypeScript без Electron) и приложение (`app/`, Electron + React).
 
 ## Процессы
 
@@ -12,7 +12,7 @@ renderer (React)  ──window.purpleflow──▶  preload  ──IPC──▶ 
 
 - **renderer** — интерфейс. Окно работает с `sandbox` и `contextIsolation`, без Node. К main оно обращается только через `src/renderer/src/lib/api.ts`.
 - **preload** — мост `window.purpleflow`. Методы ядра в него попадают из реестра `CORE_METHODS` (`app/src/shared/ipc.ts`).
-- **main** — окно, уведомления, настройки и аккаунт PurpleSchool. Ключи хранятся через `safeStorage` и в окно не уходят. Вызовы ядра main пересылает в utilityProcess.
+- **main** — окно, уведомления, настройки. Ключи хранятся через `safeStorage` и в окно не уходят. Вызовы ядра main пересылает в utilityProcess.
 - **core-host** — ядро в отдельном процессе, чтобы окно не подвисало от агентов и git. Вызывает только методы из реестра.
 
 ## Ядро: слои
@@ -80,3 +80,7 @@ model/, parse.ts, route.ts, git.ts, proc.ts, env.ts, store.ts …   типы и 
 - `pipeline.test.ts` и `chat.test.ts` прогоняют конвейер и чат целиком: временный git-репозиторий, настоящие git и openspec, фейковые агенты (`CoreOptions.runners`).
 - `scripts/e2e.ts` — тот же флоу на настоящих агентах, вручную.
 - `app/src/renderer/src/lib/*.test.ts` — чистая логика окна (маршрут стадий, форматирование), тоже `node:test` через `tsx`.
+
+## Персональная сборка
+
+Встроенные удалённые аккаунт, баланс, каталог подписок, генерация медиа и отправка диагностических событий удалены. Старый IPC аккаунта отвечает локальным отказом для совместимости, не содержит сетевой реализации. При чтении настроек и перед запуском CLI известные адреса прежнего поставщика блокируются. Установщик ставит приложение и инструменты, не настраивает провайдеров в сторонних профилях. Канал релизов — GoodGame563/purpleflow.

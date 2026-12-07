@@ -1,8 +1,23 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { nextUpdateState, type UpdateEvent, type UpdateState } from './update';
+import { developmentUpdateFeed, nextUpdateState, type UpdateEvent, type UpdateState } from './update';
 
 const play = (events: UpdateEvent[], from: UpdateState = { kind: 'idle' }) => events.reduce(nextUpdateState, from);
+
+test('development updates allow only explicit loopback fixture feeds', () => {
+  for (const url of ['http://127.0.0.1:3456/', 'http://localhost:3456/feed', 'http://[::1]:3456/'])
+    assert.equal(developmentUpdateFeed(url), url);
+  for (const url of [
+    undefined,
+    '',
+    'https://github.com/foreign/project/releases',
+    'http://localhost.evil.test/',
+    'http://127.0.0.1.nip.io/',
+    'http://user:secret@localhost:3456/',
+    'file:///tmp/update.yml',
+  ])
+    assert.equal(developmentUpdateFeed(url), undefined);
+});
 
 test('обновление: предложение, загрузка, готово', () => {
   const s = play([{ type: 'available', version: '1.2.0' }, { type: 'download-started' }, { type: 'progress', percent: 41.6 }]);

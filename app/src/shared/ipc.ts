@@ -1,10 +1,15 @@
 // Контракт IPC: мост окна (preload), сообщения main ↔ utilityProcess ядра. Сам API ядра — CoreApi в @purpleflow/core.
 import type { WindowTheme } from './themes';
+import type { BackgroundDesktopStatus } from './background';
+export type { BackgroundDesktopStatus, BackgroundLoginStatus } from './background';
 import type { CoreApi, AgentKind, Efforts, Models, CoreEvent, Role, ToolName } from '@purpleflow/core';
+import type { AdapterSecretOwnerApi, AdapterSecretOwnerCommand, AdapterSecretResolve } from '@purpleflow/core';
+import type { HarnessNotificationTarget, HarnessOwnerCommand, HarnessWindowsEnvelope } from '@purpleflow/core';
 import type { UpdateState } from './update';
 import type { ProxyModels } from './models';
 import type { Release } from './releases';
-import type { SetupFailReason, SetupStep } from './usage-events';
+type SetupStep = 'welcome' | 'login' | 'register' | 'key' | 'settings' | 'check' | 'project' | 'project_added' | 'project_skipped';
+type SetupFailReason = 'auth' | 'network' | 'key' | 'tools' | 'check' | 'project' | 'unknown';
 
 export type { ChangeDocs, CoreApi } from '@purpleflow/core';
 
@@ -13,7 +18,7 @@ export interface PublicSettings {
   toolPaths: Partial<Record<ToolName, string>>;
   /** enabled — ключ подставляется агентам; выключенный ключ хранится, но не используется. */
   proxy: { baseUrl: string; codexBaseUrl: string; hasKey: boolean; enabled: boolean };
-  /** MCP PurpleSchool для картинок, видео и озвучки в чате (нужны вход и ключ). */
+  /** Compatibility field; media generation is unavailable. */
   media: { enabled: boolean };
   models: Models;
   efforts: Efforts;
@@ -30,12 +35,12 @@ export interface PublicSettings {
   sound: boolean;
   claudeAuth: 'login' | 'env';
   userConfig: boolean;
-  /** Сборка с аккаунтом PurpleSchool; false — PURPLEFLOW_ACCOUNT=off, вход и расход скрыты. */
+  /** Compatibility field; always false in personal builds. */
   accountEnabled: boolean;
-  /** Вход в PurpleSchool: null — не вошли. Токен в окно не передаётся. */
+  /** Compatibility field; always null. */
   account: { email: string; name: string; /** Аватар data URL; пусто — фото в профиле нет. */ photo: string } | null;
   authPrompted: boolean;
-  /** Отчёты об ошибках и статистика использования — один выключатель. */
+  /** Compatibility field; always false. */
   diagnostics: boolean;
   /** Файл настроек сейчас не читается (например, нет доступа): показаны значения по умолчанию, сохранить нельзя. */
   unreadable: boolean;
@@ -63,7 +68,7 @@ export interface SettingsPatch {
   diagnostics?: boolean;
 }
 
-/** Ответ запросов к PurpleSchool: ошибки — понятным текстом, а не исключением IPC. */
+/** Local compatibility result; account requests return an unavailable message. */
 export type AccountResult<T = null> =
   | { ok: true; data: T }
   | {
@@ -115,7 +120,7 @@ export interface InitialBalance {
   grant: InitialBalanceGrant | null;
 }
 export type TrialModel = InitialBalance['offer']['models'][number];
-/** Модель картинок MCP PurpleSchool; price — цена картинки 1K в кредитах, если сервер её отдал. */
+/** Модель картинок MCP провайдера; price — цена картинки 1K в кредитах, если сервер её отдал. */
 export interface MediaModel {
   id: string;
   price?: number;
@@ -149,7 +154,7 @@ export interface AccountApi {
   register(p: { name: string; email: string; password: string; mailing: boolean }): Promise<AccountResult>;
   restore(email: string): Promise<AccountResult<string>>;
   logout(): Promise<void>;
-  /** Обновить имя и аватар из профиля PurpleSchool. */
+  /** Обновить имя и аватар из профиля провайдера. */
   profile(): Promise<AccountResult>;
   keys(): Promise<AccountResult<{ items: AccountKey[]; limit: number }>>;
   createKey(): Promise<AccountResult>;
@@ -168,7 +173,7 @@ export interface AccountApi {
   claimInitialBalance(): Promise<AccountResult<InitialBalanceGrant>>;
   /** На балансе только пробные токены и нет подписки — модели программы; иначе null. */
   trialModels(): Promise<AccountResult<TrialModel[] | null>>;
-  /** Модели картинок MCP PurpleSchool по ключу аккаунта (для настроек). */
+  /** Модели картинок MCP провайдера по ключу аккаунта (для настроек). */
   mediaModels(): Promise<AccountResult<{ models: MediaModel[]; default: string | null }>>;
   /** Есть ли непробный баланс (подписка или пакет): картинки рисуются только за него. */
   paidBalance(): Promise<AccountResult<boolean>>;
@@ -181,6 +186,53 @@ export type CoreMethod = keyof CoreApi;
  * ошибка компиляции; preload строит из него window.purpleflow.core, core-host — проверку входящих вызовов.
  */
 export const CORE_METHODS: Record<CoreMethod, true> = {
+  createProject: true,
+  attachProject: true,
+  changeMembers: true,
+  getMembers: true,
+  listProjectMembers: true,
+  listSiteAutomations: true,
+  saveSiteAutomation: true,
+  prepareSiteAutomation: true,
+  lookupSiteAutomationTask: true,
+  getProjectAccess: true,
+  saveProjectAccess: true,
+  getJobSearchWorkspace: true,
+  applyJobSearchCommand: true,
+  inspectProgramAdapter: true,
+  registerProgramAdapter: true,
+  listProgramAdapters: true,
+  revokeProgramAdapter: true,
+  preflightProgramAdapter: true,
+  submitProgramAdapter: true,
+  listProgramAdapterOperations: true,
+  actProgramAdapter: true,
+  getHarnessInstructionDocuments: true,
+  saveHarnessInstructionDocument: true,
+  previewHarnessInstructions: true,
+  getHarnessRunInstructions: true,
+  getHarnessInstructionQuestions: true,
+  answerHarnessInstructionQuestion: true,
+  getHarnessWorkflow: true,
+  previewHarnessWorkflow: true,
+  saveHarnessWorkflow: true,
+  startHarnessRun: true,
+  listHarnessRuns: true,
+  getHarnessRun: true,
+  stopHarnessRun: true,
+  recordHarnessEvidence: true,
+  retryHarnessRun: true,
+  getHarnessNotifications: true,
+  configureHarnessNotifications: true,
+  retryHarnessNotification: true,
+  openHarnessNotification: true,
+  previewBackgroundSchedule: true,
+  saveBackgroundSchedule: true,
+  listBackgroundSchedules: true,
+  runBackgroundSchedule: true,
+  resumeBackgroundSchedule: true,
+  revokeBackgroundSchedule: true,
+  stopBackgroundScheduleRun: true,
   dispatch: true,
   initRepo: true,
   listRuns: true,
@@ -233,6 +285,7 @@ export const CORE_METHODS: Record<CoreMethod, true> = {
   resolveManagerAction: true,
   listChats: true,
   getChat: true,
+  getChatJobReadCatalog: true,
   createChat: true,
   updateChat: true,
   deleteChat: true,
@@ -293,16 +346,19 @@ export interface PurpleFlowBridge {
   /** В этой сборке окно подключает отчёты об ошибках; отправку всё равно решает main. */
   reportsErrors: boolean;
   core: CoreApi;
+  adapterSecrets: AdapterSecretOwnerApi;
   onEvent(fn: (e: CoreEvent) => void): () => void;
   account: AccountApi;
   settings: {
     get(): Promise<PublicSettings>;
     set(patch: SettingsPatch): Promise<PublicSettings>;
     encryptionAvailable(): Promise<boolean>;
+    backgroundStatus(): Promise<BackgroundDesktopStatus>;
+    setBackgroundAutostart(enabled: boolean): Promise<BackgroundDesktopStatus>;
     /** Файл настроек снова прочитался после ошибки — настройки нужно перечитать. */
     onRecovered(fn: () => void): () => void;
   };
-  /** Модели AI-прокси PurpleSchool; null — список недоступен (нет сети и кэша или сборка без аккаунта). */
+  /** Compatibility endpoint; always resolves to null. */
   proxyModels(): Promise<ProxyModels | null>;
   /** Выбор папки; title — заголовок диалога. */
   pickFolder(title?: string): Promise<string | null>;
@@ -335,7 +391,7 @@ export interface PurpleFlowBridge {
   onPreviewNewTab(fn: (fromId: number, url: string) => void): () => void;
   /** Браузер чата: вкладка (webview) готова — мост отдаёт её агенту; возвращает её id в CDP. */
   chatWebTab(chatId: string, webContentsId: number, reqId?: string): Promise<string | null>;
-  /** Картинка из ответа MCP PurpleSchool по https-ссылке — байтами (CSP окна не пускает внешние картинки). */
+  /** Compatibility endpoint; remote media downloads are unavailable. */
   mediaFetch(url: string): Promise<{ mime: string; data: Uint8Array } | null>;
   /** Сохранить картинку из чата через системный диалог; путь к файлу или null — отменили. */
   mediaSave(data: Uint8Array, name: string): Promise<string | null>;
@@ -414,6 +470,8 @@ export interface PurpleFlowBridge {
   /** Звук внимания и переход к прогону по клику на уведомление. */
   onChime(fn: () => void): () => void;
   onGo(fn: (runId: string) => void): () => void;
+  onHarnessGo(fn: (target: HarnessNotificationTarget) => void): () => void;
+  revealHarnessArtifact(runId: string, cycle: number, executionId: string, artifactIndex: number): Promise<void>;
   testNotification(): Promise<void>;
   /** Шаг настройки для статистики; с reason — шаг не удался. Неизвестные шаги и причины main отбрасывает. */
   setupStep(step: SetupStep, reason?: SetupFailReason): void;
@@ -454,17 +512,35 @@ export type HostRequest =
       chatWeb?: { port: number; key: string };
       /** MCP-сервер дизайна (main): ядро подписывает адрес хода агента в сессии дизайна. */
       design?: { port: number; key: string };
+      /** Main-only build identity and private profile; never accepted from renderer calls. */
+      background?: { profileId: string; ownerBinary: { exe: string; sha256: string } };
     }
+  | { kind: 'background-resume' }
   | { kind: 'settings'; settings: unknown }
   | { kind: 'call'; id: number; method: CoreMethod; args: unknown[] }
   | { kind: 'shutdown'; id: number };
+// These messages exist only on the current main/utility process connection.
+export type AdapterSecretHostRequest =
+  | { kind: 'adapter-secret-owner'; id: number; command: AdapterSecretOwnerCommand }
+  | { kind: 'adapter-secret-reply'; id: number; ok: true; values: Record<string, string> }
+  | { kind: 'adapter-secret-reply'; id: number; ok: false; code: string };
 
 export type HostMessage =
+  | { kind: 'background-status'; error: string | null }
   | { kind: 'ready' }
   | { kind: 'init-failed'; error: string }
   | { kind: 'event'; event: CoreEvent }
   | { kind: 'reply'; id: number; ok: true; result: unknown }
   | { kind: 'reply'; id: number; ok: false; error: string };
+export type AdapterSecretHostMessage = { kind: 'adapter-secret-resolve'; id: number; request: AdapterSecretResolve };
+export type HarnessOwnerHostRequest =
+  | { kind: 'harness-owner'; id: number; command: HarnessOwnerCommand }
+  | { kind: 'harness-windows-reply'; id: number; result: boolean | 'delivered' | 'failed' | 'unknown' };
+/** Private main listener → Core only. Never accepted by renderer core:call. */
+export type JobAgentHostRequest = { kind: 'job-agent-read'; id: number; token: string; raw?: string };
+export type HarnessWindowsHostMessage =
+  | { kind: 'harness-windows'; id: number; action: 'available' }
+  | { kind: 'harness-windows'; id: number; action: 'send'; input: HarnessWindowsEnvelope };
 
 /** Исходник .pen и операции над ним — как в design/src/ops.ts (здесь без зависимости от пакета). */
 export type DesignRaw = { children: unknown[]; [k: string]: unknown };

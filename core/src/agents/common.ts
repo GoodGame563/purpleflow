@@ -1,3 +1,4 @@
+import { personalEnv } from '../retired-provider.js';
 import type { ChatMcpServer, ChatQuestion, ChatTodo, PermissionState, TokenUsage } from '../types.js';
 
 /** MCP-инструмент: сервер и имя. */
@@ -11,19 +12,9 @@ export interface ExtraMcp {
   name: string;
   url: string;
   tools: string[];
+  /** Environment variable NAME only. Its value belongs exclusively to this child process. */
+  bearerTokenEnv?: string;
 }
-
-/** MCP-сервер генерации медиа PurpleSchool. */
-export interface MediaMcp {
-  url: string;
-  key: string;
-}
-/** Имя сервера у агента: инструменты видны как purpleschool · generate_image. */
-export const MEDIA_MCP_NAME = 'purpleschool';
-/** Переменная окружения агента с ключом: claude подставляет её в заголовок, codex берёт как bearer token. */
-export const MEDIA_KEY_ENV = 'PURPLEFLOW_MEDIA_KEY';
-/** Инструменты сервера, которые codex вызывает без подтверждения (платные — только по просьбе человека, это в их описании). */
-export const MEDIA_TOOLS = ['list_models', 'generate_image', 'get_image_task'];
 
 export interface AgentRunOptions {
   bin: string;
@@ -61,8 +52,8 @@ export interface AgentRunOptions {
   sandbox?: string;
   /** claude в песочнице: папки с unix-сокетами, к которым можно подключаться (браузер чата, открытый ядром снаружи). */
   sandboxSockets?: string[];
-  /** MCP PurpleSchool для картинок, видео и озвучки: адрес и ключ аккаунта (ключ уходит агенту через окружение, не в аргументах). */
-  media?: MediaMcp;
+  /** Compatibility input; ignored by all agent adapters. */
+  media?: { url: string; key: string };
   /** Ещё MCP-серверы по http без ключа (адрес сам подписан): например, дизайн PurpleFlow. tools — без подтверждения. */
   mcp?: ExtraMcp[];
   /** claude: запретить правку этих файлов инструментами (макет .pen правится только через MCP дизайна). */
@@ -144,7 +135,7 @@ export function clip(s: string, max = 600): string {
 
 /** Агентское окружение: без маркера родительской сессии Claude Code, из-за которого вложенный запуск ведёт себя иначе. */
 export function cleanEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const e = { ...env };
+  const e = personalEnv(env);
   delete e.CLAUDECODE;
   delete e.ELECTRON_RUN_AS_NODE;
   e.NO_COLOR = '1';
@@ -153,30 +144,37 @@ export function cleanEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 
 /** Понятное сообщение для типовых сбоев агента. */
 export function explainError(agent: string, raw: string, auth: 'proxy' | 'login' | 'env' = 'proxy'): string {
-  // Пробный баланс PurpleSchool: прокси объясняет сам, какая модель доступна и где оформить подписку.
-  const trial = /Модель «[^»]+» недоступна на пробном балансе[^"\n]*/.exec(raw);
-  if (trial) return `${agent}: ${trial[0].replace(/\\n/g, ' ').trim()}`;
   const t = raw.toLowerCase();
   if (
     /invalid api key|invalid x-api-key|authentication_error|unauthorized|\b401\b|not logged in|please run \/login|login required/.test(t)
   ) {
     if (auth === 'env')
       return `${agent}: ключ из окружения (ANTHROPIC_API_KEY в ~/.zshrc или другом файле шелла) недействителен. Исправьте его или в настройках выберите вход Claude Code.`;
-    if (auth === 'login')
-      return `${agent}: агент не авторизован. Выполните в терминале «${agent}» и войдите в аккаунт, либо войдите в аккаунт PurpleSchool в настройках.`;
-    return `${agent}: прокси PurpleSchool отклонил ключ. Выберите действующий ключ в настройках, во вкладке «Аккаунт».`;
+    if (auth === 'login') return `${agent}: агент не авторизован. Выполните в терминале «${agent}» и войдите в аккаунт CLI.`;
+    return `${agent}: настроенный прокси отклонил ключ. Проверьте адрес и ключ провайдера.`;
   }
   if (/credit balance|insufficient|quota|billing|payment required|\b402\b|out of (tokens|credits)/.test(t)) {
-    return `${agent}: закончились токены или кредиты на балансе PurpleSchool.`;
+    return `${agent}: исчерпан баланс или квота провайдера.`;
   }
   if (/rate.?limit|\b429\b|overloaded|\b529\b/.test(t)) {
     return `${agent}: превышен лимит запросов или модель перегружена. Повторите позже.`;
   }
-  if (/model.*(not found|does not exist|not available|unsupported)|unknown model|invalid model/.test(t)) {
+  if (
+    /model_not_in_accessible_catalog|model.*(not found|does not exist|not available|unsupported|not supported)|unknown model|invalid model/.test(
+      t,
+    )
+  ) {
+    if (agent === 'codex') {
+      const context =
+        auth === 'proxy'
+          ? 'настроенный прокси не предоставляет эту модель в каталоге провайдера. Проверьте адрес прокси и ID модели.'
+          : 'выбранный CLI не предоставляет эту модель в каталоге текущего входа. Проверьте версию CLI и доступ аккаунта.';
+      return `codex: ${context} Причина: ${plainOutput(raw, 500).replace(/\s+/g, ' ')}`;
+    }
     return `${agent}: модель недоступна. Проверьте имя модели для роли в настройках.`;
   }
   if (/enotfound|econnrefused|etimedout|network|fetch failed|connection error|getaddrinfo/.test(t)) {
-    return `${agent}: нет соединения с прокси PurpleSchool. Проверьте сеть.`;
+    return `${agent}: нет соединения с провайдером. Проверьте сеть.`;
   }
   // Длинные строки без пробелов — base64 картинок и прочий бинарный мусор, причину они не объясняют.
   const line = raw

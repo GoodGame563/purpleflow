@@ -1,6 +1,6 @@
 // «Что нового»: выпуски с GitHub. Описание выпуска — его заметки; пустое — заменяем заголовками коммитов от прошлого выпуска.
 
-export const RELEASES_API = 'https://api.github.com/repos/PurpleSchool/purpleflow';
+export const RELEASES_API = 'https://api.github.com/repos/GoodGame563/purpleflow';
 
 export interface Release {
   version: string;

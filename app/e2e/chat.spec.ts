@@ -128,14 +128,8 @@ test('чат: панель под полем ввода, таблица и бл�
     await pop.getByRole('tab', { name: 'codex', exact: true }).hover();
     await expect(pop.getByRole('group', { name: 'codex' })).toBeVisible();
     await expect(pop.getByRole('group', { name: 'claude' })).toHaveCount(0);
-    // Модели по подписке PurpleSchool — не в списке агента, а своими пунктами по семействам.
-    await expect(pop.getByRole('group', { name: 'codex' }).getByRole('option', { name: /DeepSeek/ })).toHaveCount(0);
-    await pop.getByRole('tab', { name: 'codex: DeepSeek' }).hover();
-    await expect(pop.getByRole('group', { name: 'codex' }).getByRole('option').first()).toContainText('DeepSeek');
-    if (process.env.PURPLEFLOW_SHOTS) {
-      await page.waitForTimeout(300);
-      await page.screenshot({ path: path.join(box.root, '..', 'pf-chat-picker-ps.png') });
-    }
+    // Каталог содержит собственные модели CLI.
+    await expect(pop.getByRole('tab', { name: 'codex: DeepSeek' })).toHaveCount(0);
     await pop.getByRole('tab', { name: 'codex', exact: true }).hover();
     await expect(pop.getByRole('tab', { name: 'codex', exact: true })).toHaveAttribute('aria-selected', 'true');
     if (process.env.PURPLEFLOW_SHOTS) {
