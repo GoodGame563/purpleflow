@@ -32,6 +32,8 @@ export default defineConfig({
     resolve: {
       alias: {
         '@': resolve(__dirname, 'src/renderer/src'),
+        // Renderer runtime exports must share the browser-safe entry used by tsconfig.web.
+        '@purpleflow/core': resolve(__dirname, '../core/src/types.ts'),
         '@purpleflow/route': resolve(__dirname, '../core/src/route.ts'),
         // Движок макетов .pen (из прототипа purple-design) — исходниками, как ядро.
         '@purpleflow/design': resolve(__dirname, '../design/src/index.ts'),

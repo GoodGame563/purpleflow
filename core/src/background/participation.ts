@@ -143,6 +143,7 @@ function validateRef(ref: ParticipationRequestRef): void {
   safeInteger(ref.sourceSeq, 'source sequence');
   validateHash(ref.bindingDigest, 'bindingDigest');
 }
+export { validateRef as assertParticipationRequestRef };
 
 function validateNow(now: number): void {
   safeInteger(now, 'now');
@@ -344,6 +345,23 @@ function stateAfterKnownOutcome(
   if (outcome === 'applied' && answer !== 'recheck') return 'resolved';
   const expiresAt = readExpiredAt(row.blocker_json);
   return expiresAt !== null && now >= expiresAt ? 'expired' : 'open';
+}
+
+/** Same-owner transaction only. An addressed read may apply the existing expiry transition, never a decision. */
+export function readParticipationRequest(db: DatabaseSync, ref: ParticipationRequestRef, now: number): NeedsParticipation | null {
+  validateRef(ref);
+  validateNow(now);
+  const row = db.prepare('SELECT * FROM participation_requests WHERE id=? AND project=?').get(ref.id, ref.project) as
+    RequestRow | undefined;
+  const matches = (row: RequestRow) =>
+    row.id === ref.id &&
+    row.project === ref.project &&
+    row.version === ref.version &&
+    row.source_seq === ref.sourceSeq &&
+    row.binding_digest === ref.bindingDigest;
+  if (!row || !matches(row)) return null;
+  const current = expireIfDue(db, row, now);
+  return matches(current) ? dto(db, current) : null;
 }
 
 export function createParticipationStore(

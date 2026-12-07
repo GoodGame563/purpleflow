@@ -10,17 +10,24 @@ import type {
   BackgroundPages,
   BackgroundSchedule,
   ParticipationStore,
+  ParticipationRequestRef,
 } from '../model/background.js';
 import type { SitePageWriter } from '../model/sites.js';
-import { assertStoredParticipationBlocker, createParticipationStore } from './participation.js';
+import { assertStoredParticipationBlocker, createParticipationStore, readParticipationRequest } from './participation.js';
 import { createBackgroundBindings } from './bindings.js';
 import { createBackgroundPages } from './pages.js';
 import { dueSlot } from './schedule.js';
 import { validatePage } from './import.js';
 import { ensureJobQueueSchema, migrateJobQueueSchema5 } from '../sites/queue.js';
+import {
+  assertNotificationSchema,
+  migrateNotificationSchema,
+  createHarnessNotificationStore,
+  type HarnessNotificationStore,
+} from './notification-delivery.js';
 
 const MINUTE = 60_000;
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 
 function safeInteger(value: number, label: string): void {
   if (!Number.isSafeInteger(value)) throw new RangeError(`${label} must be a safe integer`);
@@ -76,6 +83,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
   private readonly db: DatabaseSync;
   private readonly currentGeneration: string;
   readonly participation: ParticipationStore;
+  readonly notifications: HarnessNotificationStore;
   readonly bindings: BackgroundBindings;
   readonly pages: BackgroundPages & SitePageWriter;
   private closed = false;
@@ -111,6 +119,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         currentVersion !== 4 &&
         currentVersion !== 5 &&
         currentVersion !== 6 &&
+        currentVersion !== 7 &&
         currentVersion !== SCHEMA_VERSION
       ) {
         throw new Error(`Unsupported background journal schema ${currentVersion}`);
@@ -120,6 +129,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         currentVersion === 4 ||
         currentVersion === 5 ||
         currentVersion === 6 ||
+        currentVersion === 7 ||
         currentVersion === SCHEMA_VERSION
       ) {
         const recoveryRows = this.db
@@ -129,8 +139,9 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       }
       this.db.exec('BEGIN IMMEDIATE');
       backgroundTransactionOpen = true;
+      if (currentVersion === SCHEMA_VERSION) assertNotificationSchema(this.db);
       if (
-        (currentVersion === 6 || currentVersion === SCHEMA_VERSION) &&
+        (currentVersion === 6 || currentVersion === 7 || currentVersion === SCHEMA_VERSION) &&
         [
           'schedule_snapshots',
           'claim_bindings',
@@ -289,6 +300,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
         PRAGMA user_version=${SCHEMA_VERSION};
       `);
       ensureJobQueueSchema(this.db);
+      if (currentVersion < SCHEMA_VERSION) migrateNotificationSchema(this.db);
       if (currentVersion === 5) migrateJobQueueSchema5(this.db);
       if (currentVersion === 1) {
         const columns = this.db.prepare('PRAGMA table_info(import_passes)').all() as { name: string }[];
@@ -299,7 +311,7 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           this.db.exec('ALTER TABLE import_passes ADD COLUMN owner_generation TEXT');
         }
       }
-      if (currentVersion < SCHEMA_VERSION)
+      if (currentVersion < 7)
         this.db.exec('INSERT OR IGNORE INTO background_stream_heads(stream,pass_id) SELECT stream,pass_id FROM current_imports');
       this.assertGraphAbandonments();
       this.assertGraphImportBindings();
@@ -326,6 +338,8 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
           .run();
       });
       this.participation = createParticipationStore(this.db, this.transaction.bind(this), this.assertCurrentGeneration.bind(this));
+      this.notifications = createHarnessNotificationStore(this.db, this.transaction.bind(this), this.assertCurrentGeneration.bind(this));
+      this.notifications.recover(Date.now());
       this.bindings = createBackgroundBindings(this.db, this.transaction.bind(this), this.assertCurrentGeneration.bind(this), {
         insert: (schedule) => this.insertScheduleRow(schedule),
         update: (schedule, expectedRevision) => this.updateScheduleRow(schedule, expectedRevision),
@@ -387,6 +401,15 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
       }
       throw error;
     }
+  }
+
+  /** Private notification dispatcher read, using the same generation, expiry and DTO as ParticipationStore. */
+  notificationRequest(project: string, ref: ParticipationRequestRef, now: number) {
+    if (ref?.project !== project) throw new Error('Notification request scope changed');
+    return this.transaction(() => {
+      this.assertCurrentGeneration();
+      return readParticipationRequest(this.db, ref, now);
+    });
   }
 
   private transaction<T>(work: () => T): T {

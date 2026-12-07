@@ -10,6 +10,7 @@ import { killGroup, run as runProc } from './proc.js';
 import { writeAtomic } from './store.js';
 import { redactDiagnostics } from './redact.js';
 import { trace } from './trace.js';
+import { updateHarnessObservation, recordHarnessToolObservation } from './services/harness-observability.js';
 import type {
   HarnessEvidence,
   HarnessProducerSelection,
@@ -299,6 +300,8 @@ function alive(pid: number): boolean {
 
 /** Durable Harness state. The project config is never used to overwrite an existing run's snapshot. */
 export class HarnessService {
+  private readonly observationEpoch = randomUUID();
+  private readonly rowCreation = new Map<HarnessStageResult, string>();
   private readonly dir: string;
   private readonly active = new Map<string, Promise<void>>();
   private readonly stopRequests = new Set<string>();
@@ -320,6 +323,7 @@ export class HarnessService {
     private readonly background?: HarnessBackgroundSupport,
     private readonly instructions?: HarnessInstructionPort,
     private readonly adapters?: HarnessAdapterPort,
+    private readonly observedSave?: (run: HarnessRun) => void,
   ) {
     this.dir = path.join(dataDir, 'harness', 'runs');
     fs.mkdirSync(this.dir, { recursive: true });
@@ -441,6 +445,12 @@ export class HarnessService {
 
   private save(run: HarnessRun): void {
     run.updatedAt = now();
+    try {
+      updateHarnessObservation(run, run.updatedAt, this.observationEpoch, this.rowCreation);
+    } catch {
+      trace('harness observation', 'OBSERVATION_UNAVAILABLE');
+    }
+    for (const attempt of run.attempts) for (const row of attempt.stages) this.rowCreation.delete(row);
     try {
       this.writeGraphFence(run);
       this.writeRun(run);
@@ -594,6 +604,11 @@ export class HarnessService {
       this.pendingGraphLaunches.delete(run.id);
       if (run.status !== 'running') this.graphStopRequests.delete(run.id);
     }
+    try {
+      this.observedSave?.(run);
+    } catch {
+      trace('harness participation projection', 'PARTICIPATION_PROJECTION_UNAVAILABLE');
+    }
   }
 
   private validateGraphRun(run: HarnessRun): void {
@@ -685,6 +700,27 @@ export class HarnessService {
     this.validateGraphRun(run);
     validateBackgroundRun(run);
     return run;
+  }
+
+  /** Host-only readback for participation recovery. No inspection, persistence or dispatch. */
+  visitSavedRuns(visitor: (run: HarnessRun) => void, unavailable?: (id: string) => void): void {
+    for (const file of fs.readdirSync(this.dir).filter((file) => file.endsWith('.json'))) {
+      const id = file.slice(0, -5);
+      let run: HarnessRun | null;
+      try {
+        run = this.load(id);
+      } catch (error) {
+        if (!unavailable) throw error;
+        unavailable(id);
+        continue;
+      }
+      if (run) visitor(run);
+    }
+  }
+
+  /** Exact durable owner navigation snapshot; never triggers execution recovery. */
+  savedRun(id: string): HarnessRun | null {
+    return this.load(id);
   }
 
   private async locked<T>(id: string, fn: () => Promise<T>, graphExpected = false): Promise<T> {
@@ -1220,14 +1256,20 @@ export class HarnessService {
   private attempt(workflow: HarnessWorkflow, cycle: number) {
     return {
       cycle,
-      stages: workflow.stages.map((s): HarnessStageResult => ({
-        stageId: s.id,
-        ...(workflow.version === 2 ? { executionId: randomUUID() } : {}),
-        status: 'pending',
-        tools: [],
-        artifacts: [],
-      })),
+      stages: workflow.stages.map((s): HarnessStageResult =>
+        this.createdRow({
+          stageId: s.id,
+          ...(workflow.version === 2 ? { executionId: randomUUID() } : {}),
+          status: 'pending',
+          tools: [],
+          artifacts: [],
+        }),
+      ),
     };
+  }
+  private createdRow(row: HarnessStageResult): HarnessStageResult {
+    this.rowCreation.set(row, now());
+    return row;
   }
 
   private async prepare(
@@ -1877,7 +1919,9 @@ export class HarnessService {
           result.returned = true;
           result.message = `${result.message ?? 'Этап завершился с ошибкой'} · возврат ${pathIds.join(' → ')}`;
           for (const stageId of pathIds)
-            currentRows.push({ stageId, executionId: randomUUID(), status: 'pending', sha: run.baseSha, tools: [], artifacts: [] });
+            currentRows.push(
+              this.createdRow({ stageId, executionId: randomUUID(), status: 'pending', sha: run.baseSha, tools: [], artifacts: [] }),
+            );
         } else if (!graph.edges.some((edge) => edge.from === result.stageId && edge.on === 'fail')) {
           this.stopGraph(run, 'failed', result.message ?? `No fail route from ${result.stageId}`);
           break;
@@ -2025,6 +2069,7 @@ export class HarnessService {
         const result = run.attempts.flatMap((attempt) => attempt.stages).find((row) => row.executionId === executionId);
         if (!result || result.status !== 'running') return;
         result.events ??= [];
+        if (event.toolObservation) recordHarnessToolObservation(result, event.toolObservation, event.at);
         result.events.push(event);
         if (result.events.length > 500) result.events.shift();
         this.save(run);
@@ -3206,6 +3251,7 @@ export class HarnessService {
                 scope: result.assignment,
                 leases,
                 onEvent: (event) => {
+                  if (event.toolObservation) recordHarnessToolObservation(result, event.toolObservation, event.at);
                   result.events!.push(event);
                   if (result.events!.length > 500) result.events!.shift();
                   this.save(run);

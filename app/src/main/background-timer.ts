@@ -27,7 +27,13 @@ export function createBackgroundTimer(core: BackgroundTimerCore, clock: Backgrou
   const changed = () => {
     clear();
     if (!ready || stopped || running) return;
-    const due = core.nextBackgroundDue();
+    let due: number | null;
+    try {
+      due = core.nextBackgroundDue();
+    } catch (error) {
+      report(error);
+      return;
+    }
     if (due === null) return;
     if (!Number.isSafeInteger(due) || due < 0) {
       report(new Error('Invalid background due instant'));

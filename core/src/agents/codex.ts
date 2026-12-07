@@ -35,6 +35,30 @@ export interface CodexOptions extends AgentRunOptions {
   mcpApprove?: McpTool[];
   /** Observation of the ordinary runner, not proof that descendants have stopped. */
   onTerminal?: (observation: CodexTerminalObservation) => void;
+  /** Safe facts from item.started/completed, separate from display steps and arbitrary stdout. */
+  onToolObservation?: (observation: CodexToolObservation) => void;
+}
+
+export type CodexToolObservation = {
+  id: string;
+  operation: 'shell' | 'file-change' | 'web-search' | 'mcp';
+  phase: 'started' | 'completed';
+  ok?: boolean;
+};
+
+/** Closed projection deliberately excludes tool display text, arguments, paths and output. */
+export function codexToolObservation(item: Record<string, unknown>, phase: 'started' | 'completed'): CodexToolObservation | null {
+  if (typeof item.id !== 'string' || !/^[\w-]{1,200}$/.test(item.id)) return null;
+  const operations = { command_execution: 'shell', file_change: 'file-change', web_search: 'web-search', mcp_tool_call: 'mcp' } as const;
+  if (typeof item.type !== 'string' || !Object.hasOwn(operations, item.type)) return null;
+  const operation = operations[item.type as keyof typeof operations];
+  let ok: boolean | undefined;
+  if (phase === 'completed') {
+    if (item.status === 'failed' || item.status === 'declined' || (operation === 'mcp' && item.error != null)) ok = false;
+    else if (operation === 'shell' && typeof item.exit_code === 'number') ok = item.exit_code === 0;
+    else if (item.status === 'completed') ok = true;
+  }
+  return { id: item.id, operation, phase, ...(ok === undefined ? {} : { ok }) };
 }
 
 export interface CodexTerminalObservation {
@@ -259,6 +283,10 @@ export async function runCodex(o: CodexOptions): Promise<AgentResult> {
         case 'item.completed': {
           if (!item) break;
           const done = ev.type === 'item.completed';
+          if (ev.type === 'item.started' || done) {
+            const observation = codexToolObservation(item, done ? 'completed' : 'started');
+            if (observation) o.onToolObservation?.(observation);
+          }
           if (ev.type === 'item.started' && item.type === 'command_execution')
             out(c.violet('▸ ') + `shell ${c.dim(String(item.command ?? '').slice(0, 200))}` + '\n');
           if (done) {

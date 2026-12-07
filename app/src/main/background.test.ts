@@ -154,6 +154,28 @@ const settle = async () => {
   for (let i = 0; i < 10; i++) await Promise.resolve();
 };
 
+test('a due-read failure is reported without escaping an ordinary Core call wake; a later explicit wake can recover', async () => {
+  let broken = true;
+  const f = timerFixture({
+    recoverBackground: async () => {},
+    tickBackground: async () => {},
+    closeBackground: async () => {},
+    nextBackgroundDue: () => {
+      if (broken) throw new Error('NOTIFICATION_COORDINATOR_UNAVAILABLE');
+      return 150;
+    },
+  });
+  await f.host.start();
+  assert.equal(f.errors.length, 1);
+  assert.equal(f.timers.size, 0);
+  assert.doesNotThrow(() => f.host.changed());
+  assert.equal(f.errors.length, 2);
+  broken = false;
+  f.host.changed();
+  assert.equal(f.timers.size, 1);
+  await f.host.close();
+});
+
 test('one utility timer starts only after recover; completion and resume re-evaluate Core due time', async () => {
   const recovery = deferred();
   let recovers = 0,

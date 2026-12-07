@@ -11,6 +11,13 @@ type RegistryFile = { version: 1; projects: StoredProject[] };
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
+/** A successfully identified local directory loss/replacement; registry and storage errors are not this denial. */
+export class ProjectMemberUnavailableError extends Error {
+  constructor() {
+    super('PROJECT_MEMBER_UNAVAILABLE');
+  }
+}
+
 function canonical(p: string): string {
   return fs.realpathSync.native(path.resolve(p));
 }
@@ -29,6 +36,24 @@ function samePath(a: string, b: string): boolean {
 function within(parent: string, child: string): boolean {
   const rel = path.relative(parent, child);
   return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
+}
+function memberPhysicalIdentity(root: string, commonDir: string): string {
+  const rootStat = fs.statSync(root),
+    commonStat = fs.statSync(commonDir);
+  if (!rootStat.isDirectory() || !commonStat.isDirectory()) throw new Error('Project member directories are unavailable');
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        root,
+        commonDir,
+        rootDev: String(rootStat.dev),
+        rootIno: String(rootStat.ino),
+        commonDev: String(commonStat.dev),
+        commonIno: String(commonStat.ino),
+      }),
+    )
+    .digest('hex');
 }
 function runGit(bin: string, cwd: string, args: string[], env: NodeJS.ProcessEnv): string {
   return execFileSync(bin, args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true }).trim();
@@ -154,27 +179,11 @@ export class ProjectMembersService {
   private identify(rootInput: string): { root: string; commonDir: string; identity: string } {
     if (!path.isAbsolute(rootInput)) throw new Error('Укажите абсолютный путь к репозиторию');
     const root = physicalRoot(rootInput);
-    const st = fs.statSync(root);
-    if (!st.isDirectory()) throw new Error('Корень репозитория должен быть папкой');
     const top = runGit(this.gitBin, root, ['rev-parse', '--show-toplevel'], this.env);
     if (!samePath(canonical(top), root)) throw new Error('Подключите корень репозитория, а не вложенную папку');
     const rawCommon = runGit(this.gitBin, root, ['rev-parse', '--git-common-dir'], this.env);
     const commonDir = canonical(path.resolve(root, rawCommon));
-    const commonStat = fs.statSync(commonDir);
-    const identity = crypto
-      .createHash('sha256')
-      .update(
-        JSON.stringify({
-          root,
-          commonDir,
-          rootDev: String(st.dev),
-          rootIno: String(st.ino),
-          commonDev: String(commonStat.dev),
-          commonIno: String(commonStat.ino),
-        }),
-      )
-      .digest('hex');
-    return { root, commonDir, identity };
+    return { root, commonDir, identity: memberPhysicalIdentity(root, commonDir) };
   }
 
   private async createMember(root: string): Promise<ProjectMember> {
@@ -326,6 +335,27 @@ export class ProjectMembersService {
     const now = this.identify(member.root);
     if (now.root !== member.root || now.commonDir !== member.commonDir || now.identity !== member.identity)
       throw new Error(`Участник ${member.repoId} перемещён или заменён; требуется явная перепривязка`);
+  }
+
+  /** Cheap directory identity only. A caller must separately verify Git association before publishing data or effects. */
+  verifyMemberPhysical(member: ProjectMember): void {
+    try {
+      const root = canonical(member.root),
+        commonDir = canonical(member.commonDir);
+      if (
+        root !== member.root ||
+        commonDir !== member.commonDir ||
+        !fs.statSync(root).isDirectory() ||
+        !fs.statSync(commonDir).isDirectory() ||
+        memberPhysicalIdentity(root, commonDir) !== member.identity
+      )
+        throw new ProjectMemberUnavailableError();
+    } catch (error) {
+      if (error instanceof ProjectMemberUnavailableError) throw error;
+      if (['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException)?.code ?? ''))
+        throw new ProjectMemberUnavailableError();
+      throw error;
+    }
   }
 
   listProjectMembers(): ProjectMembers[] {

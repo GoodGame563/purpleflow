@@ -93,7 +93,7 @@ afterEach(() => {
 
 test('observe is idempotent for a normalized source version and stores only fixed DTO fields', () => {
   const j = journal();
-  assert.equal(Number(rawDb(j).prepare('PRAGMA user_version').get()?.user_version), 7);
+  assert.equal(Number(rawDb(j).prepare('PRAGMA user_version').get()?.user_version), 8);
   const p = j.participation;
   const first = p.observe(source, 7, blocker(), 10)!;
   const repeated = p.observe({ ...source }, 7, blocker(), 11)!;
@@ -554,12 +554,12 @@ function createVersionOneDb(dir: string): void {
   db.close();
 }
 
-test('schema 1 migrates to schema 7 and repeated reopen keeps all required tables', () => {
+test('schema 1 migrates to schema 8 and repeated reopen keeps all required tables', () => {
   const dir = tempDir();
   createVersionOneDb(dir);
   const j = journal(dir);
   const db = rawDb(j);
-  assert.equal(Number(db.prepare('PRAGMA user_version').get()?.user_version), 7);
+  assert.equal(Number(db.prepare('PRAGMA user_version').get()?.user_version), 8);
   const tableNames = new Set(
     (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[]).map((row) => row.name),
   );
@@ -587,7 +587,7 @@ test('schema 1 migrates to schema 7 and repeated reopen keeps all required table
   }
   closeJournal(j);
   const reopened = journal(dir);
-  assert.equal(Number(rawDb(reopened).prepare('PRAGMA user_version').get()?.user_version), 7);
+  assert.equal(Number(rawDb(reopened).prepare('PRAGMA user_version').get()?.user_version), 8);
 });
 
 test('failed schema 2 to 5 migration rolls back version, tables, cursors, and active Task1 claim', () => {
@@ -613,7 +613,7 @@ test('failed schema 2 to 5 migration rolls back version, tables, cursors, and ac
     ...descriptor,
     value: function (this: DatabaseSync, sql: string) {
       const result = originalExec.call(this, sql);
-      if (sql.includes('CREATE TABLE IF NOT EXISTS participation_requests') && sql.includes('PRAGMA user_version=7')) {
+      if (sql.includes('CREATE TABLE IF NOT EXISTS participation_requests') && sql.includes('PRAGMA user_version=8')) {
         throw new Error('injected post-migration failure');
       }
       return result;
@@ -636,7 +636,7 @@ test('failed schema 2 to 5 migration rolls back version, tables, cursors, and ac
   verify.close();
 
   const recovered = journal(dir);
-  assert.equal(Number(rawDb(recovered).prepare('PRAGMA user_version').get()?.user_version), 7);
+  assert.equal(Number(rawDb(recovered).prepare('PRAGMA user_version').get()?.user_version), 8);
   assert.throws(() => recovered.finish(claim.runId, 'passed'), /generation/i);
 });
 
@@ -673,6 +673,6 @@ test('schema 3 to 5 migration rejects a corrupt applying blocker before any writ
   restore.prepare('UPDATE participation_requests SET blocker_json=? WHERE id=?').run(savedBlocker!, request.ref.id);
   restore.close();
   const migrated = journal(dir);
-  assert.equal(Number(rawDb(migrated).prepare('PRAGMA user_version').get()?.user_version), 7);
+  assert.equal(Number(rawDb(migrated).prepare('PRAGMA user_version').get()?.user_version), 8);
   assert.equal(migrated.participation.list(source.project, 12)[0].state, 'uncertain');
 });

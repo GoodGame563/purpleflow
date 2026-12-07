@@ -66,6 +66,14 @@ test('pin, write/read leases, and seal retain exact bases without touching user 
   const leases = await service.allocate('execution_1');
   const recovered = await service.allocate('execution_1');
   assert.deepEqual(recovered, leases);
+  const leaseFile = path.join(data, 'project-leases.json'),
+    beforeArtifactRead = fs.readFileSync(leaseFile);
+  assert.deepEqual(
+    service.artifactRoots(attached.projectId, 'run_1', 'execution_1'),
+    leases.map((lease) => lease.path),
+  );
+  assert.throws(() => service.artifactRoots(attached.projectId, 'foreign_run', 'execution_1'), /HARNESS_ARTIFACT_UNAVAILABLE/);
+  assert.deepEqual(fs.readFileSync(leaseFile), beforeArtifactRead);
   assert.notEqual(leases[0].path, leases[1].path);
   const writeLease = leases.find((l) => l.repoId === write.repoId)!;
   const readLease = leases.find((l) => l.repoId === read.repoId)!;
@@ -80,6 +88,10 @@ test('pin, write/read leases, and seal retain exact bases without touching user 
   assert.equal(candidate[read.repoId], pins[read.repoId]);
   await assert.rejects(service.allocate('execution_1'), /уже закрыто seal/i);
   assert.deepEqual(await service.seal('execution_1'), candidate);
+  assert.deepEqual(
+    service.artifactRoots(attached.projectId, 'run_1', 'execution_1'),
+    leases.map((lease) => lease.path),
+  );
   await assert.rejects(
     service.bind({
       projectId: attached.projectId,
@@ -93,6 +105,10 @@ test('pin, write/read leases, and seal retain exact bases without touching user 
     }),
     /другой стадией|другим снимком/i,
   );
+  await members.saveProjectAccess(attached.projectId, withTwo.version, access.accessVersion, {});
+  const sealedBytes = fs.readFileSync(leaseFile);
+  assert.throws(() => service.artifactRoots(attached.projectId, 'run_1', 'execution_1'), /HARNESS_ARTIFACT_UNAVAILABLE/);
+  assert.deepEqual(fs.readFileSync(leaseFile), sealedBytes);
 });
 
 test('revoked or unregistered participants cannot be pinned or leased', async (t) => {
