@@ -13,6 +13,7 @@ import { SiteAutomationWizard as SiteAutomationStore } from '../../../../../../c
 type Element = { type: unknown; props: Record<string, unknown> & { children?: unknown } };
 type Props = {
   projectId: string;
+  active?: boolean;
   api: SiteAutomationApi;
   onPrepare?: (brief: SiteBrief) => Promise<SiteAutomationTaskView>;
   onLookup?: (ref: SiteTaskRef) => Promise<SiteAutomationTaskView>;
@@ -23,7 +24,8 @@ function harness(props: Props) {
   const slots: unknown[] = [];
   let cursor = 0;
   const effects: (() => void | (() => void))[] = [];
-  const cleanups: (() => void)[] = [];
+  const effectSlots = new Set<number>();
+  const equalDependencies = (a: unknown[], b: unknown[]) => a.length === b.length && a.every((value, index) => Object.is(value, b[index]));
   const react = {
     useState(initial: unknown) {
       const index = cursor++;
@@ -39,15 +41,22 @@ function harness(props: Props) {
       const index = cursor++;
       return (slots[index] ??= { current: initial });
     },
-    useCallback(callback: unknown) {
+    useCallback(callback: unknown, dependencies: unknown[]) {
       const index = cursor++;
-      return (slots[index] ??= callback);
+      const previous = slots[index] as { callback: unknown; dependencies: unknown[] } | undefined;
+      if (!previous || !equalDependencies(previous.dependencies, dependencies)) slots[index] = { callback, dependencies };
+      return (slots[index] as { callback: unknown }).callback;
     },
-    useEffect(effect: () => void | (() => void)) {
+    useEffect(effect: () => void | (() => void), dependencies: unknown[]) {
       const index = cursor++;
-      if (!(index in slots)) {
-        slots[index] = true;
-        effects.push(effect);
+      const previous = slots[index] as { dependencies: unknown[]; cleanup?: () => void } | undefined;
+      if (!previous || !equalDependencies(previous.dependencies, dependencies)) {
+        effects.push(() => {
+          previous?.cleanup?.();
+          const cleanup = effect();
+          slots[index] = { dependencies, cleanup };
+        });
+        effectSlots.add(index);
       }
     },
   };
@@ -68,14 +77,15 @@ function harness(props: Props) {
     JSON,
   });
   let tree: Element;
-  const render = () => {
+  const render = (flushEffects = true) => {
     cursor = 0;
     const root = exports.SiteAutomationWizard!(props);
     tree = (root.type as (props: unknown) => Element)(root.props);
-    effects.splice(0).forEach((effect) => {
-      const cleanup = effect();
-      if (cleanup) cleanups.push(cleanup);
-    });
+    if (flushEffects)
+      effects.splice(0).forEach((effect) => {
+        const cleanup = effect();
+        if (cleanup) throw new Error('effect cleanup must belong to its dependency slot');
+      });
   };
   const findAll = (value: unknown, predicate: (node: Element) => boolean): Element[] => {
     if (Array.isArray(value)) return value.flatMap((item) => findAll(item, predicate));
@@ -107,7 +117,7 @@ function harness(props: Props) {
     url: () => findAll(tree, (node) => node.type === 'Input')[0].props,
     settle,
     text: () => text(tree),
-    dispose: () => cleanups.splice(0).forEach((cleanup) => cleanup()),
+    dispose: () => effectSlots.forEach((index) => (slots[index] as { cleanup?: () => void }).cleanup?.()),
   };
 }
 const row = (): SiteBrief => ({
@@ -760,4 +770,201 @@ test('read refresh during a pending task invalidates its old result while preser
   assert.equal(view.goal().value, 'Не стирать');
   assert.doesNotMatch(view.text(), /Проверенный код: Git/);
   assert.equal(view.button('Создать адаптер').disabled, true);
+});
+
+test('active false to true invalidates a pending task result while preserving the dirty draft and exact retained ref', async () => {
+  const brief = { ...row(), task: linked(row()).task };
+  let finish!: (value: SiteAutomationTaskView) => void;
+  let lists = 0,
+    lookups = 0,
+    prepares = 0;
+  const props: Props = {
+    projectId: brief.projectId,
+    active: true,
+    api: {
+      listSiteAutomations: async () => {
+        lists++;
+        return [brief];
+      },
+      saveSiteAutomation: async () => brief,
+    },
+    onLookup: () => {
+      lookups++;
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    },
+    onPrepare: async () => {
+      prepares++;
+      return linked(brief);
+    },
+  };
+  const view = harness(props);
+  view.render();
+  await view.settle();
+  view.choose(brief.id);
+  view.render();
+  (view.goal().onChange as EventHandler)({ target: { value: 'Retained project draft' } });
+  view.render();
+  (view.button('Обновить задачу').onClick as () => void)();
+  view.render();
+  props.active = false;
+  view.render();
+  const hiddenLists = lists;
+  (view.button('Обновить список').onClick as () => void)();
+  await view.settle();
+  assert.equal(lists, hiddenLists);
+  props.active = true;
+  view.render();
+  await view.settle();
+  finish({ ...linked(brief, 'ready'), candidate: candidate() });
+  await view.settle();
+  assert.equal(view.goal().value, 'Retained project draft');
+  assert.doesNotMatch(view.text(), /Проверенный код: Git/);
+  assert.match(view.text(), /Назначение request-1/);
+  assert.equal(prepares, 0);
+  assert.equal(lookups, 1);
+  assert.equal(view.button('Обновить задачу').disabled, false);
+  props.onLookup = async (ref) => {
+    lookups++;
+    assert.deepEqual(JSON.parse(JSON.stringify(ref)), linked(brief).ref);
+    return { ...linked(brief, 'ready'), candidate: candidate() };
+  };
+  view.render();
+  (view.button('Обновить задачу').onClick as () => void)();
+  await view.settle();
+  assert.equal(lookups, 2);
+  assert.match(view.text(), /Проверенный код: Git/);
+});
+
+test('inactive forms never read or prepare automatically and a read from an older activation cannot supersede the new read', async () => {
+  let lists = 0,
+    prepares = 0,
+    late!: (value: SiteBrief[]) => void;
+  const brief = row();
+  const props: Props = {
+    projectId: brief.projectId,
+    active: false,
+    api: {
+      listSiteAutomations: () => {
+        lists++;
+        return lists === 1
+          ? new Promise((resolve) => {
+              late = resolve;
+            })
+          : Promise.resolve([brief]);
+      },
+      saveSiteAutomation: async () => brief,
+    },
+    onPrepare: async () => {
+      prepares++;
+      return linked(brief);
+    },
+  };
+  const view = harness(props);
+  view.render();
+  await view.settle();
+  assert.equal(lists, 0);
+  (view.button('Создать адаптер').onClick as () => void)();
+  await view.settle();
+  assert.equal(prepares, 0);
+  props.active = true;
+  view.render();
+  assert.equal(lists, 1);
+  props.active = false;
+  view.render();
+  props.active = true;
+  view.render();
+  await view.settle();
+  assert.equal(lists, 2);
+  view.choose(brief.id);
+  view.render();
+  assert.equal(view.button('Создать адаптер').disabled, false);
+  late([{ ...brief, revision: 99 }]);
+  await view.settle();
+  assert.equal(view.button('Создать адаптер').disabled, false);
+  assert.equal(prepares, 0);
+});
+
+test('a late successful new save after deactivation keeps its unconfirmed-create hold instead of silently adopting the reply', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'site-form-inactive-save-'));
+  const store = new SiteAutomationStore(dir, { assertProject() {} });
+  t.after(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  let finish!: (value: SiteBrief) => void,
+    committed!: SiteBrief,
+    saves = 0;
+  const props: Props = {
+    projectId: 'project-a',
+    active: true,
+    api: {
+      listSiteAutomations: (project) => store.listSiteAutomations(project),
+      saveSiteAutomation: async (project, value, revision) => {
+        saves++;
+        committed = await store.saveSiteAutomation(project, value, revision);
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      },
+    },
+  };
+  const view = harness(props);
+  view.render();
+  await view.settle();
+  (view.url().onChange as EventHandler)({ target: { value: 'https://example.org/news' } });
+  view.render();
+  (view.goal().onChange as EventHandler)({ target: { value: 'Keep new draft' } });
+  view.render();
+  (view.button('Сохранить заявку').onClick as () => void)();
+  await view.settle();
+  props.active = false;
+  view.render();
+  props.active = true;
+  view.render();
+  await view.settle();
+  finish(committed);
+  await view.settle();
+  assert.equal(view.goal().value, 'Keep new draft');
+  assert.equal(view.button('Сохранить заявку').disabled, true);
+  assert.match(view.text(), /Создание новой заявки ещё не подтверждено/);
+  (view.button('Сохранить заявку').onClick as () => void)();
+  await view.settle();
+  assert.equal(saves, 1);
+  assert.equal((await store.listSiteAutomations('project-a')).length, 1);
+  view.choose(committed.id);
+  view.render();
+  assert.doesNotMatch(view.text(), /Создание новой заявки ещё не подтверждено/);
+});
+
+test('deactivation fences task publication during render before passive-effect cleanup runs', async () => {
+  const brief = { ...row(), task: linked(row()).task };
+  let finish!: (value: SiteAutomationTaskView) => void;
+  const props: Props = {
+    projectId: brief.projectId,
+    active: true,
+    api: { listSiteAutomations: async () => [brief], saveSiteAutomation: async () => brief },
+    onLookup: () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  };
+  const view = harness(props);
+  view.render();
+  await view.settle();
+  view.choose(brief.id);
+  view.render();
+  (view.button('Обновить задачу').onClick as () => void)();
+  view.render();
+  props.active = false;
+  view.render(false);
+  finish({ ...linked(brief, 'ready'), candidate: candidate() });
+  await new Promise((resolve) => setImmediate(resolve));
+  view.render();
+  props.active = true;
+  view.render();
+  await view.settle();
+  assert.doesNotMatch(view.text(), /Проверенный код: Git/);
+  assert.match(view.text(), /Назначение request-1/);
 });

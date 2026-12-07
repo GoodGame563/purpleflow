@@ -58,6 +58,7 @@ function safeCode(failure: unknown): string {
 /** Host callbacks own task preparation and authority. Reading/editing this form never invokes them. */
 export function SiteAutomationWizard(props: {
   projectId: string;
+  active?: boolean;
   api: SiteAutomationApi;
   onPrepare?: (brief: SiteBrief) => Promise<SiteAutomationTaskView>;
   onLookup?: (ref: SiteTaskRef) => Promise<SiteAutomationTaskView>;
@@ -65,7 +66,7 @@ export function SiteAutomationWizard(props: {
 }) {
   return <Wizard key={props.projectId} {...props} />;
 }
-function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<typeof SiteAutomationWizard>[0]) {
+function Wizard({ projectId, active = true, api, onPrepare, onLookup, onOpenTask }: Parameters<typeof SiteAutomationWizard>[0]) {
   const [briefs, setBriefs] = useState<SiteBrief[]>([]);
   const [selected, setSelected] = useState<SiteBrief | null>(null);
   const [input, setInput] = useState<SiteBriefInput>(empty);
@@ -78,7 +79,15 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
   const lock = useRef(false);
   const unconfirmedNewSave = useRef(false);
   const readEpoch = useRef(0);
+  const confirmedRead = useRef(-1);
   const selectionEpoch = useRef(0);
+  const lifecycle = useRef({ active, generation: 0 });
+  if (lifecycle.current.active !== active) {
+    lifecycle.current = { active, generation: lifecycle.current.generation + 1 };
+    readEpoch.current++;
+    selectionEpoch.current++;
+  }
+  const generation = lifecycle.current.generation;
   const selectedKey = selected ? briefIdentity(selected) : '';
   const currentKey = useRef(selectedKey);
   currentKey.current = selectedKey;
@@ -86,11 +95,14 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
   const renderedRead = readEpoch.current;
   const currentSelection = () =>
     alive.current &&
+    active &&
+    lifecycle.current.active &&
     renderedSelection === selectionEpoch.current &&
     currentKey.current === selectedKey &&
     renderedRead === readEpoch.current;
   const dirty = !selected || JSON.stringify(input) !== JSON.stringify(toInput(selected));
-  const authoritative = loaded && Boolean(selected && briefs.some((brief) => briefIdentity(brief) === briefIdentity(selected)));
+  const readReady = active && loaded && confirmedRead.current === readEpoch.current;
+  const authoritative = readReady && Boolean(selected && briefs.some((brief) => briefIdentity(brief) === briefIdentity(selected)));
   const currentBrief = selected && briefs.find((brief) => briefIdentity(brief) === selectedKey);
   const overlay = currentBrief ? retainedTask(currentBrief) : selected ? retainedTask(selected) : null;
   const localTask = tasks[selectedKey];
@@ -99,30 +111,33 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
       ? overlay
       : (localTask ?? overlay);
   const refresh = useCallback(async () => {
+    if (!active || !lifecycle.current.active || generation !== lifecycle.current.generation) return false;
     const epoch = ++readEpoch.current;
     setLoaded(false);
     try {
       const rows = await api.listSiteAutomations(projectId);
       if (rows.some((row) => row.projectId !== projectId)) throw new Error('PROJECT');
-      if (alive.current && epoch === readEpoch.current) {
+      if (alive.current && lifecycle.current.active && generation === lifecycle.current.generation && epoch === readEpoch.current) {
+        confirmedRead.current = epoch;
         setBriefs(rows);
         setLoaded(true);
         return true;
       }
     } catch {
-      if (alive.current && epoch === readEpoch.current)
+      if (alive.current && lifecycle.current.active && generation === lifecycle.current.generation && epoch === readEpoch.current)
         setError('Не удалось открыть заявки сайта. Проверьте доступ к проекту и обновите список.');
     }
     return false;
-  }, [api, projectId]);
+  }, [api, projectId, active, generation]);
   useEffect(() => {
     alive.current = true;
-    void refresh();
+    if (active) void refresh();
     return () => {
       alive.current = false;
     };
-  }, [refresh]);
+  }, [refresh, active]);
   function choose(brief: SiteBrief | null) {
+    if (!currentSelection()) return;
     selectionEpoch.current++;
     unconfirmedNewSave.current = false;
     setSelected(brief);
@@ -131,7 +146,7 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
     setNotice('');
   }
   async function save() {
-    if (lock.current || unconfirmedNewSave.current || !loaded || !dirty || !currentSelection()) return;
+    if (lock.current || unconfirmedNewSave.current || !readReady || !dirty || !currentSelection()) return;
     const epoch = selectionEpoch.current;
     const submitted = JSON.stringify(input);
     const creating = !selected;
@@ -144,6 +159,7 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
       const saved = await api.saveSiteAutomation(projectId, input, selected?.revision ?? 0);
       if (
         !alive.current ||
+        !lifecycle.current.active ||
         epoch !== selectionEpoch.current ||
         saved.projectId !== projectId ||
         saved.revision !== (selected?.revision ?? 0) + 1 ||
@@ -154,14 +170,14 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
       setSelected(saved);
       setInput((current) => (JSON.stringify(current) === submitted ? toInput(saved) : { ...current, id: saved.id }));
       const refreshed = await refresh();
-      if (alive.current && epoch === selectionEpoch.current)
+      if (alive.current && lifecycle.current.active && epoch === selectionEpoch.current)
         setNotice(
           refreshed
             ? 'Заявка сохранена. Сайт ещё не открыт, создание адаптера не запускалось.'
             : 'Заявка сохранена, но список не обновился. Обновите список перед следующим действием.',
         );
     } catch (failure) {
-      if (!alive.current || epoch !== selectionEpoch.current) return;
+      if (!alive.current || !lifecycle.current.active || epoch !== selectionEpoch.current) return;
       const code = safeCode(failure);
       if (creating && (code === 'INVALID' || code === 'CONFLICT')) unconfirmedNewSave.current = false;
       if (code !== 'INVALID') setLoaded(false);
@@ -202,7 +218,12 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
     const epoch = selectionEpoch.current;
     const read = readEpoch.current;
     const ref = task?.ref ? { ...task.ref } : null;
-    const current = () => alive.current && epoch === selectionEpoch.current && currentKey.current === key && read === readEpoch.current;
+    const current = () =>
+      alive.current &&
+      lifecycle.current.active &&
+      epoch === selectionEpoch.current &&
+      currentKey.current === key &&
+      read === readEpoch.current;
     const pending: TaskState = { ref, task: task?.task ?? null, candidate: null, state: 'unknown', readEpoch: read };
     lock.current = true;
     setBusy(true);
@@ -261,10 +282,10 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
         подключаются отдельно.
       </p>
       <div className="row">
-        <Button disabled={busy} onClick={() => choose(null)}>
+        <Button disabled={busy || !active} onClick={() => choose(null)}>
           Новая заявка
         </Button>
-        <Button disabled={busy} onClick={() => void refresh()}>
+        <Button disabled={busy || !active} onClick={() => void refresh()}>
           Обновить список
         </Button>
       </div>
@@ -272,7 +293,7 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
         <select
           className="input"
           value={selected?.id ?? ''}
-          disabled={busy}
+          disabled={busy || !active}
           onChange={(event) => choose(briefs.find((brief) => brief.id === event.target.value) ?? null)}
         >
           <option value="">Новая заявка</option>
@@ -286,7 +307,7 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
       <Field label="Публичный URL сайта">
         <Input
           value={input.url}
-          disabled={busy}
+          disabled={busy || !active}
           placeholder="https://example.org/news"
           onChange={(event) => setInput({ ...input, url: event.target.value })}
         />
@@ -295,7 +316,7 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
         <textarea
           className="input"
           value={input.goal}
-          disabled={busy}
+          disabled={busy || !active}
           rows={3}
           onChange={(event) => setInput({ ...input, goal: event.target.value })}
         />
@@ -304,7 +325,7 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
         Вводите только публичные сведения. Пароли, cookies, токены и личные данные сюда не добавляйте. Их место — защищённое подключение.
         Адрес не проверяется сетевым запросом при сохранении.
       </p>
-      <fieldset disabled={busy}>
+      <fieldset disabled={busy || !active}>
         <legend>Требуемые операции</legend>
         {input.operations.map((operation, index) => (
           <div key={index} className="row">
@@ -367,7 +388,7 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
         Спрашивать / Автоматически»; до выбора действует «Спрашивать».
       </p>
       <div className="row">
-        <Button disabled={busy || !loaded || !dirty || unconfirmedNewSave.current} onClick={() => void save()}>
+        <Button disabled={busy || !readReady || !dirty || unconfirmedNewSave.current} onClick={() => void save()}>
           Сохранить заявку
         </Button>
         <Button disabled={busy || !authoritative || !selected || dirty || !onPrepare || Boolean(task)} onClick={() => void prepare()}>
