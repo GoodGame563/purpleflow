@@ -1,6 +1,6 @@
 # Successful site task terminal completion R2
 
-Product `52ea58f3271296e61cf7557fb459168be0be2409` on `codex/accept17-terminal-completion-r2` addresses both findings from `2308129f3028628f90b8750890bc01a9c31b1e91`. Independent R2 SOURCE is pending. The initial freeze remains preserved.
+**Independent R2 SOURCE PASS** for freeze `1ed430648ee0bf46f8564c4a33f42ef900b62432`, product `52ea58f3271296e61cf7557fb459168be0be2409`, on `codex/accept17-terminal-completion-r2`. Both findings from `2308129f3028628f90b8750890bc01a9c31b1e91` are closed; that initial freeze remains preserved. Report `D:/codex-evidence/accept17-terminal-review-1ed4306/source-review.md`, SHA256 `B05A333EFF0BEE8EFA389920CD61FDEBC06852033D5BD492CF506CCDAC18EE5D`. The reviewer reused both byte-identical probes (2/2), ran targeted stock controls (5/5), and independently revoked implement access during the real preview port await (1/1): admission refused before starting, with zero sockets or commands.
 
 R1 report: `D:/codex-evidence/accept17-terminal-completion-review-2308129/source-review.md`, SHA256 `C4C3CD57117680BDAD84826577A596656451D02287C901E7C32B1EF61FFECE4F`.
 

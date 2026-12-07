@@ -1,6 +1,6 @@
 # Successful site task terminal completion candidate
 
-**Current review:** initial freeze `2308129f` received REQUEST_CHANGES (P1 proof/profile binding and P2 outstanding preview). [The separate R2](accept17-terminal-completion-r2.md) records the current candidate. This initial implementation/evidence is historical and is not a SOURCE PASS claim.
+**Current review:** [the separate R2](accept17-terminal-completion-r2.md) received independent SOURCE PASS at `1ed43064`, closing the initial P1 proof/profile binding and P2 outstanding preview findings. The rejected `2308129f` implementation and evidence below remain historical.
 
 Product `03ef79a3dcad3ef3c440a8c7af3f034b72ca028c` on `codex/accept17-terminal-completion`, based on immutable `9c901f53bbcbb080095576240df498b7a56cb39f`. Independent SOURCE is pending. This slice connects only natural successful create/v2 completion to the existing terminal claim CAS; it adds no public API or site operation rights.
 

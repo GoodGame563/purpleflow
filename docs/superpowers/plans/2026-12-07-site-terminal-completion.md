@@ -65,4 +65,4 @@ refreshTerminal(project: string, ref: SiteTaskRef, terminal?: SiteTaskTerminalPo
 - [x] Record precise local fixture boundaries, zero paid model/Native/network calls, code-candidate versus terminal distinction and held unsupported paths in a report.
 - [x] Commit the report and freeze the branch. Ask the original independent Astra reviewer to review this bounded source, preserving RED controls and prior snapshots. Fix findings on a separate checkpoint if needed. No whole-stage acceptance claim.
 
-- [ ] Independent SOURCE verdict; address findings before integration. No final audit or acceptance is claimed by this freeze.
+- [x] Independent SOURCE R2 PASS at `1ed43064`; both initial findings closed. No final audit or acceptance is claimed by this freeze.
