@@ -76,10 +76,12 @@ export function ProgramAdapters({
   projectPath,
   api,
   onCreateStage,
+  initialConnectionId,
 }: {
   projectPath: string;
   api: ProgramAdaptersApi;
   onCreateStage?: (stage: HarnessStage) => void;
+  initialConnectionId?: string | null;
 }) {
   const [connections, setConnections] = useState<ProgramAdapterConnection[]>([]);
   const [history, setHistory] = useState<AdapterOperationRow[]>([]);
@@ -102,6 +104,7 @@ export function ProgramAdapters({
   const [pending, setPending] = useState(new Set<string>());
   const readEpoch = useRef(0);
   const submission = useRef<{ binding: string; intent: string } | undefined>(undefined);
+  const initialSelection = useRef<{ value: string | null; pending: boolean } | undefined>(undefined);
   useEffect(() => {
     alive.current = true;
     const epoch = ++readEpoch.current;
@@ -122,6 +125,23 @@ export function ProgramAdapters({
       alive.current = false;
     };
   }, [api, projectPath]);
+  useEffect(() => {
+    if (initialConnectionId === undefined) {
+      initialSelection.current = undefined;
+      return;
+    }
+    if (initialSelection.current?.value !== initialConnectionId) {
+      initialSelection.current = { value: initialConnectionId, pending: true };
+    }
+    if (!initialSelection.current.pending || busy) return;
+    const matched =
+      initialConnectionId !== null && connections.some((connection) => connection.record.connectionId === initialConnectionId);
+    setSelectedId(matched ? initialConnectionId : '');
+    setOperationId('');
+    setInput({});
+    setPreflight(undefined);
+    initialSelection.current.pending = false;
+  }, [initialConnectionId, connections, busy]);
   const selected = connections.find((connection) => connection.record.connectionId === selectedId);
   const operation = selected?.manifest.operations.find((operation) => operation.id === operationId);
   async function perform<T>(work: () => Promise<T>, apply: (result: T) => void) {
