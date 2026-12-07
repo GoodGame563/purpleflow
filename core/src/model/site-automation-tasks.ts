@@ -30,3 +30,23 @@ export interface SiteTaskClaim {
   readonly identity: SiteTaskIdentity;
 }
 export type SiteTaskRef = Readonly<{ automationId: string; briefRevision: number; requestKey: string }>;
+
+/** Host-only evidence. A terminal coding run grants no registration or operation permission. */
+export interface SiteTerminalObservation {
+  readonly state: 'terminal';
+  readonly assignedRunId: string;
+  readonly identity: SiteTaskIdentity;
+  readonly inputHash: string;
+  readonly runRecordHash: string;
+  readonly outcome:
+    | Readonly<{ kind: 'verified-package'; gitSha: string; directory: string; bundleHash: string; evidenceHash: string }>
+    | Readonly<{ kind: 'ended-without-package'; reason: 'failed' | 'cancelled' | 'no-qualified-package' }>;
+}
+export interface SiteTaskTerminalPorts {
+  inspectTerminal(claim: SiteTaskClaim): Promise<Readonly<{ state: 'running' | 'unknown' | 'unavailable' }> | SiteTerminalObservation>;
+  assertTerminalCurrent(claim: SiteTaskClaim, observation: SiteTerminalObservation): void;
+}
+export type SiteTaskHistoryEntry = Readonly<{ claim: SiteTaskClaim; terminal: SiteTerminalObservation | null }>;
+export type SiteTaskTerminalRefresh =
+  | Readonly<{ state: 'running' | 'unknown' | 'unavailable'; claim: SiteTaskClaim }>
+  | Readonly<{ state: 'terminal'; claim: SiteTaskClaim; observation: SiteTerminalObservation }>;
