@@ -290,13 +290,11 @@ export class JobAgentHost {
               nextStep: card.nextStep,
             }))
           : queue.rules.map((rule) => {
-              // A string rule revision is never coerced to an invented numeric authority version.
-              if (!/^[1-9][0-9]*$/.test(queue.version) || !Number.isSafeInteger(Number(queue.version)) || rule.kind === 'application')
-                return denied();
+              if (rule.kind === 'application') return denied();
               return {
                 kind: 'rules',
                 ref: refFor(hashJobValue({ rule, version: queue.version })),
-                ruleVersion: Number(queue.version),
+                ruleVersion: queue.version,
                 recordKind: rule.kind,
                 category: rule.category,
                 ...(rule.status !== undefined ? { status: rule.status } : {}),

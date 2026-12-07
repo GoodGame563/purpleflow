@@ -217,165 +217,172 @@ afterEach(() => {
   }
 });
 
-test('turn host composes real retained SQL, opaque pagination and explicit agent read without importing or granting another collection', async () => {
-  const { journal, claim } = fixture();
-  const collector = setup(journal, [page([vacancy('r1', 'one'), vacancy('r1', 'two')])]);
-  await collector.service.collectPage(collector.service.preparePage(context(claim)));
-  const before = counts(journal);
-  let allowed = true,
-    invokes = 0;
-  const project = { projectId: 'logical-project', version: 1, members: [{ root: projectId }] };
-  const source = {
-    id: 'source-version',
-    version: 1,
-    address: 'https://control.jobs.harness.invalid/',
-    desiredOperations: ['search'],
-    existingConnectionId: 'connection',
-  };
-  const identity = {
-    projectId: project.projectId,
-    source: { id: source.id, version: 1 },
-    connectionId: 'connection',
-    revision: 'r1',
-    epoch: 1,
-    packageDigest: 'a'.repeat(64),
-    configHash: 'b'.repeat(64),
-    policyEpoch: 1,
-    trustEpoch: 1,
-    destination: source.address,
-    host: 'control.jobs.harness.invalid',
-    account: {
-      providerId: 'harness-job-control',
-      accountId: scope.accountId,
-      verification: { kind: 'anonymous', basis: 'synthetic control', evidenceRefs: [] },
-    },
-    operation: 'search',
-    operationId: 'search',
-    capability: 'site.read',
-    access: 'read',
-    logicalSourceId: scope.sourceId,
-    streamId: scope.streamId,
-    normalizerVersion: 'harness-job-page-v1',
-  };
-  const authority = {
-    source,
-    selection: { kind: 'selection', source: identity.source, operation: 'search', optionId: 'option', identity },
-    qualification: {
-      id: 'receipt',
+for (const ruleVersion of ['v1', '01', '1'])
+  test(`turn host composes real retained SQL and exact rule version ${ruleVersion} without importing`, async () => {
+    const { journal, claim } = fixture();
+    const collector = setup(journal, [page([vacancy('r1', 'one'), vacancy('r1', 'two')])]);
+    await collector.service.collectPage(collector.service.preparePage(context(claim, { job: { ...job, ruleVersion } })));
+    const before = counts(journal);
+    let allowed = true,
+      invokes = 0;
+    const project = { projectId: 'logical-project', version: 1, members: [{ root: projectId }] };
+    const source = {
+      id: 'source-version',
+      version: 1,
+      address: 'https://control.jobs.harness.invalid/',
+      desiredOperations: ['search'],
+      existingConnectionId: 'connection',
+    };
+    const identity = {
+      projectId: project.projectId,
+      source: { id: source.id, version: 1 },
+      connectionId: 'connection',
+      revision: 'r1',
+      epoch: 1,
+      packageDigest: 'a'.repeat(64),
+      configHash: 'b'.repeat(64),
+      policyEpoch: 1,
+      trustEpoch: 1,
+      destination: source.address,
+      host: 'control.jobs.harness.invalid',
+      account: {
+        providerId: 'harness-job-control',
+        accountId: scope.accountId,
+        verification: { kind: 'anonymous', basis: 'synthetic control', evidenceRefs: [] },
+      },
+      operation: 'search',
+      operationId: 'search',
+      capability: 'site.read',
+      access: 'read',
+      logicalSourceId: scope.sourceId,
+      streamId: scope.streamId,
+      normalizerVersion: 'harness-job-page-v1',
+    };
+    const authority = {
+      source,
+      selection: { kind: 'selection', source: identity.source, operation: 'search', optionId: 'option', identity },
+      qualification: {
+        id: 'receipt',
+        identity,
+        contour: 'control',
+        evidenceRefs: ['synthetic-owner-evidence'],
+        checkedAt: '2026-12-07T00:00:00.000Z',
+      },
+    };
+    const assertCurrent = () => {
+      if (!allowed) throw new Error('PRIVATE_REVOKED');
+    };
+    const input = { filters: { query: 'control' } };
+    const snapshot = {
+      root: projectId,
       identity,
-      contour: 'control',
-      evidenceRefs: ['synthetic-owner-evidence'],
-      checkedAt: '2026-12-07T00:00:00.000Z',
-    },
-  };
-  const assertCurrent = () => {
-    if (!allowed) throw new Error('PRIVATE_REVOKED');
-  };
-  const input = { filters: { query: 'control' } };
-  const snapshot = {
-    root: projectId,
-    identity,
-    kind: 'vacancy',
-    schema: { type: 'object', properties: {}, required: [], additionalProperties: false },
-    binding: { connectionId: 'connection', revision: 'r1', operation: 'search', input: { ...input, firstPageOfPass: true } },
-    authorityHash: createHash('sha256').update(canonical(authority)).digest('hex'),
-    connectionHash: 'current-generation',
-  } as unknown as ReturnType<JobSourceHost['agentRead']>;
-  // Source/account qualification and the process boundary are trusted control fixtures here.
-  // The host, turn registry, JSON leaf, receipt-bound SQLite reader and queue owner are real.
-  const host = new JobAgentHost({
-    assertOpen: assertCurrent,
-    members: () =>
-      ({
-        listProjectMembers: () => [project],
-        getMembers: () => project,
-        getProjectAccess: () => ({ memberVersion: 1, accessVersion: 1 }),
-        verifyMember: assertCurrent,
-        verifyMemberPhysical: assertCurrent,
-      }) as never,
-    workspace: () =>
-      ({
-        listCurrentJobSources: async () => [source],
-        readJobSourceAuthority: () => {
-          assertCurrent();
-          return authority;
-        },
-      }) as never,
-    sources: () =>
-      ({
-        listSourceOptions: async () => ({ state: 'ready', options: [{ optionId: 'option', operation: 'search', state: 'available' }] }),
-        agentRead: (_p: string, _s: unknown, operation: string) => {
-          assertCurrent();
-          if (operation !== 'search') throw Error('not selected');
-          return snapshot;
-        },
-      }) as never,
-    journal: () => journal,
-    adapters: () =>
-      ({
-        jobAgentConnectionGeneration: () => {
-          assertCurrent();
-          return snapshot.connectionHash;
-        },
-        submit: () => {
-          throw Error('Owner submit is forbidden');
-        },
-        submitJobAgentRead: async (root: string, principal: string, call: { intent: string; input: unknown }, admit: () => void) => {
-          admit();
-          assert.equal(root, projectId);
-          assert.match(principal, /^jobs:chat:answer$/);
-          assert.deepEqual(call.input, snapshot.binding.input);
-          invokes++;
-          return {
-            key: 'agent-operation',
-            seq: 1,
-            state: 'succeeded',
-            context: { project: project.projectId, source: 'agent', principalId: principal },
-            output: page([vacancy('r1', 'direct')]),
-            artifactIds: [],
-            call,
-          };
-        },
-      }) as never,
+      kind: 'vacancy',
+      schema: { type: 'object', properties: {}, required: [], additionalProperties: false },
+      binding: { connectionId: 'connection', revision: 'r1', operation: 'search', input: { ...input, firstPageOfPass: true } },
+      authorityHash: createHash('sha256').update(canonical(authority)).digest('hex'),
+      connectionHash: 'current-generation',
+    } as unknown as ReturnType<JobSourceHost['agentRead']>;
+    // Source/account qualification and the process boundary are trusted control fixtures here.
+    // The host, turn registry, JSON leaf, receipt-bound SQLite reader and queue owner are real.
+    const host = new JobAgentHost({
+      assertOpen: assertCurrent,
+      members: () =>
+        ({
+          listProjectMembers: () => [project],
+          getMembers: () => project,
+          getProjectAccess: () => ({ memberVersion: 1, accessVersion: 1 }),
+          verifyMember: assertCurrent,
+          verifyMemberPhysical: assertCurrent,
+        }) as never,
+      workspace: () =>
+        ({
+          listCurrentJobSources: async () => [source],
+          readJobSourceAuthority: () => {
+            assertCurrent();
+            return authority;
+          },
+        }) as never,
+      sources: () =>
+        ({
+          listSourceOptions: async () => ({ state: 'ready', options: [{ optionId: 'option', operation: 'search', state: 'available' }] }),
+          agentRead: (_p: string, _s: unknown, operation: string) => {
+            assertCurrent();
+            if (operation !== 'search') throw Error('not selected');
+            return snapshot;
+          },
+        }) as never,
+      journal: () => journal,
+      adapters: () =>
+        ({
+          jobAgentConnectionGeneration: () => {
+            assertCurrent();
+            return snapshot.connectionHash;
+          },
+          submit: () => {
+            throw Error('Owner submit is forbidden');
+          },
+          submitJobAgentRead: async (root: string, principal: string, call: { intent: string; input: unknown }, admit: () => void) => {
+            admit();
+            assert.equal(root, projectId);
+            assert.match(principal, /^jobs:chat:answer$/);
+            assert.deepEqual(call.input, snapshot.binding.input);
+            invokes++;
+            return {
+              key: 'agent-operation',
+              seq: 1,
+              state: 'succeeded',
+              context: { project: project.projectId, source: 'agent', principalId: principal },
+              output: page([vacancy('r1', 'direct')]),
+              artifactIds: [],
+              call,
+            };
+          },
+        }) as never,
+    });
+    const catalog = await host.catalog(projectId);
+    assert.equal(catalog.state, 'ready');
+    assert.equal(invokes, 0);
+    const turns = new JobAgentTurns({ endpoint: () => 'http://127.0.0.1:1234/mcp/jobs', capture: (request) => host.capture(request) });
+    const turn = await turns.begin({
+      chatId: 'chat',
+      answerId: 'answer',
+      projectPath: projectId,
+      assertCurrent,
+      selection: {
+        sources: [{ source: identity.source, optionId: 'option', receiptId: 'receipt', input }],
+        collections: ['vacancy', 'rules'],
+        includeText: false,
+      },
+    });
+    const token = turn.env[JOB_AGENT_TOKEN_ENV];
+    const read = (args: unknown) => turns.read(token, JSON.stringify(args));
+    const first = await read({ action: 'list', collection: 'vacancy', limit: 1 });
+    assert.ok(first.ok && 'rows' in first && first.next);
+    assert.equal(Object.hasOwn(first.rows[0], 'text'), false);
+    const exact = await read({ action: 'get', ref: first.rows[0].ref });
+    assert.ok(exact.ok && 'rows' in exact && exact.rows[0].ref === first.rows[0].ref);
+    const second = await read({ action: 'list', collection: 'vacancy', cursor: first.next, limit: 1 });
+    assert.ok(second.ok && 'rows' in second && second.rows[0].ref !== first.rows[0].ref && second.next === null);
+    assert.equal((await read({ action: 'list', collection: 'mail' })).ok, false);
+    assert.deepEqual(await read({ action: 'get', ref: 'foreign-reference' }), { ok: false, code: 'forbidden' });
+    const rules = await read({ action: 'list', collection: 'rules' });
+    assert.ok(rules.ok && 'rows' in rules && rules.rows.length === 1 && rules.rows[0].kind === 'rules');
+    assert.equal(rules.rows[0].ruleVersion, ruleVersion);
+    const exactRule = await read({ action: 'get', ref: rules.rows[0].ref });
+    assert.ok(exactRule.ok && 'rows' in exactRule && exactRule.rows[0].kind === 'rules');
+    assert.equal(exactRule.rows[0].ruleVersion, ruleVersion);
+    const note = JSON.parse(turn.instructions.slice(turn.instructions.indexOf('{'))) as { operations: { operationRef: string }[] };
+    const args = { action: 'adapter-read', operationRef: note.operations[0].operationRef, intent: 'same-intent' };
+    const [a, b] = await Promise.all([read(args), read(args)]);
+    assert.ok(a.ok && 'operation' in a && a.operation.state === 'succeeded');
+    assert.deepEqual(a, b);
+    assert.equal(invokes, 1);
+    assert.deepEqual(counts(journal), before, 'Direct agent read never publishes/imports a page or checkpoint');
+    const late = read({ action: 'get', ref: first.rows[0].ref });
+    allowed = false;
+    assert.deepEqual(await late, { ok: false, code: 'forbidden' });
+    turns.close();
   });
-  const catalog = await host.catalog(projectId);
-  assert.equal(catalog.state, 'ready');
-  assert.equal(invokes, 0);
-  const turns = new JobAgentTurns({ endpoint: () => 'http://127.0.0.1:1234/mcp/jobs', capture: (request) => host.capture(request) });
-  const turn = await turns.begin({
-    chatId: 'chat',
-    answerId: 'answer',
-    projectPath: projectId,
-    assertCurrent,
-    selection: {
-      sources: [{ source: identity.source, optionId: 'option', receiptId: 'receipt', input }],
-      collections: ['vacancy'],
-      includeText: false,
-    },
-  });
-  const token = turn.env[JOB_AGENT_TOKEN_ENV];
-  const read = (args: unknown) => turns.read(token, JSON.stringify(args));
-  const first = await read({ action: 'list', collection: 'vacancy', limit: 1 });
-  assert.ok(first.ok && 'rows' in first && first.next);
-  assert.equal(Object.hasOwn(first.rows[0], 'text'), false);
-  const exact = await read({ action: 'get', ref: first.rows[0].ref });
-  assert.ok(exact.ok && 'rows' in exact && exact.rows[0].ref === first.rows[0].ref);
-  const second = await read({ action: 'list', collection: 'vacancy', cursor: first.next, limit: 1 });
-  assert.ok(second.ok && 'rows' in second && second.rows[0].ref !== first.rows[0].ref && second.next === null);
-  assert.equal((await read({ action: 'list', collection: 'mail' })).ok, false);
-  assert.deepEqual(await read({ action: 'get', ref: 'foreign-reference' }), { ok: false, code: 'forbidden' });
-  const note = JSON.parse(turn.instructions.slice(turn.instructions.indexOf('{'))) as { operations: { operationRef: string }[] };
-  const args = { action: 'adapter-read', operationRef: note.operations[0].operationRef, intent: 'same-intent' };
-  const [a, b] = await Promise.all([read(args), read(args)]);
-  assert.ok(a.ok && 'operation' in a && a.operation.state === 'succeeded');
-  assert.deepEqual(a, b);
-  assert.equal(invokes, 1);
-  assert.deepEqual(counts(journal), before, 'Direct agent read never publishes/imports a page or checkpoint');
-  const late = read({ action: 'get', ref: first.rows[0].ref });
-  allowed = false;
-  assert.deepEqual(await late, { ok: false, code: 'forbidden' });
-  turns.close();
-});
 
 test('agent retained capability selects exact streams/kinds, preserves historical versions and never collects or writes', () => {
   const other = { ...scope, accountId: 'other-account' };
