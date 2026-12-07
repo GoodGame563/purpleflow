@@ -57,16 +57,24 @@ export function checkSitePackage(input: SiteTaskInput, files: readonly SitePacka
   try {
     const plan = compileSiteTask(input);
     if (!Array.isArray(files) || files.length < 4 || files.length > 259) return fail();
-    const owned = new Map<string, Uint8Array>(),
-      folded = new Set<string>();
+    const owned = new Map<string, Uint8Array>();
+    const namespace = new Map<string, { spelling: string; kind: 'file' | 'directory' }>();
     let total = 0;
     for (const file of files) {
       const row = siteTaskObject(file, ['path', 'bytes']);
       const name = portable(row.path);
-      if (!(row.bytes instanceof Uint8Array) || folded.has(name.toLowerCase())) return fail();
+      if (!(row.bytes instanceof Uint8Array)) return fail();
+      const parts = name.split('/');
+      for (let index = 0; index < parts.length; index++) {
+        const spelling = parts.slice(0, index + 1).join('/');
+        const key = spelling.toLowerCase();
+        const kind = index === parts.length - 1 ? 'file' : 'directory';
+        const prior = namespace.get(key);
+        if (prior && (prior.spelling !== spelling || prior.kind !== kind || kind === 'file')) return fail();
+        if (!prior) namespace.set(key, { spelling, kind });
+      }
       total += row.bytes.byteLength;
       if (total > 64 * 1024 * 1024) return fail();
-      folded.add(name.toLowerCase());
       owned.set(name, Uint8Array.from(row.bytes));
     }
     const read = (name: string): Uint8Array => owned.get(name) ?? fail();

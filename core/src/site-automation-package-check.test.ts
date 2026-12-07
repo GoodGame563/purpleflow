@@ -213,3 +213,32 @@ test('candidate projections retain no mutable source bytes and cannot acquire ap
   assert.ok(candidate.files.every(Object.isFrozen) && candidate.proposedBounds.every(Object.isFrozen));
   assert.throws(() => checkSitePackage(f.compiled.input, f.files), invalid);
 });
+
+test('portable file/directory prefixes and spelling are checked independently of insertion order', () => {
+  const conflicts = [
+    ['docs', 'docs/guide.txt'],
+    ['Docs', 'docs/guide.txt'],
+    ['Docs/a.txt', 'docs/b.txt'],
+    ['docs/a.txt', 'docs/a.txt/child.txt'],
+    ['docs/Sub/a.txt', 'docs/sub/b.txt'],
+  ];
+  const siblings = [
+    ['docs/a.txt', 'docs/b.txt'],
+    ['Docs/Sub/a.txt', 'Docs/Sub/b.txt', 'Docs/other.txt'],
+  ];
+  for (const [cases, rejected] of [
+    [conflicts, true],
+    [siblings, false],
+  ] as const) {
+    for (const paths of cases)
+      for (const reverse of [false, true]) {
+        const f = fixture();
+        f.manifest.files.push(...paths);
+        edit(f.files, 'adapter.json', () => f.manifest);
+        f.files.push(...paths.map((path) => ({ path, bytes: Buffer.of(1) })));
+        if (reverse) f.files.reverse();
+        if (rejected) assert.throws(() => checkSitePackage(f.compiled.input, f.files), invalid);
+        else assert.equal(checkSitePackage(f.compiled.input, f.files).kind, 'site-code-candidate');
+      }
+  }
+});

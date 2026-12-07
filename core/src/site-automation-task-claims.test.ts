@@ -285,3 +285,27 @@ test('copied task schemas missing real identity constraints, types or required v
     assert.throws(() => new SiteTaskClaims(dir, { assertProject: f.guard }), code('CORRUPT'));
   }
 });
+
+test('a saved nonportable operation is readable and editable but is rejected before any task assignment', async () => {
+  const f = await fixture();
+  const saved = await f.wizard.saveSiteAutomation(
+    'project-a',
+    { ...input(), operations: [{ id: 'aux', title: 'Collect', access: 'read' }] },
+    0,
+  );
+  assert.throws(() => f.claims.reserve('project-a', saved.id, saved.revision, authority), code('NON_PORTABLE_OPERATION'));
+  assert.deepEqual(
+    (await f.wizard.listSiteAutomations('project-a')).find((row) => row.id === saved.id),
+    saved,
+  );
+  const db = new DatabaseSync(path.join(f.dir, 'site-automations.sqlite'));
+  resources.add(db);
+  assert.equal(
+    db.prepare('SELECT COUNT(*) AS count FROM site_task_claims WHERE project=? AND automation=?').get('project-a', saved.id)?.count,
+    0,
+  );
+  const corrected = await f.wizard.saveSiteAutomation('project-a', { ...input(), id: saved.id }, saved.revision);
+  const next = f.claims.reserve('project-a', corrected.id, corrected.revision, authority);
+  assert.equal(next.dispatch, true);
+  assert.equal(next.claim.input.operations[0].id, 'collect');
+});

@@ -6,6 +6,7 @@ import type { SiteTaskClaim, SiteTaskIdentity, SiteTaskRef } from '../model/site
 import { parseUniqueJson } from '../adapters/manifest.js';
 import {
   compileSiteTask,
+  parseSiteTaskInput,
   SiteTaskError,
   hashSiteTaskValue,
   siteTaskFail as fail,
@@ -42,10 +43,14 @@ function identity(value: unknown): SiteTaskIdentity {
   });
 }
 const requestHash = (inputHash: string, requestKey: string): string => hashSiteTaskValue({ inputHash, purpose: 'create', requestKey });
+function retainedInput(value: unknown) {
+  const input = parseSiteTaskInput(value);
+  return { input, inputHash: hashSiteTaskValue(input) };
+}
 function readClaim(row: ClaimRow): SiteTaskClaim {
   try {
     const raw = siteTaskObject(parseUniqueJson(row.payload), ['version', 'input', 'inputHash', 'assignedRunId', 'identity']);
-    const plan = compileSiteTask(raw.input);
+    const plan = retainedInput(raw.input);
     const assigned = identity(raw.identity);
     if (
       raw.version !== 1 ||
@@ -185,7 +190,7 @@ export class SiteTaskClaims {
         'incidentId',
       ]);
       if (brief.id !== automationId || brief.projectId !== projectId || brief.revision !== row.revision) return fail('CORRUPT');
-      return compileSiteTask({
+      return retainedInput({
         version: 1,
         projectId,
         automationId,
@@ -221,6 +226,8 @@ export class SiteTaskClaims {
         if (claim.inputHash !== plan.inputHash) fail('HELD');
         if (claim.identity.authorityHash !== authorityHash) fail('ACCESS');
       } else {
+        // Check the exact package mapping before assigning any request/run ID.
+        compileSiteTask(plan.input);
         const requestKey = randomUUID(),
           assignedRunId = randomUUID();
         const assigned = identity({
@@ -282,6 +289,7 @@ export class SiteTaskClaims {
     if (claim.assignedRunId !== runId || JSON.stringify(claim.identity) !== JSON.stringify(assigned)) fail('STALE');
     const latest = this.latest(projectId, assigned.automationId);
     if (latest.inputHash !== claim.inputHash) fail('STALE');
+    compileSiteTask(claim.input);
     this.assertProject(projectId);
   }
   close(): void {

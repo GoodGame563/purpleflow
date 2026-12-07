@@ -3,7 +3,7 @@ import type { SiteTaskInput } from '../model/site-automation-tasks.js';
 import { parseSiteBrief } from './automation-wizard.js';
 
 export class SiteTaskError extends Error {
-  constructor(readonly code: 'INVALID' | 'ACCESS' | 'STALE' | 'HELD' | 'CORRUPT') {
+  constructor(readonly code: 'INVALID' | 'ACCESS' | 'STALE' | 'HELD' | 'CORRUPT' | 'NON_PORTABLE_OPERATION') {
     super(code);
     this.name = 'SiteTaskError';
   }
@@ -76,6 +76,9 @@ export function parseSiteTaskInput(value: unknown): SiteTaskInput {
 /** Pure compilation, with no files, command execution, model or operation authorization. */
 export function compileSiteTask(value: unknown) {
   const input = parseSiteTaskInput(value);
+  // The retained brief may use this ID, but the exact sites/<id>.json contract cannot
+  // materialize Windows device names. Refuse preparation without corrupting history.
+  if (input.operations.some((op) => /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(op.id))) return siteTaskFail('NON_PORTABLE_OPERATION');
   const inputHash = hashSiteTaskValue(input);
   const directory = `integrations/site-${hashSiteTaskValue([input.projectId, input.automationId]).slice(0, 24)}`;
   const testCommand = `node --test ${directory}/source.test.cjs`;
