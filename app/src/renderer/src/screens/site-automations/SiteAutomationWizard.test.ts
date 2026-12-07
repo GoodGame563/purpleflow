@@ -928,11 +928,15 @@ test('a late successful new save after deactivation keeps its unconfirmed-create
   await view.settle();
   assert.equal(view.goal().value, 'Keep new draft');
   assert.equal(view.button('Сохранить заявку').disabled, true);
+  assert.equal(view.button('Обновить список').disabled, false, 'the stale action has released its own busy lock');
   assert.match(view.text(), /Создание новой заявки ещё не подтверждено/);
   (view.button('Сохранить заявку').onClick as () => void)();
   await view.settle();
   assert.equal(saves, 1);
   assert.equal((await store.listSiteAutomations('project-a')).length, 1);
+  (view.button('Обновить список').onClick as () => void)();
+  await view.settle();
+  assert.equal(view.goal().value, 'Keep new draft');
   view.choose(committed.id);
   view.render();
   assert.doesNotMatch(view.text(), /Создание новой заявки ещё не подтверждено/);
