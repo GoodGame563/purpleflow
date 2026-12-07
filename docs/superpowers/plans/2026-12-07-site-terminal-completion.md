@@ -33,10 +33,10 @@ observeAgent(group: string | undefined, promise: Promise<AgentResult>): Promise<
 observeProcess(id: string, promise: Promise<RunResult>): Promise<RunResult>;
 ```
 
-- [ ] RED: a newly assigned site waits for a delayed outer Promise through its final write, records one invocation, rejects changed issue generation and pending control, and refuses after unknown execution/stop or missing begin. Ordinary/v1 does not arm.
-- [ ] Implement a per-ID identity-bound issue counter and pending Promise set; register before invoking, remove only after the outer function settles. `settle` takes one generation snapshot, refuses pending control (which can wait on halt), awaits only the already registered safe work, and rechecks the same generation at CAS. Observe false/stopped/timed-out agent outcomes and abnormal process results before their callers swallow errors.
-- [ ] Bind `begin` after initial source authority and before the first profile save. Track existing gate2 summary/map, finish learn, baseline outer Promise and manager entry functions. The manager entry checks current site assignment before issuing work. Invalidate at actual Stop/cancel/failed-drive paths. Keep unrelated work unchanged.
-- [ ] GREEN: run `node --import ./node_modules/tsx/dist/loader.mjs --test core/src/site-task-work.test.ts` with Node 22 and strict unhandled rejection mode; commit the accounting and bindings after scoped types/lint.
+- [x] RED: a newly assigned site waits for a delayed outer Promise through its final write, records one invocation, rejects changed issue generation and pending control, and refuses after unknown execution/stop or missing begin. Ordinary/v1 does not arm.
+- [x] Implement a per-ID identity-bound issue counter and pending Promise set; register before invoking, remove only after the outer function settles. `settle` takes one generation snapshot, refuses pending control (which can wait on halt), awaits only the already registered safe work, and rechecks the same generation at CAS. Observe false/stopped/timed-out agent outcomes and abnormal process results before their callers swallow errors.
+- [x] Bind `begin` after initial source authority and before the first profile save. Track existing gate2 summary/map, finish learn, baseline outer Promise and manager entry functions. The manager entry checks current site assignment before issuing work. Invalidate at actual Stop/cancel/failed-drive paths. Keep unrelated work unchanged.
+- [x] GREEN: run `node --import ./node_modules/tsx/dist/loader.mjs --test core/src/site-task-work.test.ts` with Node 22 and strict unhandled rejection mode; commit the accounting and bindings after scoped types/lint.
 
 ## Task 2: Complete the successful drive through the existing claim CAS
 
@@ -53,14 +53,16 @@ completeFinished(run: RunFile, assertSameDrive: () => void): Promise<void>;
 refreshTerminal(project: string, ref: SiteTaskRef, terminal?: SiteTaskTerminalPorts): Promise<SiteTaskTerminalRefresh>;
 ```
 
-- [ ] RED: real assigned Core fixture with local package/checks/Git reaches natural drive finish but cannot release the claim; direct stageFinish remains held. Include delayed already-issued work before receipt publication.
-- [ ] In the successful finish switch branch only, capture the same drive object/lifetime, settle its known work, and invoke the callback with synchronous guards for live object, drive ownership, stop/delete/preparation, finished route and settled generation. Retire that capability in finally. Catch callback failure locally.
-- [ ] Host checks exact create claim, current source authority and checked code through existing lookup; capture the exact profile record hash. Supply closed `verified-package` observation and synchronous guard to existing `refreshTerminal` CAS. Recheck drive/work generation, claim identity, current authority/root and exact profile before UPDATE. No status-only ended-without-package observation in this slice.
-- [ ] GREEN: real drive/checks/Git release once; late background write delays release; current manager control refuses instead of deadlocking; stale authority/profile during proof leaves hold; lost reply after COMMIT retains original receipt after reopen; restart/stop/abnormal result and direct stageFinish remain held; old effect guard refuses after terminal. Verify ordinary/v1 callback compatibility without a paid runner.
-- [ ] Commit this completed behavior after scoped Core controls and types.
+- [x] RED: real assigned Core fixture with local package/checks/Git reaches natural drive finish but cannot release the claim; direct stageFinish remains held. Include delayed already-issued work before receipt publication.
+- [x] In the successful finish switch branch only, capture the same drive object/lifetime, settle its known work, and invoke the callback with synchronous guards for live object, drive ownership, stop/delete/preparation, finished route and settled generation. Retire that capability in finally. Catch callback failure locally.
+- [x] Host checks exact create claim, current source authority and checked code through existing lookup; capture the exact profile record hash. Supply closed `verified-package` observation and synchronous guard to existing `refreshTerminal` CAS. Recheck drive/work generation, claim identity, current authority/root and exact profile before UPDATE. No status-only ended-without-package observation in this slice.
+- [x] GREEN: real drive/checks/Git release once; late background write delays release; current manager control refuses instead of deadlocking; stale authority/profile during proof leaves hold; lost reply after COMMIT retains original receipt after reopen; restart/stop/abnormal result and direct stageFinish remain held; old effect guard refuses after terminal. Verify ordinary/v1 callback compatibility without a paid runner.
+- [x] Commit this completed behavior after scoped Core controls and types.
 
 ## Task 3: Freeze and independent SOURCE
 
-- [ ] Run affected Core production/test types and app main/web/test types once for the actual candidate, changed-area lint/format/diff, and exact controls. Reuse unchanged passed dependencies; no full build.
-- [ ] Record precise local fixture boundaries, zero paid model/Native/network calls, code-candidate versus terminal distinction and held unsupported paths in a report.
-- [ ] Commit the report and freeze the branch. Ask the original independent Astra reviewer to review this bounded source, preserving RED controls and prior snapshots. Fix findings on a separate checkpoint if needed. No whole-stage acceptance claim.
+- [x] Run affected Core production/test types and app main/web/test types once for the actual candidate, changed-area lint/format/diff, and exact controls. Reuse unchanged passed dependencies; no full build.
+- [x] Record precise local fixture boundaries, zero paid model/Native/network calls, code-candidate versus terminal distinction and held unsupported paths in a report.
+- [x] Commit the report and freeze the branch. Ask the original independent Astra reviewer to review this bounded source, preserving RED controls and prior snapshots. Fix findings on a separate checkpoint if needed. No whole-stage acceptance claim.
+
+- [ ] Independent SOURCE verdict; address findings before integration. No final audit or acceptance is claimed by this freeze.
