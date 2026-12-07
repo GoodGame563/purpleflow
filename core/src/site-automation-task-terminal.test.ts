@@ -274,3 +274,38 @@ test('malformed archived terminal data cannot be mistaken for permission to assi
   assert.throws(() => f.claims.reserve('project-a', next.id, 2, auth), code('CORRUPT'));
   assert.equal(db.prepare('SELECT COUNT(*) AS count FROM site_task_claims WHERE brief_revision=2').get()?.count, 0);
 });
+
+test('delayed held, invalid or failed inspection publishes the exact stored winner only with current ACL', async () => {
+  for (const mode of ['running', 'unavailable', 'unknown', 'invalid', 'rejected', 'revoked']) {
+    let resolve!: (value: unknown) => void,
+      reject!: (error: Error) => void,
+      checks = 0;
+    const host = verifiedHost();
+    host.inspectTerminal = () =>
+      new Promise<SiteTerminalObservation>((yes, no) => {
+        resolve = (value) => yes(value as SiteTerminalObservation);
+        reject = no;
+      });
+    host.assertTerminalCurrent = () => {
+      checks++;
+    };
+    const f = await fixture(host),
+      fast = new SiteTaskClaims(f.dir, { assertProject: f.guard, terminal: verifiedHost() });
+    resources.add(fast);
+    const pending = f.claims.refreshTerminal('project-a', ref(f.claim));
+    const winner = await fast.refreshTerminal('project-a', ref(f.claim));
+    const next = await f.wizard.saveSiteAutomation('project-a', { ...input(), id: f.brief.id, goal: 'A new assignment' }, 1);
+    const active = fast.reserve('project-a', next.id, 2, auth);
+    const history = fast.history('project-a', next.id);
+    if (mode === 'revoked') f.allowed.clear();
+    if (mode === 'rejected') reject(Error('private inspector error'));
+    else resolve(mode === 'invalid' ? { state: 'terminal' } : { state: mode === 'revoked' ? 'running' : mode });
+    if (mode === 'revoked') {
+      await assert.rejects(pending, code('ACCESS'));
+      f.allowed.add('project-a');
+    } else assert.deepEqual(await pending, winner);
+    assert.equal(checks, 0);
+    assert.deepEqual(fast.history('project-a', next.id), history);
+    fast.assertAssigned('project-a', active.claim.assignedRunId, active.claim.identity, auth);
+  }
+});

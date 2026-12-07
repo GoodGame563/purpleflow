@@ -340,7 +340,11 @@ export class SiteTaskClaims {
         /* Invalid host data is an unknown outcome, never a release. */
       }
       this.assertProject(projectId);
-      return Object.freeze({ state, claim: initial.claim });
+      const current = this.exact(projectId, ref) ?? fail('STALE');
+      this.assertProject(projectId);
+      if (current.terminal) return Object.freeze({ state: 'terminal', claim: current.claim, observation: current.terminal });
+      if (JSON.stringify(current.claim) !== JSON.stringify(initial.claim)) fail('STALE');
+      return Object.freeze({ state, claim: current.claim });
     }
     this.db.exec('BEGIN IMMEDIATE');
     try {
