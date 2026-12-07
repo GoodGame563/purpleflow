@@ -610,8 +610,9 @@ function createWindow() {
   });
   const { webContents } = win;
   harnessRendererEpoch++;
-  webContents.on('did-start-navigation', (details) => {
-    if (details.isMainFrame && !details.isSameDocument) harnessRendererEpoch++;
+  webContents.on('did-navigate', () => {
+    harnessRendererEpoch++;
+    advertiseHarnessNavigation();
   });
   webContents.setWindowOpenHandler(({ url }) => {
     if (isWebUrl(url)) void shell.openExternal(url);

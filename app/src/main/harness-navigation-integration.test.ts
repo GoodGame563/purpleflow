@@ -51,6 +51,14 @@ const click = find(
     node.initializer.getText(main).includes('harnessNavigation.enqueue'),
 ) as ts.PropertyAssignment;
 const subscribe = find(preload, (node) => ts.isMethodDeclaration(node) && node.name.getText(preload) === 'onHarnessGo').getText(preload);
+function navigationCallback(event: string) {
+  const call = find(
+    main,
+    (node) =>
+      ts.isCallExpression(node) && node.expression.getText(main) === 'webContents.on' && node.arguments[0]?.getText(main) === `'${event}'`,
+  ) as ts.CallExpression;
+  return call.arguments[1].getText(main);
+}
 const turn = async () => {
   for (let n = 0; n < 8; n++) await new Promise((resolve) => setImmediate(resolve));
 };
@@ -70,6 +78,7 @@ function fixture() {
     host: {},
     win: null,
     harnessRendererEpoch: 1,
+    isWebUrl: () => false,
     console: { error: (...args: unknown[]) => failures.push(args) },
     ipcMain: { handle: (channel: string, fn: (event: unknown, ...args: unknown[]) => unknown) => registered.set(channel, fn) },
     callHarnessOwner: async (command: unknown, captured: unknown) => {
@@ -87,6 +96,7 @@ function fixture() {
         focus() {},
         webContents: {
           isDestroyed: () => false,
+          getURL: () => 'app-fixture',
           mainFrame: {},
           send: (channel: string, ...args: unknown[]) => {
             for (const listener of [...(listeners.get(channel) ?? [])]) listener({}, ...args);
@@ -151,6 +161,19 @@ function fixture() {
       return vm.runInContext('subscribe(callback)', preloadVm) as () => void;
     },
     advertise: () => run('advertiseHarnessNavigation();'),
+    cancelNavigation: () => {
+      let prevented = false;
+      context.webContents = (context.win as { webContents: object }).webContents;
+      context.navigationEvent = {
+        url: 'file:///neutral-document',
+        preventDefault: () => {
+          prevented = true;
+        },
+      };
+      run(`(${navigationCallback('will-navigate')})(navigationEvent);`);
+      assert.equal(prevented, true);
+    },
+    commitNavigation: () => run(`(${navigationCallback('did-navigate')})();`),
     queue: () => vm.runInContext('harnessNavigation', mainVm),
   };
 }
@@ -245,5 +268,29 @@ test('a lost ACK is recovered by the next live subscription without repeating it
   f.advertise();
   await turn();
   assert.equal(f.reads(), 2);
+  next();
+});
+
+test('a prevented navigation preserves the listener; a committed main-document change rotates its epoch', async () => {
+  const f = fixture();
+  f.click();
+  const off = f.subscribe();
+  await turn();
+  assert.equal(f.deliveries.length, 1);
+  const epoch = f.context.harnessRendererEpoch;
+  f.cancelNavigation();
+  assert.equal(f.context.harnessRendererEpoch, epoch);
+  f.click();
+  await turn();
+  assert.equal(f.deliveries.length, 2);
+  off();
+  f.commitNavigation();
+  assert.ok(Number(f.context.harnessRendererEpoch) > Number(epoch));
+  f.click();
+  await turn();
+  assert.equal(f.deliveries.length, 2);
+  const next = f.subscribe();
+  await turn();
+  assert.equal(f.deliveries.length, 3);
   next();
 });
