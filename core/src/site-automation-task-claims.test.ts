@@ -102,7 +102,7 @@ test('editing a brief never retargets the original run or releases its unresolve
   await f.wizard.saveSiteAutomation('project-a', { ...input(), id: f.brief.id, goal: 'A new request' }, 1);
   assert.deepEqual(f.claims.read('project-a', ref), first);
   assert.throws(() => f.claims.assertAssigned('project-a', first.assignedRunId, first.identity, authority), code('STALE'));
-  assert.throws(() => f.claims.reserve('project-a', f.brief.id, 1, authority), code('STALE'));
+  assert.deepEqual(f.claims.reserve('project-a', f.brief.id, 1, authority), { claim: first, dispatch: false });
   assert.throws(() => f.claims.reserve('project-a', f.brief.id, 2, authority), code('HELD'));
   assert.equal(f.claims.read('project-a', ref)?.assignedRunId, first.assignedRunId);
 });
@@ -258,16 +258,16 @@ test('copied task schemas missing real identity constraints, types or required v
   close(f.claims);
   close(f.wizard);
   const columns =
-    'project TEXT NOT NULL,automation TEXT NOT NULL,brief_revision INTEGER NOT NULL,request_key TEXT NOT NULL,run_id TEXT NOT NULL,payload TEXT NOT NULL';
-  const constraints = ',PRIMARY KEY(project,automation),UNIQUE(run_id),UNIQUE(project,request_key)';
+    'project TEXT NOT NULL,automation TEXT NOT NULL,brief_revision INTEGER NOT NULL,request_key TEXT NOT NULL,run_id TEXT NOT NULL,payload TEXT NOT NULL,terminal TEXT';
+  const constraints = ',PRIMARY KEY(project,request_key),UNIQUE(run_id),UNIQUE(project,automation,brief_revision)';
   const schemas = [
     columns, // Same names and marker, without any real constraints.
-    columns + constraints.replace(',PRIMARY KEY(project,automation)', ''),
+    columns + constraints.replace(',PRIMARY KEY(project,request_key)', ''),
     columns + constraints.replace(',UNIQUE(run_id)', ''),
-    columns + constraints.replace(',UNIQUE(project,request_key)', ''),
+    columns + constraints.replace(',UNIQUE(project,automation,brief_revision)', ''),
     columns.replace('run_id TEXT', 'run_id BLOB') + constraints,
     columns.replace('project TEXT NOT NULL', 'project TEXT') + constraints,
-    columns + constraints.replace('PRIMARY KEY(project,automation)', 'PRIMARY KEY(automation,project)'),
+    columns + constraints.replace('PRIMARY KEY(project,request_key)', 'PRIMARY KEY(request_key,project)'),
   ];
   for (const schema of schemas) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'site-task-schema-'));
@@ -277,7 +277,9 @@ test('copied task schemas missing real identity constraints, types or required v
     const db = new DatabaseSync(filename);
     try {
       db.exec(
-        `ALTER TABLE site_task_claims RENAME TO prior_claims; CREATE TABLE site_task_claims(${schema}); INSERT INTO site_task_claims SELECT * FROM prior_claims;`,
+        `ALTER TABLE site_task_claims RENAME TO prior_claims; DROP INDEX site_task_one_active;
+         CREATE TABLE site_task_claims(${schema}); INSERT INTO site_task_claims SELECT * FROM prior_claims;
+         CREATE UNIQUE INDEX site_task_one_active ON site_task_claims(project,automation) WHERE terminal IS NULL;`,
       );
     } finally {
       db.close();
