@@ -6,6 +6,7 @@ import { Button, Empty, Topbar } from '../components/ui';
 import { bridge, cleanErr } from '../lib/api';
 import { JobSearchScreen } from './job-search/JobSearchScreen';
 import { JobSourceReadPanel } from './harness/JobSourceReadPanel';
+import { ProgramAdapters } from './harness/ProgramAdapters';
 import type { JobSourceTaskTarget } from './job-search/SourceOnboarding';
 import { resolveJobSourceTask } from './job-search/open-source-task';
 import { RunScreen } from './Run';
@@ -62,37 +63,85 @@ function SourceTask({ projectId, target, onBack }: { projectId: string; target: 
 }
 
 /** Keep explicitly opened editors mounted, including their unsaved public filters. */
-function ProjectWorkspace({ projectId, active = true }: { projectId: string; active?: boolean }) {
+function ProjectWorkspace({ projectId, memberRoot, active = true }: { projectId: string; memberRoot: string | null; active?: boolean }) {
   const [reads, setReads] = useState<ReadSelection[]>([]);
   const [selectedRead, setSelectedRead] = useState('');
   const [task, setTask] = useState<TaskSelection | null>(null);
+  const [connectionsMounted, setConnectionsMounted] = useState(false);
+  const [connectionsPath, setConnectionsPath] = useState<string | null>(null);
+  const [connectionPanel, setConnectionPanel] = useState<{ connectionId: string | null; projectPath: string | null } | null>(null);
   const taskOpenSequence = useRef(0);
+  const previousMemberRoot = useRef(memberRoot);
   const openRead = useCallback((source: JobSourceRef, optionId: string) => {
     const key = JSON.stringify([source.id, source.version, optionId]);
     setReads((current) => (current.some((item) => item.key === key) ? current : [...current, { source, optionId, key }]));
     setSelectedRead(key);
     setTask(null);
+    setConnectionPanel(null);
   }, []);
   const openTask = useCallback((target: JobSourceTaskTarget) => {
     const key = JSON.stringify([target.kind, target.id, ++taskOpenSequence.current]);
     setTask({ ...target, key });
     setSelectedRead('');
+    setConnectionPanel(null);
   }, []);
+  const openConnections = useCallback(
+    (connectionId: string | null) => {
+      setConnectionsMounted(true);
+      setConnectionsPath(memberRoot);
+      setConnectionPanel({ connectionId, projectPath: memberRoot });
+      setSelectedRead('');
+      setTask(null);
+    },
+    [memberRoot],
+  );
   const back = useCallback(() => {
     setSelectedRead('');
     setTask(null);
+    setConnectionPanel(null);
   }, []);
+  useEffect(() => {
+    if (!active || previousMemberRoot.current !== memberRoot) setConnectionPanel(null);
+    previousMemberRoot.current = memberRoot;
+  }, [active, memberRoot]);
   return (
     <>
-      <div hidden={!!selectedRead || !!task}>
-        <JobSearchScreen projectId={projectId} api={bridge.core} onOpenSourceRead={openRead} onOpenSourceTask={openTask} />
+      <div hidden={!!selectedRead || !!task || !!connectionPanel}>
+        <JobSearchScreen
+          projectId={projectId}
+          api={bridge.core}
+          onOpenConnections={openConnections}
+          onOpenSourceRead={openRead}
+          onOpenSourceTask={openTask}
+        />
       </div>
       {reads.map((selection) => (
-        <div key={selection.key} hidden={selection.key !== selectedRead}>
+        <div key={selection.key} hidden={selection.key !== selectedRead || !!connectionPanel}>
           <SourceRead projectId={projectId} selection={selection} onBack={back} />
         </div>
       ))}
       {active && task && <SourceTask key={task.key} projectId={projectId} target={task} onBack={back} />}
+      {connectionsMounted && connectionsPath && (
+        <div hidden={!connectionPanel || !active}>
+          <section aria-label="Подключения проекта">
+            <Button onClick={back}>Вернуться к поиску работы</Button>
+            <ProgramAdapters
+              key={connectionsPath}
+              projectPath={connectionsPath}
+              api={bridge.core}
+              initialConnectionId={connectionPanel?.projectPath === connectionsPath ? connectionPanel.connectionId : undefined}
+            />
+          </section>
+        </div>
+      )}
+      {connectionPanel && !connectionPanel.projectPath && active && (
+        <section aria-label="Подключения проекта">
+          <Button onClick={back}>Вернуться к поиску работы</Button>
+          <p role="alert" className="harness-error">
+            Для этого проекта не найден зарегистрированный корень участника. Подключения не открыты.
+          </p>
+        </section>
+      )}
     </>
   );
 }
@@ -153,10 +202,15 @@ export function JobSearchWorkspaceScreen({ initialProjectId = '' }: { initialPro
         </p>
       )}
       {openedProjects
-        .filter((id) => projects.some((project) => project.projectId === id))
-        .map((id) => (
-          <div key={id} hidden={id !== projectId}>
-            <ProjectWorkspace projectId={id} active={id === projectId} />
+        .map((id) => projects.find((project) => project.projectId === id))
+        .filter((project): project is ProjectMembers => !!project)
+        .map((project) => (
+          <div key={project.projectId} hidden={project.projectId !== projectId}>
+            <ProjectWorkspace
+              projectId={project.projectId}
+              memberRoot={project.members[0]?.root ?? null}
+              active={project.projectId === projectId}
+            />
           </div>
         ))}
       {!selected && (
