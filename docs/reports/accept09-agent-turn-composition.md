@@ -1,0 +1,42 @@
+# ACCEPT-09 explicit chat-turn source read candidate
+
+Product freeze: `51e73c67bb39d4594246ad7dc553208384e6389a` on `codex/accept09-common-integration`. The documentation-only freeze follows this product commit. This candidate combines Root080, qualified09 `36c1c77`, passed filter/prompt fixes and the separately reviewed shared17 create-only assignment/proof. H11 remains the immutable `0acf0fc` build; no build, install, model or Native control was run here.
+
+## Actual path
+
+`ChatScreen` now mounts the source selector outside the message form. It starts with no selection and loads the catalog only after the owner's Refresh. For a new draft, an explicit button creates an ordinary empty Codex chat; the text and attachments remain, and the next explicit Refresh reads its catalog. Selection is controlled by the parent and tied to the exact chat/project/agent generation. Changed catalog pins remain visible and block Send until removed or selected again; the host and GUI both limit one request to eight sources. Busy selected turns cannot silently become queued grants. Ordinary messages retain their existing queue behavior.
+
+One send snapshots the public filters, validates the current catalog again after attachment awaits and passes the selection as the fourth argument to the existing `sendChat`. Success consumes that selection once; failure retains it. A late response cannot clear another chat's selection or a newer draft. Newly typed text and newly attached files survive completion of an earlier send. A new empty-chat result arriving after unmount never navigates the owner away from the new screen.
+
+Core creates a random in-memory bearer for the actual pending answer, after its answer ID exists. The existing Codex runner receives the bearer only through that child's environment. Its MCP configuration contains the environment-variable name, never the token value. The existing main MCP listener handles exact `/mcp/jobs`; private main/utility IPC carries the token to `jobAgentRead`, which is deliberately absent from renderer `CoreApi`/`coreMethodNames`. A captured utility-host identity, turn generation, expiry and current project/source lease gate dispatch and disclosure. Stop, completion, replacement and close retire the grant. Already disclosed conversation content remains in history; the tool grant is not an OS sandbox.
+
+The production host resolves selected references through current saved source/selection/qualification and actual registered connection pins. Paired receipts and exact allowed streams/kinds constrain retained reads. Opaque references/cursors are turn-local and version-bound. Queue derivation removes foreign proofs and manual targets before matching and obtains rules from admissions of selected records, not an unrelated global rule head. Stored rule versions are returned as exact strings: `v1`, `01` and `1` remain distinct. The JSON leaf still accepts old positive safe-integer versions from legacy callers.
+
+Registered reads go through the existing adapter service with `source:'agent'`, the actual turn principal, host-pinned input and final current admission after secret awaits. An explicit tool read invokes at most one initial provider page: no collector, import pass, receipt publication or cursor advance. `firstPageOfPass:true` is host-owned and supplied only when declared. More pages/partial coverage/response bounds yield `next:null` with `truncated:true`; they do not grant the provider cursor. Per-turn intent promises coalesce repeated requests; uncertainty never authorizes another execute or automatic status lookup. The current public-schema projection supports the reviewed F9 shape; an unsupported provider schema is unavailable.
+
+The catalog also carries a private synchronous publication lease across the outer Core await. A reproduced late-revoke control initially returned stale ready data; it now returns unavailable. The final check covers current membership/access/physical roots, saved source/receipt and connection generations. Actual tool dispatch/disclosure performs the full physical source checks again.
+
+## Independent components used unchanged
+
+| Component | Passed source | Report SHA-256 |
+| --- | --- | --- |
+| Retained reader, closed nested proofs, bounded metadata/body phases | `31be6e6` | `CF9114CED3D585C8A078966371A5A9C3994BC9FBA79598957C0465B5491130B0` |
+| Read JSON address/enum guards | `b5e3cf8` | `1323E38F12939549C4BF945F0750D85FA8773F953AFFFF8B7E64557B92381B36` |
+| Exact rule-version compatibility | `1c8c53b` | `88961E567D242B75E84BD11CFE6535C0CA1A544BC0AD9D385D44BD42808007EC` |
+| Source-selector limit/index correction | `ddc18f8` | `C89A1443D2E03F960AAD4ACE7CF76363B3F7096FE72B208BCF6B413609286B4D` |
+| Native admission reason discriminator | `036a57d` | `CA86CC0826B8B1A52B1741EAC2C671A19CDFE990786D337B65AF651F4302F7BD` |
+| Shared17 exact physical/committed site subtree proof | `a3850c2` | `16EA8FFB3AEBD6180F584097D5CA8A0874D71F7101986538C10367706028EA5C` |
+
+These reports are under `D:/codex-evidence/` in their corresponding SOURCE directories. Retained-reader and picker production files match their passed source exactly. The shared17 union required a small renderer integration check: the job-task resolver now explicitly requires identity version1. A site identity with matching extra job fields is refused. Site host dispatch/terminal composition is still separate; no site task was started by this candidate.
+
+## Scoped evidence and limits
+
+Evidence directory: `D:/codex-evidence/accept09-common-a41-36-author/`.
+
+- `common-agent-final.tap`: 34/34 focused JSON/turn/queue/final-admission/HTTP/GUI controls. It includes actual Core send → actual chat answer lifecycle → private Core bearer → real local HTTP; its runner and source fixture are injected, so this is not a paid Codex or Native read.
+- `host-rule-versions.tap` and `catalog-publication-green.tap`: real same-profile SQLite receipt writer/retained/queue owner with actual host, turn registry and JSON leaf; three exact rule versions plus the late publication control pass. Qualification/account/process boundaries are trusted synthetic fixtures. One coalesced explicit adapter read, zero import/checkpoint mutations.
+- `chat-source-gui.tap`: 11/11 source-picker ReactDOM/real SchemaForm plus parent hook/actual ChatScreen VM controls. The 512-choice control reads 1024 source IDs, compared with the preserved rejected 525312-read implementation.
+- `common-ipc-navigation.tap`: 7/7. Actual main capture code in VM rejects a replaced host before ready and before reply, clears timers, and refuses stopping/missing hosts. Actual utility handler runs in a local Node child with an injected Core class and verifies private request forwarding and fixed error normalization. The five job-task navigation controls include version discrimination. No actual Electron window or utility process is claimed.
+- Core production/test and app main/web/test types pass. Combined renderer types first caught the new site union at the job-task resolver; the explicit version guard resolves that integration error. Scoped lint/format and diff checks pass. Six preserved 06/11/09 method bodies still match the qualified parent ASTs (`final-merge-methods.json`). Earlier merge controls remain unchanged evidence, not rerun Native proof.
+
+Whole-composition independent SOURCE is pending. Actual Codex MCP invocation, GUI/visual acceptance, full-stage audit and later build require their separate gates. The frozen Native application attempts remain unknown/held: `startSent:false` is never absence, stop confirmation or retry permission. No old intent, consent, execute or receiver data was edited. Live HH/mail/account integration and full ACCEPT-09 remain open. The previously observed 9–16s workspace timings on the Native profile have not been attributed or remeasured on this candidate; a bounded copy-profile timing control remains to be reviewed before running it. Stage15 is deferred.
