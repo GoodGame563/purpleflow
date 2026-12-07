@@ -275,7 +275,7 @@ test('launcher waits for window and preload; validation failure closes exactly o
       },
       evaluate: async () => {
         calls.push('validation');
-        return { profile, packaged: false, windows: [{ visible: failure === 'validation', focused: false }] };
+        return { profile, packaged: false, windows: [{ visible: failure === 'validation', focused: false, offscreen: true }] };
       },
       close: async () => {
         calls.push('closed');
@@ -306,6 +306,7 @@ test('launcher waits for window and preload; validation failure closes exactly o
     assert.equal(calls.filter((call) => call === 'closed').length, failure ? 1 : 0);
     assert.equal(launchedEnv.NODE_OPTIONS, undefined);
     assert.equal(launchedEnv.CODEX_HOME, undefined);
+    assert.equal(launchedEnv.PURPLEFLOW_E2E_OFFSCREEN, '1');
     assert.equal(launchedEnv.HOME, 'C:/Users/synthetic');
   }
 });

@@ -7,14 +7,14 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
 export const pins = Object.freeze({
-  build: 'D:/CodexAcceptance/h06-api-hidden-build-220ad98',
-  seal: 'a947b45574082fb522a1df619a5fead4813605cb50709cff20ee7357ea4ebe22',
+  build: 'D:/CodexAcceptance/h09-h11-build-ef75c57',
+  seal: 'dce328e9075f9c3ba018552a74d1aa81f178317da8c1d4617b6af51d1721ffcd',
   fixture: 'D:/CodexAcceptance/f9-writer-aligned-20b715-r2/package',
   digest: '531b8d0f7ab4eb0648f5032f308d29b6bc17f0012b3110adfede926e22a0adec',
   node: 'C:/Users/radio/.codex/tools/node-v22.23.5-win-x64/node.exe',
   cli: 'C:/Users/radio/AppData/Local/OpenAI/Codex/bin/45e749ac65b97f3a/codex.exe',
   cliSha: '6c6b97a54db72d435dad217f7a428add2b40318f4cb077409ad1945bd7923541',
-  root: 'D:/CodexAcceptance/accept09-selected-mcp-220ad98-qa1',
+  root: 'D:/CodexAcceptance/accept09-selected-mcp-ef75c57-qa3',
 });
 const operations = ['search', 'read-recruiter-messages', 'read-mail'];
 const collections = ['vacancy', 'recruiter-message', 'mail', 'queue', 'rules'];
@@ -42,7 +42,7 @@ export function checkOnly() {
   assert.ok(manifest.operations.every((op) => op.access === 'read'));
   assert.deepEqual(manifest.secretNames, []);
   assert.equal(fs.existsSync(pins.root), false, 'Fresh QA root is already present; do not overwrite or pick another automatically');
-  return { state: 'plan-only-pins-pass', root: pins.root, artifacts: 1313, electron: 0, core: 0, native: 0, model: 0 };
+  return { state: 'plan-only-pins-pass', root: pins.root, artifacts: 1316, electron: 0, core: 0, native: 0, model: 0 };
 }
 
 // Reuse the stock hidden launcher shape; called only by a separately reviewed Root-GO harness.
@@ -73,6 +73,7 @@ export async function launchHidden(profile) {
     PURPLEFLOW_USER_DATA: profile,
     PURPLEFLOW_HIDDEN: '1',
     PURPLEFLOW_E2E_NATIVE_BACKGROUND: '1',
+    PURPLEFLOW_E2E_OFFSCREEN: '1',
     PURPLEFLOW_MUTE: '1',
     PURPLEFLOW_CHAT_BROWSER: 'off',
     TEMP: path.join(pins.root, 'temp'),
@@ -89,11 +90,15 @@ export async function launchHidden(profile) {
     const state = await app.evaluate(({ app, BrowserWindow }) => ({
       profile: app.getPath('userData'),
       packaged: app.isPackaged,
-      windows: BrowserWindow.getAllWindows().map((w) => ({ visible: w.isVisible(), focused: w.isFocused() })),
+      windows: BrowserWindow.getAllWindows().map((w) => ({
+        visible: w.isVisible(),
+        focused: w.isFocused(),
+        offscreen: w.webContents.isOffscreen(),
+      })),
     }));
     assert.equal(path.resolve(state.profile), path.resolve(profile));
     assert.equal(state.packaged, false);
-    assert.ok(state.windows.length > 0 && state.windows.every((w) => !w.visible && !w.focused));
+    assert.ok(state.windows.length > 0 && state.windows.every((w) => !w.visible && !w.focused && w.offscreen === true));
     return { app, page };
   } catch (error) {
     try {
