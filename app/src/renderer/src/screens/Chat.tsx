@@ -38,6 +38,8 @@ import { DictationButton } from '../components/Dictation';
 import { TitleSkeleton, useTypedTitle } from '../components/ChatTitle';
 import { insertDictation } from '../lib/wav';
 import { bridge, cleanErr } from '../lib/api';
+import { useChatJobSources } from '../lib/useChatJobSources';
+import { ChatJobSources, jobChatReadSelectionCurrent } from './ChatJobSources';
 
 const SUGGEST_PROJECT = ['Как устроен этот проект?', 'Где обрабатываются ошибки API?', 'Найди и поправь опечатки в README'];
 const SUGGEST_FREE = ['Объясни разницу между rebase и merge', 'Напиши регулярку для email', 'Набросай SQL-миграцию для таблицы заказов'];
@@ -81,7 +83,8 @@ export function ChatScreen({
 }) {
   const { state, go } = useStore();
   const settings = state.settings;
-  const [chat, setChat] = useState<ChatFile | null>(null);
+  const [loadedChat, setChat] = useState<ChatFile | null>(null);
+  const chat = loadedChat?.id === chatId ? loadedChat : null;
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(Boolean(chatId));
   // Черновик нового чата: проект, агент, модель и правки до первого сообщения.
@@ -156,6 +159,7 @@ export function ChatScreen({
   }, []);
 
   useEffect(() => {
+    setLoading(Boolean(chatId));
     if (!chatId) return;
     let alive = true;
     bridge.core
@@ -168,7 +172,12 @@ export function ChatScreen({
           setBusy(r.busy);
         } else setError('Чат не найден — возможно, его удалили.');
       })
-      .catch((e) => setError(cleanErr(e)));
+      .catch((e) => {
+        if (alive) {
+          setLoading(false);
+          setError(cleanErr(e));
+        }
+      });
     const off = onCoreEvent((e) => {
       if (e.type === 'chat.updated' && e.chat.id === chatId) {
         setChat(e.chat);
@@ -263,6 +272,51 @@ export function ChatScreen({
   const raw = chat ?? draft;
   const conf = enabled.includes(raw.agent) ? raw : { ...raw, agent: enabled[0], model: '' };
   const access = accessOf(conf);
+  const sourceUi =
+    !embedded &&
+    layout === 'full' &&
+    conf.agent === 'codex' &&
+    raw.agent === 'codex' &&
+    Boolean(chat ? chat.projectPath : draft.projectPath);
+  const composerKey = JSON.stringify([chatId ?? null, chat ? chat.projectPath : draft.projectPath, conf.agent]);
+  const composerScope = useRef({ key: composerKey, epoch: 0 });
+  if (composerScope.current.key !== composerKey) composerScope.current = { key: composerKey, epoch: composerScope.current.epoch + 1 };
+  const composerAlive = useRef(true);
+  useEffect(() => {
+    composerAlive.current = true;
+    return () => {
+      composerAlive.current = false;
+    };
+  }, []);
+  const draftCreation = JSON.stringify([composerKey, draft, draftDirs]);
+  const currentDraftCreation = useRef(draftCreation);
+  currentDraftCreation.current = draftCreation;
+  const [creatingSourceChat, setCreatingSourceChat] = useState(false);
+  const jobSources = useChatJobSources(
+    sourceUi && chat?.agent === 'codex' ? composerKey : null,
+    busy || creatingSourceChat,
+    () => {
+      if (!chat) throw new Error('Сначала создайте чат.');
+      return bridge.core.getChatJobReadCatalog(chat.id);
+    },
+    (catalog, value) => (!value || value.sources.length <= 8) && jobChatReadSelectionCurrent(catalog, value),
+  );
+  const createSourceChat = async () => {
+    if (chatId || opening.current || creatingSourceChat || !sourceUi) return;
+    const epoch = composerScope.current.epoch;
+    opening.current = true;
+    setCreatingSourceChat(true);
+    try {
+      const created = await bridge.core.createChat(draftDirs.length ? { ...draft, dirs: draftDirs } : draft);
+      if (composerAlive.current && composerScope.current.epoch === epoch && currentDraftCreation.current === draftCreation)
+        go({ name: 'chat', chatId: created.id });
+    } catch (error) {
+      if (composerAlive.current && composerScope.current.epoch === epoch) setError(cleanErr(error));
+    } finally {
+      opening.current = false;
+      if (composerAlive.current) setCreatingSourceChat(false);
+    }
+  };
   const setConf = async (patch: Partial<Pick<ChatFile, 'agent' | 'model' | 'effort' | 'edits' | 'fullAccess'>>) => {
     setError(null);
     if (!chat) return setDraft((d) => ({ ...d, ...patch, ...(patch.agent && patch.model === undefined ? { model: '' } : {}) }));
@@ -297,29 +351,41 @@ export function ChatScreen({
   const sending = useRef(false);
   const send = async (override?: string) => {
     const t = (override ?? text).trim();
-    if ((!t && !files.length) || sending.current) return;
+    if ((!t && !files.length) || sending.current || creatingSourceChat || (chatId && !chat)) return;
+    const epoch = composerScope.current.epoch;
+    let sourceTurn: ReturnType<typeof jobSources.beginSend> | undefined;
+    let sent = false;
     sending.current = true;
     setError(null);
     stick.current = true;
     try {
+      sourceTurn = jobSources.beginSend();
       const attachments = await Promise.all(
         files.map(async (f) => ({ name: f.file.name || 'screenshot.png', data: new Uint8Array(await f.file.arrayBuffer()) })),
       );
+      sourceTurn.assertCurrent();
+      if (!composerAlive.current || composerScope.current.epoch !== epoch) throw new Error('Чат изменился во время подготовки сообщения.');
       let id = chat?.id;
       if (!id) {
         const created = await bridge.core.createChat(draftDirs.length ? { ...draft, dirs: draftDirs } : draft);
         id = created.id;
       }
+      sourceTurn.assertCurrent();
+      if (!composerAlive.current || composerScope.current.epoch !== epoch) throw new Error('Чат изменился во время подготовки сообщения.');
       // Элементы страницы: в поле — чипы, агенту — полные описания в конце сообщения.
       const said = expandPicks(t);
-      await bridge.core.sendChat(id, said, attachments);
-      setText('');
+      await bridge.core.sendChat(id, said, attachments, sourceTurn.selection);
+      sent = true;
+      if (!composerAlive.current || composerScope.current.epoch !== epoch) return;
+      if (override === undefined) setText((current) => (current === text ? '' : current));
       for (const f of files) if (f.url) URL.revokeObjectURL(f.url);
-      setFiles([]);
+      const sentFiles = new Set(files.map((file) => file.id));
+      setFiles((current) => current.filter((file) => !sentFiles.has(file.id)));
       if (!chat) go({ name: 'chat', chatId: id });
     } catch (e) {
-      setError(cleanErr(e));
+      if (composerAlive.current && composerScope.current.epoch === epoch) setError(cleanErr(e));
     } finally {
+      sourceTurn?.finish(sent);
       sending.current = false;
     }
   };
@@ -561,6 +627,33 @@ export function ChatScreen({
 
           <div className="chat-compose-wrap" ref={composeWrap} hidden={layout === 'feed'}>
             {error && <p className="chat-error">{error}</p>}
+            {sourceUi && (
+              <details className="harness-wrap">
+                <summary>Данные поиска работы для этого запроса</summary>
+                {chat ? (
+                  <>
+                    <ChatJobSources
+                      catalog={jobSources.catalog}
+                      value={jobSources.value}
+                      loading={jobSources.loading}
+                      disabled={busy || creatingSourceChat || jobSources.locked}
+                      onChange={jobSources.change}
+                      onRefresh={() => void jobSources.refresh()}
+                    />
+                    {jobSources.value && jobSources.value.sources.length > 8 && (
+                      <p role="alert">Для одного запроса можно выбрать до восьми источников. Снимите лишние источники перед отправкой.</p>
+                    )}
+                  </>
+                ) : (
+                  <div className="adapter-panel">
+                    <p>Создайте чат для выбора источников. Сообщение и вложения останутся в поле ввода.</p>
+                    <Button type="button" disabled={Boolean(chatId) || creatingSourceChat} onClick={() => void createSourceChat()}>
+                      Создать чат для выбора источников
+                    </Button>
+                  </div>
+                )}
+              </details>
+            )}
             <form
               className={`chat-compose ${pill ? 'is-pill' : ''}`}
               onSubmit={(e) => {
@@ -787,7 +880,7 @@ export function ChatScreen({
                     <button
                       type="submit"
                       className="chat-send"
-                      disabled={!text.trim() && !files.length}
+                      disabled={(!text.trim() && !files.length) || jobSources.blocked || creatingSourceChat || Boolean(chatId && !chat)}
                       aria-label={busy ? 'В очередь: уйдёт после ответа' : 'Отправить'}
                       title={busy ? 'В очередь: уйдёт после ответа' : undefined}
                     >
