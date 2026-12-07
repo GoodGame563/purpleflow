@@ -96,6 +96,51 @@ test('Stop during async source capture cannot publish a late bearer', async () =
   finish(captured());
   await assert.rejects(pending, /JOB_AGENT_TURN_UNAVAILABLE/);
 });
+test('the captured final admission refuses expiry or exact binding close while an adapter waits', async () => {
+  for (const boundary of ['expiry', 'close']) {
+    let now = 0,
+      effects = 0,
+      release!: () => void;
+    const gate = new Promise<void>((done) => (release = done));
+    const turns = new JobAgentTurns({
+      endpoint: () => 'http://127.0.0.1:1234/mcp/jobs',
+      now: () => now,
+      capture: async (input) => {
+        const result = captured(input.assertCurrent);
+        result.ports.adapterRead = async () => {
+          await gate; // Injected secret/READY wait. No real process or adapter is issued.
+          input.assertCurrent();
+          effects++;
+          return { protocol: 1, ok: false, code: 'unavailable' };
+        };
+        return result;
+      },
+    });
+    const binding = await turns.begin(request());
+    const pending = turns.read(
+      binding.env[JOB_AGENT_TOKEN_ENV],
+      JSON.stringify({ action: 'adapter-read', operationRef: 'read', intent: 'one' }),
+    );
+    if (boundary === 'expiry') now = 4 * 60 * 60_000;
+    else binding.close();
+    release();
+    assert.deepEqual(await pending, { ok: false, code: 'unknown', intent: 'one' });
+    assert.equal(effects, 0, `${boundary} must deny the final captured admission, not only hide its late result`);
+  }
+});
+test('the single absolute deadline also bounds asynchronous initial source capture', async () => {
+  let now = 0,
+    finish!: (value: JobAgentTurnCapture) => void;
+  const turns = new JobAgentTurns({
+    endpoint: () => 'http://127.0.0.1:1234/mcp/jobs',
+    now: () => now,
+    capture: () => new Promise((done) => (finish = done)),
+  });
+  const beginning = turns.begin(request());
+  now = 4 * 60 * 60_000;
+  finish(captured());
+  await assert.rejects(beginning, /JOB_AGENT_TURN_UNAVAILABLE/);
+});
 test('late read revocation is forbidden; late issued read is unknown with no follow-up call', async () => {
   let finish!: (value: unknown) => void;
   let calls = 0;

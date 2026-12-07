@@ -71,29 +71,37 @@ export class JobAgentTurns {
     if (this.closed || !url || !request.chatId || !request.answerId || !request.projectPath) return denied();
     this.revokeChat(request.chatId);
     const generation = this.generation(request.chatId);
+    const expires = this.now() + MAX_TURN_MS;
+    let retired = false;
     const assertCurrent = () => {
-      if (this.closed || this.generation(request.chatId) !== generation) return denied();
+      if (this.closed || retired || this.now() >= expires || this.generation(request.chatId) !== generation) return denied();
       assertSync(request.assertCurrent);
     };
     assertCurrent();
-    const capture = await this.ports.capture({ ...request, assertCurrent });
-    assertCurrent();
-    const token = randomBytes(32).toString('base64url');
-    const grant: Grant = { request, capture, expires: this.now() + MAX_TURN_MS, generation };
-    this.assertCapture(grant);
-    this.grants.set(token, grant);
-    return {
-      mcp: { name: JOB_AGENT_MCP, url, tools: ['jobs_read'], bearerTokenEnv: JOB_AGENT_TOKEN_ENV },
-      env: Object.freeze({ [JOB_AGENT_TOKEN_ENV]: token }),
-      instructions: capture.instructions,
-      assertCurrent: () => {
-        this.assertCapture(grant);
-        if (this.grants.get(token) !== grant) return denied();
-      },
-      close: () => {
-        if (this.grants.get(token) === grant) this.grants.delete(token);
-      },
-    };
+    try {
+      const capture = await this.ports.capture({ ...request, assertCurrent });
+      assertCurrent();
+      const token = randomBytes(32).toString('base64url');
+      const grant: Grant = { request, capture, expires, generation };
+      this.assertCapture(grant);
+      this.grants.set(token, grant);
+      return {
+        mcp: { name: JOB_AGENT_MCP, url, tools: ['jobs_read'], bearerTokenEnv: JOB_AGENT_TOKEN_ENV },
+        env: Object.freeze({ [JOB_AGENT_TOKEN_ENV]: token }),
+        instructions: capture.instructions,
+        assertCurrent: () => {
+          this.assertCapture(grant);
+          if (this.grants.get(token) !== grant) return denied();
+        },
+        close: () => {
+          retired = true;
+          if (this.grants.get(token) === grant) this.grants.delete(token);
+        },
+      };
+    } catch (error) {
+      retired = true;
+      throw error;
+    }
   }
   private assertGrant(grant: Grant): void {
     if (this.closed || this.generation(grant.request.chatId) !== grant.generation || this.now() >= grant.expires) return denied();
