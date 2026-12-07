@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import { resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { performance } from 'node:perf_hooks';
 import { ownerBinaryMatches, type OwnedLaunch } from './windows-receipts.js';
 import { ownerOsCode, projectOwnerDiagnostic, type OwnerDiagnostic } from './owner-diagnostic.js';
 
@@ -578,14 +579,14 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
   options.signal?.addEventListener('abort', stop, { once: true });
   if (options.signal?.aborted) stop();
   const overallBudget = READY_TIMEOUT_MS + (pinnedOwned ? ADMISSION_TIMEOUT_MS : 0) + options.timeoutMs + CLEANUP_TIMEOUT_MS;
-  const overallDeadline = Date.now() + overallBudget;
+  const overallDeadline = performance.now() + overallBudget;
   const overallTimer = setTimeout(() => {
     outerDeadlineExpired = true;
     if (!child.killed) child.kill();
   }, overallBudget);
   try {
     diagnostic.phase = 'ready';
-    const readyDeadline = Date.now() + READY_TIMEOUT_MS;
+    const readyDeadline = performance.now() + READY_TIMEOUT_MS;
     const readyHeader = await readWithin(reader, 5, READY_TIMEOUT_MS, () => {
       if (!child.killed) child.kill();
     });
@@ -595,7 +596,7 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
       throw ownerFailure('OWNER_READY_TIMEOUT');
     }
     if (readyHeader[0] !== READY || readyHeader.readUInt32LE(1) !== 1) throw ownerFailure('OWNER_NOT_READY');
-    const readyVersion = await readWithin(reader, 1, Math.max(0, readyDeadline - Date.now()), () => {
+    const readyVersion = await readWithin(reader, 1, Math.max(0, readyDeadline - performance.now()), () => {
       if (!child.killed) child.kill();
     });
     if (!readyVersion) {
@@ -604,7 +605,7 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
     }
     if (readyVersion[0] !== 1) throw ownerFailure('OWNER_NOT_READY');
     // Buffered bytes can win readWithin(0); only a complete, timely READY admits the callback.
-    const readyAt = Date.now();
+    const readyAt = performance.now();
     if (readyAt >= readyDeadline) throw ownerFailure('OWNER_READY_TIMEOUT');
     const admissionDeadline = readyAt + ADMISSION_TIMEOUT_MS;
     if (helperRegistrationFailed) throw ownerFailure('OWNER_UNAVAILABLE');
@@ -622,7 +623,7 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
         throw ownerFailure('OWNER_UNAVAILABLE');
       }
       if (options.signal?.aborted) throw ownerFailure('OWNER_ABORTED');
-      if (Date.now() >= admissionDeadline) {
+      if (performance.now() >= admissionDeadline) {
         diagnostic.reason ??= 'admission-deadline';
         throw ownerFailure('OWNER_UNAVAILABLE');
       }
@@ -681,7 +682,7 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
         throw ownerFailure('OWNER_UNAVAILABLE');
       }
       // Synchronous guards can outlive a timer callback. Bound the last hash as well as beforeSpawn.
-      const admittedAt = Date.now();
+      const admittedAt = performance.now();
       if (admittedAt >= admissionDeadline || admittedAt >= overallDeadline) {
         diagnostic.reason ??= 'admission-deadline';
         throw ownerFailure('OWNER_UNAVAILABLE');
@@ -706,7 +707,7 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
     }
 
     diagnostic.phase = 'running';
-    const remainingOverall = () => Math.max(0, overallDeadline - Date.now());
+    const remainingOverall = () => Math.max(0, overallDeadline - performance.now());
     while (true) {
       const header = await readWithin(reader, 5, remainingOverall(), () => {
         outerDeadlineExpired = true;
@@ -771,8 +772,8 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
       }
       diagnostic.phase = 'terminal';
       const done = parseDone(payload, requestId, pinnedOwned !== undefined);
-      const terminalDeadline = Math.min(Date.now() + 1000, overallDeadline);
-      const remaining = () => Math.max(0, terminalDeadline - Date.now());
+      const terminalDeadline = Math.min(performance.now() + 1000, overallDeadline);
+      const remaining = () => Math.max(0, terminalDeadline - performance.now());
       const eof = await settleWithin(reader.read(1), remaining(), () => {
         if (!child.killed) child.kill();
       });
@@ -784,7 +785,7 @@ async function runWindowsOwnedInternal(options: OwnedProcessOptions, diagnostic:
       if (closed.timedOut) throw ownerFailure('OWNER_TERMINAL_TIMEOUT');
       const expectedHelperExit = done.errorCode ? 2 : 0;
       if (closed.value.signal !== null || closed.value.code !== expectedHelperExit) throw ownerFailure('OWNER_HELPER_EXIT_FAILED');
-      if (outerDeadlineExpired || Date.now() > overallDeadline) throw ownerFailure('OWNER_OUTER_DEADLINE');
+      if (outerDeadlineExpired || performance.now() > overallDeadline) throw ownerFailure('OWNER_OUTER_DEADLINE');
       const errorCode = done.errorCode ?? (callbackFailed ? 'OWNER_CALLBACK_FAILED' : undefined);
       resolved = true;
       return {

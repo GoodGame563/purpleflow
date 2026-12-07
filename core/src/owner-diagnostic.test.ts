@@ -107,11 +107,13 @@ function admissionFixture(mode: string, beforeSpawn?: () => unknown, output?: ()
     clockReads = 0,
     callbackCalls = 0,
     clock = 0,
+    wallOffset = 0,
     starts = 0;
   const f = modules(() => {
     child.stdout.write(Buffer.from([4, 1, 0, 0, 0]));
     queueMicrotask(() => {
-      clock = mode === 'late-ready' ? 5000 : 4800;
+      clock = mode === 'late-ready' || mode === 'wall-back-ready' ? 5000 : 4800;
+      if (mode === 'wall-back-ready') wallOffset = -60000;
       events.push({ event: 'ready', at: clock });
       child.stdout.write(Buffer.from([1]));
     });
@@ -145,15 +147,20 @@ function admissionFixture(mode: string, beforeSpawn?: () => unknown, output?: ()
       if (binaryCalls === 3 && mode === 'hash-deadline') clock = 9800;
       if (binaryCalls === 3 && mode === 'abort-final-hash') controller.abort();
       if (binaryCalls === 3 && mode === 'delayed-admission') clock = 6200;
+      if (binaryCalls === 3 && mode === 'wall-back-hash') {
+        clock = 9800;
+        wallOffset = -60000;
+      }
       return !((mode === 'binary-before' && binaryCalls === 2) || (mode === 'binary-after' && binaryCalls === 3));
     },
   });
   f.context.Date = class extends Date {
     static now() {
       clockReads++;
-      return clock;
+      return clock + wallOffset;
     }
   };
+  f.overrides.set('node:perf_hooks', { performance: { now: () => clock } });
   const owned = {
     binary: { exe: 'D:\\synthetic\\owner.exe', sha256: 'a'.repeat(64) },
     target: { root: receiptRoot, ref },
@@ -167,6 +174,11 @@ function admissionFixture(mode: string, beforeSpawn?: () => unknown, output?: ()
       if (mode === 'binding') owned.target.ref.ownerId = randomUUID();
       if (mode === 'cwd') input.cwd = 'D:\\changed';
       if (mode === 'admission-deadline') clock = 9800;
+      if (mode === 'wall-back-callback') {
+        clock = 9800;
+        wallOffset = -60000;
+      }
+      if (mode === 'wall-forward') wallOffset = 60000;
       if (mode === 'abort-callback') controller.abort();
     },
   };
@@ -317,6 +329,25 @@ test('ordinary unowned helper retains its original outer budget', async () => {
   assert.equal(f.observed().callbackCalls, 0);
   assert.equal(f.observed().timerBudgets[0], 10100);
 });
+
+for (const mode of ['wall-back-ready', 'wall-back-callback', 'wall-back-hash', 'wall-forward']) {
+  test(`finite elapsed budget is independent of system wall-clock jumps: ${mode}`, async () => {
+    const f = admissionFixture(mode);
+    if (mode === 'wall-forward') {
+      assert.equal((await f.owner.runWindowsOwned(f.input)).localStop, 'verified');
+      assert.equal(f.observed().starts, 1);
+    } else {
+      await assert.rejects(f.owner.runWindowsOwned(f.input), (error: unknown) => {
+        const failure = error as { code: string; ownerDiagnostic: OwnerDiagnostic };
+        assert.equal(failure.code, mode === 'wall-back-ready' ? 'OWNER_READY_TIMEOUT' : 'OWNER_UNAVAILABLE');
+        assert.equal(failure.ownerDiagnostic.reason, mode === 'wall-back-ready' ? undefined : 'admission-deadline');
+        return true;
+      });
+      assert.equal(f.observed().starts, 0);
+      assert.equal(f.observed().callbackCalls, mode === 'wall-back-ready' ? 0 : 1);
+    }
+  });
+}
 
 test('public Core and real installed-package admission retain authority through delayed virtual READY', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-core-admission-'));
