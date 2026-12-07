@@ -424,6 +424,23 @@ async function inspect(app, page, checked, cycle) {
     if (item.state === 'unknown') assert.ok(text.includes('Следующее действие:'), `Manual/recovery reason ${item.id}`);
     for (const required of item.requiredText) assert.ok(text.includes(required), `Missing guidance ${item.id}: ${required}`);
     for (const forbidden of item.forbiddenText) assert.equal(text.includes(forbidden), false, `Wrong guidance ${item.id}`);
+    if (['no-status', 'revoked', 'unavailable'].includes(item.id)) {
+      if (item.id === 'unavailable') {
+        const connection = connections.find((candidate) => candidate.record.connectionId === row.call.connectionId);
+        assert.ok(
+          connection?.record.trusted &&
+            !connection.record.revoked &&
+            connection.record.revision === row.call.revision &&
+            connection.manifest.operations.some((operation) => operation.id === row.call.operation && operation.status === true),
+          'Positive reconciliation control needs a current connection with status support',
+        );
+      }
+      assert.equal(
+        await article.getByRole('button', { name: 'Сверить статус', exact: true }).isDisabled(),
+        item.id !== 'unavailable',
+        `Reconcile button availability: ${item.id}`,
+      );
+    }
     if (item.state === 'ask') {
       assert.deepEqual(
         JSON.parse(await article.getByLabel(`Точный вход запроса ${item.key}`, { exact: true }).innerText()),
