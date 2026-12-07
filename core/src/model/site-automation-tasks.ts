@@ -22,6 +22,8 @@ export interface SiteTaskIdentity {
   readonly requestHash: string;
   readonly authorityHash: string;
 }
+/** The existing engine assignment seam remains create-only even when private history adds repair. */
+export type SiteCreateTaskIdentity = Extract<SiteTaskIdentity, { purpose: 'create' }>;
 export interface SiteTaskClaim {
   readonly version: 1;
   readonly input: SiteTaskInput;
