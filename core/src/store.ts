@@ -4,7 +4,7 @@ import { migrateRun } from './migrate.js';
 import { trace } from './trace.js';
 import type { ManagerMessage, ProjectConfig, RunFile, RunSummary } from './types.js';
 import { runProcessGroups } from './run-processes.js';
-import { JobSourceRunError, parseJobSourceRunIdentity } from './services/job-source-run.js';
+import { JobSourceRunError, parseSourcePackageRunIdentity } from './services/job-source-run.js';
 
 interface IndexEntry {
   id: string;
@@ -95,7 +95,7 @@ export class RunStore {
     const protectedSource = entry?.sourcePackage || (previous.state === 'found' && previous.run.sourcePackage);
     if (run.sourcePackage || protectedSource) {
       try {
-        const identity = parseJobSourceRunIdentity(run.sourcePackage);
+        const identity = parseSourcePackageRunIdentity(run.sourcePackage);
         if (run.mode !== 'task' || run.workspace !== 'worktree' || !path.isAbsolute(run.projectPath) || !path.isAbsolute(run.worktreePath))
           throw new Error('invalid');
         if (previous.state === 'corrupt' || (protectedSource && previous.state !== 'found') || (entry && previous.state === 'missing'))
@@ -105,7 +105,7 @@ export class RunStore {
           const normalized = (value: string) => (process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value));
           if (
             !old.sourcePackage ||
-            JSON.stringify(parseJobSourceRunIdentity(old.sourcePackage)) !== JSON.stringify(identity) ||
+            JSON.stringify(parseSourcePackageRunIdentity(old.sourcePackage)) !== JSON.stringify(identity) ||
             old.mode !== run.mode ||
             old.workspace !== run.workspace ||
             normalized(old.projectPath) !== normalized(run.projectPath) ||
@@ -261,7 +261,7 @@ export class RunStore {
       )
         return { state: 'corrupt' };
       if (raw.sourcePackage !== undefined) {
-        parseJobSourceRunIdentity(raw.sourcePackage);
+        parseSourcePackageRunIdentity(raw.sourcePackage);
         if (raw.mode !== 'task' || raw.workspace !== 'worktree') return { state: 'corrupt' };
       }
       return { state: 'found', run: raw as RunFile };

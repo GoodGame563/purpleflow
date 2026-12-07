@@ -32,8 +32,13 @@ import { stageVisual } from './stages/visual.js';
 import { traced } from './trace.js';
 import type { AgentKind, Efforts, GateId, ReviewTarget, Role, RunFile, StartRunInput } from './types.js';
 import { DEFAULT_AGENTS, effortFor, enabledAgent } from './types.js';
-import type { JobSourceRunStart } from './model/job-search-source-run.js';
-import { JobSourceRunError, parseJobSourceRunStart, assertJobSourceRunAuthority, sameJobSourceRun } from './services/job-source-run.js';
+import type { SourcePackageRunStart } from './model/source-package-run.js';
+import {
+  JobSourceRunError,
+  parseSourcePackageRunStart,
+  assertJobSourceRunAuthority,
+  sameSourcePackageRun,
+} from './services/job-source-run.js';
 
 /** Synchronous final source/member admission; generic runs do not acquire a new dependency. */
 function assertSourcePackage(k: Kernel, run: RunFile, phase?: 'initial-save'): void {
@@ -92,15 +97,15 @@ export async function recover(k: Kernel): Promise<void> {
   void pump(k);
 }
 
-export async function start(k: Kernel, input: StartRunInput, source?: JobSourceRunStart): Promise<string> {
-  const sourceStart = source === undefined ? undefined : parseJobSourceRunStart(source);
+export async function start(k: Kernel, input: StartRunInput, source?: SourcePackageRunStart): Promise<string> {
+  const sourceStart = source === undefined ? undefined : parseSourcePackageRunStart(source);
   if (sourceStart) {
     if (input.mode !== 'task' || input.workspace !== 'worktree') throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
     const previous = k.store.readProfileRun(sourceStart.id);
     if (previous.state === 'corrupt') throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
     if (previous.state === 'missing' && k.store.hasKnownRun(sourceStart.id)) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
     if (previous.state === 'found') {
-      if (!sameJobSourceRun(previous.run, sourceStart, input.projectPath)) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+      if (!sameSourcePackageRun(previous.run, sourceStart, input.projectPath)) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
       // Discovery never restarts a previously assigned task, even if its status is stopped.
       return sourceStart.id;
     }
@@ -253,7 +258,7 @@ export async function start(k: Kernel, input: StartRunInput, source?: JobSourceR
     if (previous.state === 'corrupt') throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
     if (previous.state === 'missing' && k.store.hasKnownRun(sourceStart.id)) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
     if (previous.state === 'found') {
-      if (!sameJobSourceRun(previous.run, sourceStart, repo)) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+      if (!sameSourcePackageRun(previous.run, sourceStart, repo)) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
       return sourceStart.id;
     }
   }
