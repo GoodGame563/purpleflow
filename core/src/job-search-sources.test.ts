@@ -394,6 +394,49 @@ test('agent retained metadata refuses every corrupt paired admission or pinned s
   }
 });
 
+test('agent retained receipt digests require both 64 characters and 64 bytes, rejecting NUL before any body', () => {
+  const { journal, claim } = fixture(),
+    f = setup(journal),
+    bound = context(claim);
+  for (const cursor of ['first', 'second']) f.service.commitPage(f.service.preparePage(bound), page([vacancy()], cursor));
+  const db = dbOf(journal),
+    observed = observeRetainedReads(db);
+  const reader = createSqliteJobRetainedReader(observed.db, { projectId, scopes: [{ ...scope, kind: 'vacancy' }] }, () => {});
+  const reference = { ...scope, kind: 'vacancy' as const, id: 'vacancy', version: 'r1' };
+  db.exec('PRAGMA query_only=ON');
+  assert.equal(reader.listCurrent().length, 1);
+  assert.equal(reader.get(reference)?.reference.version, 'r1');
+  for (const [table, column] of [
+    ['job_batch_receipts', 'batch_digest'],
+    ['graph_page_receipts', 'receipt_digest'],
+  ]) {
+    const where = 'WHERE run_id=? AND execution_id=? AND page_no=2';
+    const good = db.prepare(`SELECT ${column} AS digest FROM ${table} ${where}`).get(claim.runId, 'execution')!.digest;
+    assert.equal(typeof good, 'string');
+    assert.match(String(good), /^[a-f0-9]{64}$/);
+    for (const corrupt of [`${good}\u0000`, `${String(good).slice(0, 63)}\u0000`]) {
+      db.exec('PRAGMA query_only=OFF');
+      db.prepare(`UPDATE ${table} SET ${column}=? ${where}`).run(corrupt, claim.runId, 'execution');
+      db.exec('PRAGMA query_only=ON');
+      observed.batches.length = 0;
+      const before = db.prepare('SELECT total_changes() AS n').get()!.n;
+      assert.throws(() => reader.listCurrent(), /RECEIPT/);
+      assert.throws(() => reader.get(reference), /RECEIPT/);
+      assert.equal(
+        observed.batches.reduce((count, batch) => count + batch.bodies, 0),
+        0,
+      );
+      assert.equal(db.prepare('SELECT total_changes() AS n').get()!.n, before);
+    }
+    db.exec('PRAGMA query_only=OFF');
+    db.prepare(`UPDATE ${table} SET ${column}=? ${where}`).run(good, claim.runId, 'execution');
+    db.exec('PRAGMA query_only=ON');
+    assert.equal(reader.listCurrent().length, 1);
+    assert.equal(reader.get(reference)?.reference.version, 'r1');
+  }
+  assert.equal(f.calls.length, 0);
+});
+
 test('agent retained unique vacancy limit ignores repeated admissions and neighboring mail bodies, while retaining historical scope', () => {
   const other = { ...scope, accountId: 'other-account' };
   const otherStream = { ...scope, streamId: 'other-stream' };

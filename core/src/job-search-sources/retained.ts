@@ -135,8 +135,10 @@ const invalidAdmission = `MAX(CASE WHEN
   AND jp.project=$project AND jp.stream=r.stream AND jp.pass_id=br.pass_id
   AND g.stream=r.stream AND g.pass_id=br.pass_id AND g.next_cursor IS br.next_cursor
   AND g.done=(br.next_cursor IS NULL)
-  AND typeof(br.batch_digest)='text' AND length(br.batch_digest)=64 AND br.batch_digest NOT GLOB '*[^a-f0-9]*'
-  AND typeof(g.receipt_digest)='text' AND length(g.receipt_digest)=64 AND g.receipt_digest NOT GLOB '*[^a-f0-9]*'
+  AND typeof(br.batch_digest)='text' AND length(br.batch_digest)=64 AND length(CAST(br.batch_digest AS BLOB))=64
+    AND br.batch_digest NOT GLOB '*[^a-f0-9]*'
+  AND typeof(g.receipt_digest)='text' AND length(g.receipt_digest)=64 AND length(CAST(g.receipt_digest AS BLOB))=64
+    AND g.receipt_digest NOT GLOB '*[^a-f0-9]*'
   AND CASE WHEN json_valid(jp.scope_json) THEN
     json_type(jp.scope_json)='object' AND (SELECT count(*) FROM json_each(jp.scope_json))=3
     AND json_type(jp.scope_json,'$.sourceId')='text' AND json_extract(jp.scope_json,'$.sourceId')=$source
