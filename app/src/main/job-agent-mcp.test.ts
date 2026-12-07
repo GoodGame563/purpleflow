@@ -245,9 +245,12 @@ test('public Core send → actual chat answer → private Core bearer route → 
   assert.equal(fs.readFileSync(path.join(dir, 'chats', `${chat.id}.json`), 'utf8').includes(oldToken), false);
   await core.sendChat(chat.id, 'Next answer without sources');
   assert.equal(calls, 2);
-  let catalogCurrent = true;
+  let catalogCurrent = true,
+    revokeOnPrepare = true;
+  const publicationModes: (boolean | undefined)[] = [];
   const catalog = { state: 'ready', choices: [{ accountLabel: 'Must not publish after revoke' }] };
-  const assertCatalogCurrent = () => {
+  const assertCatalogCurrent = (verifyGit?: boolean) => {
+    publicationModes.push(verifyGit);
     if (!catalogCurrent) throw Error('revoked before public return');
   };
   Reflect.set(core, 'jobAgentBroker', {
@@ -256,9 +259,14 @@ test('public Core send → actual chat answer → private Core bearer route → 
       return catalog;
     },
     async prepareCatalog() {
-      queueMicrotask(() => (catalogCurrent = false));
+      if (revokeOnPrepare) queueMicrotask(() => (catalogCurrent = false));
       return { catalog, assertCurrent: assertCatalogCurrent };
     },
   });
   assert.equal((await core.getChatJobReadCatalog(chat.id)).state, 'unavailable', 'Final public publication rechecks the captured lease');
+  revokeOnPrepare = false;
+  catalogCurrent = true;
+  publicationModes.length = 0;
+  assert.equal((await core.getChatJobReadCatalog(chat.id)).state, 'ready');
+  assert.deepEqual(publicationModes, [true], 'Core performs one full Git assertion at actual catalog publication');
 });
