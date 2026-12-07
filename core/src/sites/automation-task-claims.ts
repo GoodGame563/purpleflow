@@ -2,8 +2,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import type { SiteTaskClaim, SiteTaskIdentity, SiteTaskRef } from '../model/site-automation-tasks.js';
+import type {
+  SiteTaskClaim,
+  SiteTaskIdentity,
+  SiteTaskRef,
+  SiteTaskHistoryEntry,
+  SiteTaskTerminalPorts,
+  SiteTaskTerminalRefresh,
+  SiteTerminalObservation,
+} from '../model/site-automation-tasks.js';
 import { parseUniqueJson } from '../adapters/manifest.js';
+import { ensureSiteTaskSchema } from './automation-task-schema.js';
 import {
   compileSiteTask,
   parseSiteTaskInput,
@@ -16,7 +25,15 @@ import {
   siteTaskRevision,
 } from './automation-task-plan.js';
 
-type ClaimRow = { project: string; automation: string; brief_revision: number; request_key: string; run_id: string; payload: string };
+type ClaimRow = {
+  project: string;
+  automation: string;
+  brief_revision: number;
+  request_key: string;
+  run_id: string;
+  payload: string;
+  terminal: string | null;
+};
 function identity(value: unknown): SiteTaskIdentity {
   const row = siteTaskObject(value, [
     'version',
@@ -77,14 +94,71 @@ function readClaim(row: ClaimRow): SiteTaskClaim {
     return fail('CORRUPT');
   }
 }
+function parseTerminal(value: unknown, claim: SiteTaskClaim): SiteTerminalObservation {
+  const raw = siteTaskObject(value, ['state', 'assignedRunId', 'identity', 'inputHash', 'runRecordHash', 'outcome']);
+  const assigned = identity(raw.identity);
+  if (
+    raw.state !== 'terminal' ||
+    raw.assignedRunId !== claim.assignedRunId ||
+    raw.inputHash !== claim.inputHash ||
+    JSON.stringify(assigned) !== JSON.stringify(claim.identity)
+  )
+    return fail('INVALID');
+  const outcome = raw.outcome as Record<string, unknown> | null;
+  let owned: SiteTerminalObservation['outcome'];
+  if (outcome?.kind === 'verified-package') {
+    const packageValue = siteTaskObject(outcome, ['kind', 'gitSha', 'directory', 'bundleHash', 'evidenceHash']);
+    if (
+      typeof packageValue.gitSha !== 'string' ||
+      !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(packageValue.gitSha) ||
+      packageValue.directory !== compileSiteTask(claim.input).directory
+    )
+      return fail('INVALID');
+    owned = Object.freeze({
+      kind: 'verified-package',
+      gitSha: packageValue.gitSha,
+      directory: packageValue.directory as string,
+      bundleHash: siteTaskHash(packageValue.bundleHash),
+      evidenceHash: siteTaskHash(packageValue.evidenceHash),
+    });
+  } else {
+    const ended = siteTaskObject(outcome, ['kind', 'reason']);
+    if (ended.kind !== 'ended-without-package' || !['failed', 'cancelled', 'no-qualified-package'].includes(ended.reason as string))
+      return fail('INVALID');
+    owned = Object.freeze({ kind: 'ended-without-package', reason: ended.reason as 'failed' | 'cancelled' | 'no-qualified-package' });
+  }
+  return Object.freeze({
+    state: 'terminal',
+    assignedRunId: claim.assignedRunId,
+    identity: assigned,
+    inputHash: claim.inputHash,
+    runRecordHash: siteTaskHash(raw.runRecordHash),
+    outcome: owned,
+  });
+}
+function readRecord(row: ClaimRow): SiteTaskHistoryEntry {
+  const claim = readClaim(row);
+  try {
+    return Object.freeze({ claim, terminal: row.terminal === null ? null : parseTerminal(parseUniqueJson(row.terminal), claim) });
+  } catch {
+    return fail('CORRUPT');
+  }
+}
+function ownedRef(value: unknown): SiteTaskRef {
+  const ref = siteTaskObject(value, ['automationId', 'briefRevision', 'requestKey']);
+  return Object.freeze({
+    automationId: siteTaskId(ref.automationId),
+    briefRevision: siteTaskRevision(ref.briefRevision),
+    requestKey: siteTaskId(ref.requestKey),
+  });
+}
 
-/** Durable one-shot assignment only. Engine execution and terminal evidence belong to the existing host.
- * This first slice intentionally retains unresolved claims; no client or missing RunFile can release one. */
+/** Durable assignment/history. Only a current authoritative host observation can release a hold. */
 export class SiteTaskClaims {
   private readonly db: DatabaseSync;
   constructor(
     dataDir: string,
-    private readonly ports: { assertProject(projectId: string): void },
+    private readonly ports: { assertProject(projectId: string): void; terminal?: SiteTaskTerminalPorts },
   ) {
     const filename = path.join(dataDir, 'site-automations.sqlite');
     if (!fs.existsSync(filename)) throw new SiteTaskError('CORRUPT');
@@ -95,65 +169,7 @@ export class SiteTaskClaims {
     }
     try {
       this.db.exec('PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
-      if (Number((this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version) !== 1) fail('CORRUPT');
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
-        const tables = this.db
-          .prepare("SELECT name FROM sqlite_master WHERE type='table'")
-          .all()
-          .map((row) => row.name);
-        if (!tables.includes('site_briefs')) fail('CORRUPT');
-        if (tables.includes('site_task_schema') !== tables.includes('site_task_claims')) fail('CORRUPT');
-        if (!tables.includes('site_task_schema'))
-          this.db.exec(`
-          CREATE TABLE site_task_schema(version INTEGER NOT NULL PRIMARY KEY);
-          INSERT INTO site_task_schema(version) VALUES(1);
-          CREATE TABLE site_task_claims(
-            project TEXT NOT NULL,automation TEXT NOT NULL,brief_revision INTEGER NOT NULL,
-            request_key TEXT NOT NULL,run_id TEXT NOT NULL UNIQUE,payload TEXT NOT NULL,
-            PRIMARY KEY(project,automation),UNIQUE(project,request_key));`);
-        const versions = this.db.prepare('SELECT version FROM site_task_schema').all();
-        if (versions.length !== 1 || versions[0].version !== 1) fail('CORRUPT');
-        const columns = this.db.prepare('PRAGMA table_info(site_task_claims)').all();
-        const expected = [
-          ['project', 'TEXT', 1],
-          ['automation', 'TEXT', 2],
-          ['brief_revision', 'INTEGER', 0],
-          ['request_key', 'TEXT', 0],
-          ['run_id', 'TEXT', 0],
-          ['payload', 'TEXT', 0],
-        ];
-        if (
-          columns.length !== expected.length ||
-          columns.some((column, index) => {
-            const [name, type, pk] = expected[index];
-            return (
-              column.name !== name ||
-              String(column.type).toUpperCase() !== type ||
-              column.notnull !== 1 ||
-              column.pk !== pk ||
-              column.dflt_value !== null
-            );
-          })
-        )
-          fail('CORRUPT');
-        const unique = this.db
-          .prepare('PRAGMA index_list(site_task_claims)')
-          .all()
-          .filter((index) => index.unique === 1 && index.partial === 0)
-          .map((index) =>
-            this.db
-              .prepare('SELECT name FROM pragma_index_info(?) ORDER BY seqno')
-              .all(index.name)
-              .map((column) => column.name),
-          );
-        for (const required of [['project', 'automation'], ['run_id'], ['project', 'request_key']])
-          if (!unique.some((columns) => JSON.stringify(columns) === JSON.stringify(required))) fail('CORRUPT');
-        this.db.exec('COMMIT');
-      } catch (error) {
-        this.db.exec('ROLLBACK');
-        throw error;
-      }
+      ensureSiteTaskSchema(this.db);
     } catch {
       this.db.close();
       fail('CORRUPT');
@@ -216,16 +232,20 @@ export class SiteTaskClaims {
     this.assertProject(projectId);
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const plan = this.latest(projectId, automationId);
-      if (plan.input.briefRevision !== expectedBriefRevision) fail('STALE');
-      const existing = this.db.prepare('SELECT * FROM site_task_claims WHERE project=? AND automation=?').get(projectId, automationId) as
-        ClaimRow | undefined;
+      const existing = this.db
+        .prepare('SELECT * FROM site_task_claims WHERE project=? AND automation=? AND brief_revision=?')
+        .get(projectId, automationId, expectedBriefRevision) as ClaimRow | undefined;
       let claim: SiteTaskClaim;
       if (existing) {
-        claim = readClaim(existing);
-        if (claim.inputHash !== plan.inputHash) fail('HELD');
+        claim = readRecord(existing).claim;
         if (claim.identity.authorityHash !== authorityHash) fail('ACCESS');
       } else {
+        const plan = this.latest(projectId, automationId);
+        if (plan.input.briefRevision !== expectedBriefRevision) fail('STALE');
+        const history = (
+          this.db.prepare('SELECT * FROM site_task_claims WHERE project=? AND automation=?').all(projectId, automationId) as ClaimRow[]
+        ).map(readRecord);
+        if (history.some((record) => record.terminal === null)) fail('HELD');
         // Check the exact package mapping before assigning any request/run ID.
         compileSiteTask(plan.input);
         const requestKey = randomUUID(),
@@ -263,17 +283,101 @@ export class SiteTaskClaims {
   }
   read(project: string, value: SiteTaskRef): SiteTaskClaim | null {
     const projectId = siteTaskId(project);
-    const ref = siteTaskObject(value, ['automationId', 'briefRevision', 'requestKey']);
-    const automationId = siteTaskId(ref.automationId),
-      revision = siteTaskRevision(ref.briefRevision),
-      requestKey = siteTaskId(ref.requestKey);
+    const ref = ownedRef(value);
     this.assertProject(projectId);
-    const row = this.db.prepare('SELECT * FROM site_task_claims WHERE project=? AND automation=?').get(projectId, automationId) as
-      ClaimRow | undefined;
-    const claim = row ? readClaim(row) : null;
-    if (claim && (claim.input.briefRevision !== revision || claim.identity.requestKey !== requestKey)) fail('STALE');
+    const claim = this.exact(projectId, ref)?.claim ?? null;
     this.assertProject(projectId);
     return claim;
+  }
+  private exact(projectId: string, ref: SiteTaskRef): SiteTaskHistoryEntry | null {
+    const row = this.db
+      .prepare('SELECT * FROM site_task_claims WHERE project=? AND automation=? AND request_key=?')
+      .get(projectId, ref.automationId, ref.requestKey) as ClaimRow | undefined;
+    if (!row) {
+      if (this.db.prepare('SELECT 1 FROM site_task_claims WHERE project=? AND automation=? LIMIT 1').get(projectId, ref.automationId))
+        fail('STALE');
+      return null;
+    }
+    if (row.brief_revision !== ref.briefRevision) fail('STALE');
+    return readRecord(row);
+  }
+  history(project: string, automation: string): readonly SiteTaskHistoryEntry[] {
+    const projectId = siteTaskId(project),
+      automationId = siteTaskId(automation);
+    this.assertProject(projectId);
+    const rows = this.db
+      .prepare('SELECT * FROM site_task_claims WHERE project=? AND automation=? ORDER BY brief_revision,request_key')
+      .all(projectId, automationId) as ClaimRow[];
+    const result = Object.freeze(rows.map(readRecord));
+    this.assertProject(projectId);
+    return result;
+  }
+  async refreshTerminal(project: string, value: SiteTaskRef): Promise<SiteTaskTerminalRefresh> {
+    const projectId = siteTaskId(project),
+      ref = ownedRef(value);
+    this.assertProject(projectId);
+    const initial = this.exact(projectId, ref) ?? fail('STALE');
+    this.assertProject(projectId);
+    if (initial.terminal) return Object.freeze({ state: 'terminal', claim: initial.claim, observation: initial.terminal });
+    const terminal = this.ports.terminal;
+    if (!terminal) return Object.freeze({ state: 'unavailable', claim: initial.claim });
+    let inspected: unknown;
+    try {
+      inspected = await terminal.inspectTerminal(initial.claim);
+    } catch {
+      inspected = { state: 'unknown' };
+    }
+    this.assertProject(projectId);
+    let observation: SiteTerminalObservation;
+    try {
+      observation = parseTerminal(inspected, initial.claim);
+    } catch {
+      let state: 'running' | 'unknown' | 'unavailable' = 'unknown';
+      try {
+        const held = siteTaskObject(inspected, ['state']);
+        if (held.state === 'running' || held.state === 'unavailable') state = held.state;
+      } catch {
+        /* Invalid host data is an unknown outcome, never a release. */
+      }
+      this.assertProject(projectId);
+      return Object.freeze({ state, claim: initial.claim });
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = this.exact(projectId, ref) ?? fail('STALE');
+      if (current.terminal) {
+        this.db.exec('COMMIT');
+        this.assertProject(projectId);
+        return Object.freeze({ state: 'terminal', claim: current.claim, observation: current.terminal });
+      }
+      if (JSON.stringify(current.claim) !== JSON.stringify(initial.claim)) fail('STALE');
+      this.assertProject(projectId);
+      try {
+        const result: unknown = terminal.assertTerminalCurrent(current.claim, observation);
+        if (result !== undefined) {
+          void Promise.resolve(result).catch(() => undefined);
+          fail('ACCESS');
+        }
+      } catch {
+        fail('ACCESS');
+      }
+      const changed = this.db
+        .prepare('UPDATE site_task_claims SET terminal=? WHERE project=? AND automation=? AND request_key=? AND terminal IS NULL')
+        .run(JSON.stringify(observation), projectId, ref.automationId, ref.requestKey);
+      if (Number(changed.changes) !== 1) fail('STALE');
+      this.assertProject(projectId);
+      this.db.exec('COMMIT');
+      this.assertProject(projectId);
+      return Object.freeze({ state: 'terminal', claim: current.claim, observation });
+    } catch (error) {
+      try {
+        if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      } catch {
+        /* Preserve bounded failure. */
+      }
+      if (error instanceof SiteTaskError) throw error;
+      return fail('CORRUPT');
+    }
   }
   assertAssigned(project: string, run: string, value: SiteTaskIdentity, currentAuthority: string): void {
     const projectId = siteTaskId(project),
@@ -282,10 +386,13 @@ export class SiteTaskClaims {
       authorityHash = siteTaskHash(currentAuthority);
     this.assertProject(projectId);
     if (assigned.projectId !== projectId || assigned.authorityHash !== authorityHash) fail('ACCESS');
-    const row = this.db.prepare('SELECT * FROM site_task_claims WHERE project=? AND automation=?').get(projectId, assigned.automationId) as
-      ClaimRow | undefined;
+    const row = this.db
+      .prepare('SELECT * FROM site_task_claims WHERE project=? AND automation=? AND request_key=?')
+      .get(projectId, assigned.automationId, assigned.requestKey) as ClaimRow | undefined;
     if (!row) fail('STALE');
-    const claim = readClaim(row!);
+    const record = readRecord(row!);
+    if (record.terminal) fail('STALE');
+    const claim = record.claim;
     if (claim.assignedRunId !== runId || JSON.stringify(claim.identity) !== JSON.stringify(assigned)) fail('STALE');
     const latest = this.latest(projectId, assigned.automationId);
     if (latest.inputHash !== claim.inputHash) fail('STALE');
