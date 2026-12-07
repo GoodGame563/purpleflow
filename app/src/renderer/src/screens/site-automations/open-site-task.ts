@@ -17,26 +17,28 @@ export async function resolveSiteAutomationTask(
     state: 'unavailable' as const,
     message: 'Сохранённая задача недоступна в текущем проекте. Новый запуск не создаётся.',
   });
+  const matches = (run: RunFile | null, id: string) => {
+    const identity = run?.sourcePackage;
+    return (
+      run?.id === id &&
+      identity?.version === 2 &&
+      identity.kind === 'site-automation' &&
+      identity.projectId === projectId &&
+      identity.automationId === ref.automationId &&
+      identity.briefRevision === ref.briefRevision &&
+      identity.requestKey === ref.requestKey
+    );
+  };
   try {
     const first = await api.lookupSiteAutomationTask(projectId, ref);
     if (first.state !== 'linked' || !same(first.ref, ref) || first.task.requestKey !== ref.requestKey) return unavailable();
-    const run = await api.getRun(first.task.runId),
-      identity = run?.sourcePackage;
-    if (
-      !run ||
-      run.id !== first.task.runId ||
-      !identity ||
-      identity.version !== 2 ||
-      identity.kind !== 'site-automation' ||
-      identity.projectId !== projectId ||
-      identity.automationId !== ref.automationId ||
-      identity.briefRevision !== ref.briefRevision ||
-      identity.requestKey !== ref.requestKey
-    )
-      return unavailable();
+    const run = await api.getRun(first.task.runId);
+    if (!run || !matches(run, first.task.runId)) return unavailable();
     const fresh = await api.lookupSiteAutomationTask(projectId, ref);
     if (fresh.state !== 'linked' || !same(fresh.ref, ref) || fresh.task.runId !== run.id || fresh.task.requestKey !== ref.requestKey)
       return unavailable();
+    // Unknown also represents a missing profile. Retaining a ref cannot validate the older read.
+    if (fresh.task.state === 'unknown' && !matches(await api.getRun(fresh.task.runId), fresh.task.runId)) return unavailable();
     return { state: 'ready', id: run.id };
   } catch {
     return unavailable();

@@ -77,3 +77,17 @@ test('late loss of the retained reference and missing profile refuse Open withou
   });
   assert.equal(JSON.stringify(denied).includes('PRIVATE_'), false);
 });
+
+test('a final unknown retained task needs a fresh matching profile, while an existing unknown run remains openable', async () => {
+  for (const exists of [false, true]) {
+    const f = fixture();
+    let lookups = 0,
+      reads = 0;
+    const result = await resolveSiteAutomationTask('project-a', ref, {
+      lookupSiteAutomationTask: async () => (++lookups === 1 ? f.linked : { ...f.linked, task: { ...f.linked.task, state: 'unknown' } }),
+      getRun: async () => (++reads === 1 || exists ? f.run : null),
+    });
+    assert.equal(result.state, exists ? 'ready' : 'unavailable');
+    assert.equal(reads, 2);
+  }
+});
