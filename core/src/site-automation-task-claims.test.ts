@@ -60,6 +60,35 @@ async function fixture() {
   resources.add(claims);
   return { dir, allowed, guard, wizard, brief, claims };
 }
+
+test('captured owner reserve authority guards insert, commit and publication without releasing a committed claim', async () => {
+  for (const boundary of [1, 2, 3, 4]) {
+    const f = await fixture();
+    let checks = 0;
+    assert.throws(
+      () =>
+        f.claims.reserve('project-a', f.brief.id, 1, authority, () => {
+          if (++checks === boundary) throw Error('replaced owner request');
+        }),
+      code('ACCESS'),
+    );
+    const history = f.claims.history('project-a', f.brief.id);
+    assert.equal(history.length, boundary === 4 ? 1 : 0);
+    if (boundary === 4) {
+      const restored = f.claims.reserve('project-a', f.brief.id, 1, authority);
+      assert.equal(restored.dispatch, false);
+      assert.deepEqual(restored.claim, history[0].claim);
+    }
+  }
+});
+
+test('captured owner reserve authority accepts only synchronous undefined and consumes rejected asynchronous guards', async () => {
+  for (const result of [() => false, () => Promise.reject(Error('not a synchronous authority'))]) {
+    const f = await fixture();
+    assert.throws(() => f.claims.reserve('project-a', f.brief.id, 1, authority, () => result() as never), code('ACCESS'));
+    assert.equal(f.claims.history('project-a', f.brief.id).length, 0);
+  }
+});
 test('durable assignment precedes dispatch and lost acknowledgement/reopen cannot issue a second run', async () => {
   const f = await fixture();
   const first = f.claims.reserve('project-a', f.brief.id, 1, authority);

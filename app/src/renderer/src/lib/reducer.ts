@@ -19,6 +19,7 @@ export type View =
   | { name: 'home' }
   | { name: 'harness'; project?: string; target?: HarnessNotificationTarget; navigation?: number }
   | { name: 'job-search'; projectId?: string }
+  | { name: 'site-automations'; projectId?: string }
   /** review — открыть сразу в режиме «Ревью кода» с выбранной целью (из вкладки «Git»). */
   | { name: 'new'; project?: string; draft?: NextPartDraft; review?: ReviewTarget }
   | { name: 'run'; runId: string }

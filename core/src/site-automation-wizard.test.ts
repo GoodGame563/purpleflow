@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { afterEach, test } from 'node:test';
 import { parseSiteBrief, SiteAutomationError, SiteAutomationWizard } from './sites/automation-wizard.js';
+import { SiteTaskClaims } from './sites/automation-task-claims.js';
 
 const dirs: string[] = [];
 const services: SiteAutomationWizard[] = [];
@@ -308,4 +309,169 @@ test('invalid rejecting guards are observed without leaking their error or termi
   assert.equal(child.stdout.includes(marker), false);
   assert.equal(child.stderr.includes(marker), false);
   assert.deepEqual(await service.listSiteAutomations('project-a'), [saved]);
+});
+
+test('production saves hold only the same active automation and fail closed without a usable claims table', async () => {
+  const { dir, service, ports } = fixture();
+  const brief = await service.saveSiteAutomation('project-a', input(), 0);
+  const other = await service.saveSiteAutomation('project-a', input(), 0);
+  const owner = new SiteAutomationWizard(dir, { ...ports, holdOpenAssignments: true });
+  services.push(owner);
+  await assert.rejects(owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1), /CORRUPT/);
+  const db = new DatabaseSync(path.join(dir, 'site-automations.sqlite'));
+  db.exec('CREATE TABLE site_task_claims(project TEXT NOT NULL,automation TEXT NOT NULL,terminal TEXT)');
+  await assert.rejects(owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1), /CORRUPT/);
+  db.exec('DROP TABLE site_task_claims');
+  db.close();
+  const claims = new SiteTaskClaims(dir, ports);
+  try {
+    const assigned = claims.reserve('project-a', brief.id, 1, 'a'.repeat(64)).claim;
+    await assert.rejects(owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1), /CONFLICT/);
+    assert.equal((await owner.saveSiteAutomation('project-a', { ...input(), id: other.id }, 1)).revision, 2);
+    assert.equal((await owner.saveSiteAutomation('project-b', input(), 0)).revision, 1);
+    const sharedId = new DatabaseSync(path.join(dir, 'site-automations.sqlite'));
+    try {
+      sharedId
+        .prepare('INSERT INTO site_briefs(project,id,revision,payload) VALUES(?,?,?,?)')
+        .run('project-b', brief.id, 1, JSON.stringify({ ...brief, projectId: 'project-b' }));
+    } finally {
+      sharedId.close();
+    }
+    assert.equal((await owner.saveSiteAutomation('project-b', { ...input(), id: brief.id }, 1)).revision, 2);
+    assert.equal((await service.listSiteAutomations('project-a')).find((row) => row.id === brief.id)?.revision, 1);
+    // The low-level default intentionally permits edits, leaving its assigned guard stale.
+    await service.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1);
+    assert.throws(() => claims.assertAssigned('project-a', assigned.assignedRunId, assigned.identity, 'a'.repeat(64)), /STALE/);
+  } finally {
+    claims.close();
+  }
+});
+
+test('only valid exact retained terminal evidence releases the production edit hold', async () => {
+  const { dir, service, ports } = fixture();
+  const brief = await service.saveSiteAutomation('project-a', input(), 0);
+  const claims = new SiteTaskClaims(dir, {
+    ...ports,
+    terminal: {
+      inspectTerminal: async (claim) => ({
+        state: 'terminal',
+        assignedRunId: claim.assignedRunId,
+        identity: claim.identity,
+        inputHash: claim.inputHash,
+        runRecordHash: 'b'.repeat(64),
+        outcome: { kind: 'ended-without-package', reason: 'cancelled' },
+      }),
+      assertTerminalCurrent() {},
+    },
+  });
+  try {
+    const assigned = claims.reserve('project-a', brief.id, 1, 'a'.repeat(64)).claim;
+    const owner = new SiteAutomationWizard(dir, { ...ports, holdOpenAssignments: true });
+    services.push(owner);
+    const db = new DatabaseSync(path.join(dir, 'site-automations.sqlite'));
+    try {
+      db.prepare('UPDATE site_task_claims SET terminal=? WHERE run_id=?').run('{}', assigned.assignedRunId);
+    } finally {
+      db.close();
+    }
+    await assert.rejects(owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1), /CORRUPT/);
+    const reset = new DatabaseSync(path.join(dir, 'site-automations.sqlite'));
+    try {
+      reset.prepare('UPDATE site_task_claims SET terminal=NULL WHERE run_id=?').run(assigned.assignedRunId);
+    } finally {
+      reset.close();
+    }
+    const ref = { automationId: brief.id, briefRevision: 1, requestKey: assigned.identity.requestKey };
+    await claims.refreshTerminal('project-a', ref);
+    assert.equal((await owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1)).revision, 2);
+  } finally {
+    claims.close();
+  }
+});
+
+test('a pinned private save lease is synchronous, rechecked before commit and publication, and never forwarded as owner input', async () => {
+  const { service } = fixture();
+  const brief = await service.saveSiteAutomation('project-a', input(), 0);
+  for (const guard of [() => false, () => Promise.reject(new Error('private error'))]) {
+    await assert.rejects(service.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1, guard as never), /ACCESS/);
+  }
+  for (const deniedAt of [2, 3, 4]) {
+    let calls = 0;
+    await assert.rejects(
+      service.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1, () => {
+        if (++calls === deniedAt) throw new Error('revoked lease');
+      }),
+      /ACCESS/,
+    );
+    assert.deepEqual(await service.listSiteAutomations('project-a'), [brief]);
+  }
+  let calls = 0;
+  await assert.rejects(
+    service.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1, () => {
+      if (++calls === 5) throw new Error('revoked after commit');
+    }),
+    /ACCESS/,
+  );
+  assert.equal(
+    (await service.listSiteAutomations('project-a'))[0].revision,
+    2,
+    'committed data survives denied response without a second rollback',
+  );
+});
+
+test('two actual processes serialize owner save against assignment on the same SQLite write lock', async () => {
+  const { dir, service, ports } = fixture();
+  const brief = await service.saveSiteAutomation('project-a', input(), 0);
+  const claims = new SiteTaskClaims(dir, ports);
+  claims.close();
+  const wizardModule = new URL('./sites/automation-wizard.ts', import.meta.url).href;
+  const claimsModule = new URL('./sites/automation-task-claims.ts', import.meta.url).href;
+  const source = `
+    import fs from 'node:fs'; import path from 'node:path';
+    import {SiteAutomationWizard} from ${JSON.stringify(wizardModule)};
+    import {SiteTaskClaims} from ${JSON.stringify(claimsModule)};
+    const [mode,dir,id]=process.argv.slice(1);
+    const service=mode==='save'?new SiteAutomationWizard(dir,{assertProject(){},holdOpenAssignments:true}):new SiteTaskClaims(dir,{assertProject(){}});
+    fs.writeFileSync(path.join(dir,mode+'.ready'),'');
+    while(!fs.existsSync(path.join(dir,'go')))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);
+    try {const result=mode==='save'?await service.saveSiteAutomation('project-a',${JSON.stringify({ ...input(), id: brief.id })},1):service.reserve('project-a',id,1,'a'.repeat(64));process.stdout.write(JSON.stringify({ok:true,result}));}
+    catch(error){process.stdout.write(JSON.stringify({ok:false,code:error.code}));}finally{service.close()}
+  `;
+  const run = (mode: string) =>
+    new Promise<{ ok: boolean; code?: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, [
+        '--import',
+        import.meta.resolve('tsx'),
+        '--input-type=module',
+        '-e',
+        source,
+        mode,
+        dir,
+        brief.id,
+      ]);
+      let stdout = '',
+        stderr = '';
+      child.stdout.on('data', (data) => {
+        stdout += data;
+      });
+      child.stderr.on('data', (data) => {
+        stderr += data;
+      });
+      child.on('error', reject);
+      child.on('exit', (code) => {
+        if (code !== 0) reject(new Error(stderr));
+        else resolve(JSON.parse(stdout));
+      });
+    });
+  const pending = [run('save'), run('claim')];
+  const started = Date.now();
+  while (!['save', 'claim'].every((mode) => fs.existsSync(path.join(dir, mode + '.ready')))) {
+    if (Date.now() - started > 15_000) throw new Error('child ready timeout');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  fs.writeFileSync(path.join(dir, 'go'), '');
+  const [save, claim] = await Promise.all(pending);
+  assert.equal(Number(save.ok) + Number(claim.ok), 1);
+  assert.equal(save.ok ? claim.code : save.code, save.ok ? 'STALE' : 'CONFLICT');
+  assert.equal((await service.listSiteAutomations('project-a'))[0].revision, save.ok ? 2 : 1);
 });

@@ -8,6 +8,14 @@ import { captureJobSourceReadAuthority } from './services/job-source-read-author
 import { JobSourceTasks } from './services/job-source-tasks.js';
 import { JobAgentTurns } from './services/job-agent-turns.js';
 import { JobAgentHost } from './services/job-agent-host.js';
+import { SiteAutomationWizard } from './sites/automation-wizard.js';
+import { SiteTaskClaims } from './sites/automation-task-claims.js';
+import { SiteAutomationTasks, type SiteAutomationTaskLookup } from './services/site-automation-tasks.js';
+import { parseSourcePackageRunIdentity } from './services/job-source-run.js';
+import type { SiteBrief, SiteBriefInput } from './model/site-automation.js';
+import type { SiteTaskRef } from './model/site-automation-tasks.js';
+import type { SiteAutomationTaskView } from './model/site-automation-owner.js';
+import { hashJobValue } from './services/job-search-documents.js';
 import { jobAgentEndpoint } from './designbridge.js';
 import type { JobChatReadSelection, JobChatReadCatalog } from './model/job-agent-chat.js';
 import type { JobCommand } from './model/job-search.js';
@@ -121,6 +129,7 @@ export class Orchestrator implements CoreApi {
   private jobApplicationsHost?: JobControlApplyHost;
   private jobTasks?: JobSourceTasks;
   private jobAgentBroker?: JobAgentHost;
+  private sites?: { briefs: SiteAutomationWizard; claims: SiteTaskClaims; tasks: SiteAutomationTasks };
   private readonly jobRequests = new Set<Promise<unknown>>();
   private jobClosing?: Promise<void>;
   private readonly jobVacancies?: JobVacancyReadPort;
@@ -141,7 +150,11 @@ export class Orchestrator implements CoreApi {
       const k = new Kernel(opts);
       k.engine = { drive: (run) => engine.drive(k, run), halt: (id) => engine.halt(k, id) };
       this.kernel = k;
-      k.sourcePackageAuthority = (run, phase) => this.jobSourceTasks().assertCurrent(run, phase);
+      k.sourcePackageAuthority = (run, phase) => {
+        const identity = parseSourcePackageRunIdentity(run.sourcePackage);
+        if (identity.version === 1) this.jobSourceTasks().assertCurrent(run, phase);
+        else this.siteServices().tasks.assertCurrent(run, phase);
+      };
       if (journal)
         k.jobAgentTurns = new JobAgentTurns({ endpoint: jobAgentEndpoint, capture: (request) => this.jobAgentHost().capture(request) });
       const jobSources = journal?.jobSourceAccess();
@@ -273,6 +286,9 @@ export class Orchestrator implements CoreApi {
       await Promise.allSettled([...this.jobRequests]);
       this.jobSearch?.close();
       this.jobSearch = undefined;
+      this.sites?.claims.close();
+      this.sites?.briefs.close();
+      this.sites = undefined;
     })();
     await this.jobClosing;
   }
@@ -282,6 +298,118 @@ export class Orchestrator implements CoreApi {
     const project = members.getMembers(projectId);
     if (!project.members.length) throw new Error('JOB_SEARCH_PROJECT_UNAVAILABLE');
     for (const member of project.members) members.verifyMember(member);
+  }
+
+  private siteServices() {
+    if (this.closingBackground) throw new Error('SITE_AUTOMATION_UNAVAILABLE');
+    if (this.sites) return this.sites;
+    const assertProject = (projectId: string) => {
+      if (this.closingBackground) throw new Error('SITE_AUTOMATION_UNAVAILABLE');
+      const members = this.projectMembersService(),
+        project = members.getMembers(projectId),
+        access = members.getProjectAccess(projectId);
+      if (!project.members.length || access.memberVersion !== project.version) throw new Error('SITE_AUTOMATION_UNAVAILABLE');
+      for (const member of project.members) members.verifyMemberPhysical(member);
+    };
+    const briefs = new SiteAutomationWizard(this.kernel.opts.dataDir, { assertProject, holdOpenAssignments: true });
+    let claims: SiteTaskClaims | undefined;
+    try {
+      claims = new SiteTaskClaims(this.kernel.opts.dataDir, { assertProject });
+      const ownedClaims = claims;
+      const tasks = new SiteAutomationTasks({
+        kernel: this.kernel,
+        members: () => this.projectMembersService(),
+        claims: () => ownedClaims,
+      });
+      return (this.sites = { briefs, claims, tasks });
+    } catch (error) {
+      claims?.close();
+      briefs.close();
+      throw error;
+    }
+  }
+  private siteLease(projectId: string) {
+    return captureJobSourceReadAuthority(this.projectMembersService(), projectId, () => {
+      if (this.closingBackground) throw new Error('SITE_AUTOMATION_UNAVAILABLE');
+    });
+  }
+  private siteTaskView(value: SiteAutomationTaskLookup): SiteAutomationTaskView {
+    if (value.state !== 'linked') return { state: value.state, reason: value.reason };
+    return {
+      state: 'linked',
+      ref: { automationId: value.ref.automationId, briefRevision: value.ref.briefRevision, requestKey: value.ref.requestKey },
+      task: { requestKey: value.task.requestKey, runId: value.task.runId, state: value.task.state },
+      candidate: value.candidate
+        ? {
+            gitSha: value.candidate.gitSha,
+            evidenceHash: value.candidate.evidenceHash,
+            directory: value.candidate.code.directory,
+            bundleHash: value.candidate.code.bundleHash,
+          }
+        : null,
+    };
+  }
+  private siteBriefView(projectId: string, brief: SiteBrief): SiteBrief {
+    const matches = this.siteServices()
+      .claims.history(projectId, brief.id)
+      .filter((entry) => entry.claim.input.briefRevision === brief.revision);
+    if (matches.length > 1) throw new Error('SITE_AUTOMATION_UNAVAILABLE');
+    const claim = matches[0]?.claim;
+    if (!claim) return { ...brief, task: null, package: null };
+    let state: NonNullable<SiteBrief['task']>['state'] = 'unknown';
+    const stored = this.kernel.store.readProfileRun(claim.assignedRunId);
+    if (
+      stored.state === 'found' &&
+      stored.run.id === claim.assignedRunId &&
+      hashJobValue(stored.run.sourcePackage ?? null) === hashJobValue(claim.identity)
+    ) {
+      if (['queued', 'running', 'waiting'].includes(stored.run.status)) state = 'running';
+      else if (['stopped', 'cancelled'].includes(stored.run.status)) state = 'failed';
+    }
+    // Checked code is inspected only by explicit lookup, never invented as an installed package.
+    return { ...brief, task: { requestKey: claim.identity.requestKey, runId: claim.assignedRunId, state }, package: null };
+  }
+  listSiteAutomations(projectId: string): Promise<SiteBrief[]> {
+    return this.jobRequest(async () => {
+      const lease = this.siteLease(projectId);
+      const rows = await this.siteServices().briefs.listSiteAutomations(projectId);
+      const result = rows.map((brief) => this.siteBriefView(projectId, brief));
+      lease.assertCurrent();
+      return result;
+    });
+  }
+  saveSiteAutomation(projectId: string, input: SiteBriefInput, expectedRevision: number): Promise<SiteBrief> {
+    return this.jobRequest(async () => {
+      const lease = this.siteLease(projectId);
+      const saved = await this.siteServices().briefs.saveSiteAutomation(projectId, input, expectedRevision, () => lease.assertCurrent());
+      const result = this.siteBriefView(projectId, saved);
+      lease.assertCurrent();
+      return result;
+    });
+  }
+  prepareSiteAutomation(projectId: string, automationId: string, expectedBriefRevision: number): Promise<SiteAutomationTaskView> {
+    return this.jobRequest(async () => {
+      try {
+        const lease = this.siteLease(projectId);
+        const result = await this.siteServices().tasks.prepare(projectId, automationId, expectedBriefRevision, () => lease.assertCurrent());
+        lease.assertCurrent();
+        return this.siteTaskView(result);
+      } catch {
+        return { state: 'unavailable', reason: 'Подготовка задачи недоступна в текущем проекте. Сохранённое назначение не заменяется.' };
+      }
+    });
+  }
+  lookupSiteAutomationTask(projectId: string, ref: SiteTaskRef): Promise<SiteAutomationTaskView> {
+    return this.jobRequest(async () => {
+      try {
+        const lease = this.siteLease(projectId);
+        const result = await this.siteServices().tasks.lookup(projectId, ref);
+        lease.assertCurrent();
+        return this.siteTaskView(result);
+      } catch {
+        return { state: 'unavailable', reason: 'Сохранённая задача недоступна в текущем проекте. Новая задача не создаётся.' };
+      }
+    });
   }
 
   private jobSearchService(): JobSearchService {

@@ -26,6 +26,7 @@ export type {
 
 export type { HarnessDocumentInput } from './services/harness-instructions.js';
 export type { JobChatReadSelection, JobChatReadChoice, JobChatReadCatalog } from './model/job-agent-chat.js';
+export type { SiteAutomationOwnerApi, SiteAutomationTaskView, SiteAutomationCodeCandidate } from './model/site-automation-owner.js';
 export { projectHarnessRun, exportHarnessObservation } from './services/harness-observability.js';
 export { harnessExecutionRef, indexHarnessExecutions } from './services/harness-execution-ref.js';
 export type { HarnessObservation, HarnessToolObservation, HarnessRunObservationView } from './services/harness-observability.js';

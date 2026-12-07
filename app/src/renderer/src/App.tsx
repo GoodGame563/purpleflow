@@ -15,6 +15,7 @@ import { ChatScreen } from './screens/Chat';
 import { FirstProjectScreen } from './screens/FirstProject';
 import { HarnessScreen } from './screens/harness/HarnessScreen';
 import { JobSearchWorkspaceScreen } from './screens/JobSearchWorkspace';
+import { SiteAutomationWorkspaceScreen } from './screens/SiteAutomationWorkspace';
 import { bridge } from './lib/api';
 import { ChatWebHost } from './components/ChatWebHost';
 import { dropChat, getAllChatWebIds, isRunOwner } from './lib/chatWeb';
@@ -122,6 +123,7 @@ export function App() {
             <HarnessScreen initialProject={v.project ?? v.target?.projectPath} target={v.target} navigation={v.navigation} />
           )}
           {v.name === 'job-search' && <JobSearchWorkspaceScreen initialProjectId={v.projectId} />}
+          {v.name === 'site-automations' && <SiteAutomationWorkspaceScreen initialProjectId={v.projectId} />}
           {v.name === 'projects' && <ProjectsScreen />}
           {v.name === 'addProject' && <FirstProjectScreen mode="add" />}
           {v.name === 'project' && <ProjectScreen path={v.path} initialTab={v.tab} />}

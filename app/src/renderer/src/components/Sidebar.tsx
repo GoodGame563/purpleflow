@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'reac
 import {
   Bug,
   Briefcase,
+  Globe,
   CalendarDays,
   ChevronDown,
   FolderGit2,
@@ -321,6 +322,7 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
         {rail('Проекты', <FolderGit2 size={18} />, () => go({ name: 'projects' }), v.name === 'projects' || v.name === 'project')}
         {rail('Сценарии', <ListOrdered size={18} />, () => go({ name: 'harness' }), v.name === 'harness')}
         {rail('Поиск работы', <Briefcase size={18} />, () => go({ name: 'job-search' }), v.name === 'job-search')}
+        {rail('Автоматизации сайтов', <Globe size={18} />, () => go({ name: 'site-automations' }), v.name === 'site-automations')}
         <span className="grow" />
         {noProjects && rail('Как начать?', <Rocket size={18} />, () => go({ name: 'start' }))}
         {rail(
@@ -574,6 +576,9 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
       </nav>
 
       <div className="side-bottom">
+        <button className={`side-link ${v.name === 'site-automations' ? 'is-on' : ''}`} onClick={() => go({ name: 'site-automations' })}>
+          <Globe size={16} /> Автоматизации сайтов
+        </button>
         <button className={`side-link ${v.name === 'job-search' ? 'is-on' : ''}`} onClick={() => go({ name: 'job-search' })}>
           <Briefcase size={16} /> Поиск работы
         </button>

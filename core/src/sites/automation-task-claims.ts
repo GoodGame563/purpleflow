@@ -12,7 +12,7 @@ import type {
   SiteTerminalObservation,
 } from '../model/site-automation-tasks.js';
 import { parseUniqueJson } from '../adapters/manifest.js';
-import { ensureSiteTaskSchema } from './automation-task-schema.js';
+import { assertSiteTaskSchema, ensureSiteTaskSchema } from './automation-task-schema.js';
 import {
   compileSiteTask,
   parseSiteTaskInput,
@@ -144,6 +144,18 @@ function readRecord(row: ClaimRow): SiteTaskHistoryEntry {
     return fail('CORRUPT');
   }
 }
+/** Validate every retained release on the caller's locked handle, then check its exact active hold. */
+export function assertSiteTaskEditAllowed(db: DatabaseSync, projectId: string, automationId: string): void {
+  let active = false;
+  try {
+    assertSiteTaskSchema(db);
+    const rows = db.prepare('SELECT * FROM site_task_claims WHERE project=? AND automation=?').all(projectId, automationId) as ClaimRow[];
+    for (const row of rows) if (readRecord(row).terminal === null) active = true;
+  } catch {
+    fail('CORRUPT');
+  }
+  if (active) fail('HELD');
+}
 function ownedRef(value: unknown): SiteTaskRef {
   const ref = siteTaskObject(value, ['automationId', 'briefRevision', 'requestKey']);
   return Object.freeze({
@@ -175,11 +187,16 @@ export class SiteTaskClaims {
       fail('CORRUPT');
     }
   }
-  private assertProject(projectId: string): void {
+  private assertProject(projectId: string, assertCurrent?: () => void): void {
     try {
       const result: unknown = this.ports.assertProject(projectId);
       if (result !== undefined) {
         void Promise.resolve(result).catch(() => undefined);
+        fail('ACCESS');
+      }
+      const current: unknown = assertCurrent?.();
+      if (current !== undefined) {
+        void Promise.resolve(current).catch(() => undefined);
         fail('ACCESS');
       }
     } catch {
@@ -224,12 +241,13 @@ export class SiteTaskClaims {
     automation: string,
     expectedBriefRevision: number,
     authority: string,
+    assertCurrent?: () => void,
   ): Readonly<{ claim: SiteTaskClaim; dispatch: boolean }> {
     const projectId = siteTaskId(project),
       automationId = siteTaskId(automation);
     siteTaskRevision(expectedBriefRevision);
     const authorityHash = siteTaskHash(authority);
-    this.assertProject(projectId);
+    this.assertProject(projectId, assertCurrent);
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const existing = this.db
@@ -262,14 +280,14 @@ export class SiteTaskClaims {
           authorityHash,
         });
         claim = Object.freeze({ version: 1, input: plan.input, inputHash: plan.inputHash, assignedRunId, identity: assigned });
-        this.assertProject(projectId);
+        this.assertProject(projectId, assertCurrent);
         this.db
           .prepare('INSERT INTO site_task_claims(project,automation,brief_revision,request_key,run_id,payload) VALUES(?,?,?,?,?,?)')
           .run(projectId, automationId, expectedBriefRevision, requestKey, assignedRunId, JSON.stringify(claim));
       }
-      this.assertProject(projectId);
+      this.assertProject(projectId, assertCurrent);
       this.db.exec('COMMIT');
-      this.assertProject(projectId);
+      this.assertProject(projectId, assertCurrent);
       return Object.freeze({ claim, dispatch: !existing });
     } catch (error) {
       try {

@@ -10,6 +10,7 @@ import type { ParticipationRequestRef } from './background.js';
 import type { HarnessNotificationTarget } from './harness-owner.js';
 import type { ChatBrowserAction } from '../services/chatbrowser.js';
 import type { JobChatReadSelection, JobChatReadCatalog } from './job-agent-chat.js';
+import type { SiteAutomationOwnerApi } from './site-automation-owner.js';
 import type {
   ChatFile,
   ChatFileContent,
@@ -64,7 +65,7 @@ export interface ChangeDocs {
   specs: { path: string; content: string }[];
 }
 
-export interface CoreApi extends BackgroundApi, ProgramAdaptersApi, JobSearchApi, HarnessNotificationsApi {
+export interface CoreApi extends BackgroundApi, ProgramAdaptersApi, JobSearchApi, HarnessNotificationsApi, SiteAutomationOwnerApi {
   openHarnessNotification(project: string, ref: ParticipationRequestRef): Promise<HarnessNotificationTarget>;
   createProject(input: NewProject): Promise<ProjectMembers>;
   attachProject(root: string): Promise<ProjectMembers>;
