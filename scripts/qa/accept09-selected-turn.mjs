@@ -52,20 +52,23 @@ export async function launchHidden(profile) {
   const require = createRequire(new URL('../../app/package.json', import.meta.url));
   const { _electron } = require('@playwright/test');
   const seal = read(path.join(pins.build, 'evidence/handoff-freeze.json'));
-  const env = { ...process.env };
+  const env = {};
   for (const key of [
-    'PURPLEFLOW_E2E_SHOW',
-    'PURPLEFLOW_CAPTURE',
-    'ELECTRON_RUN_AS_NODE',
-    'ELECTRON_RENDERER_URL',
-    'PURPLEFLOW_E2E_PLAIN_STORAGE',
-    'PURPLEFLOW_JOB_TURN_TOKEN',
-    'OPENAI_API_KEY',
-    'CODEX_API_KEY',
-    'PURPLEFLOW_OPENAI_API_KEY',
-    'OPENAI_BASE_URL',
+    'SystemRoot',
+    'WINDIR',
+    'ComSpec',
+    'SystemDrive',
+    'PATHEXT',
+    'USERPROFILE',
+    'APPDATA',
+    'LOCALAPPDATA',
+    'HOMEDRIVE',
+    'HOMEPATH',
   ])
-    delete env[key];
+    if (process.env[key]) env[key] = process.env[key];
+  assert.ok(env.USERPROFILE && env.SystemRoot, 'Ordinary Windows subscription home is unavailable');
+  env.HOME = env.USERPROFILE; // Default CLI subscription auth only; no CODEX_HOME/provider/proxy/node option inheritance.
+  env.PATH = [path.dirname(pins.node), 'C:/Program Files/Git/cmd', path.join(env.SystemRoot, 'System32')].join(path.delimiter);
   Object.assign(env, {
     PURPLEFLOW_USER_DATA: profile,
     PURPLEFLOW_HIDDEN: '1',
@@ -80,15 +83,26 @@ export async function launchHidden(profile) {
   });
   const appDir = path.join(pins.build, 'product/app');
   const app = await _electron.launch({ executablePath: seal.electron.path, cwd: appDir, args: [appDir], env, timeout: 60000 });
-  const state = await app.evaluate(({ app, BrowserWindow }) => ({
-    profile: app.getPath('userData'),
-    packaged: app.isPackaged,
-    windows: BrowserWindow.getAllWindows().map((w) => ({ visible: w.isVisible(), focused: w.isFocused() })),
-  }));
-  assert.equal(path.resolve(state.profile), path.resolve(profile));
-  assert.equal(state.packaged, false);
-  assert.ok(state.windows.length > 0 && state.windows.every((w) => !w.visible && !w.focused));
-  return { app, page: await app.firstWindow() };
+  try {
+    const page = await app.firstWindow();
+    await page.waitForFunction(() => typeof globalThis.purpleflow?.core?.getChat === 'function', undefined, { timeout: 60000 });
+    const state = await app.evaluate(({ app, BrowserWindow }) => ({
+      profile: app.getPath('userData'),
+      packaged: app.isPackaged,
+      windows: BrowserWindow.getAllWindows().map((w) => ({ visible: w.isVisible(), focused: w.isFocused() })),
+    }));
+    assert.equal(path.resolve(state.profile), path.resolve(profile));
+    assert.equal(state.packaged, false);
+    assert.ok(state.windows.length > 0 && state.windows.every((w) => !w.visible && !w.focused));
+    return { app, page };
+  } catch (error) {
+    try {
+      await app.close();
+    } catch {
+      /* Preserve the original validation failure; no retry or leaked handle. */
+    }
+    throw error;
+  }
 }
 
 export function publicCalls(page, record) {
@@ -201,7 +215,7 @@ export async function prepareOwnerScope(call, project, record) {
 // Passive diagnostic subscription. No response handler replacement, raw headers, bearer, body, env or argv.
 export async function observeMcp(app, enabled) {
   return app.evaluate(async (_, enabled) => {
-    const dc = await import('node:diagnostics_channel');
+    const dc = process.getBuiltinModule('diagnostics_channel');
     if (enabled) {
       if (globalThis.__selectedMcpObserver) throw new Error('Observer already installed');
       const events = [];
@@ -226,6 +240,79 @@ Use the supplied search operationRef for exactly one adapter-read with intent qa
 Do not invoke the other direct operations or repeat a failed/unknown call. Do not invent references or claim effects.
 Finish briefly with observed row counts, the vacancy title and the direct operation key/state. No code or file changes.`;
 
+const expired = Symbol('observation-deadline');
+async function beforeDeadline(promise, deadline, now) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(expired), Math.max(0, deadline - now()));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Monotonic deadline and exact answer identity; ACK is never a terminal observation. Timing is injectable only for unit controls. */
+export async function awaitSelectedAnswer(call, chatId, record, options = {}) {
+  const now = options.now ?? (() => performance.now());
+  const wait = options.wait ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const deadline = options.deadline ?? now() + 5 * 60000;
+  let answerId = null,
+    stopIssued = false,
+    settlementDeadline;
+  const expire = async () => {
+    if (options.refused) throw new Error('REFUSAL_SETTLEMENT_UNCONFIRMED');
+    if (stopIssued) throw new Error('STOP_SETTLEMENT_UNCONFIRMED');
+    stopIssued = true;
+    settlementDeadline = now() + (options.settleMs ?? 60000);
+    record({ type: 'true-turn-deadline', chatId, answerId });
+    try {
+      await beforeDeadline(call('stopChat', chatId), settlementDeadline, now);
+    } catch (error) {
+      if (error === expired) throw new Error('STOP_SETTLEMENT_UNCONFIRMED', { cause: error });
+      throw error;
+    }
+  };
+  for (;;) {
+    let result;
+    try {
+      result = await beforeDeadline(call('getChat', chatId), stopIssued ? settlementDeadline : deadline, now);
+    } catch (error) {
+      if (error !== expired) throw error;
+      await expire();
+      continue;
+    }
+    assert.equal(result?.chat?.id, chatId, 'Exact chat is unavailable');
+    const users = result.chat.messages.filter((row) => row.role === 'user');
+    const answers = result.chat.messages.filter((row) => row.role === 'assistant');
+    assert.ok(users.length <= 1 && answers.length <= 1, 'Unexpected additional turn');
+    const answer = answers[0];
+    if (answer) {
+      assert.equal(typeof answer.id, 'string');
+      if (answerId === null) answerId = answer.id;
+      assert.equal(answer.id, answerId, 'Answer was replaced');
+    }
+    if (answer && answer.pending !== true && result.busy === false) {
+      assert.equal(users.length, 1, 'Answer has no exact owner request');
+      const state = answer.error ? 'failed' : answer.stopped ? 'stopped' : 'completed';
+      record({ type: 'exact-answer-terminal', state, answerId, stopIssued, result });
+      return { state, chatId, answerId, stopIssued, result };
+    }
+    if (options.refused && !answer && result.busy === false) {
+      record({ type: 'send-refused-no-answer', result });
+      return { state: 'refused', chatId, answerId: null, stopIssued: false, result };
+    }
+    if (now() >= (stopIssued ? settlementDeadline : deadline)) {
+      record({ type: stopIssued ? 'stop-settlement-unconfirmed' : 'pending-at-deadline', chatId, answerId, result });
+      await expire();
+    }
+    await wait(250);
+  }
+}
+
 // Future model phase: exactly one sendChat; title is explicitly fixed to prevent nameChat's extra model request.
 export async function selectedTurn(app, call, project, scope, record) {
   const chat = await call('createChat', { projectPath: project, agent: 'codex', model: 'gpt-6.1-sol', effort: 'low', edits: false });
@@ -245,25 +332,28 @@ export async function selectedTurn(app, call, project, scope, record) {
     collections,
     includeText: true,
   };
+  const before = await call('getChat', chat.id);
+  assert.equal(before?.chat?.id, chat.id);
+  assert.equal(before.busy, false);
+  assert.deepEqual(before.chat.messages, []);
   record({ type: 'explicit-owner-selection', chatId: chat.id, catalog, selection });
   await observeMcp(app, true);
-  let timeout;
+  const deadline = performance.now() + 5 * 60000;
   try {
-    await Promise.race([
-      call('sendChat', chat.id, prompt, undefined, selection),
-      new Promise((_, reject) => {
-        timeout = setTimeout(() => reject(new Error('ONE_TURN_DEADLINE')), 5 * 60000);
-      }),
-    ]);
-  } catch (error) {
-    await call('stopChat', chat.id); // Stop once; never allow/retry/resume/send a second request.
-    throw error;
+    let refused = false;
+    try {
+      await beforeDeadline(call('sendChat', chat.id, prompt, undefined, selection), deadline, () => performance.now());
+    } catch (error) {
+      if (error === expired) record({ type: 'send-ack-deadline', chatId: chat.id });
+      else {
+        refused = true;
+        record({ type: 'send-refused', chatId: chat.id });
+      }
+    }
+    return await awaitSelectedAnswer(call, chat.id, record, { deadline, refused });
   } finally {
-    clearTimeout(timeout);
     record({ type: 'actual-main-mcp-http', events: await observeMcp(app, false) });
-    record({ type: 'public-chat-result', result: await call('getChat', chat.id) });
   }
-  return chat.id;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
