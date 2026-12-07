@@ -1,0 +1,9 @@
+# Stable source-read rule versions
+
+**Goal:** Generated search, recruiter-message and mail drafts share one complete default classification policy with a content-derived immutable version, avoiding both version collisions and loss of prior classifications.
+
+**Scope:** Root `f986faa9`, separate exclusive `e0503aa` worktree. Only the existing draft generator and its focused tests; no schema migration, immutable-guard relaxation or QA profile edits. Live qa1 STOP and the operator in `accept04-gui-fix-luna` remain frozen. No SDK/Native/model/actual profile invocation.
+
+- [x] Add a meaningful sequential real `SqliteBackgroundJournal` writer control: generate search → recruiter → mail drafts, open/commit their pages under one project, replay an existing page, reopen and confirm prior rules/records/receipts, all retained kinds and classification of all three kinds after the third import. Preserve a legacy v1 rule row and explicitly verify the unchanged immutable guard rejects different rules under the same version. Observe both the original collision and classification degradation of an incomplete per-kind policy before the fix.
+- [x] Supply the same complete three-kind default rules with unique IDs in each draft, deriving the version from their exact content through existing `hashJobValue` and a fixed namespace. Same rules reuse the same version independently of source/filter/operation metadata; changed rules get a different version. Keep qualification pins and previous snapshots/receipts unchanged.
+- [x] Run draft/source qualification/retained downstream checks, Core types and scoped lint/format/diff. Keep the existing latest-project-rule-head and global matcher, now giving that head a complete default policy. Commit the small fix and request independent SOURCE before any actual setup or replay.

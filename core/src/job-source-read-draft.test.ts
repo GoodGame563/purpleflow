@@ -5,6 +5,16 @@ import type { JobSourceOperationIdentity } from './model/job-search-source-works
 import type { JobSourceReadPins } from './model/job-search-qualification.js';
 import { jobReadPublicSchema, jobReadDraft } from './services/job-source-read-draft.js';
 import { validateHarnessWorkflow } from './harness.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { SqliteBackgroundJournal } from './background/store.js';
+import { canonicalStreamKey } from './background/import.js';
+import { hashJobValue } from './services/job-search-documents.js';
+import { persistQueue, latestQueueRules } from './sites/queue.js';
+import { createSqliteJobRetainedReader } from './job-search-sources/retained.js';
+import type { JobPass, Batch } from './model/sites.js';
 
 const operation: AdapterOperation = {
   id: 'search',
@@ -124,4 +134,124 @@ test('unsupported internal/credential-shaped schema is unavailable rather than s
   if (nested.input.type !== 'object' || nested.input.properties.filters.type !== 'object') assert.fail();
   nested.input.properties.filters.properties.password = { type: 'string' };
   assert.throws(() => jobReadPublicSchema(nested));
+});
+
+test('sequential search, recruiter and mail drafts retain shared default classification and immutable receipts after reopen', (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-source-rules-'));
+  let journal = new SqliteBackgroundJournal(directory);
+  t.after(() => {
+    journal.close();
+    assert.ok(path.resolve(directory).startsWith(`${path.resolve(os.tmpdir())}${path.sep}harness-source-rules-`));
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  // Fixture-only inspection of the real journal owner. No API/runtime/adapter or paid runner is injected or invoked.
+  const db = () => (journal as unknown as { db: DatabaseSync }).db;
+  const projectId = 'D:/synthetic/source-rules';
+  const cases = (['search', 'read-recruiter-messages', 'read-mail'] as const).map((name) => {
+    const kind: 'vacancy' | 'mail' | 'recruiter-message' =
+      name === 'search' ? 'vacancy' : name === 'read-mail' ? 'mail' : 'recruiter-message';
+    const sourceIdentity = { ...identity, operation: name, operationId: name, logicalSourceId: `source-${kind}`, streamId: kind };
+    const stage = jobReadDraft({ ...operation, id: name }, sourceIdentity, { ...binding, operation: name }, pins, {
+      filters: { query: name },
+    }).stages[0];
+    if (stage.kind !== 'program' || !stage.pageImport?.job) assert.fail();
+    const job: JobPass = {
+      projectId,
+      scope: { sourceId: stage.pageImport.sourceId, accountId: stage.pageImport.accountId, streamId: stage.pageImport.streamId },
+      ruleVersion: stage.pageImport.job.ruleVersion,
+      rules: stage.pageImport.job.rules,
+    };
+    return { name, kind, stage: { ...stage, id: name }, job, sourceIdentity };
+  });
+  const body = {
+    project: projectId,
+    request: 'Sequential synthetic rule storage',
+    workflow: { version: 2 as const, name: 'Rules', stages: cases.map((entry) => entry.stage), edges: [] },
+    baseSha: 'a'.repeat(40),
+  };
+  journal.bindings.bind({ id: 'rules', revision: 1, enabled: true, firstDue: 60000, periodMs: 60000, timeZone: 'UTC' }, null, {
+    ...body,
+    digest: hashJobValue(body),
+  });
+  const claim = journal.bindings.claimCurrent('rules', 1, 60000, 'manual');
+  assert.ok(claim);
+  journal.bindings.markClaimIssued(claim);
+  persistQueue(db(), {
+    projectId,
+    events: [],
+    ruleVersion: 'job-source-control-v1',
+    rules: [{ id: 'source', kind: 'vacancy', category: 'open', status: 'new' }],
+  });
+  const legacy = db().prepare('SELECT * FROM job_rules WHERE version=?').all('job-source-control-v1');
+  const pages = cases.map((entry) => {
+    const executionId = `exec-${entry.name}`;
+    const opened = journal.pages.openJobPass(claim, entry.name, executionId, entry.job);
+    const batch: Batch = {
+      stream: canonicalStreamKey(projectId, entry.job.scope.sourceId, entry.job.scope.accountId, entry.job.scope.streamId),
+      seq: 0,
+      next: null,
+      coverage: 'complete',
+      items: [
+        { kind: entry.kind, id: entry.kind, revision: 'r1', fields: { title: `Synthetic ${entry.kind}`, text: `Retained ${entry.kind}` } },
+      ],
+    };
+    const receipt = journal.pages.commitJobPage(claim, executionId, 1, opened.passId, opened.cursor, batch);
+    assert.equal(receipt.state, 'stored');
+    return { executionId, opened, batch };
+  });
+  const readTables = () =>
+    ['job_rules', 'records', 'job_batch_receipts', 'graph_page_receipts'].map((table) =>
+      db().prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+    );
+  const saved = readTables();
+  const first = pages[0];
+  assert.equal(
+    journal.pages.commitJobPage(claim, first.executionId, 1, first.opened.passId, first.opened.cursor, first.batch).state,
+    'replay',
+  );
+  assert.deepEqual(readTables(), saved);
+  const changedMetadata = jobReadDraft(
+    { ...operation, title: 'Different label' },
+    { ...identity, source: { id: 'other', version: 2 } },
+    binding,
+    pins,
+    { filters: { query: 'another filter' } },
+  ).stages[0];
+  if (changedMetadata.kind !== 'program') assert.fail();
+  assert.equal(changedMetadata.pageImport?.job?.ruleVersion, cases[0].job.ruleVersion);
+  db().exec('BEGIN');
+  try {
+    assert.throws(
+      () =>
+        persistQueue(db(), {
+          projectId,
+          events: [],
+          ruleVersion: cases[0].job.ruleVersion,
+          rules: [{ ...cases[0].job.rules[0], status: 'changed' }],
+        }),
+      /Rule version is immutable/,
+    );
+  } finally {
+    db().exec('ROLLBACK');
+  }
+  journal.close();
+  journal = new SqliteBackgroundJournal(directory);
+  assert.deepEqual(readTables(), saved);
+  assert.deepEqual(db().prepare('SELECT * FROM job_rules WHERE version=?').all('job-source-control-v1'), legacy);
+  assert.equal(latestQueueRules(db(), projectId).version, cases[2].job.ruleVersion);
+  const retained = createSqliteJobRetainedReader(
+    db(),
+    { projectId, scopes: cases.map((entry) => ({ ...entry.job.scope, kind: entry.kind })) },
+    () => {},
+  ).listCurrent();
+  assert.deepEqual(retained.map((row) => row.reference.kind).sort(), ['mail', 'recruiter-message', 'vacancy']);
+  const projected = journal.pages.readJobQueue(projectId);
+  for (const kind of ['vacancy', 'recruiter-message', 'mail']) {
+    const decision = projected.decisions.find((row) => row.kind === kind);
+    assert.ok(decision);
+    assert.equal(decision.status, 'new', `${kind} must keep its classification after the third import`);
+    assert.equal(decision.category, kind === 'vacancy' ? 'open' : 'incoming');
+    assert.equal(decision.ruleVersion, cases[2].job.ruleVersion);
+  }
+  assert.equal(new Set(cases.map((entry) => entry.job.ruleVersion)).size, 1);
 });
