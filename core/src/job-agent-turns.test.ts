@@ -283,9 +283,47 @@ test('actual Stop while tool lookup waits prevents the selected late answer from
     await waiting;
     await stopChat(kernel, chat.id);
     release();
-    await pending;
+    await assert.rejects(pending);
     assert.equal(calls, 0);
     assert.match(getChat(kernel, chat.id)!.chat.messages.at(-1)!.error!, /JOB_AGENT_TURN_UNAVAILABLE/);
+  } finally {
+    kernel.closeMemoryServices();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+test('selected pre-run refusal rejects after durable error settlement while ordinary queued messages keep their behavior', async () => {
+  let calls = 0,
+    enter!: () => void,
+    rejectCapture!: (error: Error) => void;
+  const entered = new Promise<void>((done) => (enter = done));
+  const { kernel, dataDir } = chatKernel(async () => {
+    calls++;
+    return { ok: true, text: 'Ordinary queued answer', usage: emptyUsage() };
+  });
+  kernel.jobAgentTurns = new JobAgentTurns({
+    endpoint: () => 'http://127.0.0.1:1234/mcp/jobs',
+    capture: () => {
+      enter();
+      return new Promise((_resolve, reject) => (rejectCapture = reject));
+    },
+  });
+  try {
+    const chat = await createChat(kernel, { projectPath: dataDir, agent: 'codex', edits: false });
+    const pending = sendChat(kernel, chat.id, 'Selected request', [{ name: 'facts.txt', data: new Uint8Array([65]) }], request().selection);
+    const refused = assert.rejects(pending, (error: unknown) => (error as { code?: string }).code === 'JOB_AGENT_TURN_UNAVAILABLE');
+    await entered;
+    await sendChat(kernel, chat.id, 'Ordinary queued request');
+    rejectCapture(new Error('Synthetic stale qualification'));
+    await refused;
+    assert.equal(calls, 1, 'Only the ordinary queued request reaches the injected runner');
+    const saved = getChat(kernel, chat.id)!;
+    assert.equal(saved.busy, false);
+    const failed = saved.chat.messages.find((message) => message.role === 'assistant' && message.error);
+    assert.equal(failed?.pending, false);
+    assert.equal(failed?.error, 'Synthetic stale qualification');
+    assert.equal(saved.chat.messages.at(-1)?.text, 'Ordinary queued answer');
+    const attachment = saved.chat.messages.find((message) => message.text === 'Selected request')!.attachments![0];
+    assert.equal(fs.readFileSync(attachment, 'utf8'), 'A');
   } finally {
     kernel.closeMemoryServices();
     fs.rmSync(dataDir, { recursive: true, force: true });
