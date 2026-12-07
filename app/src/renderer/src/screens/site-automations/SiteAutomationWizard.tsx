@@ -66,6 +66,7 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
   const [tasks, setTasks] = useState<Record<string, TaskState>>({});
   const alive = useRef(true);
   const lock = useRef(false);
+  const unconfirmedNewSave = useRef(false);
   const readEpoch = useRef(0);
   const selectionEpoch = useRef(0);
   const selectedKey = selected ? briefIdentity(selected) : '';
@@ -113,23 +114,33 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
   }, [refresh]);
   function choose(brief: SiteBrief | null) {
     selectionEpoch.current++;
+    unconfirmedNewSave.current = false;
     setSelected(brief);
     setInput(brief ? toInput(brief) : empty());
     setError('');
     setNotice('');
   }
   async function save() {
-    if (lock.current || !loaded || !dirty || !currentSelection()) return;
+    if (lock.current || unconfirmedNewSave.current || !loaded || !dirty || !currentSelection()) return;
     const epoch = selectionEpoch.current;
     const submitted = JSON.stringify(input);
+    const creating = !selected;
+    if (creating) unconfirmedNewSave.current = true;
     lock.current = true;
     setBusy(true);
     setError('');
     setNotice('');
     try {
       const saved = await api.saveSiteAutomation(projectId, input, selected?.revision ?? 0);
-      if (!alive.current || epoch !== selectionEpoch.current || saved.projectId !== projectId || (selected && saved.id !== selected.id))
+      if (
+        !alive.current ||
+        epoch !== selectionEpoch.current ||
+        saved.projectId !== projectId ||
+        saved.revision !== (selected?.revision ?? 0) + 1 ||
+        (selected && saved.id !== selected.id)
+      )
         return;
+      unconfirmedNewSave.current = false;
       setSelected(saved);
       setInput((current) => (JSON.stringify(current) === submitted ? toInput(saved) : { ...current, id: saved.id }));
       const refreshed = await refresh();
@@ -142,6 +153,7 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
     } catch (failure) {
       if (!alive.current || epoch !== selectionEpoch.current) return;
       const code = safeCode(failure);
+      if (creating && (code === 'INVALID' || code === 'CONFLICT')) unconfirmedNewSave.current = false;
       if (code !== 'INVALID') setLoaded(false);
       setError(
         code === 'CONFLICT'
@@ -345,7 +357,7 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
         Спрашивать / Автоматически»; до выбора действует «Спрашивать».
       </p>
       <div className="row">
-        <Button disabled={busy || !loaded || !dirty} onClick={() => void save()}>
+        <Button disabled={busy || !loaded || !dirty || unconfirmedNewSave.current} onClick={() => void save()}>
           Сохранить заявку
         </Button>
         <Button disabled={busy || !authoritative || !selected || dirty || !onPrepare || Boolean(task)} onClick={() => void prepare()}>
@@ -367,6 +379,12 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
           </Button>
         )}
       </div>
+      {unconfirmedNewSave.current && (
+        <p role="status">
+          Создание новой заявки ещё не подтверждено. Обновите список и явно выберите сохранённую заявку. Для отдельной заявки нажмите «Новая
+          заявка».
+        </p>
+      )}
       {!onPrepare && (
         <p className="muted">Запуск подготовки в этом окне пока не подключён. Заявку можно сохранить; модель не запускалась.</p>
       )}
@@ -400,7 +418,11 @@ function Wizard({ projectId, api, onPrepare, onLookup, onOpenTask }: Parameters<
       {selected && (
         <p>
           Сохранена версия {selected.revision}.{' '}
-          {selected.package ? `Пакет: Git ${selected.package.gitSha}.` : 'Проверенного пакета пока нет.'}
+          {!authoritative
+            ? 'Сведения о пакете не подтверждены.'
+            : currentBrief?.package
+              ? `Пакет: Git ${currentBrief.package.gitSha}.`
+              : 'Проверенного пакета пока нет.'}
         </p>
       )}
       {selected && !authoritative && (

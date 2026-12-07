@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import vm from 'node:vm';
 import { test } from 'node:test';
 import ts from 'typescript';
 import type { SiteBrief, SiteAutomationApi } from '../../../../../../core/src/model/site-automation.js';
 import type { SiteAutomationTaskView } from '../../../../../../core/src/model/site-automation-owner.js';
 import type { SiteTaskRef } from '../../../../../../core/src/model/site-automation-tasks.js';
+import { SiteAutomationWizard as SiteAutomationStore } from '../../../../../../core/src/sites/automation-wizard.js';
 
 type Element = { type: unknown; props: Record<string, unknown> & { children?: unknown } };
 type Props = {
@@ -101,6 +104,7 @@ function harness(props: Props) {
     button,
     choose,
     goal,
+    url: () => findAll(tree, (node) => node.type === 'Input')[0].props,
     settle,
     text: () => text(tree),
     dispose: () => cleanups.splice(0).forEach((cleanup) => cleanup()),
@@ -118,6 +122,144 @@ const row = (): SiteBrief => ({
   connectionId: null,
   incidentId: null,
   createdAt: '2026-12-06T00:00:00Z',
+});
+
+test('a committed new brief with a lost reply stays held across refresh until the owner explicitly selects it or starts a separate brief', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'site-form-save-'));
+  const store = new SiteAutomationStore(dir, { assertProject() {} });
+  t.after(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  let lost = true,
+    saves = 0;
+  const props: Props = {
+    projectId: 'project-a',
+    api: {
+      listSiteAutomations: (project) => store.listSiteAutomations(project),
+      saveSiteAutomation: async (project, value, revision) => {
+        saves++;
+        const saved = await store.saveSiteAutomation(project, value, revision);
+        if (lost) {
+          lost = false;
+          throw Error('response lost after commit');
+        }
+        return saved;
+      },
+    },
+  };
+  const view = harness(props);
+  view.render();
+  await view.settle();
+  (view.url().onChange as EventHandler)({ target: { value: 'https://example.org/news' } });
+  view.render();
+  (view.goal().onChange as EventHandler)({ target: { value: 'Read public news' } });
+  view.render();
+  (view.button('Сохранить заявку').onClick as () => void)();
+  await view.settle();
+  const first = (await store.listSiteAutomations('project-a'))[0];
+  assert.equal(first.revision, 1);
+  assert.equal(saves, 1);
+  (view.button('Обновить список').onClick as () => void)();
+  await view.settle();
+  assert.equal(view.button('Сохранить заявку').disabled, true);
+  assert.match(view.text(), /Создание новой заявки ещё не подтверждено/);
+  (view.goal().onChange as EventHandler)({ target: { value: 'Keep my unconfirmed draft' } });
+  view.render();
+  (view.button('Сохранить заявку').onClick as () => void)();
+  await view.settle();
+  assert.equal(view.goal().value, 'Keep my unconfirmed draft');
+  assert.equal(saves, 1);
+  assert.equal((await store.listSiteAutomations('project-a')).length, 1);
+  view.choose(first.id);
+  view.render();
+  assert.equal(view.goal().value, first.goal);
+  (view.goal().onChange as EventHandler)({ target: { value: 'Explicit edit of the retained brief' } });
+  view.render();
+  (view.button('Сохранить заявку').onClick as () => void)();
+  await view.settle();
+  assert.equal(saves, 2);
+  assert.equal((await store.listSiteAutomations('project-a'))[0].revision, 2);
+  (view.button('Новая заявка').onClick as () => void)();
+  view.render();
+  assert.equal(view.url().value, '');
+  assert.equal(view.goal().value, '');
+  (view.url().onChange as EventHandler)({ target: { value: 'https://example.org/other' } });
+  view.render();
+  (view.goal().onChange as EventHandler)({ target: { value: 'Explicit new brief' } });
+  view.render();
+  assert.equal(view.button('Сохранить заявку').disabled, false);
+  (view.button('Сохранить заявку').onClick as () => void)();
+  await view.settle();
+  assert.equal((await store.listSiteAutomations('project-a')).length, 2);
+});
+
+test('current installed-package metadata replaces the selected snapshot and disappears on clear or unavailable refresh without changing dirty input', async () => {
+  let brief: SiteBrief = { ...row(), package: { gitSha: 'a'.repeat(40), digest: '1'.repeat(64), directory: 'integrations/site' } },
+    denied = false;
+  const view = harness({
+    projectId: brief.projectId,
+    api: {
+      listSiteAutomations: async () => {
+        if (denied) throw Error('ACCESS');
+        return [brief];
+      },
+      saveSiteAutomation: async () => brief,
+    },
+  });
+  view.render();
+  await view.settle();
+  view.choose(brief.id);
+  view.render();
+  assert.match(view.text(), new RegExp(`Пакет: Git ${'a'.repeat(40)}`));
+  (view.goal().onChange as EventHandler)({ target: { value: 'Keep this draft' } });
+  view.render();
+  brief = { ...brief, package: { ...brief.package!, gitSha: 'b'.repeat(40) } };
+  (view.button('Обновить список').onClick as () => void)();
+  await view.settle();
+  assert.equal(view.goal().value, 'Keep this draft');
+  assert.doesNotMatch(view.text(), new RegExp('a'.repeat(40)));
+  assert.match(view.text(), new RegExp(`Пакет: Git ${'b'.repeat(40)}`));
+  brief = { ...brief, package: null };
+  (view.button('Обновить список').onClick as () => void)();
+  await view.settle();
+  assert.equal(view.goal().value, 'Keep this draft');
+  assert.doesNotMatch(view.text(), new RegExp('b'.repeat(40)));
+  brief = { ...brief, package: { gitSha: 'c'.repeat(40), digest: '1'.repeat(64), directory: 'integrations/site' } };
+  (view.button('Обновить список').onClick as () => void)();
+  await view.settle();
+  assert.match(view.text(), new RegExp(`Пакет: Git ${'c'.repeat(40)}`));
+  denied = true;
+  (view.button('Обновить список').onClick as () => void)();
+  await view.settle();
+  assert.equal(view.goal().value, 'Keep this draft');
+  assert.doesNotMatch(view.text(), new RegExp('c'.repeat(40)));
+  assert.match(view.text(), /Сведения о пакете не подтверждены/);
+});
+
+test('a fixed INVALID new-save rejection permits correcting input without an uncertain-create hold', async () => {
+  let saves = 0;
+  const view = harness({
+    projectId: 'project-a',
+    api: {
+      listSiteAutomations: async () => [],
+      saveSiteAutomation: async () => {
+        saves++;
+        throw Error('INVALID');
+      },
+    },
+  });
+  view.render();
+  await view.settle();
+  (view.url().onChange as EventHandler)({ target: { value: 'https://example.org/news' } });
+  view.render();
+  (view.goal().onChange as EventHandler)({ target: { value: 'Read public news' } });
+  view.render();
+  (view.button('Сохранить заявку').onClick as () => void)();
+  await view.settle();
+  assert.equal(saves, 1);
+  assert.equal(view.button('Сохранить заявку').disabled, false);
+  assert.doesNotMatch(view.text(), /Создание новой заявки ещё не подтверждено/);
 });
 const linked = (
   brief: SiteBrief,
