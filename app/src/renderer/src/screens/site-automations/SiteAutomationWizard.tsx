@@ -42,7 +42,17 @@ function safeCode(failure: unknown): string {
   if (!failure || typeof failure !== 'object') return '';
   const code = 'code' in failure ? failure.code : undefined;
   const message = 'message' in failure ? failure.message : undefined;
-  return ['CONFLICT', 'INVALID'].find((value) => code === value || message === value) ?? '';
+  // Only fixed codes through the known preload core:call envelope are refusals.
+  // Substrings, diagnostics and unknown postcommit errors must keep their hold.
+  return (
+    ['CONFLICT', 'INVALID'].find(
+      (value) =>
+        code === value ||
+        message === value ||
+        message === `Error invoking remote method 'core:call': Error: ${value}` ||
+        message === `Error invoking remote method 'core:call': ${value}`,
+    ) ?? ''
+  );
 }
 
 /** Host callbacks own task preparation and authority. Reading/editing this form never invokes them. */

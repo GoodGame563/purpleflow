@@ -261,6 +261,93 @@ test('a fixed INVALID new-save rejection permits correcting input without an unc
   assert.equal(view.button('Сохранить заявку').disabled, false);
   assert.doesNotMatch(view.text(), /Создание новой заявки ещё не подтверждено/);
 });
+
+test('fixed INVALID and CONFLICT survive only the exact known Electron core:call envelopes', async () => {
+  for (const code of ['INVALID', 'CONFLICT'])
+    for (const prefix of ["Error invoking remote method 'core:call': Error: ", "Error invoking remote method 'core:call': "]) {
+      const brief = row();
+      let saves = 0;
+      const view = harness({
+        projectId: brief.projectId,
+        api: {
+          listSiteAutomations: async () => (code === 'CONFLICT' ? [brief] : []),
+          saveSiteAutomation: async () => {
+            saves++;
+            throw Error(prefix + code);
+          },
+        },
+      });
+      view.render();
+      await view.settle();
+      if (code === 'CONFLICT') {
+        view.choose(brief.id);
+        view.render();
+      }
+      (view.goal().onChange as EventHandler)({ target: { value: 'My retained draft' } });
+      view.render();
+      (view.button('Сохранить заявку').onClick as () => void)();
+      await view.settle();
+      assert.equal(saves, 1);
+      assert.equal(view.goal().value, 'My retained draft');
+      assert.match(view.text(), code === 'INVALID' ? /Проверьте публичный HTTPS-адрес/ : /Заявка изменилась/);
+      assert.doesNotMatch(view.text(), /Error invoking remote method|Создание новой заявки ещё не подтверждено/);
+      if (code === 'INVALID') {
+        assert.equal(view.button('Сохранить заявку').disabled, false);
+        (view.button('Сохранить заявку').onClick as () => void)();
+        await view.settle();
+        assert.equal(saves, 2);
+      } else assert.equal(view.button('Сохранить заявку').disabled, true);
+    }
+});
+
+test('near-matching wrapped diagnostics after an actual SQLite commit remain unknown and cannot release the new-create hold', async (t) => {
+  for (const message of [
+    'Unexpected failure INVALID',
+    "Error invoking remote method 'core:call': Error: INVALID after commit",
+    "Error invoking remote method 'core:call': Error: INVALID\n",
+    "Error invoking remote method 'other:call': Error: INVALID",
+    "Error invoking remote method 'core:call': Error: CONFLICT while publishing",
+    "Error invoking remote method 'core:call': Error: Error: INVALID",
+    "Error invoking remote method 'core:call': Error: ACCESS",
+  ]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'site-form-ipc-'));
+    const store = new SiteAutomationStore(dir, { assertProject() {} });
+    t.after(() => {
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    let saves = 0;
+    const view = harness({
+      projectId: 'project-a',
+      api: {
+        listSiteAutomations: (project) => store.listSiteAutomations(project),
+        saveSiteAutomation: async (project, value, revision) => {
+          saves++;
+          await store.saveSiteAutomation(project, value, revision);
+          throw Error(message);
+        },
+      },
+    });
+    view.render();
+    await view.settle();
+    (view.url().onChange as EventHandler)({ target: { value: 'https://example.org/news' } });
+    view.render();
+    (view.goal().onChange as EventHandler)({ target: { value: 'Read public news' } });
+    view.render();
+    (view.button('Сохранить заявку').onClick as () => void)();
+    await view.settle();
+    assert.match(view.text(), /Сохранение не подтверждено/);
+    assert.doesNotMatch(view.text(), /Error invoking remote method|Unexpected failure|while publishing|after commit/);
+    (view.button('Обновить список').onClick as () => void)();
+    await view.settle();
+    assert.equal(view.button('Сохранить заявку').disabled, true, message);
+    (view.button('Сохранить заявку').onClick as () => void)();
+    await view.settle();
+    assert.equal(saves, 1, message);
+    assert.equal((await store.listSiteAutomations('project-a')).length, 1, message);
+    assert.equal(view.goal().value, 'Read public news');
+  }
+});
 const linked = (
   brief: SiteBrief,
   state: NonNullable<SiteBrief['task']>['state'] = 'running',
