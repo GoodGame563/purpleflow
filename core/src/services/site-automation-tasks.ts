@@ -1,0 +1,189 @@
+import path from 'node:path';
+import type { Kernel } from '../kernel.js';
+import type { RunFile, StartRunInput } from '../types.js';
+import type { SiteBrief } from '../model/site-automation.js';
+import type { SiteTaskClaim, SiteTaskIdentity, SiteTaskRef } from '../model/site-automation-tasks.js';
+import type { ProjectMembersService } from './project-members.js';
+import type { SiteTaskClaims } from '../sites/automation-task-claims.js';
+import type { SiteCodeCandidate } from '../sites/automation-package-check.js';
+import { checkSitePackage } from '../sites/automation-package-check.js';
+import { compileSiteTask, siteTaskId, siteTaskObject, siteTaskRevision, SiteTaskError } from '../sites/automation-task-plan.js';
+import { start } from '../engine.js';
+import { parseSourcePackageRunStart, sameSourcePackageRun, sourcePackageProjectAuthority, JobSourceRunError } from './job-source-run.js';
+import { readCommittedSourcePackage } from './source-package-commit.js';
+import { hashJobValue } from './job-search-documents.js';
+
+export type QualifiedSiteCode = Readonly<{ gitSha: string; evidenceHash: string; code: SiteCodeCandidate }>;
+export type SiteAutomationTaskLookup =
+  | Readonly<{ state: 'unknown' | 'unavailable'; reason: string }>
+  | Readonly<{ state: 'linked'; ref: SiteTaskRef; task: NonNullable<SiteBrief['task']>; candidate: QualifiedSiteCode | null }>;
+const unknown = (): SiteAutomationTaskLookup => ({
+  state: 'unknown',
+  reason: 'Назначенная задача пока не подтверждена. Сверьте сохранённое назначение; новый запуск не выдан.',
+});
+const sameRoot = (a: string, b: string) =>
+  process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
+function ownRef(value: unknown): SiteTaskRef {
+  const raw = siteTaskObject(value, ['automationId', 'briefRevision', 'requestKey']);
+  return Object.freeze({
+    automationId: siteTaskId(raw.automationId),
+    briefRevision: siteTaskRevision(raw.briefRevision),
+    requestKey: siteTaskId(raw.requestKey),
+  });
+}
+const claimRef = (claim: SiteTaskClaim): SiteTaskRef =>
+  Object.freeze({
+    automationId: claim.input.automationId,
+    briefRevision: claim.input.briefRevision,
+    requestKey: claim.identity.requestKey,
+  });
+function linked(
+  claim: SiteTaskClaim,
+  state: NonNullable<SiteBrief['task']>['state'],
+  candidate: QualifiedSiteCode | null = null,
+): SiteAutomationTaskLookup {
+  return Object.freeze({
+    state: 'linked',
+    ref: claimRef(claim),
+    task: Object.freeze({ requestKey: claim.identity.requestKey, runId: claim.assignedRunId, state }),
+    candidate,
+  });
+}
+
+/** Real create-only claim → existing assigned engine/profile → test/Git proof → code candidate.
+ * Production engine guard/composition remains with the Orchestrator owner. This service grants no adapter rights. */
+export class SiteAutomationTasks {
+  constructor(
+    private readonly ports: {
+      kernel: Kernel;
+      members(): ProjectMembersService;
+      claims(): SiteTaskClaims;
+      startAssigned?: (input: StartRunInput, assigned: { id: string; identity: SiteTaskIdentity }) => Promise<string>;
+    },
+  ) {}
+  private scope(projectId: string) {
+    return sourcePackageProjectAuthority(this.ports.members(), projectId);
+  }
+  assertCurrent(run: RunFile, phase?: 'initial-save'): void {
+    const assigned = parseSourcePackageRunStart({ id: run.id, identity: run.sourcePackage });
+    if (assigned.identity.version !== 2) throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
+    const scope = this.scope(assigned.identity.projectId);
+    if (scope.authorityHash !== assigned.identity.authorityHash || !sameSourcePackageRun(run, assigned, scope.root))
+      throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
+    this.ports.claims().assertAssigned(assigned.identity.projectId, assigned.id, assigned.identity, scope.authorityHash);
+    const stored = this.ports.kernel.store.readProfileRun(assigned.id);
+    if (
+      stored.state === 'corrupt' ||
+      (stored.state === 'missing' &&
+        (phase !== 'initial-save' ||
+          this.ports.kernel.store.hasKnownRun(assigned.id) ||
+          this.ports.kernel.live.has(assigned.id) ||
+          this.ports.kernel.preparing.has(assigned.id))) ||
+      (stored.state === 'found' && !sameSourcePackageRun(stored.run, assigned, scope.root))
+    )
+      throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+  }
+  async prepare(projectId: string, automationId: string, expectedBriefRevision: number): Promise<SiteAutomationTaskLookup> {
+    try {
+      const project = siteTaskId(projectId),
+        automation = siteTaskId(automationId),
+        revision = siteTaskRevision(expectedBriefRevision);
+      const scope = this.scope(project),
+        reserved = this.ports.claims().reserve(project, automation, revision, scope.authorityHash),
+        claim = reserved.claim;
+      if (reserved.dispatch) {
+        const plan = compileSiteTask(claim.input);
+        const input: StartRunInput = {
+          projectPath: scope.root,
+          mode: 'task',
+          workspace: 'worktree',
+          envFiles: [],
+          visual: false,
+          autopilot: false,
+          task: plan.prompt,
+          testCommand: plan.testCommand,
+        };
+        try {
+          if (this.scope(project).authorityHash !== scope.authorityHash) throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
+          const assigned = { id: claim.assignedRunId, identity: claim.identity };
+          if (this.ports.startAssigned) await this.ports.startAssigned(input, assigned);
+          else await start(this.ports.kernel, input, assigned);
+        } catch {
+          /* Lost start/save reply never releases the durable ID or issues another task. */
+        }
+      }
+      return this.lookup(project, claimRef(claim));
+    } catch (error) {
+      return {
+        state: 'unavailable',
+        reason:
+          error instanceof SiteTaskError && error.code === 'NON_PORTABLE_OPERATION'
+            ? 'Измените идентификатор операции: с ним нельзя создать переносимый файл программы.'
+            : 'Подготовка задачи сейчас недоступна. Проверьте проект и выбранный рабочий процесс; сохранённое назначение не заменяется.',
+      };
+    }
+  }
+  async lookup(projectId: string, value: SiteTaskRef): Promise<SiteAutomationTaskLookup> {
+    try {
+      const project = siteTaskId(projectId),
+        ref = ownRef(value),
+        scope = this.scope(project),
+        claim = this.ports.claims().read(project, ref);
+      if (!claim) return unknown();
+      const stored = this.ports.kernel.store.readProfileRun(claim.assignedRunId);
+      if (stored.state !== 'found') return linked(claim, 'unknown');
+      const assigned = parseSourcePackageRunStart({ id: stored.run.id, identity: stored.run.sourcePackage });
+      if (
+        assigned.identity.version !== 2 ||
+        hashJobValue(assigned.identity) !== hashJobValue(claim.identity) ||
+        stored.run.id !== claim.assignedRunId ||
+        !sameSourcePackageRun(stored.run, assigned, scope.root)
+      )
+        return unknown();
+      const run = structuredClone(stored.run),
+        fingerprint = hashJobValue(run);
+      const assertReadCurrent = () => {
+        const projects = this.ports.members(),
+          members = projects.getMembers(project),
+          access = projects.getProjectAccess(project);
+        for (const member of members.members) projects.verifyMemberPhysical(member);
+        const current = this.ports.claims().read(project, ref);
+        if (
+          members.members.length !== 1 ||
+          !sameRoot(members.members[0].root, scope.root) ||
+          hashJobValue({ members, access }) !== claim.identity.authorityHash ||
+          hashJobValue({ members, access }) !== scope.authorityHash ||
+          !current ||
+          hashJobValue(current) !== hashJobValue(claim)
+        )
+          throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
+      };
+      let state: NonNullable<SiteBrief['task']>['state'] = 'unknown',
+        candidate: QualifiedSiteCode | null = null;
+      if (['queued', 'running', 'waiting'].includes(run.status)) state = 'running';
+      else if (['stopped', 'cancelled'].includes(run.status)) state = 'failed';
+      else if (run.status === 'finished') {
+        const proof = await readCommittedSourcePackage(this.ports.kernel, run, assertReadCurrent);
+        if (proof) {
+          const code = checkSitePackage(claim.input, proof.files);
+          if (code.directory !== proof.directory || code.inputHash !== claim.inputHash) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
+          candidate = Object.freeze({ gitSha: proof.gitSha, evidenceHash: proof.evidenceHash, code });
+          state = 'ready';
+        }
+      }
+      if (this.scope(project).authorityHash !== scope.authorityHash) return unknown();
+      const fresh = this.ports.claims().read(project, ref),
+        currentRun = this.ports.kernel.store.readProfileRun(claim.assignedRunId);
+      if (
+        !fresh ||
+        hashJobValue(fresh) !== hashJobValue(claim) ||
+        currentRun.state !== 'found' ||
+        hashJobValue(currentRun.run) !== fingerprint
+      )
+        return unknown();
+      return linked(claim, state, candidate);
+    } catch {
+      return unknown();
+    }
+  }
+}
