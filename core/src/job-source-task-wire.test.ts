@@ -7,7 +7,7 @@ import { build } from 'esbuild';
 import { JobSourceTasks } from './services/job-source-tasks.js';
 import type { StartRunInput } from './types.js';
 import type { JobSourcePackageRequest } from './model/job-search-source-workspace.js';
-import type { AdapterRequest, Json } from './model/adapters.js';
+import type { AdapterFacts, AdapterRequest, Json } from './model/adapters.js';
 import type { RunOptions, RunResult } from './proc.js';
 import type { LocalOwnerPort } from './windows-receipts.js';
 import type { invoke as transportInvoke } from './adapters/transport.js';
@@ -33,10 +33,10 @@ function example(task: string, prefix: string): Record<string, Json> {
   return JSON.parse(line.slice(prefix.length)) as Record<string, Json>;
 }
 
-test('source prompt matches actual transport stdin, including methods/optional fields and refusal of private-field fixtures', async (t) => {
+test('source prompt matches READ/WRITE transport admission, declared method secrets and public child stdin', async (t) => {
   const task = prompt();
   const required = Object.keys(example(task, 'Child stdin protocol=1: '));
-  const optional = Object.keys(example(task, 'Необязательные поля child stdin: '));
+  const optional = Object.keys(example(task, 'Условные поля child stdin: '));
   const checkWire = (wire: Record<string, unknown>) => {
     assert.ok(
       required.every((key) => Object.hasOwn(wire, key)),
@@ -52,17 +52,22 @@ test('source prompt matches actual transport stdin, including methods/optional f
   assert.match(task, /secrets\[method\]/);
   const f = await fixture(t, 'node', 'normal', { status: true });
   let observed: Record<string, unknown> | undefined;
+  let preflightFacts: AdapterFacts | undefined;
+  let preflightChecked = ['runtime', 'config', 'connection'];
+  let launches = 0;
+  const syntheticSecrets = { token: 'synthetic-method-token-not-a-credential' };
   const captureRun = async (_bin: string, _args: string[], options: RunOptions): Promise<RunResult> => {
     // Only the process launch is substituted. Package verification, input schema validation,
     // canonical wire construction and reply validation execute from the real transport source.
     options.owned?.beforeSpawn();
+    launches++;
     assert.equal(typeof options.input, 'string');
     observed = JSON.parse(options.input as string) as Record<string, unknown>;
     const r = observed;
     const envelope = { protocol: r.protocol, method: r.method, key: r.key, operation: r.operation };
     const reply =
       r.method === 'preflight'
-        ? { ...envelope, state: 'ready', checked: ['runtime', 'config', 'connection'] }
+        ? { ...envelope, state: 'ready', checked: preflightChecked, ...(preflightFacts ? { facts: preflightFacts } : {}) }
         : r.method === 'status'
           ? { ...envelope, state: 'unknown' }
           : { ...envelope, state: 'succeeded', output: { sum: 5 }, artifacts: { receipt: '5' } };
@@ -123,7 +128,7 @@ test('source prompt matches actual transport stdin, including methods/optional f
         destination: 'local-fixture',
         config: {},
         input: { x: 2, y: 3 },
-        secrets: {},
+        secrets: syntheticSecrets,
         ...extras,
       };
       await invoke(
@@ -141,8 +146,83 @@ test('source prompt matches actual transport stdin, including methods/optional f
       assert.equal(JSON.stringify(observed).includes(request.connectionId), false);
       assert.throws(() => checkWire({ ...observed, connectionId: request.connectionId }), /unexpected private wire field/);
       assert.deepEqual(observed.input, request.input);
-      assert.deepEqual(observed.secrets, {});
+      assert.deepEqual(Object.keys(observed.secrets as object).sort(), [...f.preview.manifest.operations[0].secrets[method]].sort());
+      assert.deepEqual(observed.secrets, syntheticSecrets);
     }
   }
   assert.equal(calls, 12);
+  assert.equal(launches, 12);
+
+  // Use an installed WRITE manifest, not a serializer-only predicate or a READ operation
+  // relabelled after installation. Missing/mismatched facts must fail the real transport guards.
+  const w = await fixture(t, 'node', 'normal', { status: true, access: 'write' });
+  const facts: AdapterFacts = { destination: 'local-fixture', capability: w.preview.manifest.operations[0].capability };
+  const request: AdapterRequest = {
+    protocol: 1,
+    method: 'execute',
+    key: 'synthetic-write-key',
+    operation: 'add',
+    connectionId: '4f44fbc2-f6c4-48b5-a605-bda2a89a4403',
+    destination: facts.destination,
+    config: {},
+    input: { x: 2, y: 3 },
+    secrets: syntheticSecrets,
+  };
+  const go = (change: Partial<AdapterRequest>) =>
+    invoke(
+      w.preview,
+      { ...request, ...change },
+      'synthetic-write-capture',
+      () => {},
+      () => {},
+      {
+        ...localOwner,
+        prepare: () => {
+          const prepared = localOwner.prepare();
+          return { ...prepared, target: { ...prepared.target, root: w.preview.dataDir } };
+        },
+      },
+    );
+  await assert.rejects(go({}), { code: 'ACCESS' });
+  assert.equal(launches, 12, 'WRITE execute without facts must fail before the process boundary');
+  for (const invalid of [
+    { ...facts, destination: 'wrong-destination' },
+    { ...facts, capability: 'wrong.capability' },
+  ]) {
+    await assert.rejects(go({ facts: invalid }), { code: 'ACCESS' });
+    assert.equal(launches, 12, 'mismatched WRITE request facts must not launch');
+  }
+  await assert.rejects(go({ method: 'preflight' }), { code: 'SCHEMA' });
+  assert.equal(launches, 13, 'ready WRITE preflight without response facts must fail reply validation');
+  for (const invalid of [
+    { ...facts, destination: 'wrong-destination' },
+    { ...facts, capability: 'wrong.capability' },
+  ]) {
+    preflightFacts = invalid;
+    await assert.rejects(go({ method: 'preflight' }), { code: 'SCHEMA' });
+  }
+  preflightFacts = facts;
+  preflightChecked = ['runtime', 'config'];
+  await assert.rejects(go({ method: 'preflight' }), { code: 'SCHEMA' });
+  preflightChecked = ['runtime', 'config', 'connection'];
+  const ready = await go({ method: 'preflight' });
+  assert.equal(ready.state, 'ready');
+  assert.ok(observed);
+  assert.equal(Object.hasOwn(observed, 'facts'), false, 'WRITE preflight request may omit facts; ready response may not');
+  const executed = await go({ facts });
+  assert.equal(executed.state, 'succeeded');
+  assert.deepEqual(observed.facts, facts);
+  assert.deepEqual(observed.secrets, syntheticSecrets);
+  const status = await go({ method: 'status' });
+  assert.equal(status.state, 'unknown');
+  assert.equal(Object.hasOwn(observed, 'facts'), false, 'WRITE status does not acquire execute facts requirement');
+  assert.equal(launches, 19);
+  console.log(
+    'READ: 12 wire cases; WRITE: missing/mismatched request facts refused before launch, ready response facts/checked verified; declared synthetic method token forwarded',
+  );
+
+  // Assert the task teaches the same conditional contract exercised above.
+  assert.match(task, /WRITE execute требует facts/);
+  assert.match(task, /ready на WRITE preflight требует facts/);
+  assert.match(task, /secrets\[method\].*пуст/);
 });
