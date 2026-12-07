@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { projectJobQueue, type Event, type Facts, type Manual, type Proof, type Rule, type Target } from '../jobs/matching.js';
 import type { RetainedJobRecord } from './retained.js';
+import { canonicalStreamKey } from '../background/import.js';
 
 const unavailable = (): never => {
   throw new Error('JOB_AGENT_QUEUE_UNAVAILABLE');
@@ -43,13 +44,32 @@ export function projectJobAgentQueue(db: DatabaseSync, projectId: string, record
     };
     return { scope, record: { id: ref.id, version: ref.version, value: facts } };
   });
-  const ruleRow = db
-    .prepare(
-      `SELECT r.version,
-    CASE WHEN length(CAST(r.rules_json AS BLOB))<=65536 THEN r.rules_json ELSE NULL END AS rules_json
-    FROM job_rule_heads h JOIN job_rules r ON r.project=h.project AND r.version=h.version WHERE h.project=?`,
-    )
-    .get(projectId) as { version: string; rules_json: string | null } | undefined;
+  // The global project rule head may have been advanced by an unselected account or kind.
+  // Select policy only through admissions of these exact permitted record versions, before deriving any status.
+  const references = records.map(({ reference: ref }) => [
+    canonicalStreamKey(projectId, ref.sourceId, ref.accountId, ref.streamId),
+    ref.id,
+    ref.version,
+  ]);
+  const ruleRow = references.length
+    ? (db
+        .prepare(
+          `WITH selected AS (
+    SELECT br.rowid AS ordinal,jp.rule_version AS version,jp.rules_json,
+      CASE WHEN br.run_id IS NOT NULL AND jp.run_id IS NOT NULL AND jr.version IS NOT NULL
+        AND br.pass_id=jp.pass_id AND jp.project=a.project AND jp.stream=a.stream AND jp.rules_json=jr.rules_json
+        THEN 0 ELSE 1 END AS invalid
+    FROM json_each($refs) f JOIN job_event_admissions a ON a.project=$project
+      AND a.stream=json_extract(f.value,'$[0]') AND a.record_id=json_extract(f.value,'$[1]') AND a.version=json_extract(f.value,'$[2]')
+    LEFT JOIN job_batch_receipts br ON br.run_id=a.run_id AND br.execution_id=a.execution_id AND br.page_no=a.page_no
+    LEFT JOIN job_passes jp ON jp.run_id=a.run_id AND jp.execution_id=a.execution_id
+    LEFT JOIN job_rules jr ON jr.project=a.project AND jr.version=jp.rule_version)
+    SELECT version,CASE WHEN (SELECT MAX(invalid) FROM selected)=0 AND length(CAST(rules_json AS BLOB))<=65536
+      THEN rules_json ELSE NULL END AS rules_json FROM selected ORDER BY ordinal DESC LIMIT 1`,
+        )
+        .get({ refs: JSON.stringify(references), project: projectId }) as { version: string; rules_json: string | null } | undefined)
+    : undefined;
+  if (references.length && !ruleRow) return unavailable();
   const version = ruleRow ? text(ruleRow.version) : 'unclassified';
   const rules: Rule[] = [];
   if (ruleRow) {

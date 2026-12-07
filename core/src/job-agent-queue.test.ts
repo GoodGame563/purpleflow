@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { ensureJobQueueSchema } from './sites/queue.js';
 import { projectJobAgentQueue } from './job-search-sources/agent-queue.js';
 import type { RetainedJobRecord } from './job-search-sources/retained.js';
+import { canonicalStreamKey } from './background/import.js';
 
 const scope = { projectId: 'project', sourceId: 'source', accountId: 'allowed-account', streamId: 'vacancies' };
 const vacancy: RetainedJobRecord = {
@@ -17,15 +18,55 @@ const vacancy: RetainedJobRecord = {
   },
   fields: { title: 'Visible vacancy', company: 'Control', confirmed: [], candidates: [] },
 };
+function admitted(db: DatabaseSync, records: readonly RetainedJobRecord[]) {
+  // Relational policy fixtures only, not Native/02 qualification evidence.
+  db.exec('PRAGMA foreign_keys=OFF');
+  ensureJobQueueSchema(db);
+  db.prepare('INSERT OR IGNORE INTO job_rules VALUES(?,?,?)').run('project', 'initial', '[]');
+  records.forEach(({ reference: ref }, index) => {
+    const stream = canonicalStreamKey('project', ref.sourceId, ref.accountId, ref.streamId);
+    db.prepare('INSERT INTO job_passes VALUES(?,?,?,?,?,?,?,?,?,?)').run(
+      `run-${index}`,
+      'exec',
+      'stage',
+      stream,
+      `pass-${index}`,
+      'project',
+      JSON.stringify({ sourceId: ref.sourceId, accountId: ref.accountId, streamId: ref.streamId }),
+      'initial',
+      '[]',
+      'generation',
+    );
+    db.prepare('INSERT INTO job_batch_receipts VALUES(?,?,?,?,?,?,?,?)').run(
+      `run-${index}`,
+      'exec',
+      1,
+      `pass-${index}`,
+      'a'.repeat(64),
+      'partial',
+      null,
+      'b'.repeat(64),
+    );
+    db.prepare('INSERT INTO job_event_admissions VALUES(?,?,?,?,?,?,?)').run(
+      'project',
+      stream,
+      ref.id,
+      ref.version,
+      `run-${index}`,
+      'exec',
+      1,
+    );
+  });
+}
 test('real SQLite queue projection cuts foreign proof/manual/rule scopes before deriving visible cards', () => {
   const db = new DatabaseSync(':memory:');
   try {
-    ensureJobQueueSchema(db);
+    admitted(db, [vacancy]);
     const baseline = projectJobAgentQueue(db, 'project', [vacancy]);
     db.prepare('INSERT INTO job_rules VALUES(?,?,?)').run(
       'project',
       '1',
-      JSON.stringify([{ id: 'mail-rule', kind: 'mail', category: 'mail', status: 'contacted', nextStep: 'Read private mail' }]),
+      JSON.stringify([{ id: 'foreign-policy', kind: 'vacancy', category: 'private', status: 'contacted', nextStep: 'Read private mail' }]),
     );
     db.prepare('INSERT INTO job_rule_heads VALUES(?,?)').run('project', '1');
     const foreign = { scope: { ...scope, accountId: 'hidden-account', streamId: 'mail' }, id: 'private-mail' };
@@ -71,7 +112,6 @@ test('real SQLite queue projection cuts foreign proof/manual/rule scopes before 
 test('selected same-project cross-stream proof remains usable; a missing target cannot affect linking', () => {
   const db = new DatabaseSync(':memory:');
   try {
-    ensureJobQueueSchema(db);
     const message: RetainedJobRecord = {
       reference: { ...vacancy.reference, streamId: 'messages', kind: 'recruiter-message', id: 'message-a' },
       fields: {
@@ -82,6 +122,7 @@ test('selected same-project cross-stream proof remains usable; a missing target 
         candidates: [],
       },
     };
+    admitted(db, [vacancy, message]);
     const result = projectJobAgentQueue(db, 'project', [vacancy, message]);
     assert.equal(result.projection.cards[0].messages.length, 1);
     assert.equal(result.projection.cards[0].messages[0].event.record.id, 'message-a');

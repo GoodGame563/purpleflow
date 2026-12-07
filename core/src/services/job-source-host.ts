@@ -8,6 +8,7 @@ import type {
   JobSourceOperationIdentity,
   JobSourceOptionsResult,
   JobSourceQualificationResult,
+  JobSourceQualificationReceipt,
 } from '../model/job-search-source-workspace.js';
 import type { JobSourceDescriptorOperation, JobSourceReadEvidence, JobSourceReadPins } from '../model/job-search-qualification.js';
 import type { ProgramAdapters } from './program-adapters.js';
@@ -31,6 +32,24 @@ type Candidate = {
   contour: 'control' | null;
 };
 const same = (a: unknown, b: unknown) => hashJobValue(a) === hashJobValue(b);
+function readReceipt(
+  pins: JobSourceReadPins,
+  identity: JobSourceOperationIdentity,
+  evidence: JobSourceReadEvidence,
+): JobSourceQualificationReceipt {
+  return {
+    id: hashJobValue({ version: 1, pins, identity, evidence }),
+    identity,
+    contour: pins.contour,
+    evidenceRefs: [
+      `adapter:${evidence.operationKey}`,
+      `page:${evidence.runId}:${evidence.executionId}:${evidence.pageNo}`,
+      `content:${evidence.contentDigest}`,
+      `receipt:${evidence.receiptDigest}`,
+    ],
+    checkedAt: evidence.checkedAt,
+  };
+}
 const unavailable = (): never => {
   throw new JobSourceQualificationError('JOB_SOURCE_AUTHORITY_UNAVAILABLE');
 };
@@ -273,7 +292,7 @@ export class JobSourceHost {
     const kind = kindFor(operation)!;
     const pins = this.pins(projectId, source, candidate);
     const evidence = this.ports.evidence(candidate.root, pins, identity, kind);
-    if (!evidence || hashJobValue({ version: 1, pins, identity, evidence }) !== authority.qualification!.id) return unavailable();
+    if (!evidence || !same(readReceipt(pins, identity, evidence), authority.qualification)) return unavailable();
     const snapshot = this.ports.adapters().jobSourceConnection(candidate.root, identity.connectionId);
     const manifestOperation = snapshot.preview.manifest.operations.find((row) => row.id === identity.operationId);
     if (!manifestOperation || manifestOperation.access !== 'read') return unavailable();
@@ -389,21 +408,9 @@ export class JobSourceHost {
       const pins = this.pins(projectId, source, candidate);
       const evidence = this.ports.evidence(candidate.root, pins, identity, kind);
       if (!evidence || !same(this.selected(projectId, source, operation, optionId), candidate)) return unavailable();
-      const id = hashJobValue({ version: 1, pins, identity, evidence });
       return {
         state: 'qualified',
-        receipt: {
-          id,
-          identity,
-          contour: pins.contour,
-          evidenceRefs: [
-            `adapter:${evidence.operationKey}`,
-            `page:${evidence.runId}:${evidence.executionId}:${evidence.pageNo}`,
-            `content:${evidence.contentDigest}`,
-            `receipt:${evidence.receiptDigest}`,
-          ],
-          checkedAt: evidence.checkedAt,
-        },
+        receipt: readReceipt(pins, identity, evidence),
       };
     } catch {
       return {
