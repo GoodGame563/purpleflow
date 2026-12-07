@@ -9,7 +9,7 @@ import { SqliteBackgroundJournal } from './background/store.js';
 import { canonicalStreamKey } from './background/import.js';
 import { createSqliteJobSourcePositionReader, createSqliteJobSourceReadGuard } from './job-search-sources/journal.js';
 import { jobSourcePageDigest, jobSourcePageToWire } from './job-search-sources/page.js';
-import { createSqliteJobVacancyReader } from './job-search-sources/retained.js';
+import { createSqliteJobVacancyReader, createSqliteJobRetainedReader } from './job-search-sources/retained.js';
 import { JobSearchSourcesService } from './services/job-search-sources.js';
 import { AdapterConnectionStore } from './adapters/connections.js';
 import { AdapterPolicyStore } from './adapters/policy.js';
@@ -180,6 +180,116 @@ afterEach(() => {
     assert.ok(path.resolve(dir).startsWith(`${root}${path.sep}harness-job-sources-`));
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('agent retained capability selects exact streams/kinds, preserves historical versions and never collects or writes', () => {
+  const other = { ...scope, accountId: 'other-account' };
+  const { journal, claim } = fixture([scope, other]),
+    f = setup(journal);
+  f.service.commitPage(
+    f.service.preparePage(context(claim)),
+    page([
+      vacancy(),
+      { kind: 'mail', id: 'mail', revision: 'm1', fields: { title: 'Selected mail', text: 'Allowed text', direction: 'incoming' } },
+      { kind: 'recruiter-message', id: 'recruiter', revision: 'h1', fields: { title: 'Selected recruiter' } },
+      { kind: 'application', id: 'hidden-kind', revision: 'a1', fields: { title: 'Not granted' } },
+    ]),
+  );
+  f.service.commitPage(f.service.preparePage(context(claim)), page([vacancy('r2')], 'watermark-2'));
+  f.service.commitPage(
+    f.service.preparePage(context(claim, { stageId: 'import-1', executionId: 'other-execution', job: { ...job, scope: other } })),
+    page([{ ...vacancy('secret'), fields: { title: 'Other account', text: 'Must not leak' } }]),
+  );
+  const selection = {
+    projectId,
+    scopes: [
+      { ...scope, kind: 'vacancy' as const },
+      { ...scope, kind: 'mail' as const },
+      { ...scope, kind: 'recruiter-message' as const },
+    ],
+  };
+  const reader = createSqliteJobRetainedReader(dbOf(journal), selection, () => {}),
+    before = counts(journal);
+  selection.scopes[0].accountId = other.accountId;
+  const current = reader.listCurrent();
+  assert.equal(current.length, 3);
+  assert.deepEqual(current.map((row) => [row.reference.kind, row.reference.version]).sort(), [
+    ['mail', 'm1'],
+    ['recruiter-message', 'h1'],
+    ['vacancy', 'r2'],
+  ]);
+  const currentVacancy = current.find((row) => row.reference.kind === 'vacancy')!;
+  assert.equal(reader.get({ ...currentVacancy.reference, version: 'r1' })?.fields.text, 'Real retained text r1');
+  assert.equal(reader.get({ ...currentVacancy.reference, accountId: other.accountId }), null);
+  assert.equal(reader.get({ ...currentVacancy.reference, id: 'mail' }), null);
+  assert.equal(reader.get({ ...currentVacancy.reference, version: 'missing' }), null);
+  assert.ok(Object.isFrozen(current) && Object.isFrozen(current[0].reference) && Object.isFrozen(current[0].fields));
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(counts(journal), before);
+});
+
+test('agent retained reads require paired receipts and strict current authority at publication', () => {
+  const { journal, claim } = fixture(),
+    f = setup(journal);
+  f.service.commitPage(f.service.preparePage(context(claim)), page([vacancy()]));
+  const selection = { projectId, scopes: [{ ...scope, kind: 'vacancy' as const }] };
+  let allowed = true;
+  const reader = createSqliteJobRetainedReader(dbOf(journal), selection, () => {
+    if (!allowed) throw new Error('revoked');
+  });
+  const reference = reader.listCurrent()[0].reference;
+  allowed = false;
+  assert.throws(() => reader.get(reference), /AUTHORITY/);
+  allowed = true;
+  for (const guard of [() => false, () => Promise.reject(new Error('untrusted async authority'))])
+    assert.throws(() => createSqliteJobRetainedReader(dbOf(journal), selection, guard as unknown as () => void), /AUTHORITY/);
+  dbOf(journal).prepare('DELETE FROM graph_page_receipts WHERE run_id=?').run(claim.runId);
+  const before = counts(journal);
+  assert.throws(() => reader.listCurrent(), /RECEIPT/);
+  assert.deepEqual(counts(journal), before);
+});
+
+test('agent retained publication rechecks authority after actual SQLite reads; an empty selection reads nothing', () => {
+  const { journal, claim } = fixture(),
+    f = setup(journal);
+  f.service.commitPage(f.service.preparePage(context(claim)), page([vacancy()]));
+  let allowed = true,
+    reads = 0;
+  const wrapped: Pick<DatabaseSync, 'prepare'> = {
+    prepare(sql) {
+      const statement = dbOf(journal).prepare(sql);
+      return new Proxy(statement, {
+        get(target, key) {
+          if (key === 'all')
+            return (...args: Parameters<typeof target.all>) => {
+              const rows = target.all(...args);
+              reads++;
+              allowed = false;
+              return rows;
+            };
+          const value = Reflect.get(target, key, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    },
+  };
+  const selection = { projectId, scopes: [{ ...scope, kind: 'vacancy' as const }] };
+  const reader = createSqliteJobRetainedReader(wrapped, selection, () => {
+    if (!allowed) throw new Error('revoked during store read');
+  });
+  assert.throws(() => reader.listCurrent(), /AUTHORITY/);
+  assert.equal(reads, 1);
+  const empty = createSqliteJobRetainedReader(
+    {
+      prepare() {
+        throw new Error('empty scope must not query');
+      },
+    },
+    { projectId, scopes: [] },
+    () => {},
+  );
+  assert.deepEqual(empty.listCurrent(), []);
+  assert.equal(empty.get({ ...scope, kind: 'vacancy', id: 'vacancy', version: 'r1' }), null);
 });
 
 test('two pages update one identity, attach one message, retain old version; exact replay has the same receipt', async () => {
