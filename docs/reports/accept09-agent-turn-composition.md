@@ -1,6 +1,6 @@
 # ACCEPT-09 explicit chat-turn source read candidate
 
-Product freeze: `51e73c67bb39d4594246ad7dc553208384e6389a` on `codex/accept09-common-integration`. The documentation-only freeze follows this product commit. This candidate combines Root080, qualified09 `36c1c77`, passed filter/prompt fixes and the separately reviewed shared17 create-only assignment/proof. H11 remains the immutable `0acf0fc` build; no build, install, model or Native control was run here.
+Current SOURCE-passed freeze: `083ab11321f5c0d444f542f18eaac758cf0eb966`, product `a996834acd4703c7f4a38fd23680438f0a7af5e8`, merged into `codex/accept09-common-integration` by `a97241b`. The original R1 product `51e73c6` remains historical. This candidate combines Root080, qualified09 `36c1c77`, passed filter/prompt fixes and the separately reviewed shared17 create-only assignment/proof. H11 remains the immutable `0acf0fc` build; no build, install, model or Native control was run here.
 
 ## Actual path
 
