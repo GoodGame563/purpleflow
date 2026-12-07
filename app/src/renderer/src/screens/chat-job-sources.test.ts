@@ -6,6 +6,7 @@ import { build } from 'esbuild';
 import { DOMImplementation } from '@xmldom/xmldom';
 import { act, createElement, type ComponentType } from 'react';
 import type { createRoot as createReactRoot } from 'react-dom/client';
+import type * as ReactDomServer from 'react-dom/server';
 import type { ChatJobSourcesProps } from './ChatJobSources';
 import type { JobChatReadCatalog, JobChatReadChoice, JobChatReadSelection } from '../../../../../core/src/model/job-agent-chat.js';
 
@@ -113,7 +114,7 @@ async function event(element: Element, handler: string, target: object = {}) {
   });
 }
 
-test('real controlled chat source UI preserves exact pins, explicit permissions and drafts without implicit calls', async () => {
+async function loadUi() {
   const bundled = await build({
     entryPoints: [fileURLToPath(new URL('./ChatJobSources.tsx', import.meta.url))],
     bundle: true,
@@ -133,10 +134,14 @@ test('real controlled chat source UI preserves exact pins, explicit permissions 
   assert.equal(bundled.outputFiles[0].text.includes('node:'), false);
   const module = { exports: {} };
   new Function('require', 'module', 'exports', bundled.outputFiles[0].text)(require, module, module.exports);
-  const { ChatJobSources, jobChatReadSelectionCurrent: current } = module.exports as {
+  return module.exports as {
     ChatJobSources: ComponentType<ChatJobSourcesProps>;
     jobChatReadSelectionCurrent(catalog: JobChatReadCatalog | null, value: JobChatReadSelection | undefined): boolean;
   };
+}
+
+test('real controlled chat source UI preserves exact pins, explicit permissions and drafts without implicit calls', async () => {
+  const { ChatJobSources, jobChatReadSelectionCurrent: current } = await loadUi();
   const dom = memoryDom();
   const { createRoot } = require('react-dom/client') as { createRoot: typeof createReactRoot };
   const root = createRoot(dom.doc.body);
@@ -323,6 +328,67 @@ test('real controlled chat source UI preserves exact pins, explicit permissions 
       assert.equal(current(ready, invalid), false);
     assert.equal(current(null, valid), false);
     assert.equal(current({ state: 'ready', choices: [search, search] }, valid), false);
+    let capReads = 0;
+    const capChoices: JobChatReadChoice[] = Array.from({ length: 9 }, (_, i) => ({
+      ...mail,
+      source: {
+        get id() {
+          capReads++;
+          return `cap-${i}`;
+        },
+        version: 1,
+      },
+      address: `https://cap-${i}.invalid/`,
+      optionId: `option-${i}`,
+      receiptId: `receipt-${i}`,
+    }));
+    await update(() => {
+      catalog = { state: 'ready', choices: capChoices };
+    });
+    for (const choice of capChoices.slice(0, 8)) await event(source(choice.address), 'onChange', { checked: true });
+    await event(checkbox(dom.doc, 'Почта'), 'onChange', { checked: true });
+    assert.equal(selected().sources.length, 8);
+    assert.equal(current(catalog, value), true);
+    assert.match(dom.doc.body.textContent!, /не больше 8 источников/);
+    assert.equal(props(source(capChoices[8].address)).disabled, true);
+    assert.equal(props(source(capChoices[0].address)).disabled, false, 'selected sources stay removable');
+    capReads = 0;
+    await update(() => {
+      loading = true;
+    });
+    assert.ok(capReads <= capChoices.length * 2, 'same-catalog rerender reuses its index');
+    await update(() => {
+      loading = false;
+    });
+    const atCap = structuredClone(selected()),
+      callbacksAtCap: number = changes.length;
+    await event(source(capChoices[8].address), 'onChange', { checked: true });
+    assert.equal(changes.length, callbacksAtCap, 'ninth source is rejected even through a direct handler');
+    assert.deepEqual(value, atCap);
+    const overCap: JobChatReadSelection = {
+      ...atCap,
+      sources: capChoices.map((choice) => ({
+        source: choice.source,
+        optionId: choice.optionId,
+        receiptId: choice.receiptId,
+        input: {},
+      })),
+    };
+    assert.equal(current(catalog, overCap), false);
+    await update(() => {
+      value = overCap;
+    });
+    assert.equal(changes.length, callbacksAtCap, 'an existing over-limit draft is preserved, not silently truncated');
+    assert.equal(selected().sources.length, 9);
+    assert.match(dom.doc.body.textContent!, /не больше 8 источников/);
+    await event(source(capChoices[0].address), 'onChange', { checked: false });
+    assert.equal(selected().sources.length, 8);
+    assert.equal(current(catalog, value), true);
+    await event(source(capChoices[1].address), 'onChange', { checked: false });
+    assert.equal(props(source(capChoices[0].address)).disabled, false);
+    await event(source(capChoices[0].address), 'onChange', { checked: true });
+    assert.equal(selected().sources.length, 8);
+    assert.equal(current(catalog, value), true);
     console.log(
       JSON.stringify({
         actualReact: true,
@@ -337,5 +403,48 @@ test('real controlled chat source UI preserves exact pins, explicit permissions 
   } finally {
     await act(async () => root.unmount());
     dom.restore();
+  }
+});
+
+test('catalog rendering and validation stay linear while every choice and ambiguous pin remains visible', async () => {
+  const { ChatJobSources, jobChatReadSelectionCurrent: current } = await loadUi();
+  const { renderToStaticMarkup } = require('react-dom/server') as typeof ReactDomServer;
+  for (const count of [256, 512]) {
+    let reads = 0;
+    const choices: JobChatReadChoice[] = Array.from({ length: count }, (_, i) => ({
+      ...mail,
+      source: {
+        get id() {
+          reads++;
+          return `large-${i}`;
+        },
+        version: 1,
+      },
+      optionId: `option-${i}`,
+      receiptId: `receipt-${i}`,
+    }));
+    const catalog: JobChatReadCatalog = { state: 'ready', choices };
+    const markup = renderToStaticMarkup(
+      createElement(ChatJobSources, { catalog, loading: false, value: undefined, onChange() {}, onRefresh() {} }),
+    );
+    const renderReads = reads;
+    assert.equal((markup.match(/aria-label="Источник /g) ?? []).length, count, 'the catalog is not truncated');
+    assert.ok(renderReads <= count * 4, `${count} choices took ${renderReads} source ID reads`);
+    const value: JobChatReadSelection = {
+      sources: [{ source: { id: 'large-0', version: 1 }, optionId: 'option-0', receiptId: 'receipt-0', input: {} }],
+      collections: ['mail'],
+      includeText: false,
+    };
+    reads = 0;
+    assert.equal(current(catalog, value), true);
+    assert.ok(reads <= count * 2, 'the Send predicate indexes once rather than scanning per selected pin');
+    const ambiguous: JobChatReadCatalog = { state: 'ready', choices: [...choices, choices[0]] };
+    assert.equal(current(ambiguous, value), false);
+    const ambiguousMarkup = renderToStaticMarkup(
+      createElement(ChatJobSources, { catalog: ambiguous, loading: false, value, onChange() {}, onRefresh() {} }),
+    );
+    assert.match(ambiguousMarkup, /Устаревший выбор источника/);
+    assert.equal((ambiguousMarkup.match(/aria-label="Источник /g) ?? []).length, count + 1);
+    console.log(JSON.stringify({ catalogChoices: count, renderSourceIdReads: renderReads, ambiguousDenied: true }));
   }
 });

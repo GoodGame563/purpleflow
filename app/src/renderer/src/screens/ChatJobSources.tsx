@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import type { JobChatReadCatalog, JobChatReadChoice, JobChatReadSelection } from '../../../../../core/src/model/job-agent-chat.js';
 import { validate } from '../../../../../core/src/adapters/schema.js';
 import { Button } from '../components/ui';
@@ -15,6 +16,7 @@ export type ChatJobSourcesProps = {
 };
 type Pin = JobChatReadSelection['sources'][number];
 type Collection = JobChatReadSelection['collections'][number];
+const maxSources = 8;
 const pinKey = (pin: Omit<Pin, 'input'>) => JSON.stringify([pin.source.id, pin.source.version, pin.optionId, pin.receiptId]);
 const operationLabels = { search: 'Поиск вакансий', 'read-recruiter-messages': 'Сообщения рекрутера', 'read-mail': 'Чтение почты' };
 const collectionLabels: Record<Collection, string> = {
@@ -25,9 +27,14 @@ const collectionLabels: Record<Collection, string> = {
   rules: 'Правила отбора',
 };
 const collections = Object.keys(collectionLabels) as Collection[];
-function currentChoice(catalog: JobChatReadCatalog | null, pin: Pin): JobChatReadChoice | undefined {
-  const found = catalog?.state === 'ready' ? catalog.choices.filter((choice) => pinKey(choice) === pinKey(pin)) : [];
-  return found.length === 1 ? found[0] : undefined;
+function indexCatalog(catalog: JobChatReadCatalog | null) {
+  const byPin = new Map<string, JobChatReadChoice | null>();
+  const rows = (catalog?.state === 'ready' ? catalog.choices : []).map((choice) => {
+    const key = pinKey(choice);
+    byPin.set(key, byPin.has(key) ? null : choice);
+    return { key, choice };
+  });
+  return { byPin, rows };
 }
 function permits(collection: Collection, choices: readonly JobChatReadChoice[]): boolean {
   if (collection === 'queue' || collection === 'rules') return choices.length > 0;
@@ -37,11 +44,18 @@ function permits(collection: Collection, choices: readonly JobChatReadChoice[]):
 /** Local UI validity only; caller also blocks Send while loading/disabled.
  * The host independently resolves pins, authority and schema before a grant. */
 export function jobChatReadSelectionCurrent(catalog: JobChatReadCatalog | null, value: JobChatReadSelection | undefined): boolean {
+  return selectionCurrent(catalog?.state === 'ready', indexCatalog(catalog).byPin, value);
+}
+function selectionCurrent(
+  ready: boolean,
+  byPin: ReadonlyMap<string, JobChatReadChoice | null>,
+  value: JobChatReadSelection | undefined,
+): boolean {
   if (!value) return true;
-  if (catalog?.state !== 'ready' || !value.sources.length || !value.collections.length) return false;
+  if (!ready || !value.sources.length || value.sources.length > maxSources || !value.collections.length) return false;
   if (new Set(value.sources.map(pinKey)).size !== value.sources.length || new Set(value.collections).size !== value.collections.length)
     return false;
-  const choices = value.sources.map((source) => currentChoice(catalog, source));
+  const choices = value.sources.map((source) => byPin.get(pinKey(source)));
   if (choices.some((choice, index) => !choice || validate(choice.schema, value.sources[index].input))) return false;
   return value.collections.every((collection) => collections.includes(collection) && permits(collection, choices as JobChatReadChoice[]));
 }
@@ -50,10 +64,16 @@ export function jobChatReadSelectionCurrent(catalog: JobChatReadCatalog | null, 
  * This component has no API, effect, import/collection or model-execution port. */
 export function ChatJobSources({ catalog, loading, value, disabled = false, onChange, onRefresh }: ChatJobSourcesProps) {
   const busy = disabled || loading;
-  const choices = catalog?.state === 'ready' ? catalog.choices : [];
+  const { byPin, rows } = useMemo(() => indexCatalog(catalog), [catalog]);
   const sources = value?.sources ?? [];
-  const selectedChoices = sources.map((source) => currentChoice(catalog, source));
+  const selectedRows = sources.map((source) => {
+    const key = pinKey(source);
+    return { key, source, choice: byPin.get(key) };
+  });
+  const selectedByPin = new Map(selectedRows.map((row) => [row.key, row.source]));
+  const selectedChoices = selectedRows.map((row) => row.choice);
   const stale = selectedChoices.some((choice) => !choice);
+  const atLimit = sources.length >= maxSources;
   const editable = !busy && catalog?.state === 'ready' && !stale;
   const current = selectedChoices.filter((choice): choice is JobChatReadChoice => Boolean(choice));
   const clear = () => {
@@ -66,19 +86,20 @@ export function ChatJobSources({ catalog, loading, value, disabled = false, onCh
       onChange(undefined);
       return;
     }
-    const remainingChoices = remaining.map((source) => currentChoice(catalog, source));
+    const remainingChoices = remaining.map((source) => byPin.get(pinKey(source)));
     const keptCollections = remainingChoices.every(Boolean)
       ? value.collections.filter((collection) => permits(collection, remainingChoices as JobChatReadChoice[]))
       : value.collections;
     onChange({ ...value, sources: remaining, collections: keptCollections });
   };
   const choose = (choice: JobChatReadChoice, checked: boolean) => {
-    const selected = sources.find((source) => pinKey(source) === pinKey(choice));
+    const key = pinKey(choice);
+    const selected = selectedByPin.get(key);
     if (!checked && selected) {
       remove(selected);
       return;
     }
-    if (!editable || selected || choices.filter((item) => pinKey(item) === pinKey(choice)).length !== 1) return;
+    if (!editable || atLimit || selected || byPin.get(key) !== choice) return;
     onChange({
       sources: [
         ...sources,
@@ -112,10 +133,11 @@ export function ChatJobSources({ catalog, loading, value, disabled = false, onCh
           Источники временно недоступны. {catalog.reason}
         </p>
       )}
-      {catalog?.state === 'ready' && choices.length === 0 && (
+      {catalog?.state === 'ready' && rows.length === 0 && (
         <p role="status">Подтверждённых источников пока нет. Настройте источник в «Поиске работы», затем обновите список.</p>
       )}
       {!value && <p role="status">Данные поиска работы для этого запроса не выбраны.</p>}
+      {atLimit && <p role="status">Для одного запроса можно выбрать не больше 8 источников. Снимите один, чтобы выбрать другой.</p>}
       {stale && (
         <p role="alert" className="harness-error">
           Выбранные версии больше не подтверждены каталогом. Фильтры сохранены. Обновите список или снимите устаревший выбор; новый вариант
@@ -124,16 +146,16 @@ export function ChatJobSources({ catalog, loading, value, disabled = false, onCh
       )}
       <fieldset className="harness-fieldset" disabled={busy}>
         <legend>Источники</legend>
-        {choices.map((choice, index) => {
-          const selected = sources.find((source) => pinKey(source) === pinKey(choice));
-          const unique = choices.filter((item) => pinKey(item) === pinKey(choice)).length === 1;
+        {rows.map(({ choice, key }, index) => {
+          const selected = selectedByPin.get(key);
+          const unique = Boolean(byPin.get(key));
           return (
-            <section className="adapter-connection" key={unique ? pinKey(choice) : `${pinKey(choice)}:ambiguous:${index}`}>
+            <section className="adapter-connection" key={unique ? key : `${key}:ambiguous:${index}`}>
               <label className="adapter-presence">
                 <input
                   type="checkbox"
                   checked={Boolean(selected)}
-                  disabled={busy || (!selected && (!editable || !unique))}
+                  disabled={busy || (!selected && (!editable || !unique || atLimit))}
                   aria-label={`Источник ${choice.address} · ${choice.accountLabel} · ${operationLabels[choice.operation]} · версия ${choice.source.version}`}
                   onChange={(event) => choose(choice, event.target.checked)}
                 />
@@ -180,10 +202,10 @@ export function ChatJobSources({ catalog, loading, value, disabled = false, onCh
             </section>
           );
         })}
-        {sources
-          .filter((source) => !currentChoice(catalog, source))
-          .map((source, index) => (
-            <section key={`${pinKey(source)}:${index}`} className="adapter-connection" aria-label="Устаревший выбор источника">
+        {selectedRows
+          .filter((row) => !row.choice)
+          .map(({ source, key }, index) => (
+            <section key={`${key}:${index}`} className="adapter-connection" aria-label="Устаревший выбор источника">
               <p>
                 Источник {source.source.id} · версия {source.source.version}
                 <br />
@@ -237,7 +259,7 @@ export function ChatJobSources({ catalog, loading, value, disabled = false, onCh
           Разрешить тексты записей
         </label>
       </fieldset>
-      {value && !stale && !jobChatReadSelectionCurrent(catalog, value) && (
+      {value && !stale && !selectionCurrent(catalog?.state === 'ready', byPin, value) && (
         <p role="status">Выберите хотя бы одну коллекцию и проверьте фильтры источников перед отправкой запроса.</p>
       )}
       {value && (
