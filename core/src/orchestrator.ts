@@ -6,6 +6,10 @@ import { JobSourceHost } from './services/job-source-host.js';
 import { JobControlApplyHost } from './services/job-control-apply-host.js';
 import { captureJobSourceReadAuthority } from './services/job-source-read-authority.js';
 import { JobSourceTasks } from './services/job-source-tasks.js';
+import { JobAgentTurns } from './services/job-agent-turns.js';
+import { JobAgentHost } from './services/job-agent-host.js';
+import { jobAgentEndpoint } from './designbridge.js';
+import type { JobChatReadSelection, JobChatReadCatalog } from './model/job-agent-chat.js';
 import type { JobCommand } from './model/job-search.js';
 import type { JobVacancyReadPort } from './model/job-search-sources.js';
 import type { AdapterBinding, AdapterCall, Json } from './model/adapters.js';
@@ -116,6 +120,7 @@ export class Orchestrator implements CoreApi {
   private jobSourceBroker?: JobSourceHost;
   private jobApplicationsHost?: JobControlApplyHost;
   private jobTasks?: JobSourceTasks;
+  private jobAgentBroker?: JobAgentHost;
   private readonly jobRequests = new Set<Promise<unknown>>();
   private jobClosing?: Promise<void>;
   private readonly jobVacancies?: JobVacancyReadPort;
@@ -137,6 +142,8 @@ export class Orchestrator implements CoreApi {
       k.engine = { drive: (run) => engine.drive(k, run), halt: (id) => engine.halt(k, id) };
       this.kernel = k;
       k.sourcePackageAuthority = (run, phase) => this.jobSourceTasks().assertCurrent(run, phase);
+      if (journal)
+        k.jobAgentTurns = new JobAgentTurns({ endpoint: jobAgentEndpoint, capture: (request) => this.jobAgentHost().capture(request) });
       const jobSources = journal?.jobSourceAccess();
       this.jobVacancies = jobSources?.reader;
       let background: CoreBackgroundRuntime | undefined;
@@ -379,6 +386,40 @@ export class Orchestrator implements CoreApi {
       workspace: () => this.jobSearchService(),
     });
     return this.jobTasks;
+  }
+  private jobAgentHost(): JobAgentHost {
+    this.jobAgentBroker ??= new JobAgentHost({
+      members: () => this.projectMembersService(),
+      workspace: () => this.jobSearchService(),
+      sources: () => this.jobSourceHost(),
+      adapters: () => this.adaptersService(),
+      journal: () => {
+        if (!this.notificationJournal) throw new Error('JOB_AGENT_SCOPE_UNAVAILABLE');
+        return this.notificationJournal;
+      },
+      assertOpen: () => {
+        if (this.closingBackground) throw new Error('JOB_AGENT_SCOPE_UNAVAILABLE');
+      },
+    });
+    return this.jobAgentBroker;
+  }
+  /** Main/utility-only bearer route. Deliberately absent from CoreApi and renderer coreMethodNames. */
+  jobAgentRead(token: string, raw?: string) {
+    const turns = this.kernel.jobAgentTurns;
+    if (!turns || this.closingBackground)
+      return raw === undefined ? false : Promise.resolve({ ok: false as const, code: 'forbidden' as const });
+    return raw === undefined ? turns.current(token) : turns.read(token, raw);
+  }
+  async getChatJobReadCatalog(id: string): Promise<JobChatReadCatalog> {
+    const current = chat.getChat(this.kernel, id);
+    if (!current || current.chat.agent !== 'codex' || !current.chat.projectPath || !this.kernel.jobAgentTurns)
+      return { state: 'unavailable', reason: 'Выберите чат Codex в зарегистрированном проекте с квалифицированными источниками.' };
+    const root = current.chat.projectPath;
+    const result = await this.jobAgentHost().catalog(root);
+    const latest = chat.getChat(this.kernel, id);
+    if (!latest || latest.chat.agent !== 'codex' || latest.chat.projectPath !== root)
+      return { state: 'unavailable', reason: 'Область чата изменилась. Обновите источники.' };
+    return result;
   }
   private jobRequest<T>(action: () => Promise<T>): Promise<T> {
     if (this.closingBackground) return Promise.reject(new Error('JOB_SEARCH_CLOSING'));
@@ -1333,8 +1374,8 @@ export class Orchestrator implements CoreApi {
     return chat.listChatSkills(this.kernel, projectPath);
   }
   /** Ход идёт в фоне: ответ приходит событиями chat.updated. */
-  async sendChat(id: string, text: string, files?: { name: string; data: Uint8Array }[]): Promise<void> {
-    const turn = chat.sendChat(this.kernel, id, text, files);
+  async sendChat(id: string, text: string, files?: { name: string; data: Uint8Array }[], jobRead?: JobChatReadSelection): Promise<void> {
+    const turn = chat.sendChat(this.kernel, id, text, files, jobRead);
     // Ошибки до начала хода (пустое сообщение) — сразу вызывающему; дальше всё в сообщении ответа.
     await Promise.race([turn, new Promise((r) => setTimeout(r, 50))]);
     turn.catch(() => {});

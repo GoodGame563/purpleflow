@@ -9,6 +9,7 @@ import type { HarnessNotificationsApi } from '../services/harness-notifications.
 import type { ParticipationRequestRef } from './background.js';
 import type { HarnessNotificationTarget } from './harness-owner.js';
 import type { ChatBrowserAction } from '../services/chatbrowser.js';
+import type { JobChatReadSelection, JobChatReadCatalog } from './job-agent-chat.js';
 import type {
   ChatFile,
   ChatFileContent,
@@ -194,7 +195,8 @@ export interface CoreApi extends BackgroundApi, ProgramAdaptersApi, JobSearchApi
     patch: Partial<Pick<ChatFile, 'title' | 'agent' | 'model' | 'effort' | 'edits' | 'fullAccess' | 'dirs' | 'mockups'>>,
   ): Promise<ChatFile>;
   deleteChat(id: string): Promise<void>;
-  sendChat(id: string, text: string, files?: { name: string; data: Uint8Array }[]): Promise<void>;
+  getChatJobReadCatalog(id: string): Promise<JobChatReadCatalog>;
+  sendChat(id: string, text: string, files?: { name: string; data: Uint8Array }[], jobRead?: JobChatReadSelection): Promise<void>;
   /** Разрешить codex отклонённый инструмент MCP и попросить повторить вызов. */
   allowChatMcp(id: string, tool: { server: string; tool: string; always?: boolean }): Promise<void>;
   /** Песочница правок не пустила команду: полный доступ этому чату и просьба повторить. */

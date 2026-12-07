@@ -281,6 +281,7 @@ export const CORE_METHODS: Record<CoreMethod, true> = {
   resolveManagerAction: true,
   listChats: true,
   getChat: true,
+  getChatJobReadCatalog: true,
   createChat: true,
   updateChat: true,
   deleteChat: true,
@@ -531,6 +532,8 @@ export type AdapterSecretHostMessage = { kind: 'adapter-secret-resolve'; id: num
 export type HarnessOwnerHostRequest =
   | { kind: 'harness-owner'; id: number; command: HarnessOwnerCommand }
   | { kind: 'harness-windows-reply'; id: number; result: boolean | 'delivered' | 'failed' | 'unknown' };
+/** Private main listener → Core only. Never accepted by renderer core:call. */
+export type JobAgentHostRequest = { kind: 'job-agent-read'; id: number; token: string; raw?: string };
 export type HarnessWindowsHostMessage =
   | { kind: 'harness-windows'; id: number; action: 'available' }
   | { kind: 'harness-windows'; id: number; action: 'send'; input: HarnessWindowsEnvelope };

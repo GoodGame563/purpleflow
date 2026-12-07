@@ -25,7 +25,9 @@ import {
 import type { CoreEvent } from '@purpleflow/core';
 import type { AdapterSecretInput, AdapterSecretOwnerCommand, AdapterSecretPreparation, AdapterSecretView } from '@purpleflow/core';
 import type { AdapterSecretHostMessage, AdapterSecretHostRequest } from '../shared/ipc';
-import type { HarnessOwnerHostRequest, HarnessWindowsHostMessage } from '../shared/ipc';
+import type { HarnessOwnerHostRequest, HarnessWindowsHostMessage, JobAgentHostRequest } from '../shared/ipc';
+import type { JobAgentMcpPort } from './job-agent-mcp';
+import type { JobAgentReadResponse } from '../../../core/src/services/job-agent-read';
 import type { HarnessArtifactProof, HarnessNotificationTarget, HarnessOwnerCommand } from '@purpleflow/core';
 import { revealHarnessArtifact, showHarnessNotification } from './harness-owner-ui';
 import { HarnessNavigation } from './harness-navigation';
@@ -506,6 +508,54 @@ async function callHarnessOwner(
   });
   if (host !== current || current.stopping || quitting) throw new Error('HARNESS_OWNER_UNAVAILABLE');
   return result as HarnessArtifactProof | HarnessNotificationTarget;
+}
+
+/** Captured utility host, not an owner API method or a renderer channel. Restart never transfers a bearer. */
+function captureJobAgentMcp(): JobAgentMcpPort | null {
+  const current = host;
+  if (!current) return null;
+  const assertCurrent = () => {
+    if (host !== current || current.stopping || quitting || startupError || installAttempt) throw new Error('JOB_AGENT_SCOPE_UNAVAILABLE');
+  };
+  return {
+    assertCurrent,
+    call: async (token, raw) => {
+      assertCurrent();
+      await current.ready;
+      assertCurrent();
+      const id = ++seq;
+      const result = await new Promise<unknown>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          current.pending.delete(id);
+          reject(new Error('JOB_AGENT_SCOPE_UNAVAILABLE'));
+        }, 10 * 60_000);
+        current.pending.set(id, {
+          resolve: (value) => {
+            clearTimeout(timer);
+            resolve(value);
+          },
+          reject: (error) => {
+            clearTimeout(timer);
+            reject(error);
+          },
+        });
+        try {
+          current.process.postMessage({
+            kind: 'job-agent-read',
+            id,
+            token,
+            ...(raw === undefined ? {} : { raw }),
+          } satisfies JobAgentHostRequest);
+        } catch {
+          clearTimeout(timer);
+          current.pending.delete(id);
+          reject(new Error('JOB_AGENT_SCOPE_UNAVAILABLE'));
+        }
+      });
+      assertCurrent();
+      return result as boolean | JobAgentReadResponse;
+    },
+  };
 }
 
 type Material = 'vibrancy' | 'acrylic' | 'none';
@@ -1117,7 +1167,7 @@ app.whenReady().then(async () => {
   // Мост браузера чата — до ядра: ядру при старте нужен его адрес.
   await startChatWeb(() => (win && !win.isDestroyed() ? win.webContents : null)).catch((e) => console.error('[chatweb]', e));
   // MCP дизайна — тоже до ядра; живые макеты сессий дизайна — в этом процессе.
-  await startDesignMcp().catch((e) => console.error('[design]', e));
+  await startDesignMcp(captureJobAgentMcp).catch((e) => console.error('[design]', e));
   registerDesignIpc(() => (win && !win.isDestroyed() ? win.webContents : null));
   // Сквозные тесты на Linux-раннере: системного хранилища ключей нет, а без шифрования ключ и токен не сохранить.
   // Встроенный ключ — только для тестов; обычный запуск по-прежнему требует libsecret или KWallet.

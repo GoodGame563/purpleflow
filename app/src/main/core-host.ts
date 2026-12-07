@@ -1,7 +1,7 @@
 // Ядро оркестратора в отдельном utilityProcess: окно не подвисает ни от агентов, ни от git.
 import { Orchestrator, killAll, setChatWebBridge, setDesignBridge, loadLoginShellEnv, type CoreSettings } from '@purpleflow/core';
 import { coreMethodNames, type CoreApi, type HostMessage, type HostRequest } from '../shared/ipc';
-import type { AdapterSecretHostRequest, HarnessOwnerHostRequest, HarnessWindowsHostMessage } from '../shared/ipc';
+import type { AdapterSecretHostRequest, HarnessOwnerHostRequest, HarnessWindowsHostMessage, JobAgentHostRequest } from '../shared/ipc';
 import type { AdapterSecretResolve, HarnessWindowsEnvelope } from '@purpleflow/core';
 import { ignoreClosedOutput } from './stdio';
 import { createBackgroundTimer } from './background-timer';
@@ -91,8 +91,18 @@ function windowsRequest(
   });
 }
 
-port.on('message', async (e: { data: HostRequest | AdapterSecretHostRequest | HarnessOwnerHostRequest }) => {
+port.on('message', async (e: { data: HostRequest | AdapterSecretHostRequest | HarnessOwnerHostRequest | JobAgentHostRequest }) => {
   const msg = e.data;
+  if (msg.kind === 'job-agent-read') {
+    try {
+      if (shuttingDown || !core) throw new Error('JOB_AGENT_SCOPE_UNAVAILABLE');
+      const result = await core.jobAgentRead(msg.token, msg.raw);
+      send({ kind: 'reply', id: msg.id, ok: true, result });
+    } catch {
+      send({ kind: 'reply', id: msg.id, ok: false, error: 'JOB_AGENT_SCOPE_UNAVAILABLE' });
+    }
+    return;
+  }
   if (msg.kind === 'harness-windows-reply') {
     const pending = windowsPending.get(msg.id);
     if (!pending) return;

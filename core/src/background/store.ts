@@ -20,7 +20,13 @@ import { dueSlot } from './schedule.js';
 import { validatePage } from './import.js';
 import { ensureJobQueueSchema, migrateJobQueueSchema5 } from '../sites/queue.js';
 import { createSqliteJobSourcePositionReader, createSqliteJobSourceReadGuard } from '../job-search-sources/journal.js';
-import { createSqliteJobVacancyReader } from '../job-search-sources/retained.js';
+import {
+  createSqliteJobVacancyReader,
+  createSqliteJobRetainedReader,
+  type RetainedJobScope,
+  type RetainedJobRecord,
+} from '../job-search-sources/retained.js';
+import { projectJobAgentQueue } from '../job-search-sources/agent-queue.js';
 import type { HarnessJobSourceAccess } from '../services/harness-job-sources.js';
 import { readJobRelease } from './job-release.js';
 import {
@@ -445,6 +451,29 @@ export class SqliteBackgroundJournal implements BackgroundJournal {
     const stored = this.db.prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string } | undefined;
     if (!stored || stored.value !== this.currentGeneration) throw new Error('Stale background journal generation');
     return this.currentGeneration;
+  }
+
+  /** Private narrow readers over this same owned database; no DB handle crosses Core. */
+  jobAgentAccess(projectId: string, scopes: readonly RetainedJobScope[], assertCurrent: () => void) {
+    const assert = () => {
+      this.assertCurrentGeneration();
+      const result = assertCurrent() as unknown;
+      if (result !== undefined) {
+        void Promise.resolve(result).catch(() => undefined);
+        throw new Error('JOB_AGENT_SCOPE_UNAVAILABLE');
+      }
+    };
+    assert();
+    const retained = createSqliteJobRetainedReader(this.db, { projectId, scopes }, assert);
+    return {
+      retained,
+      queue: (records: readonly RetainedJobRecord[]) => {
+        assert();
+        const value = projectJobAgentQueue(this.db, projectId, records);
+        assert();
+        return value;
+      },
+    };
   }
 
   /** Private narrow readers over this same owned database; no DB handle crosses Core. */

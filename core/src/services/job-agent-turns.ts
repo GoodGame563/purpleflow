@@ -80,14 +80,14 @@ export class JobAgentTurns {
     assertCurrent();
     const token = randomBytes(32).toString('base64url');
     const grant: Grant = { request, capture, expires: this.now() + MAX_TURN_MS, generation };
-    this.assertGrant(grant);
+    this.assertCapture(grant);
     this.grants.set(token, grant);
     return {
       mcp: { name: JOB_AGENT_MCP, url, tools: ['jobs_read'], bearerTokenEnv: JOB_AGENT_TOKEN_ENV },
       env: Object.freeze({ [JOB_AGENT_TOKEN_ENV]: token }),
       instructions: capture.instructions,
       assertCurrent: () => {
-        this.assertGrant(grant);
+        this.assertCapture(grant);
         if (this.grants.get(token) !== grant) return denied();
       },
       close: () => {
@@ -98,6 +98,26 @@ export class JobAgentTurns {
   private assertGrant(grant: Grant): void {
     if (this.closed || this.generation(grant.request.chatId) !== grant.generation || this.now() >= grant.expires) return denied();
     assertSync(grant.request.assertCurrent);
+  }
+  private assertCapture(grant: Grant): void {
+    this.assertGrant(grant);
+    const lease = grant.capture.ports.captureAuthority();
+    if (!lease || typeof (lease as unknown as { then?: unknown }).then === 'function') {
+      void Promise.resolve(lease).catch(() => undefined);
+      return denied();
+    }
+    assertSync(() => lease.assertCurrent());
+  }
+  /** Authenticate discovery without dispatching a tool or disclosing a source. */
+  current(token: string): boolean {
+    const grant = typeof token === 'string' && token.length === 43 ? this.grants.get(token) : undefined;
+    if (!grant) return false;
+    try {
+      this.assertCapture(grant);
+      return true;
+    } catch {
+      return false;
+    }
   }
   async read(token: string, raw: string): Promise<JobAgentReadResponse> {
     const grant = typeof token === 'string' && token.length === 43 ? this.grants.get(token) : undefined;

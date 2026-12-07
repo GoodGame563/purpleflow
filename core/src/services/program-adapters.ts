@@ -41,6 +41,7 @@ export class ProgramAdapters {
   private readonly operations: AdapterService;
   private readonly registrations: string;
   private readonly notificationCalls = new Map<string, { binding: string; admit(): void }>();
+  private readonly jobAgentCalls = new Map<string, { binding: string; admit(): void }>();
   private readonly stageCalls = new Map<
     string,
     {
@@ -97,6 +98,21 @@ export class ProgramAdapters {
           if (admitted !== undefined) {
             void Promise.resolve(admitted).catch(() => undefined);
             fail('NOTIFICATION_ADAPTER_UNAVAILABLE');
+          }
+        }
+        if (ctx.source === 'agent' && ctx.principalId.startsWith('jobs:')) {
+          const call = this.jobAgentCalls.get(ctx.principalId);
+          const shape = {
+            connectionId: binding.connectionId,
+            revision: binding.revision,
+            operation: binding.operation,
+            input: binding.input,
+          };
+          if (!call || call.binding !== canonical(shape)) fail('JOB_AGENT_TURN_UNAVAILABLE');
+          const admitted = call!.admit() as unknown;
+          if (admitted !== undefined) {
+            void Promise.resolve(admitted).catch(() => undefined);
+            fail('JOB_AGENT_TURN_UNAVAILABLE');
           }
         }
       },
@@ -500,6 +516,44 @@ export class ProgramAdapters {
       access: this.ports.members().getProjectAccess(project.projectId),
       policy: new AdapterPolicyStore(this.ports.dataDir).read(project.projectId),
     };
+  }
+  /** Cheap generation check only. Callers must also verify the physical package/Git at disclosure and dispatch boundaries. */
+  jobAgentConnectionGeneration(projectId: string, connectionId: string): string {
+    const members = this.ports.members().getMembers(projectId);
+    for (const member of members.members) this.ports.members().verifyMemberPhysical(member);
+    const record = this.connections.read(connectionId);
+    if (record.project !== projectId || record.revoked || !record.trusted) return fail('ADAPTER_ACCESS');
+    return hash({
+      record,
+      members,
+      access: this.ports.members().getProjectAccess(projectId),
+      policy: new AdapterPolicyStore(this.ports.dataDir).read(projectId),
+    } as unknown as Json);
+  }
+  /** Private actual-turn path. A reference does not supply context, inputs, a policy decision or owner consent. */
+  async submitJobAgentRead(projectPath: string, principalId: string, call: AdapterCall, admit: () => void) {
+    if (!this.accepting || !principalId.startsWith('jobs:') || this.jobAgentCalls.has(principalId))
+      return fail('JOB_AGENT_TURN_UNAVAILABLE');
+    const owner = this.context(projectPath);
+    const snapshot = this.resolve({ ...owner, source: 'agent', principalId }, call);
+    const operation = snapshot.preview.manifest.operations.find((row) => row.id === call.operation);
+    if (operation?.access !== 'read') return fail('JOB_AGENT_READ_REQUIRED');
+    const shape = { connectionId: call.connectionId, revision: call.revision, operation: call.operation, input: call.input };
+    const association = { binding: canonical(shape), admit };
+    this.jobAgentCalls.set(principalId, association);
+    try {
+      return await this.operations.submit({ project: owner.project, source: 'agent', principalId }, call);
+    } finally {
+      if (this.jobAgentCalls.get(principalId) === association) this.jobAgentCalls.delete(principalId);
+    }
+  }
+  readJobAgentOperation(projectPath: string, principalId: string, key: string) {
+    const owner = this.context(projectPath);
+    return this.operations.get({ project: owner.project, source: 'agent', principalId }, key);
+  }
+  readJobAgentIntent(projectPath: string, principalId: string, intent: string) {
+    const owner = this.context(projectPath);
+    return this.operations.readIntentQuiescence({ project: owner.project, source: 'agent', principalId }, intent)?.row ?? null;
   }
   /** Exact immutable page intent, not the last adapter key displayed on a multi-page stage. */
   readStagePageEvidence(projectPath: string, binding: HarnessAdapterBinding, execution: HarnessAdapterExecution, pageNo: number) {

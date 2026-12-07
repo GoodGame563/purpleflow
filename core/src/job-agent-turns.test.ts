@@ -144,8 +144,7 @@ test('false/async turn checks and thenable host leases are refused without unhan
   const scope = captured();
   scope.ports.captureAuthority = () => Object.assign(Promise.reject(new Error('private')), { assertCurrent: () => undefined });
   const hostile = new JobAgentTurns({ endpoint: () => 'http://127.0.0.1:1234/mcp/jobs', capture: async () => scope });
-  const binding = await hostile.begin(request());
-  assert.deepEqual(await hostile.read(binding.env[JOB_AGENT_TOKEN_ENV], list), { ok: false, code: 'forbidden' });
+  await assert.rejects(hostile.begin(request()), /JOB_AGENT_TURN_UNAVAILABLE/);
   await new Promise((resolve) => setImmediate(resolve));
 });
 

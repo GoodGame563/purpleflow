@@ -258,6 +258,47 @@ export class JobSourceHost {
       contour: candidate.contour,
     };
   }
+  /** Actual-turn read snapshot. Saved qualification is necessary but never substitutes for the current host evidence. */
+  agentRead(
+    projectId: string,
+    source: JobSourceRef,
+    operation: 'search' | 'read-recruiter-messages' | 'read-mail',
+    optionId: string,
+    receiptId: string,
+    input?: Json,
+  ) {
+    const authority = this.ports.authority(projectId, { kind: 'qualified', source, operation, optionId, receiptId });
+    const candidate = this.selected(projectId, source, operation, optionId);
+    const identity = candidate.option.identity!;
+    const kind = kindFor(operation)!;
+    const pins = this.pins(projectId, source, candidate);
+    const evidence = this.ports.evidence(candidate.root, pins, identity, kind);
+    if (!evidence || hashJobValue({ version: 1, pins, identity, evidence }) !== authority.qualification!.id) return unavailable();
+    const snapshot = this.ports.adapters().jobSourceConnection(candidate.root, identity.connectionId);
+    const manifestOperation = snapshot.preview.manifest.operations.find((row) => row.id === identity.operationId);
+    if (!manifestOperation || manifestOperation.access !== 'read') return unavailable();
+    const schema = jobReadPublicSchema(manifestOperation);
+    const binding = {
+      connectionId: identity.connectionId,
+      revision: identity.revision,
+      operation: identity.operationId,
+      input: input === undefined ? {} : jobReadActualInput(manifestOperation, input),
+    };
+    return {
+      root: candidate.root,
+      identity,
+      kind,
+      schema,
+      binding,
+      authorityHash: hashJobValue({ source: authority.source, selection: authority.selection, qualification: authority.qualification }),
+      connectionHash: hashJobValue({
+        record: snapshot.record,
+        members: snapshot.members,
+        access: snapshot.access,
+        policy: snapshot.policy,
+      }),
+    };
+  }
   assertRead(projectPath: string, binding: HarnessAdapterBinding, scope: PageImport): void {
     const pins = parseJobSourceReadPins(scope.job?.qualification);
     const snapshot = this.ports.adapters().jobSourceConnection(projectPath, binding.connectionId);
