@@ -173,6 +173,7 @@ const digest = (value: unknown) =>
     .update(canonical(value as Json), 'utf8')
     .digest('hex');
 const same = (a: unknown, b: unknown) => digest(a) === digest(b);
+const positiveRepairCycle = (cycle: number) => Number.isSafeInteger(cycle) && cycle >= 1;
 function isJsonValue(value: unknown): boolean {
   try {
     canonical(value as Json);
@@ -265,9 +266,7 @@ function safeState(value: unknown, connectionId: string): RepairState {
       typeof receipt.ref.mandateId !== 'string' ||
       typeof receipt.ref.incidentId !== 'string' ||
       typeof receipt.ref.evidenceId !== 'string' ||
-      !Number.isSafeInteger(receipt.ref.cycle) ||
-      receipt.ref.cycle < 1 ||
-      receipt.ref.cycle > 6 ||
+      !positiveRepairCycle(receipt.ref.cycle) ||
       !['probing', 'active', 'rolled-back', 'blocked'].includes(receipt.state) ||
       !pinOk(receipt.ref.base) ||
       !pinOk(receipt.ref.candidate)
@@ -575,7 +574,7 @@ export class FileRepairTrust implements RepairTrust {
       if (same(duplicate.ref, ref)) return structuredClone(duplicate);
       throw new RepairTrustError('REPAIR_CONFLICT');
     }
-    if (initial.pendingReceiptId || ref.seq !== mandate.seq || !same(ref.base, mandate.head) || ref.cycle < 1 || ref.cycle > 6)
+    if (initial.pendingReceiptId || ref.seq !== mandate.seq || !same(ref.base, mandate.head) || !positiveRepairCycle(ref.cycle))
       throw new RepairTrustError('REPAIR_STALE');
     this.assertBounds(initialConnection, mandate);
     await this.ports.verifier.verify(structuredClone(mandate), structuredClone(ref));

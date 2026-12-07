@@ -178,6 +178,108 @@ function probeResult(target: Parameters<RepairVerifier['probe']>[1], result: 'pa
   };
 }
 
+test('repair cycles six to seven keep one incident and exact receipts across rollback, restart and successful retry', async (t) => {
+  let result: 'passed' | 'failed' = 'failed',
+    verified = 0,
+    probed = 0;
+  const f = fixture(
+    t,
+    {
+      async verify() {
+        verified++;
+      },
+      async probe(_receipt, target) {
+        probed++;
+        return probeResult(target, result);
+      },
+    },
+    false,
+    true,
+  );
+  const granted = await f.port.grant(owner, 'preview-unlimited');
+  const before = new AdapterConnectionStore(f.profile).read(connectionId);
+  const sixth: RepairRef = { ...f.ref, cycle: 6 };
+  const failed = await f.port.activate(sixth);
+  assert.equal((await f.port.finish(failed.id, 'probe-six')).state, 'rolled-back');
+  const mandate = await f.port.current(granted.id);
+  assert.ok(mandate);
+  const seventh: RepairRef = {
+    ...f.ref,
+    seq: mandate.seq,
+    cycle: 7,
+    base: mandate.head,
+    candidate: pin('r3'),
+    evidenceId: 'evidence-seven',
+  };
+  result = 'passed';
+  const pending = await new FileRepairTrust(f.profile, f.ports).activate(seventh);
+  assert.equal(pending.state, 'probing');
+  assert.equal(pending.ref.incidentId, sixth.incidentId);
+  assert.deepEqual(await f.port.activate(seventh), pending);
+  await assert.rejects(
+    f.port.activate({ ...seventh, candidate: pin('foreign-candidate') }),
+    (error: unknown) => error instanceof RepairTrustError && error.code === 'REPAIR_CONFLICT',
+  );
+  const reopened = new FileRepairTrust(f.profile, f.ports);
+  assert.deepEqual(await reopened.lookup(seventh.incidentId, 7), pending);
+  const active = await reopened.finish(pending.id, 'probe-seven');
+  assert.equal(active.state, 'active');
+  assert.deepEqual(active.ref, seventh);
+  assert.deepEqual(await new FileRepairTrust(f.profile, f.ports).activate(seventh), active);
+  assert.deepEqual(await reopened.lookup(sixth.incidentId, 6), {
+    ...failed,
+    state: 'rolled-back',
+    probeId: 'probe-six',
+    probeResult: 'failed',
+  });
+  assert.equal(verified, 2);
+  assert.equal(probed, 2);
+  const current = await reopened.current(granted.id);
+  assert.ok(current);
+  assert.deepEqual(current.head, pin('r3'));
+  const after = new AdapterConnectionStore(f.profile).read(connectionId);
+  assert.equal(after.trusted, true);
+  assert.equal(after.revision, 'r3');
+  assert.equal(after.policyEpoch, before.policyEpoch);
+  assert.equal(after.trustEpoch, before.trustEpoch);
+  assert.deepEqual(
+    after.rights.map((right) => ({ ...right, revision: 'original' })),
+    before.rights.map((right) => ({ ...right, revision: 'original' })),
+  );
+  assert.deepEqual(
+    (after.repair as unknown as { receipts: { ref: RepairRef }[] }).receipts.map((row) => row.ref.cycle),
+    [6, 7],
+  );
+});
+
+test('repair cycles accept the maximum safe positive integer and reject invalid counters before verification or publication', async (t) => {
+  let verified = 0;
+  const f = fixture(t, {
+    async verify() {
+      verified++;
+    },
+    async probe(_receipt, target) {
+      return probeResult(target, 'passed');
+    },
+  });
+  await f.port.grant(owner, 'preview-counters');
+  const store = new AdapterConnectionStore(f.profile),
+    before = store.read(connectionId);
+  for (const cycle of [0, -1, 1.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(
+      f.port.activate({ ...f.ref, cycle }),
+      (error: unknown) => error instanceof RepairTrustError && error.code === 'REPAIR_STALE',
+    );
+    assert.deepEqual(store.read(connectionId), before);
+    assert.equal(verified, 0);
+  }
+  const ref = { ...f.ref, cycle: Number.MAX_SAFE_INTEGER };
+  const receipt = await f.port.activate(ref);
+  assert.deepEqual(await new FileRepairTrust(f.profile, f.ports).lookup(ref.incidentId, ref.cycle), receipt);
+  assert.equal((await f.port.finish(receipt.id, 'max-safe-probe')).state, 'active');
+  assert.equal(verified, 1);
+});
+
 test('repair commit rejects project and vault epochs changed after the final async snapshot', async (t) => {
   for (const phase of ['activate', 'finish'] as const) {
     for (const source of ['project', 'vault'] as const) {
