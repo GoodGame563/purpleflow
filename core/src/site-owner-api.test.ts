@@ -16,6 +16,7 @@ import type { SiteAutomationTasks } from './services/site-automation-tasks.js';
 import { drive } from './engine.js';
 import type { SiteTaskClaims } from './sites/automation-task-claims.js';
 import { waitGate } from './gates.js';
+import net from 'node:net';
 
 const input = () => ({
   url: 'https://fixture.example/items',
@@ -597,3 +598,25 @@ test('a real Git commit failure after the preliminary finished save never issues
   assert.equal(value.run.commit, undefined);
   assert.equal(value.f.models(), 0);
 });
+
+test('a checked candidate cannot be paired with a replacement live and profile record after lookup', async (t) => {
+  const value = await checkedSiteFixture(t),
+    tasks = (Reflect.get(value.f.core, 'sites') as { tasks: SiteAutomationTasks }).tasks,
+    original = tasks.lookup;
+  let replaced = false;
+  tasks.lookup = async function (...args) {
+    const checked = await original.call(this, ...args);
+    if (!replaced && checked.state === 'linked' && checked.candidate) {
+      replaced = true;
+      value.run.tests = [];
+      value.f.core.kernel.store.save(value.run);
+      const current = await original.call(this, ...args);
+      assert.ok(current.state === 'linked' && current.candidate === null);
+    }
+    return checked;
+  };
+  assert.equal((await naturalFinish(value)).terminal, null);
+  assert.equal(replaced, true);
+  assert.equal(value.f.models(), 0);
+});
+

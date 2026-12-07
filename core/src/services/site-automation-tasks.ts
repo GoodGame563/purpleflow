@@ -13,7 +13,7 @@ import { parseSourcePackageRunStart, sameSourcePackageRun, sourcePackageProjectA
 import { readCommittedSourcePackage } from './source-package-commit.js';
 import { hashJobValue } from './job-search-documents.js';
 
-export type QualifiedSiteCode = Readonly<{ gitSha: string; evidenceHash: string; code: SiteCodeCandidate }>;
+export type QualifiedSiteCode = Readonly<{ gitSha: string; evidenceHash: string; runRecordHash: string; code: SiteCodeCandidate }>;
 export type SiteAutomationTaskLookup =
   | Readonly<{ state: 'unknown' | 'unavailable'; reason: string }>
   | Readonly<{ state: 'linked'; ref: SiteTaskRef; task: NonNullable<SiteBrief['task']>; candidate: QualifiedSiteCode | null }>;
@@ -100,7 +100,8 @@ export class SiteAutomationTasks {
           checked.task.runId !== run.id ||
           !checked.candidate ||
           profile.state !== 'found' ||
-          hashJobValue(profile.run) !== savedRunHash()
+          hashJobValue(profile.run) !== checked.candidate.runRecordHash ||
+          savedRunHash() !== checked.candidate.runRecordHash
         )
           return { state: 'unknown' };
         const code = checked.candidate;
@@ -109,7 +110,7 @@ export class SiteAutomationTasks {
           assignedRunId: run.id,
           identity: claim.identity,
           inputHash: claim.inputHash,
-          runRecordHash: hashJobValue(profile.run),
+          runRecordHash: code.runRecordHash,
           outcome: {
             kind: 'verified-package',
             gitSha: code.gitSha,
@@ -243,7 +244,7 @@ export class SiteAutomationTasks {
         if (proof) {
           const code = checkSitePackage(claim.input, proof.files);
           if (code.directory !== proof.directory || code.inputHash !== claim.inputHash) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
-          candidate = Object.freeze({ gitSha: proof.gitSha, evidenceHash: proof.evidenceHash, code });
+          candidate = Object.freeze({ gitSha: proof.gitSha, evidenceHash: proof.evidenceHash, runRecordHash: fingerprint, code });
           state = 'ready';
         }
       }
