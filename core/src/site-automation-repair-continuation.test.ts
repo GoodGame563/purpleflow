@@ -34,7 +34,7 @@ const pin = (revision: string, char: string) => ({
 });
 const base = pin('r1', 'a'),
   candidate = pin('r2', 'b');
-async function fixture(t: test.TestContext) {
+async function fixture(t: test.TestContext, reverseHead = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'site-continuation-')),
     project = 'project-a',
     connectionId = randomUUID();
@@ -153,7 +153,15 @@ async function fixture(t: test.TestContext) {
     id: 'mandate-1',
     seq: 1,
     root: base,
-    head: base,
+    head: reverseHead
+      ? {
+          gitSha: base.gitSha,
+          runtimeHash: base.runtimeHash,
+          manifestHash: base.manifestHash,
+          digest: base.digest,
+          revision: base.revision,
+        }
+      : base,
     bounds: {
       project,
       automationId: brief.id,
@@ -177,6 +185,8 @@ async function fixture(t: test.TestContext) {
     candidate,
     evidenceId: 'checked-evidence',
   };
+  const probeInput = Object.freeze({}),
+    probeInputHash = hashSiteTaskValue(probeInput);
   let journal = new AdapterJournal(dir, true);
   const recorded = (checkpoint: SiteRepairCheckpoint, receiptId: string): RepairProbeResult | null => {
     const records = journal.list().filter((item) => item.row.call.intent === checkpoint.probeId);
@@ -188,6 +198,8 @@ async function fixture(t: test.TestContext) {
       item.row.context.project !== project ||
       item.row.call.connectionId !== connectionId ||
       item.row.call.operation !== 'collect' ||
+      item.inputHash !== probeInputHash ||
+      hashSiteTaskValue(item.row.call.input) !== probeInputHash ||
       item.digest !== candidate.digest
     )
       return null;
@@ -214,10 +226,10 @@ async function fixture(t: test.TestContext) {
         seq: 1,
         state: 'queued',
         context: owner,
-        call: { connectionId, revision: candidate.revision, operation: 'collect', input: {}, intent: target.probeId },
+        call: { connectionId, revision: candidate.revision, operation: 'collect', input: probeInput, intent: target.probeId },
         artifactIds: [],
       },
-      inputHash: hashSiteTaskValue({}),
+      inputHash: probeInputHash,
       config: {},
       digest: candidate.digest,
       policyEpoch: ['1', '1'],
@@ -450,9 +462,11 @@ test('probe-issued before dispatch is held and a failed control read rolls back 
   assert.equal(g.connections.read(g.mandate.bounds.connectionId).revision, base.revision);
 });
 
-test('a process crash after a durable read result resumes only through the cache-only verifier, including epoch mismatch refusal', async (t) => {
-  for (const wrongEpoch of [false, true])
-    await t.test(wrongEpoch ? 'foreign epoch' : 'recorded success', async (subtest) => {
+test('a process crash after a durable read result resumes only through the cache-only verifier, including epoch and input mismatch refusal', async (t) => {
+  for (const variant of ['recorded success', 'foreign epoch', 'foreign input'])
+    await t.test(variant, async (subtest) => {
+      const wrongEpoch = variant === 'foreign epoch',
+        wrongInput = variant === 'foreign input';
       const f = await fixture(subtest);
       f.setBeforeFinish(true);
       assert.equal((await f.controller().resume(f.project, f.key)).state, 'unknown');
@@ -466,10 +480,10 @@ test('a process crash after a durable read result resumes only through the cache
       const trustModule = new URL('./adapters/repair-trust.ts', import.meta.url).href,
         journalModule = new URL('./adapters/journal.ts', import.meta.url).href;
       const script = `import{FileRepairTrust}from${JSON.stringify(trustModule)};import{AdapterJournal}from${JSON.stringify(journalModule)};import{randomUUID,createHash}from'node:crypto';
-      const [profile,probeId,receiptId,raw,wrong]=process.argv.slice(1),m=JSON.parse(raw),owner={project:m.bounds.project,source:'owner',principalId:'owner'};
+      const [profile,probeId,receiptId,raw,wrong,foreignInput]=process.argv.slice(1),m=JSON.parse(raw),owner={project:m.bounds.project,source:'owner',principalId:'owner'},input=foreignInput==='true'?{page:'different'}:{};
       const trust=new FileRepairTrust(profile,{authorizedOwner(){return true},resolvePreview:async()=>m,currentEpoch:async()=>m.bounds.epochHash,commitAuthority:{epochNow:()=>m.bounds.epochHash},verifier:{async verify(){throw Error('cache test cannot activate')},async probe(_receipt,target){
         const journal=new AdapterJournal(profile,true),key=randomUUID(),reply={receiptId:target.receiptId,probeId:target.probeId,digest:target.candidate.digest,connectionEpoch:target.connectionEpoch+(wrong==='true'?1:0),result:'passed'};
-        journal.create({row:{key,seq:1,state:'succeeded',context:owner,call:{connectionId:m.bounds.connectionId,revision:target.candidate.revision,operation:'collect',input:{},intent:probeId},artifactIds:[],output:reply},inputHash:createHash('sha256').update('{}').digest('hex'),config:{},digest:target.candidate.digest,policyEpoch:['1','1'],events:[],attempts:[{id:randomUUID(),method:'preflight',startedAt:'2026-12-07T00:00:00Z',endedAt:'2026-12-07T00:00:01Z',code:'OK',result:'passed'}],access:'read',destination:m.bounds.destination,capability:'site.collect',packageId:m.bounds.packageId,retry:{intervalMs:0,limit:0,status:false,idempotency:'key'}});
+        journal.create({row:{key,seq:1,state:'succeeded',context:owner,call:{connectionId:m.bounds.connectionId,revision:target.candidate.revision,operation:'collect',input,intent:probeId},artifactIds:[],output:reply},inputHash:createHash('sha256').update(JSON.stringify(input)).digest('hex'),config:{},digest:target.candidate.digest,policyEpoch:['1','1'],events:[],attempts:[{id:randomUUID(),method:'preflight',startedAt:'2026-12-07T00:00:00Z',endedAt:'2026-12-07T00:00:01Z',code:'OK',result:'passed'}],access:'read',destination:m.bounds.destination,capability:'site.collect',packageId:m.bounds.packageId,retry:{intervalMs:0,limit:0,status:false,idempotency:'key'}});
         process.exit(53);
       }}});await trust.finish(receiptId,probeId);process.exit(2);`;
       const child = spawnSync(
@@ -485,21 +499,60 @@ test('a process crash after a durable read result resumes only through the cache
           receipt.id,
           JSON.stringify(f.mandate),
           String(wrongEpoch),
+          String(wrongInput),
         ],
         { encoding: 'utf8', timeout: 15000 },
       );
       assert.equal(child.status, 53, child.stderr);
       f.reopen();
       const recovered = await f.controller().resume(f.project, f.key);
-      assert.equal(recovered.state, wrongEpoch ? 'unknown' : 'active');
+      assert.equal(recovered.state, wrongEpoch ? 'unknown' : wrongInput ? 'held' : 'active');
       assert.equal(f.counts().reads, 1);
       assert.equal(f.counts().finishCalls, 1);
       const saved = f.incidents.readCycle(f.project, f.key).checkpoint;
       assert.equal(saved?.probeId, checkpoint.probeId);
       assert.deepEqual(saved?.repairRef, checkpoint.repairRef);
-      assert.equal(saved?.phase, wrongEpoch ? 'probe-issued' : 'settled');
+      assert.equal(saved?.phase, wrongEpoch || wrongInput ? 'probe-issued' : 'settled');
       if (wrongEpoch) assert.equal((await f.trust.lookup(f.key.incidentId, 1))?.state, 'blocked');
+      if (wrongInput) assert.equal((await f.trust.lookup(f.key.incidentId, 1))?.state, 'probing');
     });
+});
+
+test('revocation while normal finish returns a durably blocked receipt cannot publish the checkpoint', async (t) => {
+  const f = await fixture(t),
+    finish = f.trust.finish;
+  f.trust.finish = async (id, probe) => {
+    await f.trust.revoke({ project: f.project, source: 'owner', principalId: 'owner' }, f.mandate.id, f.mandate.seq);
+    const receipt = await finish(id, probe);
+    assert.equal(receipt.state, 'blocked');
+    f.revoke();
+    return receipt;
+  };
+  assert.deepEqual(await f.controller().resume(f.project, f.key), { state: 'unknown', checkpoint: null });
+});
+
+test('inspect permits only the closed ready/unknown/unavailable shapes and cannot certify active without a receipt', async (t) => {
+  const f = await fixture(t);
+  for (const answer of [null, { state: 'active' }, { state: 'held' }, { state: 'unknown', extra: 'untrusted' }]) {
+    f.host.inspect = async () => answer as never;
+    assert.deepEqual(await f.controller().resume(f.project, f.key), { state: 'unknown', checkpoint: null });
+  }
+  for (const state of ['unknown', 'unavailable'] as const) {
+    f.host.inspect = async () => ({ state });
+    assert.deepEqual(await f.controller().resume(f.project, f.key), { state, checkpoint: null });
+  }
+  assert.equal(await f.trust.lookup(f.key.incidentId, 1), null);
+  assert.deepEqual(f.counts(), { activateCalls: 0, finishCalls: 0, reads: 0 });
+});
+
+test('the real stored mandate uses semantic pin equality independently of JSON key order', async (t) => {
+  const f = await fixture(t, true),
+    current = await f.trust.current(f.ref.mandateId);
+  assert.ok(current);
+  assert.deepEqual(current.head, f.ref.base);
+  assert.notDeepEqual(Object.keys(current.head), Object.keys(f.ref.base));
+  assert.equal((await f.controller().resume(f.project, f.key)).state, 'active');
+  assert.deepEqual(f.counts(), { activateCalls: 1, finishCalls: 1, reads: 1 });
 });
 
 test('foreign references and revocation across inspection cannot publish or issue another action', async (t) => {

@@ -16,6 +16,12 @@ export type SiteRepairContinuationResult =
   | Readonly<{ state: 'unknown' | 'unavailable' | 'held' | 'blocked'; checkpoint: SiteRepairCheckpoint | null }>
   | Readonly<{ state: 'active' | 'rolled-back'; checkpoint: SiteRepairCheckpoint; head: Readonly<RepairPin> }>;
 const same = (a: unknown, b: unknown) => hashSiteTaskValue(a) === hashSiteTaskValue(b);
+const samePin = (a: Readonly<RepairPin>, b: Readonly<RepairPin>) =>
+  a.revision === b.revision &&
+  a.digest === b.digest &&
+  a.manifestHash === b.manifestHash &&
+  a.runtimeHash === b.runtimeHash &&
+  a.gitSha === b.gitSha;
 /** Durable cycle references/progress only. Trust receipts and the existing operation journal remain authoritative. */
 export class SiteRepairContinuation {
   constructor(private readonly ports: { store: SiteRepairIncidents; trust?: RepairTrust; host?: SiteRepairContinuationPorts }) {}
@@ -57,7 +63,7 @@ export class SiteRepairContinuation {
       return fail('STALE');
     const ended = terminal?.state === 'active' || terminal?.state === 'rolled-back';
     const head = ended && terminal.state === 'active' ? ref.candidate : ref.base;
-    if (mandate.seq !== ref.seq + (ended ? 1 : 0) || !same(mandate.head, head)) return fail('STALE');
+    if (mandate.seq !== ref.seq + (ended ? 1 : 0) || !samePin(mandate.head, head)) return fail('STALE');
     return mandate;
   }
   private receipt(checkpoint: SiteRepairCheckpoint, value: unknown): RepairReceipt {
@@ -97,8 +103,11 @@ export class SiteRepairContinuation {
       let checkpoint = initial.checkpoint;
       if (!checkpoint) {
         if (binding.terminal?.outcome.kind !== 'verified-package') return { state: 'held', checkpoint: null };
-        const inspected = await host.inspect(binding);
-        if (inspected.state !== 'ready') return { state: inspected.state, checkpoint: null };
+        const answer: unknown = await host.inspect(binding);
+        const state = answer && typeof answer === 'object' ? (answer as Record<string, unknown>).state : null;
+        const inspected = siteTaskObject(answer, state === 'ready' ? ['state', 'ref'] : ['state']);
+        if (inspected.state === 'unknown' || inspected.state === 'unavailable') return { state: inspected.state, checkpoint: null };
+        if (inspected.state !== 'ready') return fail('INVALID');
         const ref = ownSiteRepairRef(inspected.ref);
         const current = await trust.current(ref.mandateId);
         if (!current) return { state: 'unknown', checkpoint: null };
@@ -167,10 +176,10 @@ export class SiteRepairContinuation {
           receipt = this.receipt(checkpoint, recovered.receipt);
         }
       }
-      if (receipt.state === 'blocked') return { state: 'blocked', checkpoint };
-      if (receipt.state !== 'active' && receipt.state !== 'rolled-back') return { state: 'held', checkpoint };
       mandate = this.mandate(binding, checkpoint, await trust.current(checkpoint.repairRef.mandateId), receipt);
       this.guard(binding, checkpoint, mandate, host);
+      if (receipt.state === 'blocked') return { state: 'blocked', checkpoint };
+      if (receipt.state !== 'active' && receipt.state !== 'rolled-back') return { state: 'held', checkpoint };
       checkpoint = advance('settled', receipt.id).checkpoint;
       this.guard(binding, checkpoint, mandate, host);
       return { state: receipt.state, checkpoint, head: Object.freeze({ ...mandate.head }) };
