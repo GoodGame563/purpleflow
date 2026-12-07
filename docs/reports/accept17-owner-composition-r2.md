@@ -1,6 +1,6 @@
 # Site owner composition R2
 
-Product `128f7ec423c539efaac40076e071d8187bb0c81e` on `codex/accept17-owner-composition-r2` addresses all four findings from the initial composed owner create/v2 review. Independent R2 SOURCE is pending. The initial freeze `6771fcf33d53d63bccdb855d7564db7054a987b5` is preserved on `codex/accept17-owner-composition`.
+**Independent R2 SOURCE PASS** for freeze `9287210f334fbac677632a37f9785fdbee7673a0`, product `128f7ec423c539efaac40076e071d8187bb0c81e`, on `codex/accept17-owner-composition-r2`. All four initial findings are closed. Report `D:/codex-evidence/accept17-owner-review-9287210/source-review.md`, SHA256 `4009417E261EC2EEA0E6933BDA6B67C3FE27FF7807374E41AFF3C31E4E19705C`. The reviewer reused five byte-identical original probe files (six assertions) and nine scoped controls. The initial rejected freeze `6771fcf33d53d63bccdb855d7564db7054a987b5` is preserved on `codex/accept17-owner-composition`.
 
 R1 report: `D:/codex-evidence/accept17-owner-review-6771fcf/source-review.md`, SHA256 `DC07EBF11E58D876E0D1A5F54B4FFA2EC03A925FC9EB132079601107AA326F0E`.
 
@@ -11,7 +11,7 @@ R1 report: `D:/codex-evidence/accept17-owner-review-6771fcf/source-review.md`, S
 3. **Project activation fence.** The parent passes its actual active state into the retained wizard. The form changes its read/selection generation during render on both activation transitions. Awaited replies and retained action closures must still match that generation. Dirty input, retained refs and uncertain new-create holds survive; explicit list Refresh can recover the committed state. Hidden/reactivated forms cannot publish an older candidate or start from an old closure. The old action releases its own busy lock on settlement. Author commits `6cf05755`/`bb865454`, integrated as `9d29347f`/`aa52ba3d`, parent wiring `128f7ec4`.
 4. **Unknown profile navigation.** After a final linked/unknown result, Open requires another positive profile read matching the exact site identity/ref. An existing run with unknown outcome remains openable. A missing profile cannot use its older cached read to mount RunScreen. Commit `64d7b0a7`.
 
-The two form files match author freeze `bb865454fc57c71f16f2cb6bfaae8e18b9a229a1` exactly. Its author report is `D:/codex-evidence/accept17-owner-form-source3/response.md`, SHA256 `6DDD7E8098282C836B24FC73C6C3903D563ED7EED3C3CD42F3F8A997FCB3AF63`. It is included as part of this R2 review, not claimed to have a separate PASS yet.
+The two form files match author freeze `bb865454fc57c71f16f2cb6bfaae8e18b9a229a1` exactly. Its author report is `D:/codex-evidence/accept17-owner-form-source3/response.md`, SHA256 `6DDD7E8098282C836B24FC73C6C3903D563ED7EED3C3CD42F3F8A997FCB3AF63`. They were reviewed together with the actual parent in this combined R2 PASS.
 
 ## Validation
 

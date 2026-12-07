@@ -1,6 +1,6 @@
 # Site owner composition candidate
 
-**Current review:** the initial `6771fcf` received REQUEST_CHANGES (one P1 and three P2). [The separate R2 candidate](accept17-owner-composition-r2.md) records the fixes and current checks. The original implementation and evidence below remain historical, not a SOURCE PASS claim.
+**Current review:** [the separate R2](accept17-owner-composition-r2.md) received independent SOURCE PASS at `9287210f`, closing all four initial findings. The implementation and evidence below describe the historical first candidate; its rejected `6771fcf` snapshot is preserved.
 
 The owner can save a site brief, explicitly prepare its one retained coding task, refresh checked code and open that exact task. This candidate connects the existing engine to the existing owner form; it grants no site operation rights. Combined SOURCE is pending for product `9823531c647359abca692939c0f8985f2874454f` on `codex/accept17-owner-composition`.
 
