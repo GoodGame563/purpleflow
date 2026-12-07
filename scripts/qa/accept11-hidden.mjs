@@ -178,12 +178,150 @@ export function assertExport(value, run) {
         false,
         'Export contains private fixture data',
       );
-  assert.equal(
-    value.rows
-      .filter((row) => row.kind === 'external')
-      .every((row) => row.modelCalls === null && row.cost === null && row.tools.length === 0),
-    true,
+  const stages = new Map(run.workflow.stages.map((stage) => [stage.id, stage]));
+  const actual = run.attempts.flatMap((attempt) =>
+    attempt.stages.map((row) => ({ cycle: attempt.cycle, kind: stages.get(row.stageId)?.kind, status: row.status })),
   );
+  assert.equal(actual.filter((row) => row.kind === 'external').length, 1, 'Fixture must contain exactly one actual external row');
+  assert.equal(value.rows.length, actual.length, 'Export omitted or added rows');
+  for (const [index, row] of value.rows.entries()) {
+    assert.equal(row.stage, index + 1);
+    for (const field of ['cycle', 'kind', 'status']) assert.equal(row[field], actual[index][field]);
+  }
+  const external = value.rows.filter((row) => row.kind === 'external');
+  assert.equal(external.length, 1);
+  for (const field of ['modelCalls', 'cost', 'costSource', 'usage', 'usageSource'])
+    assert.equal(external[0][field], null, `External ${field} must remain unknown`);
+  assert.deepEqual(external[0].tools, []);
+}
+
+const observedIntervals = (run, statuses) =>
+  run.attempts.flatMap((attempt) =>
+    attempt.stages.flatMap((row) =>
+      row.observation.intervals
+        .filter((interval) => statuses.includes(interval.status))
+        .map((interval) => [Date.parse(interval.from), Date.parse(interval.to)]),
+    ),
+  );
+export function assertTiming(value, run) {
+  assert.equal(run.status, 'passed');
+  const active = unionMs(observedIntervals(run, ['running']));
+  const waitOnly = unionMs(observedIntervals(run, ['running', 'waiting', 'pending'])) - active;
+  assert.equal(value.activeMs, active);
+  assert.equal(value.waitOnlyMs, waitOnly);
+  assert.ok(waitOnly > 0, 'Actual external waiting must be positive');
+  assert.equal(value.elapsedMs, Date.parse(run.updatedAt) - Date.parse(run.createdAt));
+}
+export async function captureCurrentCenter(page, capture, name) {
+  return capture(page.getByRole('region', { name: 'Уведомления и центр запросов', exact: true }), name);
+}
+export function assertRequestNavigation(before, after, expected) {
+  assert.ok(before.selection.includes(expected.from));
+  assert.equal(before.targetPresent, false, 'Target must be absent before actual navigation');
+  assert.ok(after.selection.includes(expected.to));
+  assert.equal(after.targetId, expected.targetId);
+  assert.ok(after.intersectionArea > 0, 'Navigation must expose target before QA capture scrolls it');
+}
+export function requestTargetGeometry(node) {
+  const r = node.getBoundingClientRect(),
+    clip = { left: 0, top: 0, right: globalThis.innerWidth, bottom: globalThis.innerHeight };
+  for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+    const style = globalThis.getComputedStyle(parent),
+      p = parent.getBoundingClientRect();
+    if (/auto|scroll|clip|hidden/.test(style.overflowX)) {
+      clip.left = Math.max(clip.left, p.left + parent.clientLeft);
+      clip.right = Math.min(clip.right, p.left + parent.clientLeft + parent.clientWidth);
+    }
+    if (/auto|scroll|clip|hidden/.test(style.overflowY)) {
+      clip.top = Math.max(clip.top, p.top + parent.clientTop);
+      clip.bottom = Math.min(clip.bottom, p.top + parent.clientTop + parent.clientHeight);
+    }
+  }
+  return {
+    targetId: node.id,
+    intersectionArea:
+      Math.max(0, Math.min(r.right, clip.right) - Math.max(r.left, clip.left)) *
+      Math.max(0, Math.min(r.bottom, clip.bottom) - Math.max(r.top, clip.top)),
+    clip,
+    rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom },
+  };
+}
+/** Local cleanup of the exact SDK-owned child only; no PID enumeration, relaunch or supervisor. */
+export async function closeOwnedApplication(application, inspectHidden, timeoutMs = 15_000, killGraceMs = 2000) {
+  const child = application.process();
+  let exitObserved = child.exitCode !== null || child.signalCode !== null;
+  let exitCode = child.exitCode,
+    signalCode = child.signalCode;
+  const state = {
+    pid: child.pid,
+    preExited: exitObserved,
+    wrapperClosed: false,
+    inspectionError: null,
+    closeError: null,
+    timedOut: false,
+    forcedKill: false,
+    killError: null,
+  };
+  let exited;
+  const exit = new Promise((resolve) => {
+    exited = resolve;
+  });
+  const onExit = (code, signal) => {
+    exitObserved = true;
+    exitCode = code;
+    signalCode = signal;
+    exited();
+  };
+  child.once('exit', onExit); // Attached before inspection or close can settle the process.
+  if (exitObserved) exited();
+  let deadlineTimer, graceTimer;
+  const deadline = new Promise((resolve) => {
+    deadlineTimer = setTimeout(() => {
+      state.timedOut = true;
+      resolve();
+    }, timeoutMs);
+  });
+  try {
+    if (!exitObserved)
+      await Promise.race([
+        Promise.resolve()
+          .then(inspectHidden)
+          .catch((error) => {
+            state.inspectionError = String(error);
+          }),
+        deadline,
+      ]);
+    const closing = Promise.resolve()
+      .then(() => application.close())
+      .then(
+        () => {
+          state.wrapperClosed = true;
+        },
+        (error) => {
+          state.closeError = String(error);
+        },
+      );
+    await Promise.race([Promise.all([closing, exit]), deadline]);
+    if (!exitObserved) {
+      state.forcedKill = true;
+      try {
+        child.kill();
+      } catch (error) {
+        state.killError = String(error);
+      }
+      await Promise.race([
+        exit,
+        new Promise((resolve) => {
+          graceTimer = setTimeout(resolve, killGraceMs);
+        }),
+      ]);
+    }
+    return { ...state, exitObserved, exitCode, signalCode, shutdownWindowsAfterLastSnapshotObserved: false };
+  } finally {
+    clearTimeout(deadlineTimer);
+    clearTimeout(graceTimer);
+    child.off('exit', onExit);
+  }
 }
 export function preflight(root) {
   paths(root);
@@ -275,6 +413,8 @@ async function run(input, checked) {
       osArtifactReveal: false,
       visualAcceptance: false,
       pixelCorrespondence: 'Pending Terra; R4 geometry does not qualify pixels',
+      attemptFilterAcrossCycles: false,
+      attemptFilterBoundary: 'Fixture A has one cycle; control activation is observed, cross-cycle filtering is not qualified here',
     },
   };
   let app, page;
@@ -361,26 +501,16 @@ async function run(input, checked) {
     await hidden();
   };
   const close = async () => {
-    const process = app.process(),
-      exited = new Promise((resolve) => (process.exitCode !== null ? resolve(process.exitCode) : process.once('exit', resolve)));
-    await hidden();
-    await app.close();
-    await Promise.race([
-      exited,
-      new Promise((_resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('H11_MAIN_EXIT_TIMEOUT')), 15_000);
-        timer.unref();
-      }),
-    ]);
-    const proof = {
-      pid: process.pid,
-      exitCode: process.exitCode,
-      signalCode: process.signalCode,
-      wrapperClosed: true,
-      shutdownWindowsAfterLastSnapshotObserved: false,
-    };
-    app = undefined;
+    const proof = await closeOwnedApplication(app, hidden);
+    if (proof.exitObserved) app = undefined;
     result.exits.push(proof);
+    assert.equal(proof.inspectionError, null, 'Visibility inspection failed; owned cleanup was still attempted');
+    assert.equal(proof.closeError, null);
+    assert.equal(proof.timedOut, false);
+    assert.equal(proof.forcedKill, false, 'Forced cleanup is not scenario success');
+    assert.equal(proof.preExited, false, 'The main process exited before the requested normal close');
+    assert.equal(proof.wrapperClosed, true);
+    assert.equal(proof.exitObserved, true);
     assert.equal(proof.exitCode, 0, 'Main process did not prove a normal exit; preserve actual code/signal');
     return proof;
   };
@@ -493,6 +623,12 @@ async function run(input, checked) {
       [9, 0],
     );
     assert.notEqual(joins[0].executionId, joins[1].executionId);
+    assert.equal(run.background, undefined, 'This is an ordinary graph, never a scheduled claim');
+    assert.equal(
+      rows.some((row) => row.status === 'running'),
+      false,
+      'No unfinished Python process may be mistaken for external waiting',
+    );
     const counts = counters(trial);
     assert.deepEqual(counts.actual, expectedCounts);
     assert.deepEqual(counts.snapshot.countsAtExternalWait, expectedCounts);
@@ -515,12 +651,7 @@ async function run(input, checked) {
         return Boolean(request && rows.length === 3 && rows.every((d) => !['queued', 'sending'].includes(d.state)));
       },
     );
-  const runningIntervals = (run) =>
-    run.attempts.flatMap((a) =>
-      a.stages.flatMap((r) =>
-        r.observation.intervals.filter((i) => i.status === 'running').map((i) => [Date.parse(i.from), Date.parse(i.to)]),
-      ),
-    );
+  const runningIntervals = (run) => observedIntervals(run, ['running']);
   try {
     await launch();
     await core('attachProject', p.project);
@@ -573,7 +704,9 @@ async function run(input, checked) {
       () => core('getHarnessRun', a.id),
       (run) => run?.status === 'passed',
     );
-    assert.equal(counters('A').actual['after-report'], 1);
+    const terminalCounts = { ...expectedCounts, 'after-report': 1 };
+    assert.deepEqual(counters('A').actual, terminalCounts);
+    save('A-counts-passed.json', counters('A'));
     assert.deepEqual(passed.attempts.at(-1).stages.find((r) => r.executionId === external.executionId).evidence, receipt);
     await selectRun(passed);
     const artifactRow = page.locator(
@@ -598,7 +731,7 @@ async function run(input, checked) {
       assert.ok(Number.isFinite(row.tools[0].durationMs) && row.tools[0].durationMs >= 0);
     }
     const intervals = runningIntervals(passed);
-    assert.equal(exported.activeMs, unionMs(intervals));
+    assertTiming(exported, passed);
     assert.ok(exported.activeMs < intervals.reduce((n, [a, b]) => n + b - a, 0));
     const summary = page.getByRole('region', { name: 'Сводка и маршрут прогона', exact: true });
     const select = async (label, value) =>
@@ -621,6 +754,16 @@ async function run(input, checked) {
     await select('Этап', '');
     await select('Состояние / причина остановки', '');
     await select('Попытка', String(passed.cycle));
+    await until(
+      () => summary.locator('ol a').count(),
+      (n) => n === exported.rows.length,
+    );
+    save('A-attempt-filter.json', {
+      selectedCycle: passed.cycle,
+      rows: await summary.locator('ol a').count(),
+      acrossCyclesQualified: false,
+      reason: result.coverage.attemptFilterBoundary,
+    });
     save('A-passed.json', passed);
     save('B-config.json', await configure(true, true));
     const b = await waiting('B'),
@@ -634,23 +777,30 @@ async function run(input, checked) {
     save('B-target.json', target);
     const center = page.getByRole('region', { name: 'Уведомления и центр запросов', exact: true });
     await capture(center, 'B-notifications');
+    await selectRun(passed); // Deliberately leave B before exercising the real navigation control.
+    const targetId = `harness-stage-${b.id}-${request.blocker.link.cycle}-${b.attempts.at(-1).stages.findIndex((r) => r.executionId === request.blocker.link.executionId)}`;
+    await page.locator(`#${targetId}`).waitFor({ state: 'detached' });
+    const navigationBefore = {
+      selection: await page.locator('.harness-run-choice.is-on').innerText(),
+      targetPresent: (await page.locator(`#${targetId}`).count()) > 0,
+    };
     const item = center.locator('.harness-timeline > li').filter({ hasText: `Запрос ${request.ref.id} ·` });
     await click(item.getByRole('button', { name: 'Открыть точный запрос', exact: true }));
     assert.equal(target.runId, b.id);
     assert.equal(target.executionId, request.blocker.link.executionId);
-    const exactRow = page.locator(
-      `#harness-stage-${b.id}-${request.blocker.link.cycle}-${b.attempts.at(-1).stages.findIndex((r) => r.executionId === request.blocker.link.executionId)}`,
-    );
+    const exactRow = page.locator(`#${targetId}`);
     await exactRow.waitFor({ state: 'attached' });
-    assert.equal(
-      await page
-        .locator('.harness-run-choice.is-on')
-        .innerText()
-        .then((text) => text.includes(b.request)),
-      true,
+    // No QA scrolling before this check; only the product's exact-target effect can expose B.
+    const navigationAfter = await until(
+      () => exactRow.evaluate(requestTargetGeometry),
+      (geometry) => geometry.intersectionArea > 0,
     );
+    navigationAfter.selection = await page.locator('.harness-run-choice.is-on').innerText();
+    assertRequestNavigation(navigationBefore, navigationAfter, { from: passed.request, to: b.request, targetId });
+    save('B-navigation-before-capture.json', { before: navigationBefore, after: navigationAfter, expected: target });
     await capture(exactRow, 'B-exact-request');
     assert.deepEqual(counters('B').actual, expectedCounts);
+    assert.deepEqual(counters('A').actual, terminalCounts);
     const fileHash = sha(fs.readFileSync(path.join(p.project, artifact)));
     result.firstExit = await close();
     result.restartGapStartedAt = new Date().toISOString();
@@ -662,6 +812,9 @@ async function run(input, checked) {
       after = await requestFor(afterB);
     assert.equal(afterA.status, 'passed');
     assert.equal(afterB.status, 'waiting');
+    assert.equal(afterB.quarantineReason, undefined);
+    assert.equal(afterB.background, undefined);
+    assert.deepEqual(counters('A').actual, terminalCounts);
     assert.deepEqual(counters('B').actual, expectedCounts);
     assert.deepEqual(afterA.attempts, passed.attempts);
     assert.equal(sha(fs.readFileSync(path.join(p.project, artifact))), fileHash);
@@ -689,7 +842,7 @@ async function run(input, checked) {
     await selectRun(afterA);
     await capture(page.getByRole('region', { name: 'Детали прогона', exact: true }), 'restart-A');
     await selectRun(afterB);
-    await capture(center, 'restart-B-center');
+    await captureCurrentCenter(page, capture, 'restart-B-center');
     result.finalExit = await close();
     assert.deepEqual(result.pageErrors, []);
     result.state = 'SCENARIO_COMPLETE_PENDING_TERRA_AND_OS_WITNESS';

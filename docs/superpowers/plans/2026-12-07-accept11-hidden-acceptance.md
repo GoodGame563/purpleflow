@@ -39,3 +39,17 @@
 ```
 
 Actual runtime outcomes may stop this operator; preserve the failed run and its evidence. Never turn unavailable Windows/TG delivery into a claimed post-send failure or OS click. Terra reviews the resulting real screenshots; a fresh independent whole-stage audit follows actual acceptance evidence.
+
+## SOURCE R1 corrections
+
+The original `08eb9d39` and its negative evidence remain preserved. Formal report: `D:/codex-evidence/accept11-hidden-source-08eb9d39/review.md`, SHA-256 `d950af323753a12ac0dd1c99d9c82bf1a732f06045f49b3e74eff813b10fc211`.
+
+- Recreate the center locator from the current restarted page; a disposed first-page locator is an explicit negative control.
+- Select A and prove B's target absent before the actual center button. Require selection B and positive two-axis clipped target area before any QA capture scroll.
+- Attach the exact SDK-owned child exit listener and one overall deadline before hidden inspection or close. Always attempt close; on deadline kill only that owned child, await bounded exit, retain the actual code/signal and all errors. Forced or unverified cleanup is failure, never normal exit 0. No PID enumeration or supervisor.
+- Match every exported stage kind/cycle/status with actual A, require exactly one external row, and retain unknown cost/calls/usage/tools. Check elapsed, active and wait-only independently, including positive external waiting.
+- Verify all A counters as 1/1/2/1 immediately after report and after restart, alongside B's 1/1/2/0.
+- A has one cycle: activating its attempt filter does not qualify filtering between cycles. Record that boundary instead of creating another fixture.
+- B is an ordinary graph (`background` absent), with no running Python rows at external wait. Existing background shutdown drains scheduled `activeClaims`; this fixture creates none. Existing `inspectGraph` preserves waiting when HEAD remains clean and no stop/storage fault exists. Do not invent a claim finish or call `stopClaim` to make quit succeed.
+
+These corrections are pure/static preparation. Target pins, offscreen flag and capture transport await the new sealed build and will change together; do not repeat the old 1313-file check or run SDK/Core/Native/profile preparation before the next SOURCE/Root GO.
