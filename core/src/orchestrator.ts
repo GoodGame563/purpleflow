@@ -391,7 +391,7 @@ export class Orchestrator implements CoreApi {
     return this.jobRequest(async () => {
       try {
         const lease = this.siteLease(projectId);
-        const result = await this.siteServices().tasks.prepare(projectId, automationId, expectedBriefRevision);
+        const result = await this.siteServices().tasks.prepare(projectId, automationId, expectedBriefRevision, () => lease.assertCurrent());
         lease.assertCurrent();
         return this.siteTaskView(result);
       } catch {

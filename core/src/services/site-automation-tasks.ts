@@ -37,6 +37,13 @@ const claimRef = (claim: SiteTaskClaim): SiteTaskRef =>
     briefRevision: claim.input.briefRevision,
     requestKey: claim.identity.requestKey,
   });
+function assertPreparationCurrent(assertCurrent?: () => void): void {
+  const result: unknown = assertCurrent?.();
+  if (result !== undefined) {
+    void Promise.resolve(result).catch(() => undefined);
+    throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
+  }
+}
 function linked(
   claim: SiteTaskClaim,
   state: NonNullable<SiteBrief['task']>['state'],
@@ -83,13 +90,19 @@ export class SiteAutomationTasks {
     )
       throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
   }
-  async prepare(projectId: string, automationId: string, expectedBriefRevision: number): Promise<SiteAutomationTaskLookup> {
+  async prepare(
+    projectId: string,
+    automationId: string,
+    expectedBriefRevision: number,
+    assertCurrent?: () => void,
+  ): Promise<SiteAutomationTaskLookup> {
     try {
+      assertPreparationCurrent(assertCurrent);
       const project = siteTaskId(projectId),
         automation = siteTaskId(automationId),
         revision = siteTaskRevision(expectedBriefRevision);
       const scope = this.scope(project),
-        reserved = this.ports.claims().reserve(project, automation, revision, scope.authorityHash),
+        reserved = this.ports.claims().reserve(project, automation, revision, scope.authorityHash, assertCurrent),
         claim = reserved.claim;
       if (reserved.dispatch) {
         const plan = compileSiteTask(claim.input);
@@ -104,6 +117,7 @@ export class SiteAutomationTasks {
           testCommand: plan.testCommand,
         };
         try {
+          assertPreparationCurrent(assertCurrent);
           if (this.scope(project).authorityHash !== scope.authorityHash) throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
           const assigned = { id: claim.assignedRunId, identity: claim.identity };
           if (this.ports.startAssigned) await this.ports.startAssigned(input, assigned);
@@ -112,7 +126,9 @@ export class SiteAutomationTasks {
           /* Lost start/save reply never releases the durable ID or issues another task. */
         }
       }
-      return this.lookup(project, claimRef(claim));
+      const value = await this.lookup(project, claimRef(claim));
+      assertPreparationCurrent(assertCurrent);
+      return value;
     } catch (error) {
       return {
         state: 'unavailable',

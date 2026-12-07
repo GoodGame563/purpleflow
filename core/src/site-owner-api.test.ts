@@ -12,6 +12,7 @@ import type { SiteAutomationWizard } from './sites/automation-wizard.js';
 import { compileSiteTask } from './sites/automation-task-plan.js';
 import { runChecks } from './stages/checks.js';
 import { stageFinish } from './stages/finish.js';
+import type { SiteAutomationTasks } from './services/site-automation-tasks.js';
 
 const input = () => ({
   url: 'https://fixture.example/items',
@@ -183,6 +184,34 @@ test('owner Save carries its captured authority into the real SQLite commit, not
   }
   await denied;
   assert.equal((await f.core.listSiteAutomations(f.project.projectId))[0].revision, brief.revision);
+  assert.equal(f.models(), 0);
+});
+
+test('a pending owner preparation cannot reserve under a replacement access generation', async (t) => {
+  const f = await fixture(t),
+    brief = await f.core.saveSiteAutomation(f.project.projectId, input(), 0),
+    services = Reflect.get(f.core, 'sites') as { tasks: SiteAutomationTasks };
+  const original = services.tasks.prepare;
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>((done) => (enter = done)),
+    gate = new Promise<void>((done) => (release = done));
+  services.tasks.prepare = async function (...args) {
+    enter();
+    await gate;
+    return Reflect.apply(original, this, args);
+  };
+  const pending = f.core.prepareSiteAutomation(f.project.projectId, brief.id, brief.revision);
+  try {
+    await entered;
+    const access = await f.core.getProjectAccess(f.project.projectId);
+    await f.core.saveProjectAccess(f.project.projectId, access.memberVersion, access.accessVersion, {
+      implement: { [f.project.members[0].repoId]: 'none' },
+    });
+  } finally {
+    release();
+  }
+  assert.equal((await pending).state, 'unavailable');
+  assert.equal((await f.core.listSiteAutomations(f.project.projectId))[0].task, null);
   assert.equal(f.models(), 0);
 });
 
