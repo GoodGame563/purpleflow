@@ -128,11 +128,12 @@ test('workspace opens only the selected project connection and keeps search draf
     },
     manifest: { title: 'Control adapter', version: '1.0.0', operations: [] },
   };
+  let currentConnections = [connection];
   const core = {
     listProjectMembers: async () => [{ projectId: 'project-1', version: 1, members: [{ root: 'D:/workspace/project-1' }] }],
     listProgramAdapters: async (projectPath: string) => {
       reads.push(['connections', projectPath]);
-      return [connection];
+      return currentConnections;
     },
     listProgramAdapterOperations: async (projectPath: string) => {
       reads.push(['history', projectPath]);
@@ -169,6 +170,17 @@ test('workspace opens only the selected project connection and keeps search draf
 
     await event(button(dom.doc, 'Вернуться к поиску работы'), 'onClick');
     assert.equal(props(labelled(dom.doc, 'Черновик поиска')).value, 'несохранённый фильтр');
+    currentConnections = [];
+    await event(button(dom.doc, 'Открыть своё подключение'), 'onClick');
+    assert.match(labelled(dom.doc, 'Подключение адаптера').textContent ?? '', /Выберите подключение/);
+    assert.equal(reads.filter(([kind]) => kind === 'connections').length, 2);
+    assert.equal(reads.filter(([kind]) => kind === 'secret-metadata').length, 1);
+    assert.equal(
+      elements(dom.doc, 'h3').some((item) => item.textContent === 'Control adapter · 1.0.0'),
+      false,
+    );
+
+    await event(button(dom.doc, 'Вернуться к поиску работы'), 'onClick');
     await event(button(dom.doc, 'Открыть список подключений'), 'onClick');
     assert.match(labelled(dom.doc, 'Подключение адаптера').textContent ?? '', /Выберите подключение/);
     await event(button(dom.doc, 'Вернуться к поиску работы'), 'onClick');

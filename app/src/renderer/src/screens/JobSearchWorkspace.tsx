@@ -67,8 +67,6 @@ function ProjectWorkspace({ projectId, memberRoot, active = true }: { projectId:
   const [reads, setReads] = useState<ReadSelection[]>([]);
   const [selectedRead, setSelectedRead] = useState('');
   const [task, setTask] = useState<TaskSelection | null>(null);
-  const [connectionsMounted, setConnectionsMounted] = useState(false);
-  const [connectionsPath, setConnectionsPath] = useState<string | null>(null);
   const [connectionPanel, setConnectionPanel] = useState<{ connectionId: string | null; projectPath: string | null } | null>(null);
   const taskOpenSequence = useRef(0);
   const previousMemberRoot = useRef(memberRoot);
@@ -87,8 +85,6 @@ function ProjectWorkspace({ projectId, memberRoot, active = true }: { projectId:
   }, []);
   const openConnections = useCallback(
     (connectionId: string | null) => {
-      setConnectionsMounted(true);
-      setConnectionsPath(memberRoot);
       setConnectionPanel({ connectionId, projectPath: memberRoot });
       setSelectedRead('');
       setTask(null);
@@ -121,18 +117,11 @@ function ProjectWorkspace({ projectId, memberRoot, active = true }: { projectId:
         </div>
       ))}
       {active && task && <SourceTask key={task.key} projectId={projectId} target={task} onBack={back} />}
-      {connectionsMounted && connectionsPath && (
-        <div hidden={!connectionPanel || !active}>
-          <section aria-label="Подключения проекта">
-            <Button onClick={back}>Вернуться к поиску работы</Button>
-            <ProgramAdapters
-              key={connectionsPath}
-              projectPath={connectionsPath}
-              api={bridge.core}
-              initialConnectionId={connectionPanel?.projectPath === connectionsPath ? connectionPanel.connectionId : undefined}
-            />
-          </section>
-        </div>
+      {connectionPanel && active && memberRoot && connectionPanel.projectPath === memberRoot && (
+        <section aria-label="Подключения проекта">
+          <Button onClick={back}>Вернуться к поиску работы</Button>
+          <ProgramAdapters key={memberRoot} projectPath={memberRoot} api={bridge.core} initialConnectionId={connectionPanel.connectionId} />
+        </section>
       )}
       {connectionPanel && !connectionPanel.projectPath && active && (
         <section aria-label="Подключения проекта">
