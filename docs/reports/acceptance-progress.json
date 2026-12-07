@@ -779,35 +779,67 @@
       "parentCount": 19,
       "itemCount": 180,
       "nearestEndToEndOutcome": "05 accepted: 67/180 items and 5/19 parents. Continue expanded09: qualified source read/draft, actual coding-task package handoff, agent entry and governed applications on existing PurpleFlow runtime. Live hh.ru/mail credentials and actual external sending remain separate."
+    },
+    {
+      "baselineCommit": "44057a6be7b625da29e427c3f2ff45c4d9207154",
+      "path": "docs/reports/acceptance-progress.json",
+      "sha256": "b1094a06dd43adee16bc677e24e284fe734ef2a0057337237d8c44dfde1dab5f",
+      "previousLastAssessment": {
+        "assessedAt": "2026-12-07T00:31:17.901Z",
+        "assessedRevision": "0acf0fc600554c8b9662c3df4166e13dcb49785b",
+        "codeRevision": "0acf0fc600554c8b9662c3df4166e13dcb49785b",
+        "scope": "incremental-progress-only",
+        "decision": "Семь planned/unverified строк переведены в in_progress по существующей реализации; новых accepted нет.",
+        "updatedItems": ["ACCEPT-09.04", "ACCEPT-11.04", "ACCEPT-11.07", "ACCEPT-11.08", "ACCEPT-17.01", "ACCEPT-17.07", "ACCEPT-17.09"],
+        "updatedParents": [],
+        "statusReconciliation": "67/180 accepted и 5/19 родителей сохраняются. Новые SOURCE свидетельства частичные; реальные GUI, живые подключения и итоговые аудиты не подменены. ACCEPT-15 отложен по D-24, другие этапы не возобновлены.",
+        "carriedForward": {
+          "fromRegistryRevision": "0acf0fc600554c8b9662c3df4166e13dcb49785b",
+          "fromRegistrySha256": "68218dae1c1eff1acac73d676b566db15b287dc878a02dbd33756b02a321a6f5",
+          "itemCount": 173,
+          "unchanged": true
+        },
+        "counts": {
+          "accepted": 67,
+          "in_progress": 73,
+          "in_review": 0,
+          "unverified": 4,
+          "planned": 31,
+          "blocked": 5
+        },
+        "acceptedParents": 5,
+        "parentCount": 19,
+        "itemCount": 180,
+        "nearestEndToEndOutcome": "11 SOURCE PASS объединён в Root и собирается для финальной GUI. 06 ожидает ручного выбора папки. 09 завершил локальную кодовую задачу, Native отправка остановлена с unknown; 17 доводит пакет/исполнение. Новая приёмка не объявлена."
+      }
     }
   ],
   "lastAssessment": {
-    "assessedAt": "2026-12-07T00:31:17.901Z",
-    "assessedRevision": "0acf0fc600554c8b9662c3df4166e13dcb49785b",
-    "codeRevision": "0acf0fc600554c8b9662c3df4166e13dcb49785b",
-    "scope": "incremental-progress-only",
-    "decision": "Семь planned/unverified строк переведены в in_progress по существующей реализации; новых accepted нет.",
-    "updatedItems": ["ACCEPT-09.04", "ACCEPT-11.04", "ACCEPT-11.07", "ACCEPT-11.08", "ACCEPT-17.01", "ACCEPT-17.07", "ACCEPT-17.09"],
-    "updatedParents": [],
-    "statusReconciliation": "67/180 accepted и 5/19 родителей сохраняются. Новые SOURCE свидетельства частичные; реальные GUI, живые подключения и итоговые аудиты не подменены. ACCEPT-15 отложен по D-24, другие этапы не возобновлены.",
+    "assessedAt": "2026-12-07T16:10:08.583Z",
+    "assessedRevision": "44057a6be7b625da29e427c3f2ff45c4d9207154",
+    "codeRevision": "bd2d9f4e6f40ae574003cdea23611f2ee36c475d",
+    "scope": "incremental-final-acceptance",
+    "decision": "Приняты пять оставшихся подпунктов ACCEPT-06 и совместный сценарий после Terra PASS и свежего отдельного итогового аудита Astra. Прежние пять accepted и остальные 170 строк сохранены.",
+    "updatedItems": ["ACCEPT-06.02", "ACCEPT-06.07", "ACCEPT-06.08", "ACCEPT-06.09", "ACCEPT-06.10"],
+    "updatedParents": ["ACCEPT-06"],
     "carriedForward": {
-      "fromRegistryRevision": "0acf0fc600554c8b9662c3df4166e13dcb49785b",
-      "fromRegistrySha256": "68218dae1c1eff1acac73d676b566db15b287dc878a02dbd33756b02a321a6f5",
-      "itemCount": 173,
+      "fromRegistryRevision": "44057a6be7b625da29e427c3f2ff45c4d9207154",
+      "fromRegistrySha256": "b1094a06dd43adee16bc677e24e284fe734ef2a0057337237d8c44dfde1dab5f",
+      "itemCount": 175,
       "unchanged": true
     },
     "counts": {
-      "accepted": 67,
-      "in_progress": 73,
+      "accepted": 72,
+      "in_progress": 68,
       "in_review": 0,
       "unverified": 4,
       "planned": 31,
       "blocked": 5
     },
-    "acceptedParents": 5,
+    "acceptedParents": 6,
     "parentCount": 19,
     "itemCount": 180,
-    "nearestEndToEndOutcome": "11 SOURCE PASS объединён в Root и собирается для финальной GUI. 06 ожидает ручного выбора папки. 09 завершил локальную кодовую задачу, Native отправка остановлена с unknown; 17 доводит пакет/исполнение. Новая приёмка не объявлена."
+    "nearestEndToEndOutcome": "06 принят полностью в проверенной области. Продолжаются только 09/11/17; 09 исправляет срок допуска Windows-исполнителя, 11 готовит сквозной проход наблюдаемости, 17 — интеграцию восстановления ремонта. 15 и 19 не возобновлены."
   },
   "allowedItemStatuses": ["unverified", "planned", "in_progress", "in_review", "accepted", "blocked"],
   "criteria": [
@@ -2990,8 +3022,34 @@
     {
       "id": "ACCEPT-06",
       "title": "Внешние операции и восстановление",
-      "status": "open",
-      "jointEvidence": [],
+      "status": "accepted",
+      "jointEvidence": [
+        {
+          "revision": "bd2d9f4e6f40ae574003cdea23611f2ee36c475d",
+          "scope": "Whole-stage ACCEPT-06: публичные Core API и реальный Windows-исполнитель, независимый локальный адресат, два открытия настоящего скрытого Electron GUI без Computer Use.",
+          "result": "PASS 10/10 и original joint. Семь случаев; SIGKILL после долговременного ACK и до ответа; тот же ключ восстановлен status без повторного execute. execute/effect/started/status=5/5/5/3; 14 DOM-карточек, 22 PNG, 51/51 хешей, Terra PASS и свежий отдельный итоговый аудит PASS.",
+          "checks": [
+            "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/result.json",
+            "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/handoff.json",
+            "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/api.jsonl",
+            "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/endpoint-observations.json",
+            "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/result.json",
+            "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/artifacts.json",
+            "D:/CodexAcceptance/h06-h09-build-bd2d9f4/evidence/root-verification.json"
+          ],
+          "review": [
+            "D:/codex-evidence/accept06-combined-source-bf26e7c/source-review.md",
+            "D:/codex-evidence/accept06-api-actor-source-r3-dcfa071/source-review.md",
+            "D:/codex-evidence/accept06-operation-recovery-source-7aaaaab/source-review.md",
+            "D:/codex-evidence/accept06-offscreen-source-bd2d9f4/source-review.md",
+            "D:/codex-evidence/h06-ui-source-237d50f/source-review.md"
+          ],
+          "audit": ["D:/codex-evidence/accept06-final-whole-bd2/whole-audit.md"],
+          "visual": ["D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/terra-visual-review-v1.md"],
+          "relationToAssessment": "Проверен exact продукт bd2d9f4; последующий 44057a6 меняет только журнал. Квалифицированные Core/App, адресат и один профиль совпадают в API/GUI. Внешние реальные аккаунты, OS picker/tray/toast, физический ввод и штатный exit-код main этой проверкой не подтверждаются. QA1/QA2 JOB-09 остаются отдельными незакрытыми результатами.",
+          "partial": false
+        }
+      ],
       "items": [
         {
           "id": "ACCEPT-06.01",
@@ -3022,7 +3080,7 @@
           "id": "ACCEPT-06.02",
           "requirement": "Доставка, внешнее принятие и начало исполнения различимы.",
           "expectedEvidence": "Управляемая последовательность ответов и сохранённые состояния.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "1d8c5f41750a4cabe5e43baac60fbb4ba5c1baae",
@@ -3038,10 +3096,35 @@
               "visual": [],
               "relationToAssessment": "git diff 1d8c5f4..649a1cd пуст для service.ts, journal.ts, repair-trust.ts, adapter-service.test.ts и adapter-crash.test.ts. В этом сценарии используется injected executor; ОС-транспорт и GUI в область проверки не входят.",
               "partial": true
+            },
+            {
+              "revision": "bd2d9f4e6f40ae574003cdea23611f2ee36c475d",
+              "scope": "Whole-stage ACCEPT-06: публичные Core API и реальный Windows-исполнитель, независимый локальный адресат, два открытия настоящего скрытого Electron GUI без Computer Use.",
+              "result": "Перед потерей ответа сохранены отдельные sent/accepted/started; после открытия сохранены три исходных события и внешний ID, receipt появился после status.",
+              "checks": [
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/result.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/handoff.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/api.jsonl",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/endpoint-observations.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/result.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/artifacts.json",
+                "D:/CodexAcceptance/h06-h09-build-bd2d9f4/evidence/root-verification.json"
+              ],
+              "review": [
+                "D:/codex-evidence/accept06-combined-source-bf26e7c/source-review.md",
+                "D:/codex-evidence/accept06-api-actor-source-r3-dcfa071/source-review.md",
+                "D:/codex-evidence/accept06-operation-recovery-source-7aaaaab/source-review.md",
+                "D:/codex-evidence/accept06-offscreen-source-bd2d9f4/source-review.md",
+                "D:/codex-evidence/h06-ui-source-237d50f/source-review.md"
+              ],
+              "audit": ["D:/codex-evidence/accept06-final-whole-bd2/whole-audit.md"],
+              "visual": ["D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/terra-visual-review-v1.md"],
+              "relationToAssessment": "Проверен exact продукт bd2d9f4; последующий 44057a6 меняет только журнал. Квалифицированные Core/App, адресат и один профиль совпадают в API/GUI. Внешние реальные аккаунты, OS picker/tray/toast, физический ввод и штатный exit-код main этой проверкой не подтверждаются. QA1/QA2 JOB-09 остаются отдельными незакрытыми результатами.",
+              "partial": false
             }
           ],
           "blocker": null,
-          "assessmentNote": "Принятие и потеря ответа проверены. Отсутствует полный сценарий отдельных сохранённых sent/accepted/started."
+          "assessmentNote": "Перед потерей ответа сохранены отдельные sent/accepted/started; после открытия сохранены три исходных события и внешний ID, receipt появился после status."
         },
         {
           "id": "ACCEPT-06.03",
@@ -3147,7 +3230,7 @@
           "id": "ACCEPT-06.07",
           "requirement": "Невозможность сверки отображается как неизвестный исход.",
           "expectedEvidence": "Отказ стенда отвечать и фактический статус в GUI.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "1d8c5f41750a4cabe5e43baac60fbb4ba5c1baae",
@@ -3163,16 +3246,41 @@
               "visual": [],
               "relationToAssessment": "git diff 1d8c5f4..649a1cd пуст для service.ts, journal.ts, repair-trust.ts, adapter-service.test.ts и adapter-crash.test.ts. В этом сценарии используется injected executor; ОС-транспорт и GUI в область проверки не входят.",
               "partial": true
+            },
+            {
+              "revision": "bd2d9f4e6f40ae574003cdea23611f2ee36c475d",
+              "scope": "Whole-stage ACCEPT-06: публичные Core API и реальный Windows-исполнитель, независимый локальный адресат, два открытия настоящего скрытого Electron GUI без Computer Use.",
+              "result": "Недоступный status сохраняет unknown/OUTCOME_UNKNOWN; отсутствие capability — unknown/STATUS_UNAVAILABLE с нулём status. Обе карточки подтверждены до и после открытия.",
+              "checks": [
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/result.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/handoff.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/api.jsonl",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/endpoint-observations.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/result.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/artifacts.json",
+                "D:/CodexAcceptance/h06-h09-build-bd2d9f4/evidence/root-verification.json"
+              ],
+              "review": [
+                "D:/codex-evidence/accept06-combined-source-bf26e7c/source-review.md",
+                "D:/codex-evidence/accept06-api-actor-source-r3-dcfa071/source-review.md",
+                "D:/codex-evidence/accept06-operation-recovery-source-7aaaaab/source-review.md",
+                "D:/codex-evidence/accept06-offscreen-source-bd2d9f4/source-review.md",
+                "D:/codex-evidence/h06-ui-source-237d50f/source-review.md"
+              ],
+              "audit": ["D:/codex-evidence/accept06-final-whole-bd2/whole-audit.md"],
+              "visual": ["D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/terra-visual-review-v1.md"],
+              "relationToAssessment": "Проверен exact продукт bd2d9f4; последующий 44057a6 меняет только журнал. Квалифицированные Core/App, адресат и один профиль совпадают в API/GUI. Внешние реальные аккаунты, OS picker/tray/toast, физический ввод и штатный exit-код main этой проверкой не подтверждаются. QA1/QA2 JOB-09 остаются отдельными незакрытыми результатами.",
+              "partial": false
             }
           ],
           "blocker": null,
-          "assessmentNote": "Неопределённый исход и отказ сверки на уровне сервиса проверены; GUI-сценарий отсутствует."
+          "assessmentNote": "Недоступный status сохраняет unknown/OUTCOME_UNKNOWN; отсутствие capability — unknown/STATUS_UNAVAILABLE с нулём status. Обе карточки подтверждены до и после открытия."
         },
         {
           "id": "ACCEPT-06.08",
           "requirement": "Неизвестный исход не выдаётся за успех или подтверждённый отказ.",
           "expectedEvidence": "История, итог этапа и отсутствие ложного завершения.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "1d8c5f41750a4cabe5e43baac60fbb4ba5c1baae",
@@ -3188,16 +3296,41 @@
               "visual": [],
               "relationToAssessment": "git diff 1d8c5f4..649a1cd пуст для service.ts, journal.ts, repair-trust.ts, adapter-service.test.ts и adapter-crash.test.ts. В этом сценарии используется injected executor; ОС-транспорт и GUI в область проверки не входят.",
               "partial": true
+            },
+            {
+              "revision": "bd2d9f4e6f40ae574003cdea23611f2ee36c475d",
+              "scope": "Whole-stage ACCEPT-06: публичные Core API и реальный Windows-исполнитель, независимый локальный адресат, два открытия настоящего скрытого Electron GUI без Computer Use.",
+              "result": "Unavailable, no-status и revoked остались unknown без output/receipt в публичном API и шести GUI-карточках; succeeded с receipt и denied с нулём эффектов различимы.",
+              "checks": [
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/result.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/handoff.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/api.jsonl",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/endpoint-observations.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/result.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/artifacts.json",
+                "D:/CodexAcceptance/h06-h09-build-bd2d9f4/evidence/root-verification.json"
+              ],
+              "review": [
+                "D:/codex-evidence/accept06-combined-source-bf26e7c/source-review.md",
+                "D:/codex-evidence/accept06-api-actor-source-r3-dcfa071/source-review.md",
+                "D:/codex-evidence/accept06-operation-recovery-source-7aaaaab/source-review.md",
+                "D:/codex-evidence/accept06-offscreen-source-bd2d9f4/source-review.md",
+                "D:/codex-evidence/h06-ui-source-237d50f/source-review.md"
+              ],
+              "audit": ["D:/codex-evidence/accept06-final-whole-bd2/whole-audit.md"],
+              "visual": ["D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/terra-visual-review-v1.md"],
+              "relationToAssessment": "Проверен exact продукт bd2d9f4; последующий 44057a6 меняет только журнал. Квалифицированные Core/App, адресат и один профиль совпадают в API/GUI. Внешние реальные аккаунты, OS picker/tray/toast, физический ввод и штатный exit-код main этой проверкой не подтверждаются. QA1/QA2 JOB-09 остаются отдельными незакрытыми результатами.",
+              "partial": false
             }
           ],
           "blocker": null,
-          "assessmentNote": "Журнал и сервис сохраняют unknown, не объявляя успех; итог пользовательского этапа ещё не доказан."
+          "assessmentNote": "Unavailable, no-status и revoked остались unknown без output/receipt в публичном API и шести GUI-карточках; succeeded с receipt и denied с нулём эффектов различимы."
         },
         {
           "id": "ACCEPT-06.09",
           "requirement": "Отзыв права учитывается при восстановлении операции.",
           "expectedEvidence": "Рестарт после отзыва и отсутствие нового запрещённого действия.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "1d8c5f41750a4cabe5e43baac60fbb4ba5c1baae",
@@ -3213,16 +3346,41 @@
               "visual": [],
               "relationToAssessment": "git diff 1d8c5f4..649a1cd пуст для service.ts, journal.ts, repair-trust.ts, adapter-service.test.ts и adapter-crash.test.ts. В этом сценарии используется injected executor; ОС-транспорт и GUI в область проверки не входят.",
               "partial": true
+            },
+            {
+              "revision": "bd2d9f4e6f40ae574003cdea23611f2ee36c475d",
+              "scope": "Whole-stage ACCEPT-06: публичные Core API и реальный Windows-исполнитель, независимый локальный адресат, два открытия настоящего скрытого Electron GUI без Computer Use.",
+              "result": "После публичного revoke и открытия седьмого worker больше нет вызовов адресату по этому ключу; unknown/STATUS_ADAPTER_ACCESS и отключённая сверка подтверждены в GUI.",
+              "checks": [
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/result.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/handoff.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/api.jsonl",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/endpoint-observations.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/result.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/artifacts.json",
+                "D:/CodexAcceptance/h06-h09-build-bd2d9f4/evidence/root-verification.json"
+              ],
+              "review": [
+                "D:/codex-evidence/accept06-combined-source-bf26e7c/source-review.md",
+                "D:/codex-evidence/accept06-api-actor-source-r3-dcfa071/source-review.md",
+                "D:/codex-evidence/accept06-operation-recovery-source-7aaaaab/source-review.md",
+                "D:/codex-evidence/accept06-offscreen-source-bd2d9f4/source-review.md",
+                "D:/codex-evidence/h06-ui-source-237d50f/source-review.md"
+              ],
+              "audit": ["D:/codex-evidence/accept06-final-whole-bd2/whole-audit.md"],
+              "visual": ["D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/terra-visual-review-v1.md"],
+              "relationToAssessment": "Проверен exact продукт bd2d9f4; последующий 44057a6 меняет только журнал. Квалифицированные Core/App, адресат и один профиль совпадают в API/GUI. Внешние реальные аккаунты, OS picker/tray/toast, физический ввод и штатный exit-код main этой проверкой не подтверждаются. QA1/QA2 JOB-09 остаются отдельными незакрытыми результатами.",
+              "partial": false
             }
           ],
           "blocker": null,
-          "assessmentNote": "Проверены отзыв authority и repair/restart; полный restart после отзыва на пути восстановления внешней операции требует отдельного соответствия."
+          "assessmentNote": "После публичного revoke и открытия седьмого worker больше нет вызовов адресату по этому ключу; unknown/STATUS_ADAPTER_ACCESS и отключённая сверка подтверждены в GUI."
         },
         {
           "id": "ACCEPT-06.10",
           "requirement": "Пользователь видит причину ожидания и точное требуемое решение.",
           "expectedEvidence": "Восстановленный запрос участия с привязкой к операции.",
-          "status": "in_progress",
+          "status": "accepted",
           "evidence": [
             {
               "revision": "1d8c5f41750a4cabe5e43baac60fbb4ba5c1baae",
@@ -3238,10 +3396,35 @@
               "visual": [],
               "relationToAssessment": "git diff 1d8c5f4..649a1cd пуст для service.ts, journal.ts, repair-trust.ts, adapter-service.test.ts и adapter-crash.test.ts. В этом сценарии используется injected executor; ОС-транспорт и GUI в область проверки не входят.",
               "partial": true
+            },
+            {
+              "revision": "bd2d9f4e6f40ae574003cdea23611f2ee36c475d",
+              "scope": "Whole-stage ACCEPT-06: публичные Core API и реальный Windows-исполнитель, независимый локальный адресат, два открытия настоящего скрытого Electron GUI без Computer Use.",
+              "result": "Ожидающий Ask пережил открытие с теми же ключом, адресатом, аккаунтом и входом; GUI показывает причину и доступные решения. Отдельные публичные approve/deny дают ровно один/ноль эффектов.",
+              "checks": [
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/result.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/handoff.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/api.jsonl",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/evidence/endpoint-observations.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/result.json",
+                "D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/artifacts.json",
+                "D:/CodexAcceptance/h06-h09-build-bd2d9f4/evidence/root-verification.json"
+              ],
+              "review": [
+                "D:/codex-evidence/accept06-combined-source-bf26e7c/source-review.md",
+                "D:/codex-evidence/accept06-api-actor-source-r3-dcfa071/source-review.md",
+                "D:/codex-evidence/accept06-operation-recovery-source-7aaaaab/source-review.md",
+                "D:/codex-evidence/accept06-offscreen-source-bd2d9f4/source-review.md",
+                "D:/codex-evidence/h06-ui-source-237d50f/source-review.md"
+              ],
+              "audit": ["D:/codex-evidence/accept06-final-whole-bd2/whole-audit.md"],
+              "visual": ["D:/CodexAcceptance/h6-api-2e2c1d49-39b6-4e6a-9f51-9b862e90668a/ui-offscreen-2/terra-visual-review-v1.md"],
+              "relationToAssessment": "Проверен exact продукт bd2d9f4; последующий 44057a6 меняет только журнал. Квалифицированные Core/App, адресат и один профиль совпадают в API/GUI. Внешние реальные аккаунты, OS picker/tray/toast, физический ввод и штатный exit-код main этой проверкой не подтверждаются. QA1/QA2 JOB-09 остаются отдельными незакрытыми результатами.",
+              "partial": false
             }
           ],
           "blocker": null,
-          "assessmentNote": "Сервис восстанавливает pending Ask и ключ; пользовательское представление запроса участия не засвидетельствовано."
+          "assessmentNote": "Ожидающий Ask пережил открытие с теми же ключом, адресатом, аккаунтом и входом; GUI показывает причину и доступные решения. Отдельные публичные approve/deny дают ровно один/ноль эффектов."
         }
       ]
     },
