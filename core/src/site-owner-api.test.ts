@@ -620,3 +620,104 @@ test('a checked candidate cannot be paired with a replacement live and profile r
   assert.equal(value.f.models(), 0);
 });
 
+test('a public preview reserved on the exact RunID keeps the claim held before any preview command or socket', async (t) => {
+  const value = await checkedSiteFixture(t),
+    core = value.f.core;
+  await core.saveProjectConfig(value.run.projectPath, {
+    notes: { setup: '', lint: '', test: '' },
+    setupCommand: '',
+    lintCommand: '',
+    testCommand: '',
+    runCommand: 'node --version',
+    appUrl: 'http://127.0.0.1:{port}',
+  });
+  let listen!: () => void, enter!: () => void;
+  const entered = new Promise<void>((done) => (enter = done));
+  const mocked = t.mock.method(
+    net,
+    'createServer',
+    () =>
+      ({
+        unref() {},
+        on() {},
+        listen(_port: number, _host: string, callback: () => void) {
+          listen = callback;
+          enter();
+        },
+        address() {
+          return { port: 12345 };
+        },
+        close(done: () => void) {
+          done();
+        },
+      }) as unknown as net.Server,
+  );
+  const preview = core.startPreview(value.run.id);
+  await entered;
+  try {
+    assert.equal(core.kernel.previewLaunches.has(value.run.id), true);
+    assert.equal((await naturalFinish(value)).terminal, null);
+  } finally {
+    await core.stopPreview(value.run.id);
+    listen();
+    assert.equal((await preview).status, 'idle');
+    mocked.mock.restore();
+  }
+  assert.equal(value.f.models(), 0);
+});
+
+test('a ready preview appearing immediately before terminal CAS keeps the claim held', async (t) => {
+  const value = await checkedSiteFixture(t),
+    claims = (Reflect.get(value.f.core, 'sites') as { claims: SiteTaskClaims }).claims,
+    original = claims.refreshTerminal;
+  let observed = false;
+  claims.refreshTerminal = function (project, ref, terminal) {
+    assert.ok(terminal);
+    return original.call(this, project, ref, {
+      ...terminal,
+      assertTerminalCurrent: (claim, observation) => {
+        observed = true;
+        value.f.core.kernel.previews.set(value.run.id, { status: 'ready', url: 'http://127.0.0.1:12345', command: 'fixture-only' });
+        terminal.assertTerminalCurrent(claim, observation);
+      },
+    });
+  };
+  try {
+    assert.equal((await naturalFinish(value)).terminal, null);
+    assert.equal(observed, true);
+  } finally {
+    // This state is only a fixture projection; no preview process was launched.
+    value.f.core.kernel.previews.delete(value.run.id);
+  }
+  assert.equal(value.f.models(), 0);
+});
+
+test('clearing preview maps by Stop is not evidence that the site assignment can be released', async (t) => {
+  const value = await checkedSiteFixture(t);
+  value.f.core.kernel.previews.set(value.run.id, { status: 'ready', url: 'http://127.0.0.1:12345', command: 'fixture-only' });
+  await value.f.core.stopPreview(value.run.id);
+  assert.equal(value.f.core.kernel.previews.has(value.run.id), false);
+  assert.equal(value.f.core.kernel.previewLaunches.has(value.run.id), false);
+  assert.equal((await naturalFinish(value)).terminal, null);
+  assert.equal(value.f.models(), 0);
+});
+
+test('a retired source assignment cannot issue another preview before port reservation', async (t) => {
+  const value = await checkedSiteFixture(t);
+  assert.ok((await naturalFinish(value)).terminal);
+  await value.f.core.saveProjectConfig(value.run.projectPath, {
+    setupCommand: '',
+    lintCommand: '',
+    testCommand: '',
+    notes: { setup: '', lint: '', test: '' },
+    runCommand: 'node --version',
+    appUrl: 'http://127.0.0.1:{port}',
+  });
+  const ports = t.mock.method(net, 'createServer', () => {
+    throw Error('A port must not be reserved');
+  });
+  await assert.rejects(value.f.core.startPreview(value.run.id));
+  assert.equal(ports.mock.callCount(), 0);
+  assert.equal(value.f.core.kernel.previewLaunches.has(value.run.id), false);
+  assert.equal(value.f.models(), 0);
+});

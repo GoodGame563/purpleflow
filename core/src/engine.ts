@@ -617,7 +617,7 @@ export async function drive(k: Kernel, run: RunFile) {
           await stageFinish(k, run);
           if (run.sourcePackage?.version === 2 && run.sourcePackage.purpose === 'create' && k.onSiteCreateFinished) {
             try {
-              const work = await k.siteTaskWork.settle(run);
+              const work = k.previewLaunches.has(run.id) || k.previews.has(run.id) ? null : await k.siteTaskWork.settle(run);
               if (work) {
                 const assertSameDrive = () => {
                   if (
@@ -627,6 +627,8 @@ export async function drive(k: Kernel, run: RunFile) {
                     k.preparing.has(run.id) ||
                     k.stopping.has(run.id) ||
                     k.deleted.has(run.id) ||
+                    k.previewLaunches.has(run.id) ||
+                    k.previews.has(run.id) ||
                     run.status !== 'finished' ||
                     run.next !== 'finish'
                   )
