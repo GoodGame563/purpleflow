@@ -535,8 +535,33 @@ async function run(input, checked) {
   const capture = async (locator, name) => {
     const frames = [];
     for (const block of ['start', 'end']) {
-      const geometry = await locator.evaluate((element, block) => {
+      const pendingGeometry = locator.evaluate(async (element, block) => {
         element.scrollIntoView({ block, inline: 'nearest', behavior: 'instant' });
+        let timer,
+          firstFrame,
+          secondFrame,
+          stopped = false;
+        try {
+          await Promise.race([
+            (async () => {
+              await globalThis.document.fonts.ready;
+              if (stopped) return;
+              await new Promise((resolve) => {
+                firstFrame = globalThis.requestAnimationFrame(() => {
+                  if (!stopped) secondFrame = globalThis.requestAnimationFrame(resolve);
+                });
+              });
+            })(),
+            new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error('PAINT_READY_TIMEOUT')), 10_000);
+            }),
+          ]);
+        } finally {
+          stopped = true;
+          clearTimeout(timer);
+          if (firstFrame !== undefined) globalThis.cancelAnimationFrame(firstFrame);
+          if (secondFrame !== undefined) globalThis.cancelAnimationFrame(secondFrame);
+        }
         const r = element.getBoundingClientRect(),
           clip = { left: 0, top: 0, right: globalThis.innerWidth, bottom: globalThis.innerHeight };
         for (let parent = element.parentElement; parent; parent = parent.parentElement) {
@@ -552,6 +577,7 @@ async function run(input, checked) {
           }
         }
         return {
+          paintReady: { fonts: true, animationFrames: 2, timeoutMs: 10_000, hostTimeoutMs: 12_000 },
           target: { x: r.x, y: r.y, width: r.width, height: r.height },
           clip,
           intersectionArea:
@@ -561,6 +587,18 @@ async function run(input, checked) {
             r.width > 0 && r.height > 0 && r.left >= clip.left && r.right <= clip.right && r.top >= clip.top && r.bottom <= clip.bottom,
         };
       }, block);
+      // Locator.evaluate has no execution timeout in this SDK; retain the qualified H6 R7 host bound as well.
+      let deadlineTimer, geometry;
+      try {
+        geometry = await Promise.race([
+          pendingGeometry,
+          new Promise((_, reject) => {
+            deadlineTimer = setTimeout(() => reject(new Error('PAINT_READY_HOST_TIMEOUT')), 12_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(deadlineTimer);
+      }
       assert.ok(geometry.intersectionArea > 0, 'No target pixels');
       const file = path.join(p.evidence, `${name}-${block}.png`);
       const shot = await capturePng(app, page, file);
