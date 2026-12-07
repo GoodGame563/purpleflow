@@ -39,7 +39,7 @@ import { coreSettings, publicSettings, seenVersion, setSeenVersion, settingsRead
 import { releases } from './releases';
 import { bugReportUrl } from '../shared/bugReport';
 import { account } from './account';
-import { backgroundLogin, backgroundProfileId, trustedBackgroundOwner } from './background';
+import { backgroundLogin, backgroundProfileId, nativeBackgroundEnabled, trustedBackgroundOwner } from './background';
 declare const __HARNESS_OWNER_SHA256__: string | null;
 import { cancelDownload, dictationStatus, downloadModel, fakeMicFromEnv, micAccess, removeModel, transcribe } from './dictation';
 import { isSamePage, isWebUrl } from '../shared/urls';
@@ -97,7 +97,12 @@ function advertiseHarnessNavigation() {
 
 /** Сквозные тесты: окно не показывается, не берёт фокус, без значка в доке и системных уведомлений. */
 const HIDDEN = Boolean(process.env.PURPLEFLOW_HIDDEN);
-const backgroundEnabled = process.platform === 'win32' && !HIDDEN;
+const backgroundEnabled = nativeBackgroundEnabled(
+  process.platform,
+  HIDDEN,
+  app.isPackaged,
+  process.env.PURPLEFLOW_E2E_NATIVE_BACKGROUND === '1',
+);
 let backgroundStartup: Extract<HostRequest, { kind: 'init' }>['background'];
 let backgroundError: string | null = null;
 let backgroundReady = false;
