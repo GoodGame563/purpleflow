@@ -319,9 +319,25 @@ async function navigate(page, repo) {
   await click(panel.getByRole('button', { name: 'Обновить подключения и историю', exact: true }));
   return panel;
 }
-// Page screenshot avoids Playwright's element stable/scroll wait in a hidden renderer.
+// Native viewport capture, explicitly hidden; freshness still requires visual verification.
+async function capturePng(app, page, file) {
+  const handle = await app.browserWindow(page);
+  try {
+    const shot = await handle.evaluate(async (win) => {
+      if (win.isVisible() || win.isFocused()) throw new Error('VISIBLE_OR_FOCUSED');
+      const image = await win.webContents.capturePage({ x: 0, y: 0, width: 0, height: 0 }, { stayHidden: true, stayAwake: true });
+      if (image.isEmpty()) throw new Error('EMPTY_CAPTURE');
+      if (win.isVisible() || win.isFocused()) throw new Error('VISIBLE_OR_FOCUSED');
+      return { png: image.toPNG().toString('base64'), size: image.getSize() };
+    });
+    fs.writeFileSync(file, Buffer.from(shot.png, 'base64'), { flag: 'wx' });
+    return { ...artifact(file), method: 'webContents.capturePage', options: { stayHidden: true, stayAwake: true }, size: shot.size };
+  } finally {
+    await handle.dispose();
+  }
+}
 // These are ordinary real viewport frames; no stitching or DOM/layout replacement.
-async function captureFrame(page, article, file, block) {
+async function captureFrame(app, page, article, file, block) {
   const geometry = await article.evaluate((element, edge) => {
     element.scrollIntoView({ block: edge, inline: 'nearest', behavior: 'instant' });
     const box = element.getBoundingClientRect();
@@ -357,8 +373,7 @@ async function captureFrame(page, article, file, block) {
     };
   }, block);
   if (!(geometry.target.width > 0 && geometry.target.height > 0)) throw new Error('Target has no positive area');
-  await page.screenshot({ path: file, animations: 'disabled' });
-  return { ...artifact(file), method: 'page.screenshot', scrollBlock: block, ...geometry };
+  return { ...(await capturePng(app, page, file)), scrollBlock: block, ...geometry };
 }
 function requireCaptureCoverage(frames) {
   if (!frames.some((frame) => Number.isFinite(frame.intersectionArea) && frame.intersectionArea > 0))
@@ -438,15 +453,16 @@ async function inspect(app, page, checked, cycle) {
     fs.writeFileSync(path.join(out, `${cycle}-${item.id}.dom.json`), JSON.stringify(observation, null, 2), { flag: 'wx' });
     // The exact expanded details are already in the DOM proof. Fold only this normal UI disclosure.
     await click(article.locator(':scope > details > summary'));
-    const frames = [await captureFrame(page, article, path.join(out, `${cycle}-${item.id}.png`), 'start')];
-    if (!frames[0].fullTargetVisible) frames.push(await captureFrame(page, article, path.join(out, `${cycle}-${item.id}-end.png`), 'end'));
+    const frames = [await captureFrame(app, page, article, path.join(out, `${cycle}-${item.id}.png`), 'start')];
+    if (!frames[0].fullTargetVisible)
+      frames.push(await captureFrame(app, page, article, path.join(out, `${cycle}-${item.id}-end.png`), 'end'));
     fs.writeFileSync(path.join(out, `${cycle}-${item.id}.capture.json`), JSON.stringify(frames, null, 2), { flag: 'wx' });
     requireCaptureCoverage(frames);
     observations.push({ ...observation, frames });
   }
   physicalDirectory(out);
-  await page.screenshot({ path: path.join(out, `${cycle}-page.png`), fullPage: true, animations: 'disabled' });
-  return { observations, hidden: await hidden(app, handoff.profileRoot) };
+  const pageScreenshot = await capturePng(app, page, path.join(out, `${cycle}-page.png`));
+  return { observations, pageScreenshot, hidden: await hidden(app, handoff.profileRoot) };
 }
 async function run(input, checked) {
   assert.equal(process.platform, 'win32', 'This qualified driver is Windows-host only');
@@ -641,10 +657,30 @@ async function selfTest() {
   assert.deepEqual(JSON.parse(bytes.toString('utf8')), { value: 'initial' }, 'Consume the same verified bytes');
   assert.throws(() => unchangedEvidence(evidenceFile(proofFile, bytes), artifact(proofFile)));
   const captureCalls = [];
-  const fakePage = {
-    async screenshot(options) {
-      captureCalls.push(options);
-      fs.writeFileSync(options.path, 'pure fixture: not an image');
+  const fakePage = { screenshot: () => assert.fail('Playwright page screenshot must not be used') };
+  let visible = false,
+    empty = false,
+    disposed = 0;
+  const nativeBytes = Buffer.from('pure fixture: not an image');
+  const fakeWindow = {
+    isVisible: () => visible,
+    isFocused: () => false,
+    webContents: {
+      async capturePage(...args) {
+        captureCalls.push(args);
+        return { isEmpty: () => empty, toPNG: () => nativeBytes, getSize: () => ({ width: 800, height: 600 }) };
+      },
+    },
+  };
+  const fakeCaptureApp = {
+    async browserWindow(page) {
+      assert.equal(page, fakePage);
+      return {
+        evaluate: async (callback) => callback(fakeWindow),
+        async dispose() {
+          disposed++;
+        },
+      };
     },
   };
   const dimensions = ['innerWidth', 'innerHeight', 'getComputedStyle'].map((key) => [
@@ -664,11 +700,16 @@ async function selfTest() {
     screenshot: () => assert.fail('Element screenshot must not be used'),
   };
   try {
-    const frame = await captureFrame(fakePage, fakeArticle, path.join(regular, 'capture-pure.bin'), 'start');
+    const frame = await captureFrame(fakeCaptureApp, fakePage, fakeArticle, path.join(regular, 'capture-pure.bin'), 'start');
     assert.equal(frame.fullTargetVisible, true);
-    assert.equal(frame.method, 'page.screenshot');
+    assert.equal(frame.method, 'webContents.capturePage');
     assert.deepEqual(captureCalls[0], { block: 'start', inline: 'nearest', behavior: 'instant' });
-    assert.equal(captureCalls[1].animations, 'disabled');
+    assert.deepEqual(captureCalls[1], [
+      { x: 0, y: 0, width: 0, height: 0 },
+      { stayHidden: true, stayAwake: true },
+    ]);
+    assert.deepEqual(fs.readFileSync(frame.path), nativeBytes, 'Original native bytes survive transport');
+    assert.equal(disposed, 1);
     fakeElement.parentElement = {
       parentElement: null,
       clientLeft: 0,
@@ -677,18 +718,26 @@ async function selfTest() {
       clientHeight: 60,
       getBoundingClientRect: () => ({ left: 0, top: 0 }),
     };
-    const clipped = await captureFrame(fakePage, fakeArticle, path.join(regular, 'capture-end-pure.bin'), 'end');
+    const clipped = await captureFrame(fakeCaptureApp, fakePage, fakeArticle, path.join(regular, 'capture-end-pure.bin'), 'end');
     assert.equal(clipped.fullTargetVisible, false, 'Clipped target is not claimed complete');
     assert.equal(clipped.clip.bottom, 60);
     assert.ok(clipped.intersectionArea > 0);
     requireCaptureCoverage([clipped]); // Honest partial coverage remains valid.
     fakeElement.parentElement.clientHeight = 1;
-    const emptyFrame = await captureFrame(fakePage, fakeArticle, path.join(regular, 'capture-empty-pure.bin'), 'end');
+    const emptyFrame = await captureFrame(fakeCaptureApp, fakePage, fakeArticle, path.join(regular, 'capture-empty-pure.bin'), 'end');
     assert.equal(emptyFrame.intersectionArea, 0);
     assert.throws(() => requireCaptureCoverage([emptyFrame, emptyFrame]), /No target pixels/);
     requireCaptureCoverage([emptyFrame, clipped]);
     fakeElement.getBoundingClientRect = () => ({ x: 10, y: 30, left: 10, top: 30, right: 10, bottom: 30, width: 0, height: 0 });
-    await assert.rejects(captureFrame(fakePage, fakeArticle, path.join(regular, 'capture-zero-pure.bin'), 'start'), /positive area/);
+    await assert.rejects(
+      captureFrame(fakeCaptureApp, fakePage, fakeArticle, path.join(regular, 'capture-zero-pure.bin'), 'start'),
+      /positive area/,
+    );
+    visible = true;
+    await assert.rejects(capturePng(fakeCaptureApp, fakePage, path.join(regular, 'visible-pure.bin')), /VISIBLE_OR_FOCUSED/);
+    visible = false;
+    empty = true;
+    await assert.rejects(capturePng(fakeCaptureApp, fakePage, path.join(regular, 'empty-native-pure.bin')), /EMPTY_CAPTURE/);
   } finally {
     for (const [key, descriptor] of dimensions) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
