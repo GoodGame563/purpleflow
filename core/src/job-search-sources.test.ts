@@ -66,6 +66,38 @@ function dbOf(journal: SqliteBackgroundJournal): DatabaseSync {
   // Test fixture only. Production is injected a private narrow reader by the existing journal owner.
   return (journal as unknown as { db: DatabaseSync }).db;
 }
+function observeRetainedReads(db: DatabaseSync, afterRead?: (bodyQuery: boolean) => void) {
+  const batches: { rows: number; bodies: number; kinds: unknown[] }[] = [];
+  const observe = (rows: Record<string, unknown>[]) => {
+    const bodies = rows.filter((row) => typeof row.value_json === 'string');
+    batches.push({ rows: rows.length, bodies: bodies.length, kinds: bodies.map((row) => JSON.parse(String(row.value_json)).kind) });
+    afterRead?.(rows.some((row) => Object.hasOwn(row, 'value_json')));
+  };
+  const observed: Pick<DatabaseSync, 'prepare'> = {
+    prepare(sql) {
+      const statement = db.prepare(sql);
+      return new Proxy(statement, {
+        get(target, key) {
+          if (key === 'all')
+            return (...args: Parameters<typeof target.all>) => {
+              const rows = target.all(...args);
+              observe(rows);
+              return rows;
+            };
+          if (key === 'get')
+            return (...args: Parameters<typeof target.get>) => {
+              const row = target.get(...args);
+              observe(row ? [row] : []);
+              return row;
+            };
+          const value = Reflect.get(target, key, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    },
+  };
+  return { db: observed, batches };
+}
 function fixture(scopes: SiteScope[] = [scope]) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-job-sources-'));
   dirs.push(dir);
@@ -249,6 +281,119 @@ test('agent retained reads require paired receipts and strict current authority 
   assert.deepEqual(counts(journal), before);
 });
 
+test('agent retained SQL transfers only unique granted bodies for current and exact historical reads', () => {
+  const { journal, claim } = fixture(),
+    f = setup(journal),
+    bound = context(claim);
+  f.service.commitPage(f.service.preparePage(bound), page([vacancy('old')], 'history-watermark'));
+  const items: Item[] = [vacancy(), { kind: 'mail', id: 'excluded-mail', revision: 'm1', fields: { text: 'OUT_OF_GRANT_BODY' } }];
+  for (const cursor of ['first', 'second']) f.service.commitPage(f.service.preparePage(bound), page(items, cursor));
+  const db = dbOf(journal),
+    observed = observeRetainedReads(db);
+  db.exec('PRAGMA query_only=ON');
+  const before = db.prepare('SELECT total_changes() AS n').get()!.n;
+  const reader = createSqliteJobRetainedReader(observed.db, { projectId, scopes: [{ ...scope, kind: 'vacancy' }] }, () => {});
+  const selected = reader.listCurrent();
+  assert.equal(selected.length, 1);
+  assert.equal(
+    observed.batches.reduce((count, batch) => count + batch.bodies, 0),
+    1,
+  );
+  assert.deepEqual(
+    observed.batches.flatMap((batch) => batch.kinds),
+    ['vacancy'],
+  );
+  const reference = selected[0].reference;
+  for (const version of ['r1', 'old']) {
+    observed.batches.length = 0;
+    assert.equal(reader.get({ ...reference, version })?.reference.version, version);
+    assert.equal(
+      observed.batches.reduce((count, batch) => count + batch.bodies, 0),
+      1,
+    );
+    assert.deepEqual(
+      observed.batches.flatMap((batch) => batch.kinds),
+      ['vacancy'],
+    );
+  }
+  assert.equal(db.prepare('SELECT total_changes() AS n').get()!.n, before);
+  assert.equal(f.calls.length, 0);
+});
+
+test('agent retained body phase rechecks receipt/head and authority after metadata without returning stale or invalid bodies', () => {
+  for (const change of ['receipt', 'head', 'new-id', 'authority']) {
+    const { journal, claim } = fixture(),
+      f = setup(journal),
+      bound = context(claim);
+    for (const cursor of ['first', 'second']) f.service.commitPage(f.service.preparePage(bound), page([vacancy()], cursor));
+    const db = dbOf(journal);
+    let active = true,
+      injected = false;
+    const observed = observeRetainedReads(db, (bodyQuery) => {
+      if (bodyQuery || injected) return;
+      injected = true;
+      if (change === 'receipt')
+        db.prepare('DELETE FROM graph_page_receipts WHERE run_id=? AND execution_id=? AND page_no=2').run(claim.runId, 'execution');
+      else if (change === 'head') f.service.commitPage(f.service.preparePage(bound), page([vacancy('new')], 'new-head'));
+      else if (change === 'new-id') f.service.commitPage(f.service.preparePage(bound), page([vacancy('r1', 'new-id')], 'new-id'));
+      else active = false;
+    });
+    const reader = createSqliteJobRetainedReader(observed.db, { projectId, scopes: [{ ...scope, kind: 'vacancy' }] }, () => {
+      if (!active) throw new Error('revoked');
+    });
+    assert.throws(() => reader.listCurrent(), /RECEIPT|STALE|AUTHORITY/);
+    assert.equal(
+      observed.batches.reduce((count, batch) => count + batch.bodies, 0),
+      change === 'new-id' ? 1 : 0,
+    );
+    assert.equal(injected, true);
+  }
+});
+
+test('agent retained metadata refuses every corrupt paired admission or pinned scope before loading any body', () => {
+  for (const corrupt of ['job-receipt', 'graph-digest', 'scope-extra', 'scope-type', 'scope-json', 'project', 'stream', 'pass']) {
+    const { journal, claim } = fixture(),
+      f = setup(journal),
+      bound = context(claim);
+    for (const cursor of ['first', 'second']) f.service.commitPage(f.service.preparePage(bound), page([vacancy()], cursor));
+    const db = dbOf(journal);
+    // Fixture-only historical corruption, including rows that normal FK-protected writers cannot create.
+    db.exec('PRAGMA foreign_keys=OFF');
+    if (corrupt === 'job-receipt') {
+      db.prepare('DELETE FROM job_batch_receipts WHERE run_id=? AND execution_id=? AND page_no=2').run(claim.runId, 'execution');
+    } else if (corrupt === 'graph-digest') {
+      db.prepare('UPDATE graph_page_receipts SET receipt_digest=? WHERE run_id=? AND execution_id=? AND page_no=2').run(
+        'bad',
+        claim.runId,
+        'execution',
+      );
+    } else if (corrupt.startsWith('scope-')) {
+      const value =
+        corrupt === 'scope-extra'
+          ? JSON.stringify({ ...scope, extra: true })
+          : corrupt === 'scope-type'
+            ? JSON.stringify({ ...scope, accountId: 7 })
+            : '{invalid';
+      db.prepare('UPDATE job_passes SET scope_json=? WHERE run_id=? AND execution_id=?').run(value, claim.runId, 'execution');
+    } else {
+      const column = corrupt === 'pass' ? 'pass_id' : corrupt;
+      db.prepare(`UPDATE job_passes SET ${column}=? WHERE run_id=? AND execution_id=?`).run('other', claim.runId, 'execution');
+    }
+    db.exec('PRAGMA foreign_keys=ON');
+    const observed = observeRetainedReads(db);
+    const reader = createSqliteJobRetainedReader(observed.db, { projectId, scopes: [{ ...scope, kind: 'vacancy' }] }, () => {});
+    db.exec('PRAGMA query_only=ON');
+    const before = db.prepare('SELECT total_changes() AS n').get()!.n;
+    assert.throws(() => reader.listCurrent(), /RECEIPT/);
+    assert.throws(() => reader.get({ ...scope, kind: 'vacancy', id: 'vacancy', version: 'r1' }), /RECEIPT/);
+    assert.equal(
+      observed.batches.reduce((count, batch) => count + batch.bodies, 0),
+      0,
+    );
+    assert.equal(db.prepare('SELECT total_changes() AS n').get()!.n, before);
+  }
+});
+
 test('agent retained unique vacancy limit ignores repeated admissions and neighboring mail bodies, while retaining historical scope', () => {
   const other = { ...scope, accountId: 'other-account' };
   const otherStream = { ...scope, streamId: 'other-stream' };
@@ -394,7 +539,8 @@ test('agent retained response still bounds unique granted records at ten thousan
     f.service.commitPage(f.service.preparePage(bound), page(items, `bounded-watermark-${batch}`));
   }
   const db = dbOf(journal);
-  const reader = createSqliteJobRetainedReader(db, { projectId, scopes: [{ ...scope, kind: 'mail' }] }, () => {});
+  const observed = observeRetainedReads(db);
+  const reader = createSqliteJobRetainedReader(observed.db, { projectId, scopes: [{ ...scope, kind: 'mail' }] }, () => {});
   db.exec('PRAGMA query_only=ON');
   assert.equal(reader.listCurrent().length, 10000);
   db.exec('PRAGMA query_only=OFF');
@@ -404,7 +550,14 @@ test('agent retained response still bounds unique granted records at ten thousan
   );
   db.exec('PRAGMA query_only=ON');
   const before = db.prepare('SELECT total_changes() AS n').get()!.n;
+  observed.batches.length = 0;
   assert.throws(() => reader.listCurrent(), /SELECTION_TOO_LARGE/);
+  assert.equal(
+    observed.batches.reduce((count, batch) => count + batch.bodies, 0),
+    0,
+    'unique cap must fail before loading bodies',
+  );
+  assert.ok(observed.batches.every((batch) => batch.rows <= 10001));
   assert.equal(reader.get({ ...scope, kind: 'mail', id: 'bounded-0', version: 'v1' })?.reference.id, 'bounded-0');
   assert.equal(db.prepare('SELECT total_changes() AS n').get()!.n, before);
   assert.equal(f.calls.length, 0);

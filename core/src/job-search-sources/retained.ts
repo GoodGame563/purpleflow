@@ -112,23 +112,38 @@ export type RetainedJobKind = 'vacancy' | 'application' | 'recruiter-message' | 
 export type RetainedJobScope = Readonly<{ sourceId: string; accountId: string; streamId: string; kind: RetainedJobKind }>;
 export type RetainedJobReference = RetainedJobScope & Readonly<{ id: string; version: string }>;
 export type RetainedJobRecord = Readonly<{ reference: RetainedJobReference; fields: Readonly<Record<string, Json>> }>;
-type PairedRow = Row & {
-  job_pass: string;
-  graph_pass: string | null;
-  graph_stream: string | null;
-  job_next: string | null;
-  graph_next: string | null;
-  graph_done: number | null;
-  graph_digest: string | null;
-  job_digest: string;
+type SelectedRow = {
+  stream: string;
+  record_id: string;
+  version: string;
+  kind: RetainedJobKind;
+  invalid: number;
+  value_json?: string | null;
 };
+type SelectedStream = { stream: string; scope: Omit<RetainedJobScope, 'kind'>; kinds: RetainedJobKind[] };
 const kinds: readonly RetainedJobKind[] = ['vacancy', 'application', 'recruiter-message', 'mail'];
 const stringFields = new Set(['url', 'title', 'text', 'company', 'location', 'employment', 'contact', 'updatedAt']);
-const selectedColumns = `r.stream,r.record_id,r.version,r.value_json,jp.scope_json,br.pass_id AS job_pass,
-  br.next_cursor AS job_next,br.batch_digest AS job_digest,g.pass_id AS graph_pass,g.stream AS graph_stream,
-  g.next_cursor AS graph_next,g.done AS graph_done,g.receipt_digest AS graph_digest`;
-const pairedAdmission = `${admissionJoins} LEFT JOIN graph_page_receipts g
-  ON g.run_id=br.run_id AND g.execution_id=br.execution_id AND g.page_no=br.page_no WHERE a.project=? AND r.stream=?`;
+// Do not lose a corrupt admission behind another valid observation of the same identity.
+const retainedAdmissions = `FROM records r
+  JOIN job_event_admissions a ON a.stream=r.stream AND a.record_id=r.record_id AND a.version=r.version
+  LEFT JOIN job_batch_receipts br ON br.run_id=a.run_id AND br.execution_id=a.execution_id AND br.page_no=a.page_no
+  LEFT JOIN job_passes jp ON jp.run_id=br.run_id AND jp.execution_id=br.execution_id
+  LEFT JOIN graph_page_receipts g ON g.run_id=a.run_id AND g.execution_id=a.execution_id AND g.page_no=a.page_no`;
+// Explicit ELSE denies NULL/missing evidence. Cursor NULL is a legitimate terminal value.
+const invalidAdmission = `MAX(CASE WHEN
+  br.run_id IS NOT NULL AND jp.run_id IS NOT NULL AND g.run_id IS NOT NULL
+  AND jp.project=$project AND jp.stream=r.stream AND jp.pass_id=br.pass_id
+  AND g.stream=r.stream AND g.pass_id=br.pass_id AND g.next_cursor IS br.next_cursor
+  AND g.done=(br.next_cursor IS NULL)
+  AND typeof(br.batch_digest)='text' AND length(br.batch_digest)=64 AND br.batch_digest NOT GLOB '*[^a-f0-9]*'
+  AND typeof(g.receipt_digest)='text' AND length(g.receipt_digest)=64 AND g.receipt_digest NOT GLOB '*[^a-f0-9]*'
+  AND CASE WHEN json_valid(jp.scope_json) THEN
+    json_type(jp.scope_json)='object' AND (SELECT count(*) FROM json_each(jp.scope_json))=3
+    AND json_type(jp.scope_json,'$.sourceId')='text' AND json_extract(jp.scope_json,'$.sourceId')=$source
+    AND json_type(jp.scope_json,'$.accountId')='text' AND json_extract(jp.scope_json,'$.accountId')=$account
+    AND json_type(jp.scope_json,'$.streamId')='text' AND json_extract(jp.scope_json,'$.streamId')=$streamId
+    ELSE 0 END
+  THEN 0 ELSE 1 END)`;
 function freeze<T>(value: T): T {
   if (value && typeof value === 'object') {
     for (const child of Object.values(value)) freeze(child);
@@ -234,72 +249,120 @@ export function createSqliteJobRetainedReader(
   const projectId = selection.projectId,
     scopes = freeze(selection.scopes.map(parseScope)),
     allowed = new Set(scopes.map(scopeKey));
-  const streams = new Set(scopes.map((scope) => canonicalStreamKey(projectId, scope.sourceId, scope.accountId, scope.streamId)));
+  const streams = new Map<string, SelectedStream>();
+  for (const { kind, ...scope } of scopes) {
+    const stream = canonicalStreamKey(projectId, scope.sourceId, scope.accountId, scope.streamId);
+    const selected = streams.get(stream) ?? { stream, scope, kinds: [] };
+    if (!selected.kinds.includes(kind)) selected.kinds.push(kind);
+    streams.set(stream, selected);
+  }
   guard();
-  function resolve(rows: PairedRow[]): RetainedJobRecord[] {
-    const records = new Map<string, RetainedJobRecord>();
-    for (const row of rows) {
-      const pinned = scopeOf(row, projectId),
-        value: unknown = JSON.parse(row.value_json);
-      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('JOB_RETAINED_CONTENT_INVALID');
-      const facts = value as Record<string, Json>,
-        kind = facts.kind as RetainedJobKind;
-      if (!allowed.has(scopeKey({ ...pinned, kind }))) continue;
-      if (
-        row.graph_stream !== row.stream ||
-        row.graph_pass !== row.job_pass ||
-        row.graph_next !== row.job_next ||
-        row.graph_done !== Number(row.job_next === null) ||
-        !row.graph_digest ||
-        !/^[a-f0-9]{64}$/.test(row.graph_digest) ||
-        !/^[a-f0-9]{64}$/.test(row.job_digest)
+  function query(
+    selected: SelectedStream,
+    current: boolean,
+    refs: readonly (readonly string[])[] | null,
+    limit: number,
+    body: boolean,
+  ): SelectedRow[] {
+    guard();
+    const rows = db
+      .prepare(
+        `SELECT r.stream,r.record_id,r.version,json_extract(r.value_json,'$.kind') AS kind,
+      ${invalidAdmission} AS invalid
+      ${body ? `,CASE WHEN ${invalidAdmission}=0 THEN r.value_json ELSE NULL END AS value_json` : ''}
+      ${retainedAdmissions}
+      WHERE a.project=$project AND r.stream=$stream
+      AND json_type(r.value_json,'$.kind')='text'
+      AND json_extract(r.value_json,'$.kind') IN (SELECT value FROM json_each($kinds))
+      AND ($current=0 OR EXISTS(SELECT 1 FROM job_event_heads h
+        WHERE h.stream=r.stream AND h.record_id=r.record_id AND h.version=r.version))
+      AND ($refs IS NULL OR (r.record_id,r.version) IN
+        (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each($refs)))
+      GROUP BY r.stream,r.record_id,r.version
+      ORDER BY r.record_id,r.version LIMIT $limit`,
       )
-        throw new Error('JOB_RETAINED_RECEIPT_UNAVAILABLE');
-      const fields: Record<string, Json> = {};
-      for (const [key, field] of Object.entries(facts)) {
-        if (key === 'kind') continue;
-        if (stringFields.has(key)) {
-          if (field !== null && typeof field !== 'string') throw new Error('JOB_RETAINED_CONTENT_INVALID');
-        } else if (key === 'direction') {
-          if (typeof field !== 'string' || !['incoming', 'outgoing', 'unknown'].includes(field))
-            throw new Error('JOB_RETAINED_CONTENT_INVALID');
-        } else if (key === 'confirmed' || key === 'candidates') {
-          fields[key] = projectProofs(field, projectId, key === 'confirmed');
-          continue;
-        } else throw new Error('JOB_RETAINED_CONTENT_INVALID');
-        fields[key] = field;
+      .all({
+        $project: projectId,
+        $stream: selected.stream,
+        $source: selected.scope.sourceId,
+        $account: selected.scope.accountId,
+        $streamId: selected.scope.streamId,
+        $kinds: JSON.stringify(selected.kinds),
+        $current: Number(current),
+        $refs: refs ? JSON.stringify(refs) : null,
+        $limit: limit,
+      }) as SelectedRow[];
+    guard();
+    return rows;
+  }
+  const identities = (rows: readonly SelectedRow[]) =>
+    JSON.stringify(rows.map((row) => [row.stream, row.record_id, row.version, row.kind]));
+  function metadata(plans: readonly SelectedStream[], current: boolean, refs: readonly (readonly string[])[] | null): SelectedRow[] {
+    const selected: SelectedRow[] = [];
+    for (const plan of plans) {
+      const limit = Math.min(10001 - selected.length, refs ? refs.length + 1 : 10001);
+      const rows = query(plan, current, refs, limit, false);
+      selected.push(...rows);
+      if (selected.length > 10000) throw new Error('JOB_RETAINED_SELECTION_TOO_LARGE');
+      for (const row of rows) {
+        if (row.invalid !== 0) throw new Error('JOB_RETAINED_RECEIPT_UNAVAILABLE');
+        required(row.record_id);
+        required(row.version);
+        if (row.stream !== plan.stream || !plan.kinds.includes(row.kind)) throw new Error('JOB_RETAINED_CONTENT_INVALID');
       }
-      required(row.record_id);
-      required(row.version);
-      const reference = { ...pinned, kind, id: row.record_id, version: row.version },
-        key = JSON.stringify(reference),
-        record = { reference, fields };
-      const previous = records.get(key);
-      if (previous && JSON.stringify(previous) !== JSON.stringify(record)) throw new Error('JOB_RETAINED_CONTENT_INVALID');
-      records.set(key, record);
-      // The response limit is unique granted identities/versions, not receipt observations or other kinds.
-      // Every selected admission above is still checked, even after its record was already projected.
-      if (records.size > 10000) throw new Error('JOB_RETAINED_SELECTION_TOO_LARGE');
     }
-    return freeze([...records.values()]);
+    return selected;
+  }
+  function projectSelected(row: SelectedRow, plan: SelectedStream): RetainedJobRecord {
+    if (row.invalid !== 0 || typeof row.value_json !== 'string') throw new Error('JOB_RETAINED_RECEIPT_UNAVAILABLE');
+    const value: unknown = JSON.parse(row.value_json);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('JOB_RETAINED_CONTENT_INVALID');
+    const facts = value as Record<string, Json>;
+    if (facts.kind !== row.kind || !allowed.has(scopeKey({ ...plan.scope, kind: row.kind })))
+      throw new Error('JOB_RETAINED_CONTENT_INVALID');
+    const fields: Record<string, Json> = {};
+    for (const [key, field] of Object.entries(facts)) {
+      if (key === 'kind') continue;
+      if (stringFields.has(key)) {
+        if (field !== null && typeof field !== 'string') throw new Error('JOB_RETAINED_CONTENT_INVALID');
+      } else if (key === 'direction') {
+        if (typeof field !== 'string' || !['incoming', 'outgoing', 'unknown'].includes(field))
+          throw new Error('JOB_RETAINED_CONTENT_INVALID');
+      } else if (key === 'confirmed' || key === 'candidates') {
+        fields[key] = projectProofs(field, projectId, key === 'confirmed');
+        continue;
+      } else throw new Error('JOB_RETAINED_CONTENT_INVALID');
+      fields[key] = field;
+    }
+    return { reference: { ...plan.scope, kind: row.kind, id: row.record_id, version: row.version }, fields };
+  }
+  function read(
+    plans: readonly SelectedStream[],
+    current: boolean,
+    refs: readonly (readonly string[])[] | null,
+  ): readonly RetainedJobRecord[] {
+    // Establish the complete bounded reference set before transferring any body to Core.
+    const selected = metadata(plans, current, refs);
+    const records: RetainedJobRecord[] = [];
+    for (const plan of plans) {
+      const expected = selected.filter((row) => row.stream === plan.stream);
+      if (!expected.length) continue;
+      const pairs = expected.map((row) => [row.record_id, row.version]);
+      // Repeat provenance/head checks in the same statement that emits the body; invalid bodies are SQL NULL.
+      const rows = query(plan, current, pairs, expected.length + 1, true);
+      if (rows.some((row) => row.invalid !== 0)) throw new Error('JOB_RETAINED_RECEIPT_UNAVAILABLE');
+      if (identities(rows) !== identities(expected)) throw new Error('JOB_RETAINED_SELECTION_STALE');
+      records.push(...rows.map((row) => projectSelected(row, plan)));
+    }
+    // No shared-DB transaction is introduced. Refuse changes to the complete set, including newly added IDs.
+    if (identities(metadata(plans, current, refs)) !== identities(selected)) throw new Error('JOB_RETAINED_SELECTION_STALE');
+    guard();
+    return freeze(records);
   }
   return Object.freeze({
     listCurrent(): readonly RetainedJobRecord[] {
       guard();
-      const records: RetainedJobRecord[] = [];
-      for (const stream of streams) {
-        const rows = db
-          .prepare(
-            `SELECT DISTINCT ${selectedColumns} ${pairedAdmission}
-          AND EXISTS(SELECT 1 FROM job_event_heads h WHERE h.stream=r.stream AND h.record_id=r.record_id AND h.version=r.version)
-          ORDER BY r.record_id,r.version`,
-          )
-          .all(projectId, stream) as PairedRow[];
-        records.push(...resolve(rows));
-        if (records.length > 10000) throw new Error('JOB_RETAINED_SELECTION_TOO_LARGE');
-      }
-      guard();
-      return freeze(records);
+      return read([...streams.values()], true, null);
     },
     get(reference: RetainedJobReference): RetainedJobRecord | null {
       guard();
@@ -313,15 +376,8 @@ export function createSqliteJobRetainedReader(
         return null;
       }
       const stream = canonicalStreamKey(projectId, scope.sourceId, scope.accountId, scope.streamId);
-      const rows = db
-        .prepare(
-          `SELECT DISTINCT ${selectedColumns} ${pairedAdmission} AND r.record_id=? AND r.version=?
-        ORDER BY r.stream`,
-        )
-        .all(projectId, stream, id, version) as PairedRow[];
-      const records = resolve(rows).filter((row) => scopeKey(row.reference) === scopeKey(scope));
+      const records = read([{ ...streams.get(stream)!, kinds: [scope.kind] }], false, [[id, version]]);
       if (records.length > 1) throw new Error('JOB_RETAINED_CONTENT_INVALID');
-      guard();
       return records[0] ?? null;
     },
   });
