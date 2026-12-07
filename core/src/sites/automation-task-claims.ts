@@ -330,14 +330,14 @@ export class SiteTaskClaims {
     this.assertProject(projectId);
     return result;
   }
-  async refreshTerminal(project: string, value: SiteTaskRef): Promise<SiteTaskTerminalRefresh> {
+  async refreshTerminal(project: string, value: SiteTaskRef, currentTerminal?: SiteTaskTerminalPorts): Promise<SiteTaskTerminalRefresh> {
     const projectId = siteTaskId(project),
       ref = ownedRef(value);
     this.assertProject(projectId);
     const initial = this.exact(projectId, ref) ?? fail('STALE');
     this.assertProject(projectId);
     if (initial.terminal) return Object.freeze({ state: 'terminal', claim: initial.claim, observation: initial.terminal });
-    const terminal = this.ports.terminal;
+    const terminal = currentTerminal ?? this.ports.terminal;
     if (!terminal) return Object.freeze({ state: 'unavailable', claim: initial.claim });
     let inspected: unknown;
     try {

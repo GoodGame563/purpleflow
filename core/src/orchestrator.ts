@@ -155,6 +155,7 @@ export class Orchestrator implements CoreApi {
         if (identity.version === 1) this.jobSourceTasks().assertCurrent(run, phase);
         else this.siteServices().tasks.assertCurrent(run, phase);
       };
+      k.onSiteCreateFinished = (run, assertSameDrive) => this.siteServices().tasks.completeFinished(run, assertSameDrive);
       if (journal)
         k.jobAgentTurns = new JobAgentTurns({ endpoint: jobAgentEndpoint, capture: (request) => this.jobAgentHost().capture(request) });
       const jobSources = journal?.jobSourceAccess();

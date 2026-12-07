@@ -2,7 +2,7 @@ import path from 'node:path';
 import type { Kernel } from '../kernel.js';
 import type { RunFile, StartRunInput } from '../types.js';
 import type { SiteBrief } from '../model/site-automation.js';
-import type { SiteTaskClaim, SiteTaskIdentity, SiteTaskRef } from '../model/site-automation-tasks.js';
+import type { SiteTaskClaim, SiteTaskIdentity, SiteTaskRef, SiteTerminalObservation } from '../model/site-automation-tasks.js';
 import type { ProjectMembersService } from './project-members.js';
 import type { SiteTaskClaims } from '../sites/automation-task-claims.js';
 import type { SiteCodeCandidate } from '../sites/automation-package-check.js';
@@ -13,7 +13,7 @@ import { parseSourcePackageRunStart, sameSourcePackageRun, sourcePackageProjectA
 import { readCommittedSourcePackage } from './source-package-commit.js';
 import { hashJobValue } from './job-search-documents.js';
 
-export type QualifiedSiteCode = Readonly<{ gitSha: string; evidenceHash: string; code: SiteCodeCandidate }>;
+export type QualifiedSiteCode = Readonly<{ gitSha: string; evidenceHash: string; runRecordHash: string; code: SiteCodeCandidate }>;
 export type SiteAutomationTaskLookup =
   | Readonly<{ state: 'unknown' | 'unavailable'; reason: string }>
   | Readonly<{ state: 'linked'; ref: SiteTaskRef; task: NonNullable<SiteBrief['task']>; candidate: QualifiedSiteCode | null }>;
@@ -70,6 +70,67 @@ export class SiteAutomationTasks {
   ) {}
   private scope(projectId: string) {
     return sourcePackageProjectAuthority(this.ports.members(), projectId);
+  }
+  /** Private natural-drive completion; never a getter, renderer receipt or status-only release. */
+  async completeFinished(run: RunFile, assertSameDrive: () => void): Promise<void> {
+    const assigned = parseSourcePackageRunStart({ id: run.id, identity: run.sourcePackage });
+    if (assigned.identity.version !== 2 || assigned.identity.purpose !== 'create') throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
+    const project = assigned.identity.projectId,
+      ref = {
+        automationId: assigned.identity.automationId,
+        briefRevision: assigned.identity.briefRevision,
+        requestKey: assigned.identity.requestKey,
+      };
+    const assertCurrent = () => {
+      assertPreparationCurrent(assertSameDrive);
+      this.assertCurrent(run);
+    };
+    // RunStore persists JSON: transient undefined bookkeeping fields are omitted on disk.
+    const savedRunHash = () => hashJobValue(JSON.parse(JSON.stringify(run)));
+    assertCurrent();
+    await this.ports.claims().refreshTerminal(project, ref, {
+      inspectTerminal: async (claim) => {
+        assertCurrent();
+        if (hashJobValue(claim.identity) !== hashJobValue(assigned.identity)) return { state: 'unknown' };
+        const checked = await this.lookup(project, ref);
+        assertCurrent();
+        const profile = this.ports.kernel.store.readProfileRun(run.id);
+        if (
+          checked.state !== 'linked' ||
+          checked.task.runId !== run.id ||
+          !checked.candidate ||
+          profile.state !== 'found' ||
+          hashJobValue(profile.run) !== checked.candidate.runRecordHash ||
+          savedRunHash() !== checked.candidate.runRecordHash
+        )
+          return { state: 'unknown' };
+        const code = checked.candidate;
+        return {
+          state: 'terminal',
+          assignedRunId: run.id,
+          identity: claim.identity,
+          inputHash: claim.inputHash,
+          runRecordHash: code.runRecordHash,
+          outcome: {
+            kind: 'verified-package',
+            gitSha: code.gitSha,
+            directory: code.code.directory,
+            bundleHash: code.code.bundleHash,
+            evidenceHash: code.evidenceHash,
+          },
+        } satisfies SiteTerminalObservation;
+      },
+      assertTerminalCurrent: (_claim, observation) => {
+        assertCurrent();
+        const profile = this.ports.kernel.store.readProfileRun(run.id);
+        if (
+          profile.state !== 'found' ||
+          hashJobValue(profile.run) !== observation.runRecordHash ||
+          savedRunHash() !== observation.runRecordHash
+        )
+          throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
+      },
+    });
   }
   assertCurrent(run: RunFile, phase?: 'initial-save'): void {
     const assigned = parseSourcePackageRunStart({ id: run.id, identity: run.sourcePackage });
@@ -183,7 +244,7 @@ export class SiteAutomationTasks {
         if (proof) {
           const code = checkSitePackage(claim.input, proof.files);
           if (code.directory !== proof.directory || code.inputHash !== claim.inputHash) throw new JobSourceRunError('SOURCE_TASK_UNKNOWN');
-          candidate = Object.freeze({ gitSha: proof.gitSha, evidenceHash: proof.evidenceHash, code });
+          candidate = Object.freeze({ gitSha: proof.gitSha, evidenceHash: proof.evidenceHash, runRecordHash: fingerprint, code });
           state = 'ready';
         }
       }

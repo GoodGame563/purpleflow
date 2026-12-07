@@ -349,35 +349,38 @@ export function startBaseChecks(k: Kernel, run: RunFile, phase: 'clarify' | 'pla
   );
   const prep: BasePrep = { promise: Promise.resolve(), log: [] };
   const s = k.opts.getSettings();
-  prep.promise = k.logHold
-    .run(prep.log, async () => {
-      let prepared = run.prepared;
-      try {
-        if (setup) {
-          k.log(run, c.sky(`$ ${setup}`) + '\n');
-          const r = await k.shell(run, setup, s.testTimeoutMin);
-          k.checkStop(run);
-          if (r.code !== 0) throw new Error(`Команда подготовки «${setup}» завершилась с кодом ${r.code}${r.timedOut ? ' (таймаут)' : ''}`);
-          prepared = true;
+  prep.promise = k.siteTaskWork.track(run.id, 'baseline', () =>
+    k.logHold
+      .run(prep.log, async () => {
+        let prepared = run.prepared;
+        try {
+          if (setup) {
+            k.log(run, c.sky(`$ ${setup}`) + '\n');
+            const r = await k.shell(run, setup, s.testTimeoutMin);
+            k.checkStop(run);
+            if (r.code !== 0)
+              throw new Error(`Команда подготовки «${setup}» завершилась с кодом ${r.code}${r.timedOut ? ' (таймаут)' : ''}`);
+            prepared = true;
+          }
+          prep.result = { at: new Date().toISOString(), checks: await runBase(k, run, need), prepared };
+        } catch (e) {
+          const stopped = e instanceof StopSignal || k.stopping.has(run.id);
+          prep.result = {
+            at: new Date().toISOString(),
+            checks: [],
+            prepared,
+            error: stopped ? undefined : (e as Error).message || String(e),
+            stopped,
+          };
         }
-        prep.result = { at: new Date().toISOString(), checks: await runBase(k, run, need), prepared };
-      } catch (e) {
-        const stopped = e instanceof StopSignal || k.stopping.has(run.id);
-        prep.result = {
-          at: new Date().toISOString(),
-          checks: [],
-          prepared,
-          error: stopped ? undefined : (e as Error).message || String(e),
-          stopped,
-        };
-      }
-    })
-    .then(() => {
-      // Прогон сейчас никто не ведёт (ждёт человека) — записываем итог в свежую копию с диска.
-      if (k.basePrep.get(run.id) !== prep || k.driving.has(run.id)) return;
-      const fresh = k.store.load(run.id);
-      if (fresh) applyBase(k, fresh, prep);
-    });
+      })
+      .then(() => {
+        // Прогон сейчас никто не ведёт (ждёт человека) — записываем итог в свежую копию с диска.
+        if (k.basePrep.get(run.id) !== prep || k.driving.has(run.id)) return;
+        const fresh = k.store.load(run.id);
+        if (fresh) applyBase(k, fresh, prep);
+      }),
+  );
   k.basePrep.set(run.id, prep);
 }
 

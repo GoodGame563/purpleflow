@@ -263,6 +263,7 @@ export async function start(k: Kernel, input: StartRunInput, source?: SourcePack
     }
   }
   assertSourcePackage(k, run, 'initial-save');
+  k.siteTaskWork.begin(run);
   if (queued) {
     k.save(run);
     k.log(
@@ -286,6 +287,7 @@ export async function start(k: Kernel, input: StartRunInput, source?: SourcePack
     }
   } catch (e) {
     k.stopping.delete(run.id);
+    k.siteTaskWork.invalidate(run.id);
     // Рабочую копию создать не удалось (грязная копия, ветка уже есть…) — прогона нет, ошибка уходит в окно.
     if (sourceStart) {
       run.status = 'stopped';
@@ -396,6 +398,7 @@ export async function launchQueued(k: Kernel, run: RunFile) {
     if (k.stopping.delete(run.id)) return k.markStopped(run, 'Остановлено пользователем');
   } catch (e) {
     if (k.deleted.has(run.id)) return;
+    k.siteTaskWork.invalidate(run.id);
     if (k.stopping.delete(run.id)) return k.markStopped(run, 'Остановлено пользователем');
     run.status = 'stopped';
     run.message = `Не удалось начать прогон: ${(e as Error).message}`;
@@ -467,6 +470,7 @@ export async function restore(k: Kernel, id: string) {
 export async function stop(k: Kernel, id: string, { background = true }: { background?: boolean } = {}) {
   const r = k.store.load(id);
   if (!r) return;
+  k.siteTaskWork.invalidate(id);
   if (background) k.beginBackgroundTeardown(id);
   // Флаг снимается в finally при любом исходе: иначе менеджер прогона останется заблокирован до перезапуска.
   try {
@@ -573,6 +577,7 @@ export async function drive(k: Kernel, run: RunFile) {
   k.driving.add(run.id);
   k.live.set(run.id, run);
   k.stopping.delete(run.id);
+  let ownsDrive = true;
   try {
     assertSourcePackage(k, run);
     // Продолжение старого прогона: файлов окружения в worktree могло ещё не быть.
@@ -610,6 +615,34 @@ export async function drive(k: Kernel, run: RunFile) {
           break;
         case 'finish':
           await stageFinish(k, run);
+          if (run.sourcePackage?.version === 2 && run.sourcePackage.purpose === 'create' && k.onSiteCreateFinished) {
+            try {
+              const work = k.previewLaunches.has(run.id) || k.previews.has(run.id) ? null : await k.siteTaskWork.settle(run);
+              if (work) {
+                const assertSameDrive = () => {
+                  if (
+                    !ownsDrive ||
+                    k.live.get(run.id) !== run ||
+                    !k.driving.has(run.id) ||
+                    k.preparing.has(run.id) ||
+                    k.stopping.has(run.id) ||
+                    k.deleted.has(run.id) ||
+                    k.previewLaunches.has(run.id) ||
+                    k.previews.has(run.id) ||
+                    run.status !== 'finished' ||
+                    run.next !== 'finish'
+                  )
+                    throw new JobSourceRunError('SOURCE_TASK_UNAVAILABLE');
+                  work.assertCurrent();
+                };
+                assertSameDrive();
+                await k.onSiteCreateFinished(run, assertSameDrive);
+              }
+            } catch (error) {
+              // Code already committed successfully. Unknown completion keeps its assignment held.
+              traced('site terminal completion')(error);
+            }
+          }
           break;
       }
     }
@@ -622,6 +655,7 @@ export async function drive(k: Kernel, run: RunFile) {
       k.fail(run, (e as Error).message || String(e));
     }
   } finally {
+    ownsDrive = false;
     k.driving.delete(run.id);
     k.live.delete(run.id);
     k.stopping.delete(run.id);

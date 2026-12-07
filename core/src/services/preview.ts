@@ -8,6 +8,11 @@ import { startChatPreview } from './chat.js';
 import { getProjectConfig } from './projects.js';
 import { workDir } from './repos.js';
 import { copyEnvFiles, ensureOnBranch, prepareApp } from './workspace.js';
+import { assertJobSourceRunAuthority } from './job-source-run.js';
+
+function assertSitePreview(k: Kernel, run?: RunFile): void {
+  if (run?.sourcePackage?.version === 2) assertJobSourceRunAuthority(run, k.sourcePackageAuthority);
+}
 
 export function getPreview(k: Kernel, id: string): PreviewState {
   return k.previews.get(id) ?? { status: 'idle' };
@@ -24,6 +29,7 @@ export async function startPreview(k: Kernel, id: string): Promise<PreviewState>
   // Чат — приложение из папки проекта чата.
   if (id.startsWith('chat-')) return startChatPreview(k, id);
   const r = k.mustLoad(id);
+  assertSitePreview(k, r);
   return launchPreview(k, id, () => {
     const cfg = getProjectConfig(k, r.projectPath);
     const runCommand = cfg?.runCommand || r.runCommand;
@@ -73,12 +79,15 @@ export function launchPreview(k: Kernel, id: string, options: () => PreviewOptio
 async function runPreview(k: Kernel, id: string, o: PreviewOptions, isCurrent: () => boolean): Promise<PreviewState> {
   const { repo, cwd, runCommand, appUrl, run } = o;
   if (run) {
+    assertSitePreview(k, run);
     await ensureOnBranch(k, run);
     if (!isCurrent()) return getPreview(k, id);
+    assertSitePreview(k, run);
     copyEnvFiles(k, run);
   }
   const { port, url, command } = await expandPorts(appUrl, runCommand);
   if (!isCurrent()) return getPreview(k, id);
+  assertSitePreview(k, run);
   const group = `${id}:preview`;
   let output = '';
   let exited: number | null | undefined;
@@ -97,6 +106,7 @@ async function runPreview(k: Kernel, id: string, o: PreviewOptions, isCurrent: (
   setPreview(k, id, { status: 'starting', url, command });
   try {
     await prepareApp(k, { repo, cwd, group, onOutput: tail });
+    assertSitePreview(k, run);
   } catch (e) {
     if (!isCurrent()) return getPreview(k, id);
     const state: PreviewState = { status: 'failed', url, command, output, error: (e as Error).message.split('\n')[0] };
@@ -149,6 +159,8 @@ async function runPreview(k: Kernel, id: string, o: PreviewOptions, isCurrent: (
 export async function stopPreview(k: Kernel, id: string): Promise<void> {
   const hadLaunch = k.previewLaunches.delete(id);
   if (!hadLaunch && !k.previews.has(id)) return;
+  // Clearing maps is not proof that a stopped preview's work has ended.
+  k.siteTaskWork?.invalidate(id);
   const stopped = killGroup(`${id}:preview`);
   setPreview(k, id, { status: 'idle' });
   await stopped;

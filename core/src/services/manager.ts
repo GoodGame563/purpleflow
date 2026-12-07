@@ -19,6 +19,7 @@ import { taskText } from './prompting.js';
 import { getChangeDocs } from './runs.js';
 
 import { repoChangedFiles } from './repos.js';
+import { assertJobSourceRunAuthority } from './job-source-run.js';
 
 /** Сколько последних сообщений переписки менеджер видит. */
 const HISTORY = 20;
@@ -55,7 +56,15 @@ function publish(k: Kernel, id: string, messages: ManagerMessage[]) {
 /** Картинки чата менеджера — среди вложений прогона: удаляются вместе с ним. */
 const imagesDir = (k: Kernel, id: string) => path.join(attachmentsDir(k, id), 'manager');
 
-export async function askManager(
+export function askManager(
+  k: Kernel,
+  id: string,
+  text: string,
+  files: { name: string; data: Uint8Array }[] = [],
+): Promise<ManagerMessage[]> {
+  return k.siteTaskWork.track(id, 'manager', () => askManagerWork(k, id, text, files));
+}
+async function askManagerWork(
   k: Kernel,
   id: string,
   text: string,
@@ -63,6 +72,7 @@ export async function askManager(
 ): Promise<ManagerMessage[]> {
   if (k.backgroundTeardown.has(id) || k.deleted.has(id)) throw new Error('Прогон сейчас останавливается');
   const run = k.mustLoad(id);
+  if (run.sourcePackage?.version === 2) assertJobSourceRunAuthority(run, k.sourcePackageAuthority);
   const pictures = files.filter((f) => isImageFile(f.name));
   if (pictures.length < files.length) throw new Error('Менеджеру можно приложить только изображения');
   if (!text.trim() && !pictures.length) throw new Error('Пустое сообщение');
@@ -147,7 +157,12 @@ export function getManagerImage(k: Kernel, id: string, file: string): string | n
 }
 
 /** Человек принял или отклонил предложение менеджера. */
-export async function resolveManagerAction(k: Kernel, id: string, messageId: string, apply: boolean): Promise<ManagerMessage[]> {
+export function resolveManagerAction(k: Kernel, id: string, messageId: string, apply: boolean): Promise<ManagerMessage[]> {
+  return k.siteTaskWork.track(id, 'control', () => resolveManagerActionWork(k, id, messageId, apply));
+}
+async function resolveManagerActionWork(k: Kernel, id: string, messageId: string, apply: boolean): Promise<ManagerMessage[]> {
+  const run = k.live.get(id) ?? k.store.load(id);
+  if (run?.sourcePackage?.version === 2) assertJobSourceRunAuthority(run, k.sourcePackageAuthority);
   const messages = k.store.readChat(id);
   const m = messages.find((x) => x.id === messageId);
   if (!m?.action || m.actionState !== 'proposed') throw new Error('Это предложение уже неактуально');
@@ -183,15 +198,18 @@ async function runCommand(
   };
   try {
     if (!k.backgroundCurrent(id, token)) return k.store.readChat(id);
-    const r = await runProc(a.command, [], {
-      cwd,
-      env: k.opts.env,
-      shell: true,
-      group: `${id}:manager`,
-      timeoutMs: 5 * 60_000,
-      onStdout: take,
-      onStderr: take,
-    });
+    const r = await k.siteTaskWork.observeProcess(
+      id,
+      runProc(a.command, [], {
+        cwd,
+        env: k.opts.env,
+        shell: true,
+        group: `${id}:manager`,
+        timeoutMs: 5 * 60_000,
+        onStdout: take,
+        onStderr: take,
+      }),
+    );
     if (!k.backgroundCurrent(id, token)) return k.store.readChat(id);
     const clean = output.replace(/\x1b\[[0-9;]*m/g, '').trim();
     const why = r.spawnError ?? (r.timedOut ? 'не уложилась в 5 минут' : '');

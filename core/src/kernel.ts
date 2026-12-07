@@ -25,6 +25,7 @@ import type { CoreEvent, FinishReason, PreviewState, ReviewItem, RunFile, StageA
 import { AGENT_KINDS, enabledAgents, type AgentKind } from './types.js';
 import { assertJobSourceRunAuthority } from './services/job-source-run.js';
 import type { JobAgentTurns } from './services/job-agent-turns.js';
+import { SiteTaskWork } from './services/site-task-work.js';
 
 /** Операции движка, которые нужны стадиям и сервисам; связываются в Orchestrator, чтобы модули не зависели от движка. */
 export interface EngineHooks {
@@ -73,6 +74,9 @@ export class Kernel {
   engine!: EngineHooks;
   /** Private source-task admission, wired by the trusted host. Never accepted through StartRunInput. */
   sourcePackageAuthority?: (run: RunFile, phase?: 'initial-save') => void;
+  readonly siteTaskWork = new SiteTaskWork();
+  /** Private natural-finish callback. A profile status alone cannot invoke it. */
+  onSiteCreateFinished?: (run: RunFile, assertSameDrive: () => void) => Promise<void>;
   /** Private actual-chat turn capability; never supplied through renderer CoreOptions. */
   jobAgentTurns?: JobAgentTurns;
 
@@ -276,6 +280,7 @@ export class Kernel {
   }
 
   markStopped(run: RunFile, message: string, reason: FinishReason = 'user_stop') {
+    this.siteTaskWork.invalidate(run.id);
     for (const a of run.attempts)
       if (a.status === 'running' && !isGate(a.stage)) Object.assign(a, { status: 'stopped', endedAt: new Date().toISOString() });
     run.status = 'stopped';
@@ -286,6 +291,7 @@ export class Kernel {
   }
 
   fail(run: RunFile, error: string) {
+    this.siteTaskWork.invalidate(run.id);
     const stage = run.next;
     for (const a of run.attempts)
       if (a.status === 'running') Object.assign(a, { status: 'failed', endedAt: new Date().toISOString(), error });
@@ -365,19 +371,19 @@ export class Kernel {
 
   /** Запуск агентов — через них, чтобы тесты конвейера могли подменить claude и codex. */
   claude(o: Parameters<typeof runClaude>[0]) {
-    return (this.opts.runners?.claude ?? runClaude)(o);
+    return this.siteTaskWork.observeAgent(o.group, (this.opts.runners?.claude ?? runClaude)(o));
   }
 
   codex(o: Parameters<typeof runCodex>[0]) {
-    return (this.opts.runners?.codex ?? runCodex)(o);
+    return this.siteTaskWork.observeAgent(o.group, (this.opts.runners?.codex ?? runCodex)(o));
   }
 
   opencode(o: Parameters<typeof runOpencode>[0]) {
-    return (this.opts.runners?.opencode ?? runOpencode)(o);
+    return this.siteTaskWork.observeAgent(o.group, (this.opts.runners?.opencode ?? runOpencode)(o));
   }
 
   agy(o: Parameters<typeof runAgy>[0]) {
-    return (this.opts.runners?.agy ?? runAgy)(o);
+    return this.siteTaskWork.observeAgent(o.group, (this.opts.runners?.agy ?? runAgy)(o));
   }
 
   shell(run: RunFile, command: string, timeoutMin: number) {
@@ -391,14 +397,17 @@ export class Kernel {
   exec(run: RunFile, bin: string, args: string[], timeoutMin: number, env: NodeJS.ProcessEnv = {}, shell = false, cwd?: string) {
     this.checkStop(run);
     assertJobSourceRunAuthority(run, this.sourcePackageAuthority);
-    return runProc(bin, args, {
-      cwd: cwd ?? run.root?.dir ?? run.worktreePath,
-      env: { ...this.opts.env, CI: '1', FORCE_COLOR: '1', ...env },
-      shell,
-      timeoutMs: Math.max(1, timeoutMin) * 60_000,
-      group: run.id,
-      onStdout: (t) => this.log(run, crlf(t), false),
-      onStderr: (t) => this.log(run, crlf(t), false),
-    });
+    return this.siteTaskWork.observeProcess(
+      run.id,
+      runProc(bin, args, {
+        cwd: cwd ?? run.root?.dir ?? run.worktreePath,
+        env: { ...this.opts.env, CI: '1', FORCE_COLOR: '1', ...env },
+        shell,
+        timeoutMs: Math.max(1, timeoutMin) * 60_000,
+        group: run.id,
+        onStdout: (t) => this.log(run, crlf(t), false),
+        onStderr: (t) => this.log(run, crlf(t), false),
+      }),
+    );
   }
 }

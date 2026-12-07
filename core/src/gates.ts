@@ -70,6 +70,7 @@ async function applyDecision(
   await stopPreview(k, id);
   let r = loadWaitingGate();
   if (decision === 'cancel' && r.mode !== 'review') {
+    k.siteTaskWork.invalidate(id);
     // Фоновые проверки эталона больше не нужны.
     k.basePrep.delete(id);
     await killGroup(id);
@@ -244,8 +245,8 @@ export function waitGate(k: Kernel, run: RunFile, gate: GateId, message?: string
       : undefined;
   k.emit({ type: 'gate.waiting', runId: run.id, gate, message, ...(limit ? { limit } : {}) });
   if (gate === 'gate2' && run.mode !== 'review') {
-    void summarizeChanges(k, run.id).catch(traced('summarizeChanges'));
-    void mapFilesToPlan(k, run.id).catch(traced('mapFilesToPlan'));
+    void k.siteTaskWork.track(run.id, 'summary', () => summarizeChanges(k, run.id)).catch(traced('summarizeChanges'));
+    void k.siteTaskWork.track(run.id, 'map', () => mapFilesToPlan(k, run.id)).catch(traced('mapFilesToPlan'));
   }
   if (run.autopilot) void autopilotGate(k, run, gate);
 }
