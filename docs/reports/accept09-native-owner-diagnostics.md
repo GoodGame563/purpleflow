@@ -1,0 +1,24 @@
+# Closed Native owner diagnostic SOURCE candidate
+
+07.12.2026. Product **`2b3444a338641830ebbd26452463117dab613c17`**, branch `codex/accept09-native-owner-diagnostics`, worktree `D:/CodexWorktrees/accept04-gui-fix-luna`. Narrow delta from SOURCE-qualified `36c1c777762de75c03d23c33cba0fdf67333148b`. The pending retained-reader checkpoint and subsequent MCP work are separate. No stage status changes or new runtime/ledger/public API.
+
+Trigger: `D:/codex-evidence/accept09-native-control-failure-cc8cbc0a/failure-analysis.md`, SHA `A96BEB9ECA55899CFC5F681B95FC85767FA93733866D8653CBE7C7615D6FC786`. The historical execute has no recoverable detailed owner cause. This change cannot reconstruct or overwrite it, prove that it was unissued, or release its unknown hold. A later invocation may record its own observation only after Root's reviewed operator GO.
+
+## Behavior
+
+The existing owner error/result now carries a closed optional `ownerDiagnostic`: version 1, fixed phase enum, the existing conservative START-write marker, optional finite OS-code enum, and narrowed `OWNER_BAD_OPTIONS`/`OWNER_UNAVAILABLE`/`OWNER_OTHER` failure. Unknown OS strings become `OTHER`; unavailable codes remain absent. Options, helper spawn, READY, admission, START/input write, running and terminal phases are distinct. Child and stream error handlers retain only the allowlisted code. No raw message, stack, errno, path, argv, environment, stdin, helper stderr or provider output is retained in this value.
+
+`startSent` mirrors the existing point where START write is attempted. It does **not** certify bytes accepted by the helper, an external request, absence, local stop or permission to replay. A failed START write can correctly have `startSent:true`. Existing beforeSpawn placement, owner READY/terminal checks, timeout/Stop behavior, return codes, localStop semantics and journal mayHaveSent markers are unchanged.
+
+The closed observation passes through existing proc RunResult and the trusted AdapterTransportError. Existing public code mapping remains unchanged; the private observation distinguishes the previously collapsed bad-options/unavailable causes. Only the exact active attempt's failure settlement copies it into the existing adapter journal. Validation rejects malformed/extra diagnostic fields, and a persisted observation cannot be changed or removed. Legacy attempts without it remain valid. Public `projectRow` does not expose it. The field does not participate in any authorization, absent/result proof, consent consumption, domain hold or retry decision.
+
+## Scoped verification
+
+Evidence: `D:/codex-evidence/accept09-native-owner-diagnostics-author/freeze-index.json` indexes the retained logs.
+
+- **8/8 final schema/VM controls** (`vm-final.tap`): closed copying, strict enums and getters, safe OS codes, actual owner source with injected spawn/streams for bad options, synchronous/asynchronous helper failure, post-START protocol and stream failure, failed START write, unchanged successful terminal result, actual proc propagation, and actual transport cause preservation. The VM uses synthetic environment values. No helper/adapter/receiver process is created. The transport-only control replaces package verification and run at their ports; it proves metadata propagation, not authority or Native qualification.
+- **37/37 service controls** in `scoped.tap`: real existing journal/policy with injected transport. The new control persists the exact private diagnostic across reopen, leaves the write unknown and mayHaveSent conservative, keeps metadata outside public row, and rejects later diagnostic mutation.
+- **9/9 ledger controls** in `ledger-correct-cwd.tap`: real persistence, old-format compatibility and malformed diagnostic rejection. The pre-existing lock-probe uses its normal Node worker, not ProcessOwner. The initial combined run in `scoped.tap` was **51/52** because that old test expects cwd `core`; root cwd gave a missing worker path and exit 1 instead of its expected profile-lock exit 2. Assertions/production code were not changed; rerunning only the ledger file from the package cwd passed.
+- Core production/test TypeScript, scoped ESLint/Prettier and diff checks passed. Earlier missing-module RED, missing URL in the new VM context and test-cleanup slash-normalization setup failures occurred before the corrected unit controls; they were fixture/setup corrections, with no production relaxation.
+
+No ProcessOwner/adapter/receiver invocation, real Native/profile status/reconcile/execute, model, external HTTP, credential lookup or full build occurred. The pinned recipient and original unknown key remain untouched. Existing Native/GUI proofs are not relabelled as evidence for this new source delta; independent SOURCE is required before any approved original-key diagnostic control.
