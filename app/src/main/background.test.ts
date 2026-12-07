@@ -4,7 +4,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { backgroundLogin, backgroundProfileId, nativeBackgroundEnabled, trustedBackgroundOwner, type LoginItemPort } from './background';
+import {
+  backgroundLogin,
+  backgroundProfileId,
+  nativeBackgroundEnabled,
+  qaOffscreenRenderingEnabled,
+  trustedBackgroundOwner,
+  type LoginItemPort,
+} from './background';
 import { createBackgroundTimer, type BackgroundTimerCore } from './background-timer';
 const LOGIN_PROFILE = 'C:\\Users\\fixture\\AppData\\Roaming\\Harness';
 const LOGIN_ARGS = ['--background', '--background-profile=' + LOGIN_PROFILE];
@@ -30,6 +37,20 @@ test('native background test opt-in is limited to hidden unpackaged Windows', ()
     }
   }
   assert.equal(cases, 24);
+});
+
+test('offscreen rendering opt-in is limited to hidden unpackaged test windows', () => {
+  const cases: Array<[boolean, boolean, boolean, boolean]> = [
+    [false, false, false, false],
+    [false, false, true, false],
+    [true, false, false, false],
+    [true, false, true, true],
+    [true, true, true, false],
+    [false, true, true, false],
+  ];
+  for (const [hidden, packaged, testOptIn, expected] of cases) {
+    assert.equal(qaOffscreenRenderingEnabled(hidden, packaged, testOptIn), expected);
+  }
 });
 
 function loginFixture() {

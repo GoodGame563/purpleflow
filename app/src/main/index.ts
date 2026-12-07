@@ -39,7 +39,13 @@ import { coreSettings, publicSettings, seenVersion, setSeenVersion, settingsRead
 import { releases } from './releases';
 import { bugReportUrl } from '../shared/bugReport';
 import { account } from './account';
-import { backgroundLogin, backgroundProfileId, nativeBackgroundEnabled, trustedBackgroundOwner } from './background';
+import {
+  backgroundLogin,
+  backgroundProfileId,
+  nativeBackgroundEnabled,
+  qaOffscreenRenderingEnabled,
+  trustedBackgroundOwner,
+} from './background';
 declare const __HARNESS_OWNER_SHA256__: string | null;
 import { cancelDownload, dictationStatus, downloadModel, fakeMicFromEnv, micAccess, removeModel, transcribe } from './dictation';
 import { isSamePage, isWebUrl } from '../shared/urls';
@@ -654,6 +660,7 @@ function createWindow() {
       webviewTag: true,
       // Фоновое окно скриншотов не должно притормаживать отрисовку.
       backgroundThrottling: !process.env.PURPLEFLOW_CAPTURE && !HIDDEN,
+      offscreen: qaOffscreenRenderingEnabled(HIDDEN, app.isPackaged, process.env.PURPLEFLOW_E2E_OFFSCREEN === '1'),
     },
   });
   nativeTheme.themeSource = 'dark';
