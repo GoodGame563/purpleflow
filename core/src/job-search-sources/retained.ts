@@ -168,6 +168,38 @@ function parseScope(value: unknown): RetainedJobScope {
   };
 }
 
+/** Historical generic imports can contain extras. Return only matching's canonical proof fields,
+ * retaining legal same-project cross-scope references for the later host queue filter. */
+function projectProofs(value: unknown, projectId: string, confirmed: boolean): Json[] {
+  const invalid = (): never => {
+    throw new Error('JOB_RETAINED_CONTENT_INVALID');
+  };
+  const record = (value: unknown): Record<string, unknown> =>
+    value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : invalid();
+  const string = (value: unknown): string => (typeof value === 'string' && value.length > 0 ? value : invalid());
+  if (!Array.isArray(value)) return invalid();
+  const proofs = new Map<string, Json>();
+  for (const raw of value) {
+    const source = record(raw),
+      target = record(source.target),
+      rawScope = record(target.scope);
+    const kind = string(source.kind),
+      evidenceId = string(source.evidenceId),
+      id = string(target.id),
+      scope = {
+        projectId: string(rawScope.projectId),
+        sourceId: string(rawScope.sourceId),
+        accountId: string(rawScope.accountId),
+        streamId: string(rawScope.streamId),
+      };
+    if (scope.projectId !== projectId || !['source-reference', 'thread-hint'].includes(kind) || (confirmed && kind !== 'source-reference'))
+      return invalid();
+    const targetKey = JSON.stringify([canonicalStreamKey(scope.projectId, scope.sourceId, scope.accountId, scope.streamId), id]);
+    proofs.set(JSON.stringify([targetKey, kind, evidenceId]), { target: { scope, id }, kind, evidenceId });
+  }
+  return [...proofs.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)).map(([, proof]) => proof);
+}
+
 /** Host-only, captured stream capability. Does not mint public refs, disclose an owner workspace or authorize collection. */
 export function createSqliteJobRetainedReader(
   db: Pick<DatabaseSync, 'prepare'>,
@@ -205,7 +237,6 @@ export function createSqliteJobRetainedReader(
   const streams = new Set(scopes.map((scope) => canonicalStreamKey(projectId, scope.sourceId, scope.accountId, scope.streamId)));
   guard();
   function resolve(rows: PairedRow[]): RetainedJobRecord[] {
-    if (rows.length > 10000) throw new Error('JOB_RETAINED_SELECTION_TOO_LARGE');
     const records = new Map<string, RetainedJobRecord>();
     for (const row of rows) {
       const pinned = scopeOf(row, projectId),
@@ -233,7 +264,8 @@ export function createSqliteJobRetainedReader(
           if (typeof field !== 'string' || !['incoming', 'outgoing', 'unknown'].includes(field))
             throw new Error('JOB_RETAINED_CONTENT_INVALID');
         } else if (key === 'confirmed' || key === 'candidates') {
-          if (!Array.isArray(field)) throw new Error('JOB_RETAINED_CONTENT_INVALID');
+          fields[key] = projectProofs(field, projectId, key === 'confirmed');
+          continue;
         } else throw new Error('JOB_RETAINED_CONTENT_INVALID');
         fields[key] = field;
       }
@@ -245,6 +277,9 @@ export function createSqliteJobRetainedReader(
       const previous = records.get(key);
       if (previous && JSON.stringify(previous) !== JSON.stringify(record)) throw new Error('JOB_RETAINED_CONTENT_INVALID');
       records.set(key, record);
+      // The response limit is unique granted identities/versions, not receipt observations or other kinds.
+      // Every selected admission above is still checked, even after its record was already projected.
+      if (records.size > 10000) throw new Error('JOB_RETAINED_SELECTION_TOO_LARGE');
     }
     return freeze([...records.values()]);
   }
@@ -257,7 +292,7 @@ export function createSqliteJobRetainedReader(
           .prepare(
             `SELECT DISTINCT ${selectedColumns} ${pairedAdmission}
           AND EXISTS(SELECT 1 FROM job_event_heads h WHERE h.stream=r.stream AND h.record_id=r.record_id AND h.version=r.version)
-          ORDER BY r.record_id,r.version LIMIT 10001`,
+          ORDER BY r.record_id,r.version`,
           )
           .all(projectId, stream) as PairedRow[];
         records.push(...resolve(rows));
@@ -281,7 +316,7 @@ export function createSqliteJobRetainedReader(
       const rows = db
         .prepare(
           `SELECT DISTINCT ${selectedColumns} ${pairedAdmission} AND r.record_id=? AND r.version=?
-        ORDER BY r.stream LIMIT 10001`,
+        ORDER BY r.stream`,
         )
         .all(projectId, stream, id, version) as PairedRow[];
       const records = resolve(rows).filter((row) => scopeKey(row.reference) === scopeKey(scope));

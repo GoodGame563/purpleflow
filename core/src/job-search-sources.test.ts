@@ -249,6 +249,167 @@ test('agent retained reads require paired receipts and strict current authority 
   assert.deepEqual(counts(journal), before);
 });
 
+test('agent retained unique vacancy limit ignores repeated admissions and neighboring mail bodies, while retaining historical scope', () => {
+  const other = { ...scope, accountId: 'other-account' };
+  const otherStream = { ...scope, streamId: 'other-stream' };
+  const { journal, claim } = fixture([scope, other, otherStream]);
+  const f = setup(journal);
+  const bound = context(claim);
+  f.service.commitPage(f.service.preparePage(bound), page([vacancy('historical')], 'history-watermark'));
+  const repeated: Item[] = [
+    vacancy(),
+    ...Array.from({ length: 100 }, (_, index): Item => ({
+      kind: 'mail',
+      id: `neighbor-mail-${index}`,
+      revision: 'same',
+      fields: { title: `OUT_OF_GRANT_MAIL_${index}` },
+    })),
+  ];
+  for (let index = 0; index < 100; index++) f.service.commitPage(f.service.preparePage(bound), page(repeated, `repeat-watermark-${index}`));
+  for (const [index, neighboring] of [other, otherStream].entries()) {
+    const neighbor = context(claim, {
+      stageId: `import-${index + 1}`,
+      executionId: `neighbor-${index}`,
+      job: { ...job, scope: neighboring },
+    });
+    f.service.commitPage(f.service.preparePage(neighbor), page([{ ...vacancy(), fields: { title: 'OUT_OF_GRANT_VACANCY' } }]));
+  }
+  const db = dbOf(journal);
+  const reader = createSqliteJobRetainedReader(db, { projectId, scopes: [{ ...scope, kind: 'vacancy' }] }, () => {});
+  const reference = { ...scope, kind: 'vacancy' as const, id: 'vacancy', version: 'r1' };
+  db.exec('PRAGMA query_only=ON');
+  const before = db.prepare('SELECT total_changes() AS n').get()!.n;
+  const selected = reader.listCurrent();
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].fields.text, 'Real retained text r1');
+  assert.equal(reader.get(reference)?.fields.text, 'Real retained text r1');
+  assert.equal(reader.get({ ...reference, version: 'historical' })?.fields.text, 'Real retained text historical');
+  assert.equal(JSON.stringify(selected).includes('OUT_OF_GRANT'), false);
+  for (const changed of [{ accountId: other.accountId }, { streamId: otherStream.streamId }, { kind: 'mail' as const }])
+    assert.equal(reader.get({ ...reference, ...changed }), null);
+  assert.deepEqual(
+    createSqliteJobRetainedReader(db, { projectId: 'D:/another-project', scopes: [{ ...scope, kind: 'vacancy' }] }, () => {}).listCurrent(),
+    [],
+  );
+  assert.equal(db.prepare('SELECT total_changes() AS n').get()!.n, before);
+  assert.equal(f.calls.length, 0);
+  db.exec('PRAGMA query_only=OFF');
+  // Every duplicate admission still needs its own paired receipt; dedup is not an excuse to skip the last observation.
+  db.prepare('DELETE FROM graph_page_receipts WHERE run_id=? AND execution_id=? AND page_no=?').run(claim.runId, 'execution', 101);
+  db.exec('PRAGMA query_only=ON');
+  assert.throws(() => reader.listCurrent(), /RECEIPT/);
+  assert.throws(() => reader.get(reference), /RECEIPT/);
+});
+
+test('agent retained proof arrays close every nested level, preserve cross-scope references and reject invalid historical content read-only', () => {
+  const { journal, claim } = fixture();
+  const f = setup(journal);
+  const targetScope = { projectId, sourceId: 'neighbor-source', accountId: 'neighbor-account', streamId: 'neighbor-stream' };
+  const canonicalProof = { kind: 'source-reference', evidenceId: 'proof', target: { id: 'target', scope: targetScope } };
+  const extended = {
+    ...canonicalProof,
+    hiddenProof: 'HOST_ONLY_SENTINEL',
+    target: {
+      ...canonicalProof.target,
+      hiddenTarget: 'HOST_ONLY_SENTINEL',
+      scope: { ...targetScope, hiddenScope: 'HOST_ONLY_SENTINEL' },
+    },
+  };
+  const candidate = { ...canonicalProof, kind: 'thread-hint', evidenceId: 'hint', target: { ...canonicalProof.target, id: 'a-target' } };
+  const prepared = f.service.preparePage(context(claim));
+  // The generic writer keeps historical raw nested properties; the stricter source normalizer is not used here.
+  journal.pages.commitJobPage(claim, 'execution', prepared.pageNo, prepared.passId, prepared.previous, {
+    stream,
+    seq: prepared.pageNo - 1,
+    items: [
+      {
+        kind: 'mail',
+        id: 'historical-mail',
+        revision: 'v1',
+        fields: {
+          title: 'Selected mail',
+          direction: 'incoming',
+          confirmed: [extended, canonicalProof],
+          candidates: [extended, candidate, canonicalProof],
+        },
+      },
+    ],
+    next: 'mail-watermark',
+    coverage: 'partial',
+  });
+  const db = dbOf(journal);
+  const reference = { ...scope, kind: 'mail' as const, id: 'historical-mail', version: 'v1' };
+  const reader = createSqliteJobRetainedReader(db, { projectId, scopes: [{ ...scope, kind: 'mail' }] }, () => {});
+  db.exec('PRAGMA query_only=ON');
+  const before = db.prepare('SELECT total_changes() AS n').get()!.n;
+  const current = reader.listCurrent();
+  assert.equal(current.length, 1);
+  assert.deepEqual(current[0].fields.confirmed, [canonicalProof]);
+  assert.deepEqual(current[0].fields.candidates, [candidate, canonicalProof]);
+  assert.deepEqual(reader.get(reference), current[0]);
+  assert.equal(JSON.stringify(current).includes('HOST_ONLY_SENTINEL'), false);
+  assert.ok(Object.isFrozen(current[0].fields.confirmed));
+  const projected = current[0].fields.confirmed as unknown as (typeof canonicalProof)[];
+  assert.ok(Object.isFrozen(projected[0]) && Object.isFrozen(projected[0].target) && Object.isFrozen(projected[0].target.scope));
+  assert.equal(db.prepare('SELECT total_changes() AS n').get()!.n, before);
+  assert.equal(f.calls.length, 0);
+  db.exec('PRAGMA query_only=OFF');
+  const row = db.prepare('SELECT value_json FROM records WHERE record_id=?').get(reference.id)!;
+  const original = JSON.parse(String(row.value_json));
+  for (const field of ['confirmed', 'candidates']) {
+    const invalid = [
+      null,
+      1,
+      [],
+      { ...canonicalProof, kind: 'invented' },
+      { ...canonicalProof, evidenceId: '' },
+      { ...canonicalProof, target: { ...canonicalProof.target, id: '' } },
+      { ...canonicalProof, target: { ...canonicalProof.target, scope: { ...targetScope, projectId: 'D:/foreign-project' } } },
+      { ...canonicalProof, target: { ...canonicalProof.target, scope: { ...targetScope, accountId: 7 } } },
+      ...(field === 'confirmed' ? [candidate] : []),
+    ];
+    for (const proof of invalid) {
+      db.exec('PRAGMA query_only=OFF');
+      db.prepare('UPDATE records SET value_json=? WHERE record_id=?').run(JSON.stringify({ ...original, [field]: [proof] }), reference.id);
+      db.exec('PRAGMA query_only=ON');
+      const changes = db.prepare('SELECT total_changes() AS n').get()!.n;
+      assert.throws(() => reader.listCurrent(), /CONTENT_INVALID/);
+      assert.throws(() => reader.get(reference), /CONTENT_INVALID/);
+      assert.equal(db.prepare('SELECT total_changes() AS n').get()!.n, changes);
+    }
+  }
+});
+
+test('agent retained response still bounds unique granted records at ten thousand', () => {
+  const { journal, claim } = fixture();
+  const f = setup(journal),
+    bound = context(claim);
+  for (let batch = 0; batch < 2; batch++) {
+    const items: Item[] = Array.from({ length: 5000 }, (_, index) => ({
+      kind: 'mail',
+      id: `bounded-${batch * 5000 + index}`,
+      revision: 'v1',
+      fields: {},
+    }));
+    f.service.commitPage(f.service.preparePage(bound), page(items, `bounded-watermark-${batch}`));
+  }
+  const db = dbOf(journal);
+  const reader = createSqliteJobRetainedReader(db, { projectId, scopes: [{ ...scope, kind: 'mail' }] }, () => {});
+  db.exec('PRAGMA query_only=ON');
+  assert.equal(reader.listCurrent().length, 10000);
+  db.exec('PRAGMA query_only=OFF');
+  f.service.commitPage(
+    f.service.preparePage(bound),
+    page([{ kind: 'mail', id: 'one-more', revision: 'v1', fields: {} }], 'one-more-watermark'),
+  );
+  db.exec('PRAGMA query_only=ON');
+  const before = db.prepare('SELECT total_changes() AS n').get()!.n;
+  assert.throws(() => reader.listCurrent(), /SELECTION_TOO_LARGE/);
+  assert.equal(reader.get({ ...scope, kind: 'mail', id: 'bounded-0', version: 'v1' })?.reference.id, 'bounded-0');
+  assert.equal(db.prepare('SELECT total_changes() AS n').get()!.n, before);
+  assert.equal(f.calls.length, 0);
+});
+
 test('agent retained publication rechecks authority after actual SQLite reads; an empty selection reads nothing', () => {
   const { journal, claim } = fixture(),
     f = setup(journal);
