@@ -73,9 +73,14 @@ export class SiteTaskWork {
   }
   private observe<T>(id: string | undefined, promise: Promise<T>, uncertain: (value: T) => boolean): Promise<T> {
     if (!id || !this.assignments.has(id)) return promise;
-    return promise.then(
+    return Promise.resolve(promise).then(
       (value) => {
-        if (uncertain(value)) this.invalidate(id);
+        try {
+          if (uncertain(value)) this.invalidate(id);
+        } catch (error) {
+          this.invalidate(id);
+          throw error;
+        }
         return value;
       },
       (error) => {

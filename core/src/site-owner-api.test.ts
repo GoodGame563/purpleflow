@@ -13,6 +13,9 @@ import { compileSiteTask } from './sites/automation-task-plan.js';
 import { runChecks } from './stages/checks.js';
 import { stageFinish } from './stages/finish.js';
 import type { SiteAutomationTasks } from './services/site-automation-tasks.js';
+import { drive } from './engine.js';
+import type { SiteTaskClaims } from './sites/automation-task-claims.js';
+import { waitGate } from './gates.js';
 
 const input = () => ({
   url: 'https://fixture.example/items',
@@ -126,96 +129,7 @@ async function fixture(t: { after(callback: () => Promise<void>): void }) {
   };
 }
 
-test('owner Core routes one assigned site task, retains it after reopen/missing profile and never claims metadata-only code readiness', async (t) => {
-  const f = await fixture(t),
-    brief = await f.core.saveSiteAutomation(f.project.projectId, input(), 0);
-  const first = await f.core.prepareSiteAutomation(f.project.projectId, brief.id, brief.revision);
-  assert.equal(first.state, 'linked');
-  if (first.state !== 'linked') assert.fail();
-  assert.equal(first.task.state, 'running');
-  const stored = f.core.kernel.store.readProfileRun(first.task.runId);
-  assert.equal(stored.state, 'found');
-  if (stored.state !== 'found') assert.fail();
-  assert.equal(stored.run.status, 'queued');
-  assert.equal(stored.run.sourcePackage?.version, 2);
-  assert.equal(fs.existsSync(stored.run.worktreePath), false);
-  await assert.rejects(
-    f.core.saveSiteAutomation(f.project.projectId, { ...input(), id: brief.id, goal: 'Changed' }, brief.revision),
-    /CONFLICT/,
-  );
-  const listed = (await f.core.listSiteAutomations(f.project.projectId))[0];
-  assert.equal(listed.task?.runId, first.task.runId);
-  assert.equal(listed.package, null);
-  await f.reopen();
-  const same = await f.core.prepareSiteAutomation(f.project.projectId, brief.id, brief.revision);
-  assert.ok(same.state === 'linked' && same.task.runId === first.task.runId && same.ref.requestKey === first.ref.requestKey);
-  stored.run.status = 'finished';
-  f.core.kernel.store.save(stored.run);
-  const unproved = await f.core.lookupSiteAutomationTask(f.project.projectId, first.ref);
-  assert.ok(unproved.state === 'linked' && unproved.candidate === null && unproved.task.state === 'unknown');
-  fs.rmSync(path.join(f.dataDir, 'runs', `${first.task.runId}.json`));
-  await f.reopen();
-  const missing = await f.core.prepareSiteAutomation(f.project.projectId, brief.id, brief.revision);
-  assert.ok(missing.state === 'linked' && missing.task.runId === first.task.runId && missing.task.state === 'unknown');
-  assert.equal((await f.core.listSiteAutomations(f.project.projectId))[0].task?.requestKey, first.ref.requestKey);
-  assert.equal(f.models(), 0);
-});
-
-test('owner Save carries its captured authority into the real SQLite commit, not only the outer response', async (t) => {
-  const f = await fixture(t),
-    brief = await f.core.saveSiteAutomation(f.project.projectId, input(), 0);
-  const services = Reflect.get(f.core, 'sites') as { briefs: SiteAutomationWizard };
-  const original = services.briefs.saveSiteAutomation;
-  let enter!: () => void, release!: () => void;
-  const entered = new Promise<void>((done) => (enter = done)),
-    gate = new Promise<void>((done) => (release = done));
-  services.briefs.saveSiteAutomation = async function (...args) {
-    enter();
-    await gate;
-    return Reflect.apply(original, this, args);
-  };
-  const pending = f.core.saveSiteAutomation(f.project.projectId, { ...input(), id: brief.id, goal: 'Must not commit' }, brief.revision);
-  const denied = assert.rejects(pending);
-  try {
-    await entered;
-    await f.core.changeMembers(f.project.projectId, f.project.version, [f.repo, f.peer]);
-  } finally {
-    release();
-  }
-  await denied;
-  assert.equal((await f.core.listSiteAutomations(f.project.projectId))[0].revision, brief.revision);
-  assert.equal(f.models(), 0);
-});
-
-test('a pending owner preparation cannot reserve under a replacement access generation', async (t) => {
-  const f = await fixture(t),
-    brief = await f.core.saveSiteAutomation(f.project.projectId, input(), 0),
-    services = Reflect.get(f.core, 'sites') as { tasks: SiteAutomationTasks };
-  const original = services.tasks.prepare;
-  let enter!: () => void, release!: () => void;
-  const entered = new Promise<void>((done) => (enter = done)),
-    gate = new Promise<void>((done) => (release = done));
-  services.tasks.prepare = async function (...args) {
-    enter();
-    await gate;
-    return Reflect.apply(original, this, args);
-  };
-  const pending = f.core.prepareSiteAutomation(f.project.projectId, brief.id, brief.revision);
-  try {
-    await entered;
-    const access = await f.core.getProjectAccess(f.project.projectId);
-    await f.core.saveProjectAccess(f.project.projectId, access.memberVersion, access.accessVersion, {
-      implement: { [f.project.members[0].repoId]: 'none' },
-    });
-  } finally {
-    release();
-  }
-  assert.equal((await pending).state, 'unavailable');
-  assert.equal((await f.core.listSiteAutomations(f.project.projectId))[0].task, null);
-  assert.equal(f.models(), 0);
-});
-
-test('owner lookup exposes checked committed code through Core without claiming an installed package or releasing the assignment', async (t) => {
+async function checkedSiteFixture(t: { after(callback: () => Promise<void>): void }) {
   const f = await fixture(t),
     brief = await f.core.saveSiteAutomation(f.project.projectId, input(), 0),
     assigned = await f.core.prepareSiteAutomation(f.project.projectId, brief.id, brief.revision);
@@ -315,6 +229,100 @@ test('owner lookup exposes checked committed code through Core without claiming 
   assert.ok(checks.result.checks?.find((check) => check.kind === 'test')?.sourcePackage);
   run.tests.push(checks.result);
   f.core.kernel.store.save(run);
+  return { f, brief, assigned, run, plan };
+}
+
+test('owner Core routes one assigned site task, retains it after reopen/missing profile and never claims metadata-only code readiness', async (t) => {
+  const f = await fixture(t),
+    brief = await f.core.saveSiteAutomation(f.project.projectId, input(), 0);
+  const first = await f.core.prepareSiteAutomation(f.project.projectId, brief.id, brief.revision);
+  assert.equal(first.state, 'linked');
+  if (first.state !== 'linked') assert.fail();
+  assert.equal(first.task.state, 'running');
+  const stored = f.core.kernel.store.readProfileRun(first.task.runId);
+  assert.equal(stored.state, 'found');
+  if (stored.state !== 'found') assert.fail();
+  assert.equal(stored.run.status, 'queued');
+  assert.equal(stored.run.sourcePackage?.version, 2);
+  assert.equal(fs.existsSync(stored.run.worktreePath), false);
+  await assert.rejects(
+    f.core.saveSiteAutomation(f.project.projectId, { ...input(), id: brief.id, goal: 'Changed' }, brief.revision),
+    /CONFLICT/,
+  );
+  const listed = (await f.core.listSiteAutomations(f.project.projectId))[0];
+  assert.equal(listed.task?.runId, first.task.runId);
+  assert.equal(listed.package, null);
+  await f.reopen();
+  const same = await f.core.prepareSiteAutomation(f.project.projectId, brief.id, brief.revision);
+  assert.ok(same.state === 'linked' && same.task.runId === first.task.runId && same.ref.requestKey === first.ref.requestKey);
+  stored.run.status = 'finished';
+  f.core.kernel.store.save(stored.run);
+  const unproved = await f.core.lookupSiteAutomationTask(f.project.projectId, first.ref);
+  assert.ok(unproved.state === 'linked' && unproved.candidate === null && unproved.task.state === 'unknown');
+  fs.rmSync(path.join(f.dataDir, 'runs', `${first.task.runId}.json`));
+  await f.reopen();
+  const missing = await f.core.prepareSiteAutomation(f.project.projectId, brief.id, brief.revision);
+  assert.ok(missing.state === 'linked' && missing.task.runId === first.task.runId && missing.task.state === 'unknown');
+  assert.equal((await f.core.listSiteAutomations(f.project.projectId))[0].task?.requestKey, first.ref.requestKey);
+  assert.equal(f.models(), 0);
+});
+
+test('owner Save carries its captured authority into the real SQLite commit, not only the outer response', async (t) => {
+  const f = await fixture(t),
+    brief = await f.core.saveSiteAutomation(f.project.projectId, input(), 0);
+  const services = Reflect.get(f.core, 'sites') as { briefs: SiteAutomationWizard };
+  const original = services.briefs.saveSiteAutomation;
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>((done) => (enter = done)),
+    gate = new Promise<void>((done) => (release = done));
+  services.briefs.saveSiteAutomation = async function (...args) {
+    enter();
+    await gate;
+    return Reflect.apply(original, this, args);
+  };
+  const pending = f.core.saveSiteAutomation(f.project.projectId, { ...input(), id: brief.id, goal: 'Must not commit' }, brief.revision);
+  const denied = assert.rejects(pending);
+  try {
+    await entered;
+    await f.core.changeMembers(f.project.projectId, f.project.version, [f.repo, f.peer]);
+  } finally {
+    release();
+  }
+  await denied;
+  assert.equal((await f.core.listSiteAutomations(f.project.projectId))[0].revision, brief.revision);
+  assert.equal(f.models(), 0);
+});
+
+test('a pending owner preparation cannot reserve under a replacement access generation', async (t) => {
+  const f = await fixture(t),
+    brief = await f.core.saveSiteAutomation(f.project.projectId, input(), 0),
+    services = Reflect.get(f.core, 'sites') as { tasks: SiteAutomationTasks };
+  const original = services.tasks.prepare;
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>((done) => (enter = done)),
+    gate = new Promise<void>((done) => (release = done));
+  services.tasks.prepare = async function (...args) {
+    enter();
+    await gate;
+    return Reflect.apply(original, this, args);
+  };
+  const pending = f.core.prepareSiteAutomation(f.project.projectId, brief.id, brief.revision);
+  try {
+    await entered;
+    const access = await f.core.getProjectAccess(f.project.projectId);
+    await f.core.saveProjectAccess(f.project.projectId, access.memberVersion, access.accessVersion, {
+      implement: { [f.project.members[0].repoId]: 'none' },
+    });
+  } finally {
+    release();
+  }
+  assert.equal((await pending).state, 'unavailable');
+  assert.equal((await f.core.listSiteAutomations(f.project.projectId))[0].task, null);
+  assert.equal(f.models(), 0);
+});
+
+test('owner lookup exposes checked committed code through Core without claiming an installed package or releasing the assignment', async (t) => {
+  const { f, brief, assigned, run, plan } = await checkedSiteFixture(t);
   await stageFinish(f.core.kernel, run);
   assert.equal(run.status, 'finished');
   assert.ok(run.commit);
@@ -334,4 +342,258 @@ test('owner lookup exposes checked committed code through Core without claiming 
     /CONFLICT/,
   );
   assert.equal(f.models(), 0);
+});
+
+test('natural assigned drive waits for its actual gate2 work, releases once and refuses old effects after reopen', async (t) => {
+  const { f, brief, assigned, run } = await checkedSiteFixture(t);
+  const claims = (Reflect.get(f.core, 'sites') as { claims: SiteTaskClaims }).claims;
+  const actualCompletion = f.core.kernel.onSiteCreateFinished!;
+  let completionCalls = 0,
+    completionError = '';
+  f.core.kernel.onSiteCreateFinished = async (...args) => {
+    completionCalls++;
+    try {
+      await actualCompletion(...args);
+    } catch (error) {
+      completionError = String(error);
+      throw error;
+    }
+  };
+  let release!: () => void,
+    entered!: () => void,
+    finished!: () => void,
+    writes = 0,
+    summaryHeld = false;
+  const gate = new Promise<void>((done) => (release = done)),
+    summaryEntered = new Promise<void>((done) => (entered = done)),
+    committed = new Promise<void>((done) => (finished = done));
+  f.core.kernel.on((event) => {
+    if (event.type === 'run.finished' && event.runId === run.id) finished();
+  });
+  const actualTools = f.core.kernel.tools.bind(f.core.kernel);
+  f.core.kernel.tools = async (need) => {
+    if (!summaryHeld && need.length === 1 && need[0] === 'git') {
+      summaryHeld = true;
+      entered();
+      await gate;
+      writes++;
+      fs.writeFileSync(path.join(f.dataDir, 'gate2-fixture-marker'), 'late issued work');
+      throw Error('Bounded synthetic unavailable summary tool');
+    }
+    return actualTools(need);
+  };
+  waitGate(f.core.kernel, run, 'gate2');
+  await summaryEntered;
+  run.status = 'running';
+  run.next = 'finish';
+  f.core.kernel.store.save(run);
+  const running = drive(f.core.kernel, run);
+  try {
+    await committed;
+    assert.equal(claims.history(f.project.projectId, brief.id)[0].terminal, null);
+    assert.equal(writes, 0);
+  } finally {
+    release();
+  }
+  await running;
+  assert.equal(writes, 1);
+  const terminal = claims.history(f.project.projectId, brief.id)[0].terminal;
+  assert.equal(completionCalls, 1);
+  assert.equal(completionError, '');
+  assert.ok(terminal);
+  assert.equal(terminal.outcome.kind, 'verified-package');
+  assert.equal(terminal.assignedRunId, assigned.task.runId);
+  assert.throws(() => f.core.kernel.exec(run, process.execPath, ['-e', 'throw Error("old effect")'], 1));
+  await f.reopen();
+  await f.core.listSiteAutomations(f.project.projectId);
+  const reopened = (Reflect.get(f.core, 'sites') as { claims: SiteTaskClaims }).claims;
+  assert.deepEqual(reopened.history(f.project.projectId, brief.id)[0].terminal, terminal);
+  const next = await f.core.saveSiteAutomation(f.project.projectId, { ...input(), id: brief.id, goal: 'Next version' }, brief.revision);
+  assert.equal(next.revision, brief.revision + 1);
+  assert.equal(f.models(), 0);
+});
+
+async function naturalFinish(value: Awaited<ReturnType<typeof checkedSiteFixture>>) {
+  value.run.status = 'running';
+  value.run.next = 'finish';
+  value.f.core.kernel.store.save(value.run);
+  await drive(value.f.core.kernel, value.run);
+  return (Reflect.get(value.f.core, 'sites') as { claims: SiteTaskClaims }).claims.history(value.f.project.projectId, value.brief.id)[0];
+}
+
+test('the existing finish learn call is issued once before the callback and its outer completion delays the receipt', async (t) => {
+  const value = await checkedSiteFixture(t),
+    work = value.f.core.kernel.siteTaskWork,
+    original = work.track.bind(work);
+  let release!: () => void,
+    enter!: () => void,
+    calls = 0,
+    writes = 0;
+  const gate = new Promise<void>((done) => (release = done)),
+    entered = new Promise<void>((done) => (enter = done));
+  work.track = function <T>(id: string, kind: Parameters<typeof original>[1], invoke: () => Promise<T>): Promise<T> {
+    return original(id, kind, async () => {
+      const result = await invoke();
+      if (kind === 'learn') {
+        calls++;
+        enter();
+        await gate;
+        writes++;
+      }
+      return result;
+    });
+  };
+  const pending = naturalFinish(value);
+  try {
+    await entered;
+    const claims = (Reflect.get(value.f.core, 'sites') as { claims: SiteTaskClaims }).claims;
+    assert.equal(claims.history(value.f.project.projectId, value.brief.id)[0].terminal, null);
+    assert.equal(writes, 0);
+  } finally {
+    release();
+  }
+  assert.ok((await pending).terminal);
+  assert.equal(calls, 1);
+  assert.equal(writes, 1);
+  assert.equal(value.f.models(), 0);
+});
+
+test('a concurrent manager control before terminal CAS invalidates the witness without deadlocking or changing finished code', async (t) => {
+  const value = await checkedSiteFixture(t),
+    claims = (Reflect.get(value.f.core, 'sites') as { claims: SiteTaskClaims }).claims,
+    original = claims.refreshTerminal;
+  let controls = 0;
+  claims.refreshTerminal = function (project, ref, terminal) {
+    assert.ok(terminal);
+    return original.call(this, project, ref, {
+      ...terminal,
+      assertTerminalCurrent: (claim, observation) => {
+        controls++;
+        void value.f.core.resolveManagerAction(value.run.id, 'missing-action', false).catch(() => undefined);
+        terminal.assertTerminalCurrent(claim, observation);
+      },
+    });
+  };
+  assert.equal((await naturalFinish(value)).terminal, null);
+  assert.equal(controls, 1);
+  assert.equal(value.run.status, 'finished');
+  assert.equal(value.f.models(), 0);
+});
+
+test('loss of the terminal reply after its real COMMIT retains the original receipt across reopen', async (t) => {
+  const value = await checkedSiteFixture(t),
+    claims = (Reflect.get(value.f.core, 'sites') as { claims: SiteTaskClaims }).claims,
+    original = claims.refreshTerminal;
+  claims.refreshTerminal = async function (...args) {
+    await Reflect.apply(original, this, args);
+    throw Error('Synthetic lost reply after commit');
+  };
+  const receipt = (await naturalFinish(value)).terminal;
+  assert.ok(receipt);
+  assert.equal(value.run.status, 'finished');
+  await value.f.reopen();
+  await value.f.core.listSiteAutomations(value.f.project.projectId);
+  const reopened = (Reflect.get(value.f.core, 'sites') as { claims: SiteTaskClaims }).claims;
+  assert.deepEqual(reopened.history(value.f.project.projectId, value.brief.id)[0].terminal, receipt);
+  assert.equal(value.f.models(), 0);
+});
+
+test('authority or profile replacement after Git inspection refuses terminal CAS and preserves the assignment', async (t) => {
+  for (const change of ['authority', 'profile']) {
+    const value = await checkedSiteFixture(t),
+      claims = (Reflect.get(value.f.core, 'sites') as { claims: SiteTaskClaims }).claims,
+      original = claims.refreshTerminal;
+    claims.refreshTerminal = function (project, ref, terminal) {
+      assert.ok(terminal);
+      return original.call(this, project, ref, {
+        ...terminal,
+        inspectTerminal: async (claim) => {
+          const observation = await terminal.inspectTerminal(claim);
+          assert.equal(observation.state, 'terminal');
+          if (change === 'authority') {
+            const access = await value.f.core.getProjectAccess(project);
+            await value.f.core.saveProjectAccess(project, access.memberVersion, access.accessVersion, {
+              implement: { [value.f.project.members[0].repoId]: 'none' },
+            });
+          } else {
+            const fresh = value.f.core.kernel.store.readProfileRun(value.run.id);
+            assert.equal(fresh.state, 'found');
+            if (fresh.state !== 'found') assert.fail();
+            fresh.run.message = 'Changed after proof';
+            value.f.core.kernel.store.save(fresh.run);
+          }
+          return observation;
+        },
+      });
+    };
+    assert.equal((await naturalFinish(value)).terminal, null);
+    assert.equal(value.run.status, 'finished');
+    assert.equal(value.f.models(), 0);
+  }
+});
+
+test('restart, explicit Stop and an uncertain process result preserve the hold even after a later valid finish', async (t) => {
+  for (const reason of ['restart', 'stop', 'uncertain']) {
+    const value = await checkedSiteFixture(t);
+    if (reason === 'restart') await value.f.reopen();
+    else if (reason === 'stop') await value.f.core.dispatch({ type: 'run.stop', runId: value.run.id });
+    else
+      await value.f.core.kernel.siteTaskWork.observeProcess(
+        value.run.id,
+        Promise.resolve({ code: null, signal: null, stdout: '', stderr: '', durationMs: 1, killed: false, timedOut: true }),
+      );
+    assert.equal((await naturalFinish(value)).terminal, null);
+    assert.equal(value.run.status, 'finished');
+    assert.equal(value.f.models(), 0);
+  }
+});
+
+test('ordinary and v1 job finish still commit without acquiring the site terminal callback', async (t) => {
+  for (const kind of ['ordinary', 'v1']) {
+    const { f, run } = await checkedSiteFixture(t);
+    const legacy = structuredClone(run);
+    legacy.id = randomUUID();
+    legacy.status = 'running';
+    legacy.next = 'finish';
+    if (kind === 'ordinary') {
+      delete legacy.sourcePackage;
+      legacy.mode = 'quick';
+    } else
+      legacy.sourcePackage = {
+        version: 1,
+        projectId: f.project.projectId,
+        source: { id: randomUUID(), version: 1 },
+        requestKey: randomUUID(),
+        requestHash: 'a'.repeat(64),
+        authorityHash: 'b'.repeat(64),
+      };
+    let guardCalls = 0,
+      completionCalls = 0;
+    f.core.kernel.sourcePackageAuthority = (value) => {
+      guardCalls++;
+      assert.equal(value.sourcePackage?.version, 1);
+    };
+    f.core.kernel.onSiteCreateFinished = async () => {
+      completionCalls++;
+    };
+    f.core.kernel.siteTaskWork.begin(legacy);
+    f.core.kernel.store.save(legacy);
+    await drive(f.core.kernel, legacy);
+    assert.equal(legacy.status, 'finished');
+    assert.ok(legacy.commit);
+    assert.equal(completionCalls, 0);
+    assert.equal(await f.core.kernel.siteTaskWork.settle(legacy), null);
+    assert.equal(guardCalls > 0, kind === 'v1');
+    assert.equal(f.models(), 0);
+  }
+});
+
+test('a real Git commit failure after the preliminary finished save never issues a terminal receipt', async (t) => {
+  const value = await checkedSiteFixture(t);
+  value.f.core.kernel.opts.env.GIT_AUTHOR_NAME = '';
+  const result = await naturalFinish(value);
+  assert.equal(result.terminal, null);
+  assert.equal(value.run.status, 'stopped');
+  assert.equal(value.run.commit, undefined);
+  assert.equal(value.f.models(), 0);
 });

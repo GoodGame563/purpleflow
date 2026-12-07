@@ -93,4 +93,8 @@ test('uncertain process and agent outcomes are recorded before a caller can swal
   fresh.begin(value);
   await assert.rejects(fresh.observeProcess(value.id, Promise.reject(Error('unknown process outcome'))));
   assert.equal(await fresh.settle(value), null);
+  const malformed = new SiteTaskWork();
+  malformed.begin(value);
+  await assert.rejects(malformed.observeProcess(value.id, Promise.resolve(undefined as never)));
+  assert.equal(await malformed.settle(value), null);
 });
