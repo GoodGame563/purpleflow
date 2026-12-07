@@ -28,6 +28,7 @@ const admissionReasons = [
   'cwd',
   'target-after',
   'ready-deadline',
+  'admission-deadline',
   'binary-after',
   'helper-error',
 ] as const;
