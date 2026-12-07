@@ -68,6 +68,33 @@ function validate(db: DatabaseSync, version: 1 | 2) {
       fail('CORRUPT');
   }
 }
+function schemaVersion(db: DatabaseSync): 1 | 2 {
+  const versions = db.prepare('SELECT version FROM site_task_schema').all();
+  const marker = db.prepare('PRAGMA table_info(site_task_schema)').all();
+  if (
+    marker.length !== 1 ||
+    marker[0].name !== 'version' ||
+    String(marker[0].type).toUpperCase() !== 'INTEGER' ||
+    marker[0].notnull !== 1 ||
+    marker[0].pk !== 1 ||
+    marker[0].dflt_value !== null ||
+    versions.length !== 1 ||
+    (versions[0].version !== 1 && versions[0].version !== 2)
+  )
+    fail('CORRUPT');
+  return versions[0].version as 1 | 2;
+}
+/** Read-only validation on the caller's transaction; never initializes or migrates a schema. */
+export function assertSiteTaskSchema(db: DatabaseSync): void {
+  if (Number(db.prepare('PRAGMA user_version').get()?.user_version) !== 1) fail('CORRUPT');
+  const tables = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+    .all()
+    .map((row) => row.name);
+  if (!['site_briefs', 'site_task_schema', 'site_task_claims'].every((name) => tables.includes(name)) || schemaVersion(db) !== 2)
+    fail('CORRUPT');
+  validate(db, 2);
+}
 /** Migrate only this store's tables, retaining each historical payload byte-for-byte. */
 export function ensureSiteTaskSchema(db: DatabaseSync): void {
   if (Number(db.prepare('PRAGMA user_version').get()?.user_version) !== 1) fail('CORRUPT');
@@ -82,20 +109,7 @@ export function ensureSiteTaskSchema(db: DatabaseSync): void {
       db.exec('CREATE TABLE site_task_schema(version INTEGER NOT NULL PRIMARY KEY); INSERT INTO site_task_schema(version) VALUES(2);');
       db.exec(createClaims);
     } else {
-      const versions = db.prepare('SELECT version FROM site_task_schema').all();
-      const marker = db.prepare('PRAGMA table_info(site_task_schema)').all();
-      if (
-        marker.length !== 1 ||
-        marker[0].name !== 'version' ||
-        String(marker[0].type).toUpperCase() !== 'INTEGER' ||
-        marker[0].notnull !== 1 ||
-        marker[0].pk !== 1 ||
-        marker[0].dflt_value !== null ||
-        versions.length !== 1 ||
-        (versions[0].version !== 1 && versions[0].version !== 2)
-      )
-        fail('CORRUPT');
-      const version = versions[0].version as 1 | 2;
+      const version = schemaVersion(db);
       validate(db, version);
       if (version === 1) {
         db.exec('ALTER TABLE site_task_claims RENAME TO site_task_claims_v1;');

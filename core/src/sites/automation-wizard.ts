@@ -3,6 +3,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { SiteAutomationApi, SiteBrief, SiteBriefInput, SiteRequestedOperation } from '../model/site-automation.js';
+import { assertSiteTaskEditAllowed } from './automation-task-claims.js';
+import { SiteTaskError } from './automation-task-plan.js';
 
 export class SiteAutomationError extends Error {
   constructor(readonly code: 'INVALID' | 'CONFLICT' | 'CORRUPT' | 'ACCESS') {
@@ -175,27 +177,12 @@ export class SiteAutomationWizard implements SiteAutomationApi {
   }
   private assertNoOpenAssignment(projectId: string, automationId: string): void {
     if (!this.ports.holdOpenAssignments) return;
-    let active: unknown;
     try {
-      // The claims owner initializes/validates its schema. Never silently treat a missing
-      // or incompatible production table as an empty assignment set.
-      if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='site_task_claims'").get()) fail('CORRUPT');
-      const columns = this.db.prepare('PRAGMA table_info(site_task_claims)').all() as { name: string; type: string; notnull: number }[];
-      for (const [name, notnull] of [
-        ['project', 1],
-        ['automation', 1],
-        ['terminal', 0],
-      ] as const) {
-        if (!columns.some((column) => column.name === name && column.type.toUpperCase() === 'TEXT' && column.notnull === notnull))
-          fail('CORRUPT');
-      }
-      active = this.db
-        .prepare('SELECT 1 FROM site_task_claims WHERE project=? AND automation=? AND terminal IS NULL LIMIT 1')
-        .get(projectId, automationId);
-    } catch {
+      assertSiteTaskEditAllowed(this.db, projectId, automationId);
+    } catch (error) {
+      if (error instanceof SiteTaskError && error.code === 'HELD') fail('CONFLICT');
       fail('CORRUPT');
     }
-    if (active) fail('CONFLICT');
   }
   async listSiteAutomations(projectId: string): Promise<SiteBrief[]> {
     identity(projectId);

@@ -319,7 +319,7 @@ test('production saves hold only the same active automation and fail closed with
   services.push(owner);
   await assert.rejects(owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1), /CORRUPT/);
   const db = new DatabaseSync(path.join(dir, 'site-automations.sqlite'));
-  db.exec('CREATE TABLE site_task_claims(project TEXT NOT NULL,automation TEXT NOT NULL,terminal INTEGER)');
+  db.exec('CREATE TABLE site_task_claims(project TEXT NOT NULL,automation TEXT NOT NULL,terminal TEXT)');
   await assert.rejects(owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1), /CORRUPT/);
   db.exec('DROP TABLE site_task_claims');
   db.close();
@@ -329,10 +329,61 @@ test('production saves hold only the same active automation and fail closed with
     await assert.rejects(owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1), /CONFLICT/);
     assert.equal((await owner.saveSiteAutomation('project-a', { ...input(), id: other.id }, 1)).revision, 2);
     assert.equal((await owner.saveSiteAutomation('project-b', input(), 0)).revision, 1);
+    const sharedId = new DatabaseSync(path.join(dir, 'site-automations.sqlite'));
+    try {
+      sharedId
+        .prepare('INSERT INTO site_briefs(project,id,revision,payload) VALUES(?,?,?,?)')
+        .run('project-b', brief.id, 1, JSON.stringify({ ...brief, projectId: 'project-b' }));
+    } finally {
+      sharedId.close();
+    }
+    assert.equal((await owner.saveSiteAutomation('project-b', { ...input(), id: brief.id }, 1)).revision, 2);
     assert.equal((await service.listSiteAutomations('project-a')).find((row) => row.id === brief.id)?.revision, 1);
     // The low-level default intentionally permits edits, leaving its assigned guard stale.
     await service.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1);
     assert.throws(() => claims.assertAssigned('project-a', assigned.assignedRunId, assigned.identity, 'a'.repeat(64)), /STALE/);
+  } finally {
+    claims.close();
+  }
+});
+
+test('only valid exact retained terminal evidence releases the production edit hold', async () => {
+  const { dir, service, ports } = fixture();
+  const brief = await service.saveSiteAutomation('project-a', input(), 0);
+  const claims = new SiteTaskClaims(dir, {
+    ...ports,
+    terminal: {
+      inspectTerminal: async (claim) => ({
+        state: 'terminal',
+        assignedRunId: claim.assignedRunId,
+        identity: claim.identity,
+        inputHash: claim.inputHash,
+        runRecordHash: 'b'.repeat(64),
+        outcome: { kind: 'ended-without-package', reason: 'cancelled' },
+      }),
+      assertTerminalCurrent() {},
+    },
+  });
+  try {
+    const assigned = claims.reserve('project-a', brief.id, 1, 'a'.repeat(64)).claim;
+    const owner = new SiteAutomationWizard(dir, { ...ports, holdOpenAssignments: true });
+    services.push(owner);
+    const db = new DatabaseSync(path.join(dir, 'site-automations.sqlite'));
+    try {
+      db.prepare('UPDATE site_task_claims SET terminal=? WHERE run_id=?').run('{}', assigned.assignedRunId);
+    } finally {
+      db.close();
+    }
+    await assert.rejects(owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1), /CORRUPT/);
+    const reset = new DatabaseSync(path.join(dir, 'site-automations.sqlite'));
+    try {
+      reset.prepare('UPDATE site_task_claims SET terminal=NULL WHERE run_id=?').run(assigned.assignedRunId);
+    } finally {
+      reset.close();
+    }
+    const ref = { automationId: brief.id, briefRevision: 1, requestKey: assigned.identity.requestKey };
+    await claims.refreshTerminal('project-a', ref);
+    assert.equal((await owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1)).revision, 2);
   } finally {
     claims.close();
   }
