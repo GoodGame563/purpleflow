@@ -318,7 +318,27 @@ async function navigate(page, repo) {
   const panel = page.getByRole('region', { name: 'Программные адаптеры', exact: true });
   await panel.waitFor({ state: 'visible', timeout: 30_000 });
   await click(panel.getByRole('button', { name: 'Обновить подключения и историю', exact: true }));
+  await waitReady(panel);
   return panel;
+}
+async function waitReady(panel) {
+  const element = await panel.elementHandle();
+  assert.ok(element);
+  try {
+    await panel.page().waitForFunction(
+      (node) => {
+        const refresh = [...node.querySelectorAll('button')].find(
+          (button) => button.textContent.trim() === 'Обновить подключения и историю',
+        );
+        const fieldset = node.querySelector(':scope > fieldset');
+        return node.isConnected && refresh && !refresh.disabled && fieldset && !fieldset.disabled;
+      },
+      element,
+      { timeout: 30_000, polling: 100 },
+    );
+  } finally {
+    await element.dispose();
+  }
 }
 // Native viewport capture, explicitly hidden; freshness still requires visual verification.
 async function capturePng(app, page, file) {
@@ -346,8 +366,33 @@ async function capturePng(app, page, file) {
 }
 // These are ordinary real viewport frames; no stitching or DOM/layout replacement.
 async function captureFrame(app, page, article, file, block) {
-  const geometry = await article.evaluate((element, edge) => {
+  const pendingGeometry = article.evaluate(async (element, edge) => {
     element.scrollIntoView({ block: edge, inline: 'nearest', behavior: 'instant' });
+    let timer,
+      firstFrame,
+      secondFrame,
+      stopped = false;
+    try {
+      await Promise.race([
+        (async () => {
+          await globalThis.document.fonts.ready;
+          if (stopped) return;
+          await new Promise((resolve) => {
+            firstFrame = globalThis.requestAnimationFrame(() => {
+              if (!stopped) secondFrame = globalThis.requestAnimationFrame(resolve);
+            });
+          });
+        })(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('PAINT_READY_TIMEOUT')), 10_000);
+        }),
+      ]);
+    } finally {
+      stopped = true;
+      clearTimeout(timer);
+      if (firstFrame !== undefined) globalThis.cancelAnimationFrame(firstFrame);
+      if (secondFrame !== undefined) globalThis.cancelAnimationFrame(secondFrame);
+    }
     const box = element.getBoundingClientRect();
     const target = { x: box.x, y: box.y, width: box.width, height: box.height };
     const viewport = { width: globalThis.innerWidth, height: globalThis.innerHeight };
@@ -368,6 +413,7 @@ async function captureFrame(app, page, article, file, block) {
       target,
       viewport,
       clip,
+      paintReady: { fonts: true, animationFrames: 2, timeoutMs: 10_000, hostTimeoutMs: 12_000 },
       intersectionArea:
         Math.max(0, Math.min(box.right, clip.right) - Math.max(box.left, clip.left)) *
         Math.max(0, Math.min(box.bottom, clip.bottom) - Math.max(box.top, clip.top)),
@@ -380,6 +426,18 @@ async function captureFrame(app, page, article, file, block) {
         box.bottom <= clip.bottom,
     };
   }, block);
+  // Locator.evaluate uses no execution timeout in the pinned SDK; bound it from Node as well.
+  let deadlineTimer, geometry;
+  try {
+    geometry = await Promise.race([
+      pendingGeometry,
+      new Promise((_, reject) => {
+        deadlineTimer = setTimeout(() => reject(new Error('PAINT_READY_HOST_TIMEOUT')), 12_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(deadlineTimer);
+  }
   if (!(geometry.target.width > 0 && geometry.target.height > 0)) throw new Error('Target has no positive area');
   return { ...(await capturePng(app, page, file)), scrollBlock: block, ...geometry };
 }
@@ -399,6 +457,7 @@ async function inspect(app, page, checked, cycle) {
   await page.waitForFunction((count) => globalThis.document.querySelectorAll('.adapter-history-row').length === count, rows.length);
   const observations = [];
   for (const item of handoff.cases) {
+    await waitReady(panel);
     const row = rows.find((candidate) => candidate.key === item.key);
     const article = panel.locator('.adapter-history-row').filter({
       has: page.locator('p.harness-meta').filter({ hasText: `Ключ ${item.key} ·` }),
@@ -446,7 +505,13 @@ async function inspect(app, page, checked, cycle) {
         JSON.parse(await article.getByLabel(`Точный вход запроса ${item.key}`, { exact: true }).innerText()),
         row.call.input,
       );
-      assert.equal(await article.getByRole('button', { name: 'Разрешить эту отправку', exact: true }).count(), 1);
+      const connection = connections.find((candidate) => candidate.record.connectionId === row.call.connectionId);
+      assert.ok(
+        connection?.record.trusted && !connection.record.revoked && connection.record.revision === row.call.revision,
+        'Ask control needs the trusted exact connection',
+      );
+      for (const name of ['Разрешить эту отправку', 'Отклонить'])
+        assert.equal(await article.getByRole('button', { name, exact: true }).isEnabled(), true, `Ask action enabled: ${name}`);
     }
     if (item.id === 'revoked') {
       const connection = connections.find((candidate) => candidate.record.connectionId === row.call.connectionId);
@@ -682,7 +747,8 @@ async function selfTest() {
   fs.writeFileSync(proofFile, '{"value":"changed"}');
   assert.deepEqual(JSON.parse(bytes.toString('utf8')), { value: 'initial' }, 'Consume the same verified bytes');
   assert.throws(() => unchangedEvidence(evidenceFile(proofFile, bytes), artifact(proofFile)));
-  const captureCalls = [];
+  const captureCalls = [],
+    paintOrder = [];
   const fakePage = { screenshot: () => assert.fail('Playwright page screenshot must not be used') };
   let visible = false,
     empty = false,
@@ -695,6 +761,7 @@ async function selfTest() {
     webContents: {
       isOffscreen: () => offscreen,
       async capturePage(...args) {
+        paintOrder.push('capture');
         captureCalls.push(args);
         return { isEmpty: () => empty, toPNG: () => nativeBytes, getSize: () => ({ width: 800, height: 600 }) };
       },
@@ -711,14 +778,32 @@ async function selfTest() {
       };
     },
   };
-  const dimensions = ['innerWidth', 'innerHeight', 'getComputedStyle'].map((key) => [
-    key,
-    Object.getOwnPropertyDescriptor(globalThis, key),
-  ]);
-  Object.assign(globalThis, { innerWidth: 800, innerHeight: 600, getComputedStyle: () => ({ overflowX: 'hidden', overflowY: 'auto' }) });
+  const dimensions = ['innerWidth', 'innerHeight', 'getComputedStyle', 'document', 'requestAnimationFrame', 'cancelAnimationFrame'].map(
+    (key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)],
+  );
+  Object.assign(globalThis, {
+    innerWidth: 800,
+    innerHeight: 600,
+    getComputedStyle: () => ({ overflowX: 'hidden', overflowY: 'auto' }),
+    document: {
+      fonts: {
+        get ready() {
+          paintOrder.push('fonts');
+          return Promise.resolve();
+        },
+      },
+    },
+    requestAnimationFrame: (callback) =>
+      setImmediate(() => {
+        paintOrder.push('raf');
+        callback(1);
+      }),
+    cancelAnimationFrame: (id) => clearImmediate(id),
+  });
   const fakeElement = {
     parentElement: null,
     scrollIntoView(options) {
+      paintOrder.push('scroll');
       captureCalls.push(options);
     },
     getBoundingClientRect: () => ({ x: 10, y: 30, left: 10, top: 30, right: 410, bottom: 130, width: 400, height: 100 }),
@@ -732,6 +817,7 @@ async function selfTest() {
     assert.equal(frame.fullTargetVisible, true);
     assert.equal(frame.method, 'webContents.capturePage');
     assert.equal(frame.offscreen, true);
+    assert.deepEqual(paintOrder, ['scroll', 'fonts', 'raf', 'raf', 'capture']);
     assert.deepEqual(captureCalls[0], { block: 'start', inline: 'nearest', behavior: 'instant' });
     assert.deepEqual(captureCalls[1], [
       { x: 0, y: 0, width: 0, height: 0 },
