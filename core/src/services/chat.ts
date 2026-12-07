@@ -33,6 +33,16 @@ import { launchPreview, stopPreview } from './preview.js';
 import { chatBrowser, closeChatBrowser } from './chatbrowser.js';
 import { DESIGN_MCP_NAME, designEndpoint } from '../designbridge.js';
 import { getProjectConfig } from './projects.js';
+import type { JobChatReadSelection } from '../model/job-agent-chat.js';
+import type { JobAgentTurnBinding } from './job-agent-turns.js';
+
+// Owner choices are held only until their one actual answer starts. They never become a resumable chat permission.
+const jobReadSelections = new WeakMap<Kernel, Map<string, JobChatReadSelection>>();
+const jobSelections = (k: Kernel) => {
+  let selections = jobReadSelections.get(k);
+  if (!selections) jobReadSelections.set(k, (selections = new Map()));
+  return selections;
+};
 
 /**
  * Чат — обычный разговор с claude или codex вне конвейера: вопросы по проекту и небольшие правки,
@@ -324,6 +334,7 @@ function dirsBlock(dirs: string[]): string {
 
 export async function deleteChat(k: Kernel, id: string): Promise<void> {
   assertCurrentSupportedMemoryRoute(k, must(k, id));
+  k.jobAgentTurns?.revokeChat(id);
   deleted.add(id);
   liveOf(k).delete(id);
   await killGroup(group(id));
@@ -337,6 +348,7 @@ export async function deleteChat(k: Kernel, id: string): Promise<void> {
 
 export async function stopChat(k: Kernel, id: string): Promise<void> {
   assertCurrentSupportedMemoryRoute(k, must(k, id));
+  k.jobAgentTurns?.revokeChat(id);
   await killGroup(group(id));
 }
 
@@ -416,19 +428,30 @@ const saveAttachments = (k: Kernel, id: string, files: { name: string; data: Uin
  * Сообщение человека. Если агент свободен — сразу ход; если отвечает — сообщение встаёт в очередь
  * и уходит следующим ходом (все накопленные — одним). «Прервать и отправить» — это stopChat: ход обрывается, очередь уходит.
  */
-export async function sendChat(k: Kernel, id: string, text: string, files: { name: string; data: Uint8Array }[] = []): Promise<void> {
+export async function sendChat(
+  k: Kernel,
+  id: string,
+  text: string,
+  files: { name: string; data: Uint8Array }[] = [],
+  jobRead?: JobChatReadSelection,
+): Promise<void> {
   if (!text.trim() && !files.length) throw new Error('Пустое сообщение');
   const chat = must(k, id);
   assertCurrentSupportedMemoryRoute(k, chat);
+  if (jobRead && (k.chatBusy.has(id) || chat.agent !== 'codex' || !chat.projectPath || !k.jobAgentTurns))
+    throw new Error('JOB_AGENT_TURN_UNAVAILABLE');
+  const selected = jobRead ? structuredClone(jobRead) : undefined;
   const attachments = saveAttachments(k, id, files);
+  const messageId = crypto.randomUUID();
   chat.messages.push({
-    id: crypto.randomUUID(),
+    id: messageId,
     role: 'user',
     at: new Date().toISOString(),
     text: text.trim(),
     attachments: attachments.length ? attachments : undefined,
     queued: true,
   });
+  if (selected) jobSelections(k).set(messageId, selected);
   if (chat.title === 'Новый чат' && text.trim()) {
     chat.title = text.trim().replace(/\s+/g, ' ').slice(0, 60);
     chat.autoTitle = true;
@@ -587,10 +610,37 @@ async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = f
 
   let res: AgentResult;
   let changed: string[] | undefined;
+  let jobTurn: JobAgentTurnBinding | undefined;
+  const selectedJobs = batch.flatMap((message) => {
+    const selection = jobSelections(k).get(message.id);
+    jobSelections(k).delete(message.id);
+    return selection ? [selection] : [];
+  });
   try {
     const s = k.opts.getSettings();
     // Агент чата мог быть выключен в настройках — отвечает включённый, со своей моделью по умолчанию.
     const agent = enabledAgent(s, chat.agent);
+    if (selectedJobs.length && (compact || selectedJobs.length !== 1 || agent !== 'codex' || !k.jobAgentTurns || !chat.projectPath))
+      throw new Error('JOB_AGENT_TURN_UNAVAILABLE');
+    if (selectedJobs.length) {
+      jobTurn = await k.jobAgentTurns!.begin({
+        chatId: id,
+        answerId: answer.id,
+        projectPath: chat.projectPath!,
+        selection: selectedJobs[0],
+        assertCurrent: () => {
+          assertCurrentSupportedMemoryRoute(k, chat);
+          if (
+            deleted.has(id) ||
+            !k.chatBusy.has(id) ||
+            !answer.pending ||
+            liveOf(k).get(id) !== chat ||
+            chat.messages.filter((message) => message.role === 'assistant' && message.pending).at(-1) !== answer
+          )
+            throw new Error('JOB_AGENT_TURN_UNAVAILABLE');
+        },
+      });
+    }
     const tools = await k.tools([agent]);
     assertCurrentSupportedMemoryRoute(k, chat);
     // Сессия дизайна без проекта работает в папке макета — рядом его картинки.
@@ -639,6 +689,8 @@ async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = f
     // Сессия дизайна: MCP-сервер редактора — адрес подписан на этот ход (по нему отменяются правки хода);
     // сам файл агенту текстом не править — только инструментами, иначе он и редактор затрут друг друга.
     const designUrl = chat.design && !compact ? designEndpoint(chat.id, answer.id, chat.design.file) : null;
+    // The note contains only permitted collections and host-issued opaque operation refs, never the bearer.
+    if (jobTurn) prompt += `\n\n${jobTurn.instructions}`;
     const common = {
       bin: tools[agent],
       cwd,
@@ -721,8 +773,10 @@ async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = f
       if (conv) chat.session = { agent, id: conv };
     } else if (agent === 'codex') {
       let thread = session;
+      jobTurn?.assertCurrent();
       res = await k.codex({
         ...common,
+        ...(jobTurn ? { mcp: [...(common.mcp ?? []), jobTurn.mcp], env: { ...common.env, ...jobTurn.env } } : {}),
         prompt,
         systemPrompt: session ? undefined : sys,
         images,
@@ -768,6 +822,7 @@ async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = f
   } catch (e) {
     res = { ok: false, text: '', usage: emptyUsage(), error: (e as Error).message };
   } finally {
+    jobTurn?.close();
     if (timer) clearTimeout(timer);
   }
 

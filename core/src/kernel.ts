@@ -24,6 +24,7 @@ import { setTraceFile } from './trace.js';
 import type { CoreEvent, FinishReason, PreviewState, ReviewItem, RunFile, StageAttempt, StageId } from './types.js';
 import { AGENT_KINDS, enabledAgents, type AgentKind } from './types.js';
 import { assertJobSourceRunAuthority } from './services/job-source-run.js';
+import type { JobAgentTurns } from './services/job-agent-turns.js';
 
 /** Операции движка, которые нужны стадиям и сервисам; связываются в Orchestrator, чтобы модули не зависели от движка. */
 export interface EngineHooks {
@@ -72,6 +73,8 @@ export class Kernel {
   engine!: EngineHooks;
   /** Private source-task admission, wired by the trusted host. Never accepted through StartRunInput. */
   sourcePackageAuthority?: (run: RunFile, phase?: 'initial-save') => void;
+  /** Private actual-chat turn capability; never supplied through renderer CoreOptions. */
+  jobAgentTurns?: JobAgentTurns;
 
   readonly opts: CoreOptions;
   private memoryRuntime?: MemoryRuntime;
@@ -158,6 +161,7 @@ export class Kernel {
   }
 
   closeMemoryServices(): void {
+    this.jobAgentTurns?.close();
     const instructions = this.instructionService;
     const memory = this.memoryRuntime;
     this.instructionService = undefined;

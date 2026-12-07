@@ -145,6 +145,8 @@ export function codexArgs(
     if (retiredReference(JSON.stringify(m))) continue;
     if (!MCP_NAME.test(m.name)) continue;
     args.push('-c', `mcp_servers.${m.name}.url=${JSON.stringify(m.url)}`);
+    if (m.bearerTokenEnv && /^[A-Z][A-Z0-9_]{0,127}$/.test(m.bearerTokenEnv))
+      args.push('-c', `mcp_servers.${m.name}.bearer_token_env_var=${JSON.stringify(m.bearerTokenEnv)}`);
     for (const tool of m.tools) if (MCP_NAME.test(tool)) args.push('-c', `mcp_servers.${m.name}.tools.${tool}.approval_mode="approve"`);
   }
   // Имя — ключ TOML без кавычек: пропускаем только безопасные.

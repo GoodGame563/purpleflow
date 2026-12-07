@@ -12,6 +12,8 @@ export interface ExtraMcp {
   name: string;
   url: string;
   tools: string[];
+  /** Environment variable NAME only. Its value belongs exclusively to this child process. */
+  bearerTokenEnv?: string;
 }
 
 export interface AgentRunOptions {

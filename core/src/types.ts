@@ -25,6 +25,7 @@ export type {
 } from './model/background.js';
 
 export type { HarnessDocumentInput } from './services/harness-instructions.js';
+export type { JobChatReadSelection, JobChatReadChoice, JobChatReadCatalog } from './model/job-agent-chat.js';
 export { projectHarnessRun, exportHarnessObservation } from './services/harness-observability.js';
 export { harnessExecutionRef, indexHarnessExecutions } from './services/harness-execution-ref.js';
 export type { HarnessObservation, HarnessToolObservation, HarnessRunObservationView } from './services/harness-observability.js';
