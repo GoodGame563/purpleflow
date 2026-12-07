@@ -4,14 +4,23 @@ import vm from 'node:vm';
 import { test } from 'node:test';
 import ts from 'typescript';
 import type { SiteBrief, SiteAutomationApi } from '../../../../../../core/src/model/site-automation.js';
+import type { SiteAutomationTaskView } from '../../../../../../core/src/model/site-automation-owner.js';
+import type { SiteTaskRef } from '../../../../../../core/src/model/site-automation-tasks.js';
 
 type Element = { type: unknown; props: Record<string, unknown> & { children?: unknown } };
-type Props = { projectId: string; api: SiteAutomationApi; onPrepare?: (brief: SiteBrief) => Promise<SiteBrief> };
+type Props = {
+  projectId: string;
+  api: SiteAutomationApi;
+  onPrepare?: (brief: SiteBrief) => Promise<SiteAutomationTaskView>;
+  onLookup?: (ref: SiteTaskRef) => Promise<SiteAutomationTaskView>;
+  onOpenTask?: (ref: SiteTaskRef) => void;
+};
 type EventHandler = (event: { target: { value: string } }) => void;
 function harness(props: Props) {
   const slots: unknown[] = [];
   let cursor = 0;
-  const effects: (() => void)[] = [];
+  const effects: (() => void | (() => void))[] = [];
+  const cleanups: (() => void)[] = [];
   const react = {
     useState(initial: unknown) {
       const index = cursor++;
@@ -31,7 +40,7 @@ function harness(props: Props) {
       const index = cursor++;
       return (slots[index] ??= callback);
     },
-    useEffect(effect: () => void) {
+    useEffect(effect: () => void | (() => void)) {
       const index = cursor++;
       if (!(index in slots)) {
         slots[index] = true;
@@ -60,7 +69,10 @@ function harness(props: Props) {
     cursor = 0;
     const root = exports.SiteAutomationWizard!(props);
     tree = (root.type as (props: unknown) => Element)(root.props);
-    effects.splice(0).forEach((effect) => effect());
+    effects.splice(0).forEach((effect) => {
+      const cleanup = effect();
+      if (cleanup) cleanups.push(cleanup);
+    });
   };
   const findAll = (value: unknown, predicate: (node: Element) => boolean): Element[] => {
     if (Array.isArray(value)) return value.flatMap((item) => findAll(item, predicate));
@@ -76,7 +88,23 @@ function harness(props: Props) {
     await new Promise((resolve) => setImmediate(resolve));
     render();
   };
-  return { render, button, choose, goal, settle };
+  const text = (value: unknown): string =>
+    Array.isArray(value)
+      ? value.map(text).join(' ')
+      : value && typeof value === 'object' && 'props' in value
+        ? text((value as Element).props.children)
+        : typeof value === 'string' || typeof value === 'number'
+          ? String(value)
+          : '';
+  return {
+    render,
+    button,
+    choose,
+    goal,
+    settle,
+    text: () => text(tree),
+    dispose: () => cleanups.splice(0).forEach((cleanup) => cleanup()),
+  };
 }
 const row = (): SiteBrief => ({
   id: 'brief-1',
@@ -90,6 +118,21 @@ const row = (): SiteBrief => ({
   connectionId: null,
   incidentId: null,
   createdAt: '2026-12-06T00:00:00Z',
+});
+const linked = (
+  brief: SiteBrief,
+  state: NonNullable<SiteBrief['task']>['state'] = 'running',
+): Extract<SiteAutomationTaskView, { state: 'linked' }> => ({
+  state: 'linked',
+  ref: { automationId: brief.id, briefRevision: brief.revision, requestKey: 'request-1' },
+  task: { requestKey: 'request-1', runId: 'run-1', state },
+  candidate: null,
+});
+const candidate = () => ({
+  gitSha: 'a'.repeat(40),
+  evidenceHash: 'b'.repeat(64),
+  directory: 'integrations/site',
+  bundleHash: 'c'.repeat(64),
 });
 
 test('opening and saving a brief do not prepare a task; missing host preparation stays disabled', async () => {
@@ -114,7 +157,7 @@ test('opening and saving a brief do not prepare a task; missing host preparation
   assert.equal(view.button('Создать адаптер').disabled, true);
   props.onPrepare = async (input) => {
     prepares++;
-    return input;
+    return linked(input);
   };
   view.render();
   (view.goal().onChange as EventHandler)({ target: { value: 'Сохранить новый текст' } });
@@ -139,7 +182,7 @@ test('refresh with a newer unknown task or failed read invalidates creation whil
     },
     onPrepare: async (brief) => {
       prepares++;
-      return brief;
+      return linked(brief);
     },
   };
   const view = harness(props);
@@ -175,4 +218,317 @@ test('refresh with a newer unknown task or failed read invalidates creation whil
   (view.button('Создать адаптер').onClick as () => void)();
   await view.settle();
   assert.equal(prepares, 0);
+});
+
+test('preparation and explicit lookup keep checked code separate from dirty editable input and pass exact task refs', async () => {
+  const brief = row();
+  let prepares = 0,
+    lookups = 0;
+  const opened: SiteTaskRef[] = [];
+  const props: Props = {
+    projectId: brief.projectId,
+    api: { listSiteAutomations: async () => [brief], saveSiteAutomation: async () => brief },
+    onPrepare: async (value) => {
+      prepares++;
+      assert.deepEqual(JSON.parse(JSON.stringify(value)), brief);
+      return linked(brief);
+    },
+    onLookup: async (ref) => {
+      lookups++;
+      assert.deepEqual(JSON.parse(JSON.stringify(ref)), linked(brief).ref);
+      return { ...linked(brief, 'ready'), candidate: candidate() };
+    },
+    onOpenTask: (ref) => opened.push(ref),
+  };
+  const view = harness(props);
+  view.render();
+  await view.settle();
+  view.choose(brief.id);
+  view.render();
+  assert.equal(prepares, 0);
+  assert.equal(lookups, 0);
+  (view.button('Создать адаптер').onClick as () => void)();
+  await view.settle();
+  assert.equal(prepares, 1);
+  assert.equal(view.button('Создать адаптер').disabled, true);
+  (view.goal().onChange as EventHandler)({ target: { value: 'Несохранённая новая задача' } });
+  view.render();
+  (view.button('Обновить задачу').onClick as () => void)();
+  await view.settle();
+  assert.equal(view.goal().value, 'Несохранённая новая задача');
+  assert.equal(lookups, 1);
+  assert.equal(prepares, 1);
+  assert.match(view.text(), /Проверенный код: Git/);
+  assert.match(view.text(), /не установленный пакет/);
+  assert.match(view.text(), /Проверенного пакета пока нет/);
+  (view.button('Открыть задачу').onClick as () => void)();
+  assert.deepEqual(JSON.parse(JSON.stringify(opened)), [linked(brief).ref]);
+});
+
+test('restart and missing-run lookup retain the assignment and never prepare on refresh', async () => {
+  const brief = { ...row(), task: linked(row(), 'unknown').task };
+  let prepares = 0,
+    lookups = 0;
+  const refs: SiteTaskRef[] = [];
+  const props: Props = {
+    projectId: brief.projectId,
+    api: { listSiteAutomations: async () => [brief], saveSiteAutomation: async () => brief },
+    onPrepare: async () => {
+      prepares++;
+      return linked(brief);
+    },
+    onLookup: async (ref) => {
+      lookups++;
+      refs.push(ref);
+      return { state: 'unknown', reason: 'retained run unavailable' };
+    },
+  };
+  const view = harness(props);
+  view.render();
+  await view.settle();
+  view.choose(brief.id);
+  view.render();
+  assert.equal(lookups, 0);
+  assert.equal(view.button('Создать адаптер').disabled, true);
+  (view.button('Обновить задачу').onClick as () => void)();
+  await view.settle();
+  (view.button('Обновить задачу').onClick as () => void)();
+  await view.settle();
+  (view.button('Создать адаптер').onClick as () => void)();
+  await view.settle();
+  assert.equal(prepares, 0);
+  assert.equal(lookups, 2);
+  assert.deepEqual(JSON.parse(JSON.stringify(refs)), [linked(brief).ref, linked(brief).ref]);
+  assert.match(view.text(), /Назначение request-1/);
+  const reopened = harness(props);
+  reopened.render();
+  await reopened.settle();
+  reopened.choose(brief.id);
+  reopened.render();
+  assert.equal(reopened.button('Создать адаптер').disabled, true);
+  assert.equal(lookups, 2);
+});
+
+test('a late A response after A to B to A cannot publish its candidate', async () => {
+  const a = { ...row(), task: linked(row()).task },
+    b = { ...row(), id: 'brief-2' };
+  let finish!: (value: SiteAutomationTaskView) => void;
+  const props: Props = {
+    projectId: a.projectId,
+    api: { listSiteAutomations: async () => [a, b], saveSiteAutomation: async () => a },
+    onLookup: () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  };
+  const view = harness(props);
+  view.render();
+  await view.settle();
+  view.choose(a.id);
+  view.render();
+  (view.button('Обновить задачу').onClick as () => void)();
+  view.render();
+  view.choose(b.id);
+  view.render();
+  view.choose(a.id);
+  view.render();
+  finish({ ...linked(a, 'ready'), candidate: candidate() });
+  await view.settle();
+  assert.doesNotMatch(view.text(), /Проверенный код: Git/);
+  assert.equal(view.goal().value, a.goal);
+});
+
+test('wrong revision or request responses cannot replace a retained task; unavailable callbacks stay explicit', async () => {
+  for (const change of [{ briefRevision: 2 }, { requestKey: 'other-request' }]) {
+    const brief = { ...row(), task: linked(row()).task };
+    const props: Props = {
+      projectId: brief.projectId,
+      api: { listSiteAutomations: async () => [brief], saveSiteAutomation: async () => brief },
+      onLookup: async () => ({ ...linked(brief, 'ready'), ref: { ...linked(brief).ref, ...change }, candidate: candidate() }),
+    };
+    const view = harness(props);
+    view.render();
+    await view.settle();
+    view.choose(brief.id);
+    view.render();
+    (view.button('Обновить задачу').onClick as () => void)();
+    await view.settle();
+    assert.doesNotMatch(view.text(), /Проверенный код: Git/);
+    assert.match(view.text(), /другой заявке или назначению/);
+    assert.match(view.text(), /Назначение request-1/);
+    props.onLookup = undefined;
+    view.render();
+    assert.equal(view.button('Обновить задачу').disabled, true);
+    assert.match(view.text(), /Сверка задачи в этом окне пока не подключена/);
+    assert.equal(view.button('Открыть задачу').disabled, true);
+    assert.match(view.text(), /Открытие сохранённой задачи в этом окне пока не подключено/);
+  }
+});
+
+test('list refresh preserves dirty input, accepts task overlay without invalidating the saved input, and recovers lost acknowledgement', async () => {
+  let brief = row(),
+    prepares = 0;
+  const props: Props = {
+    projectId: brief.projectId,
+    api: { listSiteAutomations: async () => [brief], saveSiteAutomation: async () => brief },
+    onPrepare: async () => {
+      prepares++;
+      throw Error('private path');
+    },
+    onLookup: async () => linked(brief),
+  };
+  const view = harness(props);
+  view.render();
+  await view.settle();
+  view.choose(brief.id);
+  view.render();
+  (view.button('Создать адаптер').onClick as () => void)();
+  await view.settle();
+  assert.equal(view.button('Создать адаптер').disabled, true);
+  brief = { ...brief, task: linked(brief, 'unknown').task };
+  (view.goal().onChange as EventHandler)({ target: { value: 'Оставить мой ввод' } });
+  view.render();
+  (view.button('Обновить список').onClick as () => void)();
+  await view.settle();
+  assert.equal(view.goal().value, 'Оставить мой ввод');
+  assert.equal(view.button('Обновить задачу').disabled, false);
+  (view.button('Обновить задачу').onClick as () => void)();
+  await view.settle();
+  assert.equal(prepares, 1);
+  assert.match(view.text(), /Назначение request-1/);
+  assert.doesNotMatch(view.text(), /Выбранная версия не подтверждена/);
+});
+
+test('safe IPC CONFLICT and unknown postcommit failure preserve dirty input and require a refreshed version', async () => {
+  for (const failure of [Error('CONFLICT'), Error('private filesystem path')]) {
+    const brief = row();
+    const props: Props = {
+      projectId: brief.projectId,
+      api: {
+        listSiteAutomations: async () => [brief],
+        saveSiteAutomation: async () => {
+          throw failure;
+        },
+      },
+    };
+    const view = harness(props);
+    view.render();
+    await view.settle();
+    view.choose(brief.id);
+    view.render();
+    (view.goal().onChange as EventHandler)({ target: { value: 'Сохранить текст' } });
+    view.render();
+    (view.button('Сохранить заявку').onClick as () => void)();
+    await view.settle();
+    assert.equal(view.goal().value, 'Сохранить текст');
+    assert.equal(view.button('Сохранить заявку').disabled, true);
+    assert.match(view.text(), failure.message === 'CONFLICT' ? /Заявка изменилась/ : /Сохранение не подтверждено/);
+    assert.doesNotMatch(view.text(), /private filesystem path|Заявка не сохранена/);
+  }
+});
+
+test('preparation uses the saved input and a delayed task result cannot overwrite edits typed while it was pending', async () => {
+  const brief = row();
+  let finish!: (value: SiteAutomationTaskView) => void;
+  let submitted: SiteBrief | undefined;
+  const props: Props = {
+    projectId: brief.projectId,
+    api: { listSiteAutomations: async () => [brief], saveSiteAutomation: async () => brief },
+    onPrepare: (value) => {
+      submitted = value;
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    },
+  };
+  const view = harness(props);
+  view.render();
+  await view.settle();
+  view.choose(brief.id);
+  view.render();
+  (view.button('Создать адаптер').onClick as () => void)();
+  view.render();
+  (view.goal().onChange as EventHandler)({ target: { value: 'Мой новый черновик' } });
+  view.render();
+  finish(linked(brief));
+  await view.settle();
+  assert.equal(submitted?.goal, brief.goal);
+  assert.equal(view.goal().value, 'Мой новый черновик');
+  assert.match(view.text(), /Назначение request-1/);
+  assert.equal(view.button('Создать адаптер').disabled, true);
+});
+
+test('old action closures, changed project and an unmounted request cannot prepare or publish under a new selection', async () => {
+  const a = row(),
+    b = { ...row(), id: 'brief-2' };
+  let prepares = 0;
+  const props: Props = {
+    projectId: a.projectId,
+    api: { listSiteAutomations: async () => [a, b], saveSiteAutomation: async () => a },
+    onPrepare: async () => {
+      prepares++;
+      return linked(a);
+    },
+  };
+  const view = harness(props);
+  view.render();
+  await view.settle();
+  view.choose(a.id);
+  view.render();
+  const stale = view.button('Создать адаптер').onClick as () => void;
+  view.choose(b.id);
+  view.render();
+  view.choose(a.id);
+  view.render();
+  stale();
+  await view.settle();
+  assert.equal(prepares, 0);
+  let finish!: (value: SiteAutomationTaskView) => void;
+  props.onPrepare = () =>
+    new Promise((resolve) => {
+      finish = resolve;
+    });
+  view.render();
+  (view.button('Создать адаптер').onClick as () => void)();
+  view.render();
+  view.dispose();
+  finish({ ...linked(a, 'ready'), candidate: candidate() });
+  await view.settle();
+  assert.doesNotMatch(view.text(), /Проверенный код: Git/);
+  const foreign = harness({ ...props, projectId: 'project-b' });
+  foreign.render();
+  await foreign.settle();
+  assert.match(foreign.text(), /Не удалось открыть заявки сайта/);
+  foreign.choose(a.id);
+  foreign.render();
+  assert.equal(foreign.button('Создать адаптер').disabled, true);
+});
+
+test('read refresh during a pending task invalidates its old result while preserving both selection and dirty text', async () => {
+  const brief = { ...row(), task: linked(row()).task };
+  let finish!: (value: SiteAutomationTaskView) => void;
+  const props: Props = {
+    projectId: brief.projectId,
+    api: { listSiteAutomations: async () => [brief], saveSiteAutomation: async () => brief },
+    onLookup: () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  };
+  const view = harness(props);
+  view.render();
+  await view.settle();
+  view.choose(brief.id);
+  view.render();
+  (view.button('Обновить задачу').onClick as () => void)();
+  view.render();
+  (view.goal().onChange as EventHandler)({ target: { value: 'Не стирать' } });
+  view.render();
+  (view.button('Обновить список').onClick as () => void)();
+  await view.settle();
+  finish({ ...linked(brief, 'ready'), candidate: candidate() });
+  await view.settle();
+  assert.equal(view.goal().value, 'Не стирать');
+  assert.doesNotMatch(view.text(), /Проверенный код: Git/);
+  assert.equal(view.button('Создать адаптер').disabled, true);
 });
