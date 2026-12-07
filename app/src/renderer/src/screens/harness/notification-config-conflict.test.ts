@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 import ts from 'typescript';
+import type { ParticipationRequestRef } from '@purpleflow/core';
 
 type Node = { type: unknown; props: Record<string, unknown> };
 const text = (value: unknown): string =>
@@ -101,7 +102,7 @@ function mount() {
         config: { ...server },
         requests: [
           {
-            ref: { id: 'retained-request', version: 1 },
+            ref: { id: 'retained-request', project: 'local-test', version: 1, sourceSeq: 1, bindingDigest: 'a'.repeat(64) },
             state: 'open',
             source: { kind: 'graph', id: 'retained-source' },
             blocker: { reason: 'ask', link: null },
@@ -117,7 +118,13 @@ function mount() {
       return { ...server };
     },
   };
-  const props = { project: 'local-test', api, connections: [], openRequest: async () => {} };
+  const props = {
+    project: 'local-test',
+    api,
+    connections: [],
+    openRequest: async () => {},
+    focusRequest: undefined as ParticipationRequestRef | undefined,
+  };
   const render = () => {
     cursor = 0;
     return exports.Notifications(props);
@@ -182,6 +189,30 @@ function mount() {
     },
   };
 }
+
+test('a center-only target focuses its exact row after the asynchronous first view, once across later polls', async (t) => {
+  const f = mount();
+  t.after(() => f.dispose());
+  f.props.focusRequest = { id: 'retained-request', project: 'local-test', version: 1, sourceSeq: 1, bindingDigest: 'a'.repeat(64) };
+  let scrolls = 0;
+  const attach = () => {
+    for (const node of nodes(f.render(), (node) => node.props.id === 'harness-request-retained-request'))
+      (node.props.ref as (element: unknown) => void)({ scrollIntoView: () => scrolls++ });
+  };
+  f.start();
+  attach();
+  assert.equal(scrolls, 0);
+  await f.tick();
+  attach();
+  assert.equal(scrolls, 1);
+  f.poll();
+  await f.tick();
+  attach();
+  assert.equal(scrolls, 1);
+  f.props.focusRequest = { ...f.props.focusRequest, version: 2 };
+  attach();
+  assert.equal(scrolls, 1);
+});
 
 test('real notification form preserves a dirty draft and recovers a revision conflict through explicit rebase or reload', async (t) => {
   const f = mount(),

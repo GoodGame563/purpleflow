@@ -24,11 +24,13 @@ export function Notifications({
   api,
   connections,
   openRequest,
+  focusRequest,
 }: {
   project: string;
   api: HarnessNotificationsApi;
   connections: { id: string; name: string }[];
   openRequest(ref: ParticipationRequestRef): Promise<void>;
+  focusRequest?: ParticipationRequestRef;
 }) {
   const [view, setView] = useState<HarnessNotificationView | null>(null);
   const [draft, setDraft] = useState<HarnessNotificationConfig | null>(null);
@@ -39,6 +41,7 @@ export function Notifications({
   const pending = useRef<number | null>(null);
   const edited = useRef(false);
   const mutationError = useRef(false);
+  const completedFocus = useRef<ParticipationRequestRef | null>(null);
   const currentProject = useRef(project);
   currentProject.current = project;
   useEffect(() => {
@@ -260,7 +263,25 @@ export function Notifications({
           {!view.requests.length && <p className="harness-meta">Запросов участия пока нет.</p>}
           <ol className="harness-timeline">
             {view.requests.map((request) => (
-              <li key={request.ref.id} id={`harness-request-${request.ref.id}`}>
+              <li
+                key={request.ref.id}
+                id={`harness-request-${request.ref.id}`}
+                ref={(element) => {
+                  if (
+                    element &&
+                    focusRequest &&
+                    completedFocus.current !== focusRequest &&
+                    request.ref.id === focusRequest.id &&
+                    request.ref.project === focusRequest.project &&
+                    request.ref.version === focusRequest.version &&
+                    request.ref.sourceSeq === focusRequest.sourceSeq &&
+                    request.ref.bindingDigest === focusRequest.bindingDigest
+                  ) {
+                    element.scrollIntoView?.({ block: 'center' });
+                    completedFocus.current = focusRequest;
+                  }
+                }}
+              >
                 <div>
                   Запрос {request.ref.id} · версия {request.ref.version} · {request.state}
                 </div>

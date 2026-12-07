@@ -434,14 +434,7 @@ export function HarnessScreen({
   }, [target, navigation, project, busy]);
   useEffect(() => {
     if (!notificationTarget || completedNotificationFocus.current === notificationTarget) return;
-    if (!('runId' in notificationTarget)) {
-      const element = document.getElementById(`harness-request-${notificationTarget.request.id}`);
-      if (element) {
-        element.scrollIntoView?.({ block: 'center' });
-        completedNotificationFocus.current = notificationTarget;
-      }
-      return;
-    }
+    if (!('runId' in notificationTarget)) return;
     if (!run || run.id !== notificationTarget.runId || !selectionConfirmed) return;
     const attempt = run.attempts.find((item) => item.cycle === notificationTarget.cycle);
     const refs = indexHarnessExecutions(run);
@@ -959,7 +952,13 @@ export function HarnessScreen({
             />
           )}
           {project && (
-            <Notifications project={project} api={bridge.core} connections={notificationConnections} openRequest={openNotification} />
+            <Notifications
+              project={project}
+              api={bridge.core}
+              connections={notificationConnections}
+              openRequest={openNotification}
+              focusRequest={notificationTarget && !('runId' in notificationTarget) ? notificationTarget.request : undefined}
+            />
           )}
           {project && (
             <Schedules
