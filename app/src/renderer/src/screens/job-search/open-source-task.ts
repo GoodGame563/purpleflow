@@ -30,6 +30,7 @@ export async function resolveJobSourceTask(
       !run ||
       run.id !== target.id ||
       !identity ||
+      identity.version !== 1 ||
       identity.projectId !== projectId ||
       identity.source.id !== original.source.id ||
       identity.source.version !== original.source.version ||

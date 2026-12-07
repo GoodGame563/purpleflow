@@ -6,7 +6,7 @@ import { resolveJobSourceTask } from './open-source-task';
 
 const target = { kind: 'harness' as const, id: 'retained-task' };
 function fixture() {
-  const identity = { projectId: 'project-a', source: { id: 'source-a', version: 1 }, requestKey: 'original-request' };
+  const identity = { version: 1, projectId: 'project-a', source: { id: 'source-a', version: 1 }, requestKey: 'original-request' };
   const item = { source: identity.source, taskRef: target, taskPreparation: { requestKey: identity.requestKey } };
   const view = { projectId: identity.projectId, sourceWorkspaceView: { sources: [item] } } as unknown as JobWorkspaceView;
   const run = { id: target.id, sourcePackage: identity } as unknown as RunFile;
@@ -78,4 +78,15 @@ test('late retained-link removal refuses publication and raw backend paths stay 
   });
   assert.equal(denied.state, 'unavailable');
   assert.equal(JSON.stringify(denied).includes('PRIVATE_'), false);
+});
+test('a site assignment cannot be opened through a job-source link, even with matching extra job fields', async () => {
+  const f = fixture();
+  f.run.sourcePackage = {
+    ...f.run.sourcePackage!,
+    version: 2,
+    kind: 'site-automation',
+    automationId: 'site-task',
+    purpose: 'create',
+  } as unknown as NonNullable<RunFile['sourcePackage']>;
+  assert.equal((await resolveJobSourceTask('project-a', target, f.api)).state, 'unavailable');
 });
