@@ -280,6 +280,64 @@ test('repair cycles accept the maximum safe positive integer and reject invalid 
   assert.equal(verified, 1);
 });
 
+test('repair activation publishes its owned full input after caller edits across verification await', async (t) => {
+  for (const mutation of ['fraction', 'different-cycle', 'all-fields'] as const) {
+    await t.test(mutation, async (subtest) => {
+      let verified!: RepairRef,
+        start!: () => void,
+        resume!: () => void,
+        calls = 0;
+      const entered = new Promise<void>((resolve) => {
+          start = resolve;
+        }),
+        paused = new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+      const f = fixture(subtest, {
+        async verify(_mandate, ref) {
+          calls++;
+          verified = structuredClone(ref);
+          start();
+          await paused;
+        },
+        async probe(_receipt, target) {
+          return probeResult(target, 'passed');
+        },
+      });
+      await f.port.grant(owner, 'preview-input');
+      const form: RepairRef = { ...structuredClone(f.ref), cycle: 7 },
+        submitted = structuredClone(form);
+      const pending = f.port.activate(form);
+      await entered;
+      if (mutation === 'all-fields') {
+        form.mandateId = 'other-mandate';
+        form.seq = 99;
+        form.incidentId = 'other-incident';
+        form.evidenceId = 'other-evidence';
+        form.base.revision = 'other-base';
+        form.base.digest = 'other-base-digest';
+        form.candidate.revision = 'unverified-candidate';
+        form.candidate.digest = 'unverified-digest';
+      }
+      form.cycle = mutation === 'fraction' ? 7.5 : 8;
+      resume();
+      const receipt = await pending;
+      assert.deepEqual(verified, submitted);
+      assert.deepEqual(receipt.ref, submitted);
+      const record = new AdapterConnectionStore(f.profile).read(connectionId);
+      assert.deepEqual((record.repair as unknown as { receipts: { ref: RepairRef }[] }).receipts[0].ref, submitted);
+      assert.equal(record.digest, submitted.candidate.digest);
+      const reopened = new FileRepairTrust(f.profile, f.ports);
+      assert.deepEqual(await reopened.lookup(submitted.incidentId, 7), receipt);
+      assert.equal(await reopened.lookup(submitted.incidentId, 8), null);
+      assert.deepEqual(await reopened.activate(submitted), receipt);
+      assert.equal(calls, 1);
+      assert.equal((await reopened.finish(receipt.id, 'owned-input-probe')).state, 'active');
+      assert.deepEqual((await reopened.current(submitted.mandateId))?.head, submitted.candidate);
+    });
+  }
+});
+
 test('repair commit rejects project and vault epochs changed after the final async snapshot', async (t) => {
   for (const phase of ['activate', 'finish'] as const) {
     for (const source of ['project', 'vault'] as const) {

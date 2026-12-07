@@ -559,8 +559,9 @@ export class FileRepairTrust implements RepairTrust {
     });
   }
 
-  async activate(ref: RepairRef): Promise<RepairReceipt> {
+  async activate(submitted: RepairRef): Promise<RepairReceipt> {
     this.assertMutationEntry();
+    const ref = structuredClone(submitted);
     this.getCommitAuthority();
     if (!this.ports.verifier) throw new RepairTrustError('REPAIR_UNAVAILABLE');
     const id = this.scanConnectionIds().find((connectionId) => this.read(connectionId)?.mandate?.id === ref.mandateId);
