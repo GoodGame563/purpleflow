@@ -566,6 +566,7 @@ async function main() {
     events(await checkpoint('crash-recovered', dropped, { execute: 1, effect: 1, started: 1, status: 1 }, 'succeeded'));
     const unavailable = await submit('unavailable', 'status-unavailable');
     await act(unavailable, 'approve');
+    await restart();
     await waitFor(
       () => row(unavailable),
       (value) => value.state === 'unknown',
@@ -577,6 +578,7 @@ async function main() {
     await checkpoint('no-status-recovered', noStatus, { execute: 1, effect: 1, started: 1, status: 0 }, 'unknown');
     const revoked = await submit('revoked', 'pending', 'reply', states.revokedConnection);
     await act(revoked, 'approve');
+    await restart();
     await waitFor(
       () => row(revoked),
       (value) =>
