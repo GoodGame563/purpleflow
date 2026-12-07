@@ -11,7 +11,7 @@ import { createLocalOwnerPort } from './windows-receipts.js';
 import type { BackgroundSnapshot } from './model/background.js';
 
 // Synthetic owned-stop receipts exercise journal/lookup binding only; no native helper is run here.
-test('schema7 abandoned unfinished pass retains committed cursor and records through resume and reopen', (t) => {
+test('schema8 abandoned unfinished pass retains committed cursor and records through resume and reopen', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'background-abandon-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   let journal = new SqliteBackgroundJournal(dir);
@@ -22,7 +22,7 @@ test('schema7 abandoned unfinished pass retains committed cursor and records thr
   journal = new SqliteBackgroundJournal(dir);
   const db = new DatabaseSync(path.join(dir, 'background.sqlite'));
   try {
-    assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 7);
+    assert.equal(db.prepare('PRAGMA user_version').get()?.user_version, 8);
     const body = {
       project: 'C:/synthetic/abandon-project',
       request: 'Synthetic journal fixture',
@@ -139,7 +139,7 @@ test('schema7 abandoned unfinished pass retains committed cursor and records thr
   }
 });
 
-test('schema7 missing abandonment table fails closed without repairing or changing profile bytes', (t) => {
+test('schema8 missing abandonment table fails closed without repairing or changing profile bytes', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'background-abandon-missing-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   new SqliteBackgroundJournal(dir).close();
@@ -152,7 +152,7 @@ test('schema7 missing abandonment table fails closed without repairing or changi
   assert.deepEqual(fs.readFileSync(file), before);
 });
 
-test('schema7 current import requires its exact stream head, missing or foreign head stays corrupt', (t) => {
+test('schema8 current import requires its exact stream head, missing or foreign head stays corrupt', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'background-head-corrupt-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const j = new SqliteBackgroundJournal(dir);

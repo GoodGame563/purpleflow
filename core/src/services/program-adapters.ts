@@ -17,6 +17,7 @@ import type { HarnessAdapterExecution, HarnessAdapterPort, HarnessOwnedAdapterRe
 import type { AdapterSecretInput, AdapterSecretPort, AdapterSecretScope, AdapterSecretView } from '../model/adapter-secrets.js';
 import { AdapterPolicyStore } from '../adapters/policy.js';
 import type { AdapterControlProbe } from '../adapters/control-probe.js';
+import type { HarnessWindowsEnvelope } from '../model/harness-owner.js';
 
 const hash = (value: Json) => createHash('sha256').update(canonical(value)).digest('hex');
 const samePath = (a: string, b: string) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
@@ -39,6 +40,7 @@ export class ProgramAdapters {
   private readonly connections: AdapterConnectionStore;
   private readonly operations: AdapterService;
   private readonly registrations: string;
+  private readonly notificationCalls = new Map<string, { binding: string; admit(): void }>();
   private readonly stageCalls = new Map<
     string,
     {
@@ -82,6 +84,21 @@ export class ProgramAdapters {
           this.assertStageBinding(ctx, call!.binding);
           call!.admission(dispatch!.key, dispatch!.method);
         }
+        if (ctx.source === 'schedule' && ctx.principalId.startsWith('harness-notifications:')) {
+          const call = this.notificationCalls.get(ctx.principalId);
+          const currentBinding = {
+            connectionId: binding.connectionId,
+            revision: binding.revision,
+            operation: binding.operation,
+            input: binding.input,
+          };
+          if (!call || call.binding !== canonical(currentBinding)) fail('NOTIFICATION_ADAPTER_UNAVAILABLE');
+          const admitted = call!.admit() as unknown;
+          if (admitted !== undefined) {
+            void Promise.resolve(admitted).catch(() => undefined);
+            fail('NOTIFICATION_ADAPTER_UNAVAILABLE');
+          }
+        }
       },
       invoke: transport,
       ownedInvocation: (ctx, _binding, method) =>
@@ -113,6 +130,91 @@ export class ProgramAdapters {
   private context(projectPath: string): AdapterContext {
     const { project } = this.project(projectPath);
     return { project: project.projectId, source: 'owner', principalId: 'owner' };
+  }
+
+  private notificationBinding(projectPath: string, connectionId: string, input: HarnessWindowsEnvelope) {
+    if (
+      !input ||
+      Object.keys(input).sort().join(',') !== 'requestId,requestVersion,text' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(input.requestId) ||
+      !Number.isSafeInteger(input.requestVersion) ||
+      input.requestVersion < 1 ||
+      input.text !== 'Harness: требуется ваше участие. Откройте центр запросов.'
+    )
+      return fail('NOTIFICATION_ADAPTER_UNAVAILABLE');
+    const { project } = this.project(projectPath);
+    const record = this.connections.read(connectionId);
+    const ctx: AdapterContext = { project: project.projectId, source: 'schedule', principalId: 'harness-notifications' };
+    const binding: AdapterBinding = { connectionId, revision: record.revision, operation: 'notify', input };
+    const connection = this.resolve(ctx, binding);
+    const operation = connection.preview.manifest.operations.find((item) => item.id === binding.operation);
+    if (!operation) return fail('NOTIFICATION_ADAPTER_UNAVAILABLE');
+    if (
+      operation.access !== 'write' ||
+      operation.capability !== 'generic.notify' ||
+      !['https://api.telegram.org', 'https://api.telegram.org/'].includes(record.destination) ||
+      operation.secrets.execute.slice().sort().join(',') !== 'botToken,chatId' ||
+      operation.secrets.preflight.length !== 0 ||
+      operation.secrets.status.length !== 0 ||
+      operation.status ||
+      operation.idempotency !== 'none' ||
+      operation.retry.limit !== 0
+    )
+      fail('NOTIFICATION_ADAPTER_UNAVAILABLE');
+    verifyInstalledPackage(connection.preview);
+    const decision = new AdapterPolicyStore(this.ports.dataDir).evaluate(
+      ctx.project,
+      connection.rights,
+      {
+        connectionId,
+        revision: record.revision,
+        operation: operation.id,
+        capability: operation.capability,
+        destination: record.destination,
+      },
+      undefined,
+      input,
+    );
+    if (!decision.allowed || decision.mode !== 'automatic') fail('NOTIFICATION_ADAPTER_UNAVAILABLE');
+    return { ctx, binding };
+  }
+
+  /** Metadata/rights only; no native preflight, credentials resolution or notification dispatch. */
+  notificationReady(projectPath: string, connectionId: string): boolean {
+    try {
+      this.notificationBinding(projectPath, connectionId, {
+        requestId: 'notification-readiness',
+        requestVersion: 1,
+        text: 'Harness: требуется ваше участие. Откройте центр запросов.',
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Fixed notification via the existing protected 05 connection, policy and journal. */
+  async sendNotification(projectPath: string, connectionId: string, input: HarnessWindowsEnvelope, intent: string, admit: () => void) {
+    const { ctx, binding } = this.notificationBinding(projectPath, connectionId, input);
+    ctx.principalId = `harness-notifications:${randomUUID()}`;
+    this.notificationCalls.set(ctx.principalId, { binding: canonical(binding as unknown as Json), admit });
+    try {
+      const row = await this.operations.submit(ctx, { ...binding, intent });
+      if (row.state === 'succeeded') {
+        const output = row.output;
+        return output &&
+          typeof output === 'object' &&
+          !Array.isArray(output) &&
+          Object.keys(output).join(',') === 'accepted' &&
+          output.accepted === true
+          ? ('delivered' as const)
+          : ('unknown' as const);
+      }
+      if (['dispatching', 'pending', 'unknown'].includes(row.state)) return 'unknown' as const;
+      return 'failed' as const;
+    } finally {
+      this.notificationCalls.delete(ctx.principalId);
+    }
   }
 
   private metadata(record: AdapterConnectionRecord): AdapterPreview {
@@ -648,6 +750,12 @@ export class ProgramAdapters {
     // Always check project ownership even for actions that do not send anything.
     const row = await this.operations.get(ctx, key);
     if (row.context.source === 'stage' && action !== 'stop') fail('ADAPTER_STAGE_ACTION_UNAVAILABLE');
+    if (
+      row.context.source === 'schedule' &&
+      row.context.principalId.startsWith('harness-notifications:') &&
+      ['approve', 'retry'].includes(action)
+    )
+      fail('NOTIFICATION_ADAPTER_ACTION_UNAVAILABLE');
     if (action === 'approve' || action === 'deny') return this.operations.decide(ctx, key, seq, action === 'approve');
     if (action === 'reconcile') return this.operations.reconcile(ctx, key);
     if (action === 'retry') return this.operations.retry(ctx, key, seq);

@@ -1,0 +1,32 @@
+import type { SiteRequestedOperation } from './site-automation.js';
+
+/** Private retained input. Runtime state and operation authority are not part of this document. */
+export interface SiteTaskInput {
+  readonly version: 1;
+  readonly projectId: string;
+  readonly automationId: string;
+  readonly briefRevision: number;
+  readonly url: string;
+  readonly goal: string;
+  readonly operations: readonly Readonly<SiteRequestedOperation>[];
+}
+/** Host-only assignment. The renderer cannot choose a run, authority hash or request key. */
+export interface SiteTaskIdentity {
+  readonly version: 2;
+  readonly kind: 'site-automation';
+  readonly projectId: string;
+  readonly automationId: string;
+  readonly briefRevision: number;
+  readonly purpose: 'create';
+  readonly requestKey: string;
+  readonly requestHash: string;
+  readonly authorityHash: string;
+}
+export interface SiteTaskClaim {
+  readonly version: 1;
+  readonly input: SiteTaskInput;
+  readonly inputHash: string;
+  readonly assignedRunId: string;
+  readonly identity: SiteTaskIdentity;
+}
+export type SiteTaskRef = Readonly<{ automationId: string; briefRevision: number; requestKey: string }>;

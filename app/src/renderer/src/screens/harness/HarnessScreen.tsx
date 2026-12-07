@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
-import type { HarnessEdge, HarnessEvidence, HarnessRun, InstructionProjection, ProjectListItem } from '@purpleflow/core';
+import {
+  indexHarnessExecutions,
+  type HarnessEdge,
+  type HarnessEvidence,
+  type HarnessRun,
+  type HarnessNotificationTarget,
+  type ParticipationRequestRef,
+  type InstructionProjection,
+  type ProjectListItem,
+} from '@purpleflow/core';
 import { ArrowDown, ArrowUp, FolderOpen, Plus, Play, Save, Trash2, Workflow } from 'lucide-react';
 import { Button, Empty, Field, Input, TextArea, Topbar } from '../../components/ui';
 import { Select } from '../../components/Dropdown';
@@ -22,10 +31,22 @@ import { RunDetails, STATUS, runStatus } from './RunDetails';
 import { InstructionDocuments, InstructionSelection, InstructionView } from './Instructions';
 import { Schedules } from './Schedules';
 import { ProgramAdapters } from './ProgramAdapters';
+import { Notifications } from './Notifications';
+import { ObservationHistoryFilters } from './ObservationHistoryFilters';
+import { emptyObservationFilter, filterObservedRuns } from './observation-history';
+import { openNotificationReference } from './notification-navigation';
 import { prepareScheduleNavigation } from './schedule-navigation';
 import { HarnessOperations, hasUnlimitedCycles, isOrdinaryRun, type HarnessOperation, type HarnessRequest } from './operations';
 
-export function HarnessScreen({ initialProject }: { initialProject?: string }) {
+export function HarnessScreen({
+  initialProject,
+  target,
+  navigation,
+}: {
+  initialProject?: string;
+  target?: HarnessNotificationTarget;
+  navigation?: number;
+}) {
   const [project, setProject] = useState(initialProject ?? '');
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
   const [draft, setDraft] = useState<WorkflowDraft | null>(null);
@@ -33,6 +54,11 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
   const [stageId, setStageId] = useState('');
   const [request, setRequest] = useState('');
   const [runs, setRuns] = useState<HarnessRun[] | null>(null);
+  const [historyFilter, setHistoryFilter] = useState(emptyObservationFilter);
+  const [notificationConnections, setNotificationConnections] = useState<{ id: string; name: string }[]>([]);
+  const [notificationTarget, setNotificationTarget] = useState<HarnessNotificationTarget | null>(null);
+  const completedNotificationFocus = useRef<HarnessNotificationTarget | null>(null);
+  const incomingNavigation = useRef<unknown>(null);
   const [producerIds, setProducerIds] = useState<string[]>([]);
   useEffect(() => setProducerIds([]), [project]);
   const [producerRuns, setProducerRuns] = useState<{ project: string; items: HarnessRun[] }>({ project: '', items: [] });
@@ -336,9 +362,9 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     };
   };
   const chooseProject = (path: string) => {
-    if (operations.current.busy) return;
-    if (path === project) return;
-    if (dirty && !window.confirm('В сценарии есть несохранённые изменения. Открыть другой проект и отбросить их?')) return;
+    if (operations.current.busy) return false;
+    if (path === project) return true;
+    if (dirty && !window.confirm('В сценарии есть несохранённые изменения. Открыть другой проект и отбросить их?')) return false;
     operations.current.selectProject(path);
     setSelectionEpoch(operations.current.selectedGeneration);
     setRunId('');
@@ -348,7 +374,96 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
     setPollError('');
     setRequest('');
     setProject(path);
+    setHistoryFilter(emptyObservationFilter());
+    setNotificationTarget(null);
     redrawAuthority();
+    return true;
+  };
+  useEffect(() => {
+    let active = true;
+    setNotificationConnections([]);
+    if (project)
+      void bridge.core
+        .listProgramAdapters(project)
+        .then((view) => {
+          if (active)
+            setNotificationConnections(
+              view
+                .filter(
+                  (item) =>
+                    !item.record.revoked &&
+                    item.record.trusted &&
+                    item.manifest.operations.some(
+                      (operation) => operation.id === 'notify' && operation.access === 'write' && operation.capability === 'generic.notify',
+                    ),
+                )
+                .map((item) => ({
+                  id: item.record.connectionId,
+                  name: `${item.manifest.title} (${item.record.connectionId.slice(0, 8)})`,
+                })),
+            );
+        })
+        .catch(() => {
+          /* An unavailable connection stays unconfigured; no secret or implicit grant is created. */
+        });
+    return () => {
+      active = false;
+    };
+  }, [project, historyReload]);
+  useEffect(() => {
+    if (!target || incomingNavigation.current === target || busy) return;
+    incomingNavigation.current = target;
+    if (!chooseProject(target.projectPath)) {
+      setNotice('Переход к запросу отменён; текущий черновик сохранён.');
+      return;
+    }
+    if (project !== target.projectPath) {
+      incomingNavigation.current = null;
+      return;
+    }
+    setNotificationTarget(target);
+    if (!('runId' in target)) return;
+    operations.current.selectRun(target.runId, true);
+    setSelectionEpoch(operations.current.selectedGeneration);
+    setRunId(target.runId);
+    setRun(null);
+    setPollError('');
+    redrawAuthority();
+    // The target is a main/Core-authorized reference. Project changes still use the existing dirty-draft guard.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target, navigation, project, busy]);
+  useEffect(() => {
+    if (!notificationTarget || completedNotificationFocus.current === notificationTarget) return;
+    if (!('runId' in notificationTarget)) return;
+    if (!run || run.id !== notificationTarget.runId || !selectionConfirmed) return;
+    const attempt = run.attempts.find((item) => item.cycle === notificationTarget.cycle);
+    const refs = indexHarnessExecutions(run);
+    const index = attempt?.stages.findIndex((_row, index) => refs.get(attempt.cycle, index) === notificationTarget.executionId) ?? -1;
+    if (index >= 0) {
+      const element = document.getElementById(`harness-stage-${run.id}-${notificationTarget.cycle}-${index}`);
+      if (element) {
+        element.scrollIntoView?.({ block: 'center' });
+        completedNotificationFocus.current = notificationTarget;
+      }
+    }
+  }, [notificationTarget, run, selectionConfirmed]);
+  const openNotification = async (ref: ParticipationRequestRef) => {
+    await openNotificationReference({
+      operations: operations.current,
+      selection: operations.current.selectionRef(),
+      ref,
+      api: bridge.core,
+      mounted: () => mounted.current,
+      commit: (generation, next) => {
+        setNotificationTarget(next);
+        if (!('runId' in next)) return;
+        setSelectionEpoch(generation);
+        setRunId(next.runId);
+        setRun(null);
+        setPollError('');
+        redrawAuthority();
+      },
+    });
   };
   const pickProject = async () => {
     try {
@@ -837,6 +952,15 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
             />
           )}
           {project && (
+            <Notifications
+              project={project}
+              api={bridge.core}
+              connections={notificationConnections}
+              openRequest={openNotification}
+              focusRequest={notificationTarget && !('runId' in notificationTarget) ? notificationTarget.request : undefined}
+            />
+          )}
+          {project && (
             <Schedules
               project={project}
               api={bridge.core}
@@ -906,6 +1030,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                   ))}
                 </fieldset>
               )}
+              {runs && <ObservationHistoryFilters runs={runs} value={historyFilter} onChange={setHistoryFilter} />}
               <div className="harness-history-layout">
                 <div>
                   {!runs ? (
@@ -914,7 +1039,7 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                     <p className="harness-note">Прогонов пока нет. Настройте этапы и запустите задачу</p>
                   ) : (
                     <div className="harness-run-list" aria-label="Прогоны">
-                      {runs.map((item) => (
+                      {filterObservedRuns(runs, historyFilter).map((item) => (
                         <button
                           key={item.id}
                           className={`harness-run-choice ${runId === item.id ? 'is-on' : ''}`}
@@ -954,6 +1079,10 @@ export function HarnessScreen({ initialProject }: { initialProject?: string }) {
                     selectionReady={selectionConfirmed}
                     submit={submit}
                     answerInstruction={answerInstruction}
+                    openArtifact={async (cycle, executionId, artifactIndex) => {
+                      if (!operations.current.isSelectionConfirmed(run.id)) throw new Error('Сначала проверьте выбранный прогон');
+                      await bridge.revealHarnessArtifact(run.id, cycle, executionId, artifactIndex);
+                    }}
                     stop={() =>
                       void action(async (operation) => {
                         if (!operations.current.isCurrent(operation, true)) throw new Error('Выбор прогона изменился');

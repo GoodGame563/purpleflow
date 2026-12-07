@@ -4,6 +4,7 @@ import type { BackgroundDesktopStatus } from './background';
 export type { BackgroundDesktopStatus, BackgroundLoginStatus } from './background';
 import type { CoreApi, AgentKind, Efforts, Models, CoreEvent, Role, ToolName } from '@purpleflow/core';
 import type { AdapterSecretOwnerApi, AdapterSecretOwnerCommand, AdapterSecretResolve } from '@purpleflow/core';
+import type { HarnessNotificationTarget, HarnessOwnerCommand, HarnessWindowsEnvelope } from '@purpleflow/core';
 import type { UpdateState } from './update';
 import type { ProxyModels } from './models';
 import type { Release } from './releases';
@@ -217,6 +218,10 @@ export const CORE_METHODS: Record<CoreMethod, true> = {
   stopHarnessRun: true,
   recordHarnessEvidence: true,
   retryHarnessRun: true,
+  getHarnessNotifications: true,
+  configureHarnessNotifications: true,
+  retryHarnessNotification: true,
+  openHarnessNotification: true,
   previewBackgroundSchedule: true,
   saveBackgroundSchedule: true,
   listBackgroundSchedules: true,
@@ -460,6 +465,8 @@ export interface PurpleFlowBridge {
   /** Звук внимания и переход к прогону по клику на уведомление. */
   onChime(fn: () => void): () => void;
   onGo(fn: (runId: string) => void): () => void;
+  onHarnessGo(fn: (target: HarnessNotificationTarget) => void): () => void;
+  revealHarnessArtifact(runId: string, cycle: number, executionId: string, artifactIndex: number): Promise<void>;
   testNotification(): Promise<void>;
   /** Шаг настройки для статистики; с reason — шаг не удался. Неизвестные шаги и причины main отбрасывает. */
   setupStep(step: SetupStep, reason?: SetupFailReason): void;
@@ -521,6 +528,12 @@ export type HostMessage =
   | { kind: 'reply'; id: number; ok: true; result: unknown }
   | { kind: 'reply'; id: number; ok: false; error: string };
 export type AdapterSecretHostMessage = { kind: 'adapter-secret-resolve'; id: number; request: AdapterSecretResolve };
+export type HarnessOwnerHostRequest =
+  | { kind: 'harness-owner'; id: number; command: HarnessOwnerCommand }
+  | { kind: 'harness-windows-reply'; id: number; result: boolean | 'delivered' | 'failed' | 'unknown' };
+export type HarnessWindowsHostMessage =
+  | { kind: 'harness-windows'; id: number; action: 'available' }
+  | { kind: 'harness-windows'; id: number; action: 'send'; input: HarnessWindowsEnvelope };
 
 /** Исходник .pen и операции над ним — как в design/src/ops.ts (здесь без зависимости от пакета). */
 export type DesignRaw = { children: unknown[]; [k: string]: unknown };

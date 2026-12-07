@@ -5,6 +5,9 @@ import type { InstructionDocument, InstructionProjection, InstructionQuestion, I
 import type { BackgroundApi } from './background.js';
 import type { ProgramAdaptersApi } from './program-adapters.js';
 import type { JobSearchApi } from './job-search.js';
+import type { HarnessNotificationsApi } from '../services/harness-notifications.js';
+import type { ParticipationRequestRef } from './background.js';
+import type { HarnessNotificationTarget } from './harness-owner.js';
 import type { ChatBrowserAction } from '../services/chatbrowser.js';
 import type {
   ChatFile,
@@ -60,7 +63,8 @@ export interface ChangeDocs {
   specs: { path: string; content: string }[];
 }
 
-export interface CoreApi extends BackgroundApi, ProgramAdaptersApi, JobSearchApi {
+export interface CoreApi extends BackgroundApi, ProgramAdaptersApi, JobSearchApi, HarnessNotificationsApi {
+  openHarnessNotification(project: string, ref: ParticipationRequestRef): Promise<HarnessNotificationTarget>;
   createProject(input: NewProject): Promise<ProjectMembers>;
   attachProject(root: string): Promise<ProjectMembers>;
   changeMembers(projectId: string, version: number, roots: string[]): Promise<ProjectMembers>;

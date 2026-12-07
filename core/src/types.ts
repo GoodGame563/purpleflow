@@ -12,6 +12,7 @@ export * from './model/adapters.js';
 export * from './model/program-adapters.js';
 export type * from './model/job-search.js';
 export type * from './model/adapter-secrets.js';
+export type * from './model/harness-owner.js';
 
 export type {
   BackgroundApi,
@@ -24,6 +25,16 @@ export type {
 } from './model/background.js';
 
 export type { HarnessDocumentInput } from './services/harness-instructions.js';
+export { projectHarnessRun, exportHarnessObservation } from './services/harness-observability.js';
+export { harnessExecutionRef, indexHarnessExecutions } from './services/harness-execution-ref.js';
+export type { HarnessObservation, HarnessToolObservation, HarnessRunObservationView } from './services/harness-observability.js';
+export type {
+  HarnessNotificationConfig,
+  HarnessNotificationDelivery,
+  NotificationDeliveryState,
+} from './background/notification-delivery.js';
+export type { HarnessNotificationsApi, HarnessNotificationView } from './services/harness-notifications.js';
+export type { ParticipationRequestRef, ParticipationChannel, NeedsParticipation } from './model/background.js';
 export type {
   InstructionDocument,
   InstructionDocumentInput,

@@ -72,9 +72,11 @@ export function App() {
   useEffect(() => {
     const offChime = bridge.onChime(chime);
     const offGo = bridge.onGo((runId) => go({ name: 'run', runId }));
+    const offHarnessGo = bridge.onHarnessGo((target) => go({ name: 'harness', target, navigation: Date.now() }));
     return () => {
       offChime();
       offGo();
+      offHarnessGo();
     };
   }, [go]);
 
@@ -116,7 +118,9 @@ export function App() {
             />
           )}
           {v.name === 'home' && <HomeScreen />}
-          {v.name === 'harness' && <HarnessScreen initialProject={v.project} />}
+          {v.name === 'harness' && (
+            <HarnessScreen initialProject={v.project ?? v.target?.projectPath} target={v.target} navigation={v.navigation} />
+          )}
           {v.name === 'job-search' && <JobSearchWorkspaceScreen initialProjectId={v.projectId} />}
           {v.name === 'projects' && <ProjectsScreen />}
           {v.name === 'addProject' && <FirstProjectScreen mode="add" />}

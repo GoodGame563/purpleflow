@@ -15,6 +15,8 @@ import { bridge, cleanErr } from '../../lib/api';
 import { SchemaForm } from './SchemaForm';
 import { adapterDiagnostic } from './program-adapter-diagnostics';
 import { AdapterSecretForm } from './AdapterSecretForm';
+import { OperationRecovery } from './OperationRecovery';
+import { runOperationAction } from './operation-recovery-action';
 
 const diagnostics: Record<string, string> = {
   ADAPTER_PROJECT_NOT_REGISTERED: 'Сначала подключите выбранную папку в разделе «Проекты». Затем обновите подключения.',
@@ -188,11 +190,12 @@ export function ProgramAdapters({
   const act = (row: AdapterOperationRow, action: Parameters<ProgramAdaptersApi['actProgramAdapter']>[3]) =>
     void performLong(
       `${action}:${row.key}`,
-      async () => {
-        await api.actProgramAdapter(projectPath, row.key, row.seq, action);
-        return readAll();
-      },
-      applyAll,
+      () =>
+        runOperationAction(api, projectPath, row, action, async () => {
+          const all = await readAll();
+          if (alive.current) applyAll(all);
+        }),
+      () => {},
     );
   return (
     <section className="harness-workflow adapter-panel" aria-label="Программные адаптеры">
@@ -561,6 +564,10 @@ export function ProgramAdapters({
                 Ключ {row.key} · ревизия {row.call.revision} · источник {row.context.source}
               </p>
               {row.code && <p role="status">{diagnostic(row.code)}</p>}
+              <OperationRecovery
+                row={row}
+                connection={connections.find((connection) => connection.record.connectionId === row.call.connectionId)}
+              />
               {row.output !== undefined && <pre aria-label={`Результат ${row.key}`}>{JSON.stringify(row.output, null, 2)}</pre>}
               <details>
                 <summary>Точный вход и область операции</summary>
@@ -583,7 +590,19 @@ export function ProgramAdapters({
               <div className="harness-schedule-actions">
                 {row.context.source !== 'stage' && row.state === 'ask' && (
                   <>
-                    <Button tone="approve" onClick={() => act(row, 'approve')}>
+                    <Button
+                      tone="approve"
+                      disabled={
+                        !connections.some(
+                          (connection) =>
+                            connection.record.connectionId === row.call.connectionId &&
+                            connection.record.revision === row.call.revision &&
+                            connection.record.trusted &&
+                            !connection.record.revoked,
+                        )
+                      }
+                      onClick={() => act(row, 'approve')}
+                    >
                       Разрешить эту отправку
                     </Button>
                     <Button tone="danger" onClick={() => act(row, 'deny')}>

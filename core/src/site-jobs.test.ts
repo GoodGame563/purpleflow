@@ -1205,7 +1205,7 @@ test('schema 4 migration adds only queue tables and retains background records',
   }
   const migrated = new SqliteBackgroundJournal(dir);
   journals.push(migrated);
-  assert.equal(Number(dbOf(migrated).prepare('PRAGMA user_version').get()?.user_version), 7);
+  assert.equal(Number(dbOf(migrated).prepare('PRAGMA user_version').get()?.user_version), 8);
   assert.equal(
     (dbOf(migrated).prepare('SELECT record_id FROM records WHERE stream=?').get(genericStream) as { record_id: string }).record_id,
     'legacy',
@@ -1464,7 +1464,7 @@ test('accepted schema 4 database migrates after SQLite image restore and keeps b
   fs.copyFileSync(imagePath, path.join(restoreDir, 'background.sqlite'));
   const migrated = new SqliteBackgroundJournal(restoreDir);
   journals.push(migrated);
-  assert.equal(Number(dbOf(migrated).prepare('PRAGMA user_version').get()?.user_version), 7);
+  assert.equal(Number(dbOf(migrated).prepare('PRAGMA user_version').get()?.user_version), 8);
   const migratedGeneration = (dbOf(migrated).prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string }).value;
   assert.notEqual(migratedGeneration, seeded.claim.generation, 'migration rotates away from the fixture generation');
   migrated.close();
@@ -1472,7 +1472,7 @@ test('accepted schema 4 database migrates after SQLite image restore and keeps b
   journals.push(restored);
   const reopenedGeneration = (dbOf(restored).prepare("SELECT value FROM metadata WHERE key='generation'").get() as { value: string }).value;
   assert.notEqual(reopenedGeneration, migratedGeneration, 'reopening restores another current generation');
-  assert.equal(Number(dbOf(restored).prepare('PRAGMA user_version').get()?.user_version), 7);
+  assert.equal(Number(dbOf(restored).prepare('PRAGMA user_version').get()?.user_version), 8);
   assert.equal(dbOf(restored).prepare('SELECT cursor FROM streams WHERE stream=?').get(seeded.stream)?.cursor, 'legacy-cursor');
   assert.equal(
     (
