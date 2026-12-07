@@ -420,7 +420,7 @@ export class Orchestrator implements CoreApi {
     if (!latest || latest.chat.agent !== 'codex' || latest.chat.projectPath !== root)
       return { state: 'unavailable', reason: 'Область чата изменилась. Обновите источники.' };
     try {
-      prepared.assertCurrent();
+      prepared.assertCurrent(true);
       return prepared.catalog;
     } catch {
       return { state: 'unavailable', reason: 'Область чата или источников изменилась. Обновите источники.' };

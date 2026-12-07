@@ -105,14 +105,14 @@ export class JobAgentHost {
   async catalog(root: string): Promise<JobChatReadCatalog> {
     const prepared = await this.prepareCatalog(root);
     try {
-      prepared.assertCurrent();
+      prepared.assertCurrent(true);
       return prepared.catalog;
     } catch {
       return { state: 'unavailable', reason: 'Текущие квалифицированные источники этого проекта не подтверждены.' };
     }
   }
   /** Private publication lease carried across the outer Core await, never sent through IPC. */
-  async prepareCatalog(root: string): Promise<{ catalog: JobChatReadCatalog; assertCurrent(): void }> {
+  async prepareCatalog(root: string): Promise<{ catalog: JobChatReadCatalog; assertCurrent(verifyGit?: boolean): void }> {
     try {
       const project = this.project(root),
         access = this.ports.members().getProjectAccess(project.projectId);
@@ -153,11 +153,14 @@ export class JobAgentHost {
         }
       }
       if (!same(project, this.project(root)) || !same(access, this.ports.members().getProjectAccess(project.projectId))) return denied();
-      const assertCurrent = () => {
+      const assertCurrent = (verifyGit = false) => {
         this.ports.assertOpen();
         const current = this.ports.members().getMembers(project.projectId);
         if (!same(project, current) || !same(access, this.ports.members().getProjectAccess(project.projectId))) return denied();
-        for (const member of current.members) this.ports.members().verifyMemberPhysical(member);
+        for (const member of current.members) {
+          if (verifyGit) this.ports.members().verifyMember(member);
+          else this.ports.members().verifyMemberPhysical(member);
+        }
         for (const { choice, snapshot } of pins) {
           const authority = this.ports.workspace().readJobSourceAuthority(project.projectId, {
             kind: 'qualified',
@@ -367,6 +370,7 @@ export class JobAgentHost {
       return { rows: result, next, truncated: more };
     };
     const intents = new Map<string, { source: CapturedSource; internal: string; pending?: Promise<JobAgentJsonOperation> }>();
+    let dispatchTail: Promise<void> = Promise.resolve();
     const principal = `jobs:${turn.chatId}:${turn.answerId}`;
     const normalize = (row: AdapterOperationRow, source: CapturedSource): JobAgentJsonOperation => {
       if (row.context.project !== projectId || row.context.source !== 'agent' || row.context.principalId !== principal) return denied();
@@ -417,14 +421,20 @@ export class JobAgentHost {
         if (!entry.pending) {
           // Reserve the original promise before the first adapter await. Unknown never authorizes another execute.
           const internal = entry.internal;
-          entry.pending = (async () => {
+          entry.pending = dispatchTail.then(async () => {
             physical();
             const row = await this.ports
               .adapters()
               .submitJobAgentRead(turn.projectPath, principal, { ...source.snapshot.binding, intent: internal }, physical);
             physical();
             return normalize(row, source);
-          })();
+          });
+          // The existing facade owns one live association per principal. Distinct
+          // intents wait their turn; duplicate intents keep the same exact promise.
+          dispatchTail = entry.pending.then(
+            () => undefined,
+            () => undefined,
+          );
         }
         return entry.pending;
       },

@@ -463,7 +463,13 @@ export async function sendChat(
   }
   save(k, chat);
   if (k.chatBusy.has(id)) return;
-  await drive(k, chat);
+  const selectedSend = selected ? { messageId, refused: false } : undefined;
+  await drive(k, chat, false, selectedSend);
+  if (selectedSend?.refused)
+    throw Object.assign(
+      new Error('Выбранные источники недоступны. Проверьте выбор: сообщение сохранено с ошибкой, черновик оставлен для исправления.'),
+      { code: 'JOB_AGENT_TURN_UNAVAILABLE' },
+    );
 }
 
 /**
@@ -520,7 +526,8 @@ export async function compactChat(k: Kernel, id: string): Promise<void> {
 }
 
 /** Ходы чата, пока есть очередь; compact — сначала сжать контекст. */
-async function drive(k: Kernel, chat: ChatFile, compact = false): Promise<void> {
+type SelectedChatSend = { messageId: string; refused: boolean };
+async function drive(k: Kernel, chat: ChatFile, compact = false, selectedSend?: SelectedChatSend): Promise<void> {
   assertCurrentSupportedMemoryRoute(k, chat);
   const id = chat.id;
   k.chatBusy.add(id);
@@ -534,7 +541,7 @@ async function drive(k: Kernel, chat: ChatFile, compact = false): Promise<void> 
     for (;;) {
       const batch = chat.messages.filter((m) => m.queued);
       if (!batch.length || !liveOf(k).has(id)) break;
-      await turn(k, chat, batch);
+      await turn(k, chat, batch, false, selectedSend);
       assertCurrentSupportedMemoryRoute(k, chat);
     }
   } finally {
@@ -561,7 +568,7 @@ export function unqueueChat(k: Kernel, id: string, messageId: string): ChatFile 
  * Один ход: сообщения человека из очереди и ответ агента. Ответ приходит событиями chat.updated по мере генерации.
  * compact — служебный ход без сообщений человека: /compact в текущей сессии claude.
  */
-async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = false): Promise<void> {
+async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = false, selectedSend?: SelectedChatSend): Promise<void> {
   assertCurrentSupportedMemoryRoute(k, chat);
   const id = chat.id;
   const first = compact ? chat.messages.length : chat.messages.indexOf(batch[0]);
@@ -611,6 +618,7 @@ async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = f
   let res: AgentResult;
   let changed: string[] | undefined;
   let jobTurn: JobAgentTurnBinding | undefined;
+  let codexEntered = false;
   const selectedJobs = batch.flatMap((message) => {
     const selection = jobSelections(k).get(message.id);
     jobSelections(k).delete(message.id);
@@ -774,6 +782,7 @@ async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = f
     } else if (agent === 'codex') {
       let thread = session;
       jobTurn?.assertCurrent();
+      codexEntered = true;
       res = await k.codex({
         ...common,
         ...(jobTurn ? { mcp: [...(common.mcp ?? []), jobTurn.mcp], env: { ...common.env, ...jobTurn.env } } : {}),
@@ -855,6 +864,8 @@ async function turn(k: Kernel, chat: ChatFile, batch: ChatMessage[], compact = f
     titlingNow.delete(chat.id);
     save(k, chat);
   }
+  if (selectedSend && selectedJobs.length && !codexEntered && !res.ok && batch.some((message) => message.id === selectedSend.messageId))
+    selectedSend.refused = true;
 }
 
 /** Промпт названия чата: начало переписки. По нему же фейковый claude в e2e узнаёт этот запрос. */

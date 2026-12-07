@@ -55,7 +55,8 @@ function mount(initialId: string | null = 'A') {
   let props = { chatId: initialId ?? undefined, initialProject: '/draft', initialText: 'owner draft' };
   const calls: { method: string; args: unknown[] }[] = [];
   let sendWait = Promise.resolve(),
-    createWait = Promise.resolve();
+    createWait = Promise.resolve(),
+    refuseSend = false;
   const core = {
     listProjects: async () => [],
     chatDefaultModel: async () => '',
@@ -74,6 +75,7 @@ function mount(initialId: string | null = 'A') {
     sendChat: async (...args: unknown[]) => {
       calls.push({ method: 'send', args });
       await sendWait;
+      if (refuseSend) throw Error('Selected sources unavailable before runner');
     },
   };
   const element = (type: unknown, props: Record<string, unknown>): Node => ({ type, props });
@@ -145,6 +147,9 @@ function mount(initialId: string | null = 'A') {
     settle,
     find,
     calls,
+    refuseSend() {
+      refuseSend = true;
+    },
     holdSend() {
       let release!: () => void;
       sendWait = new Promise<void>((done) => (release = done));
@@ -277,4 +282,24 @@ test('the actual composer independently refuses an oversized selection even if i
   view.submit();
   await view.settle();
   assert.equal(view.calls.filter((call) => call.method === 'send').length, 0);
+});
+test('a rejected selected send retains the real composer text, files and filters for owner correction', async () => {
+  const view = mount();
+  view.render();
+  await view.settle();
+  await view.select();
+  const input = nodes(view.render(), (node) => node.type === 'input' && node.props.type === 'file')[0].node;
+  (input.props.onChange as (event: unknown) => void)({
+    target: {
+      files: [{ name: 'facts.txt', size: 1, type: 'text/plain', arrayBuffer: async () => new ArrayBuffer(1) }],
+      value: 'facts.txt',
+    },
+  });
+  view.refuseSend();
+  view.submit();
+  await view.settle();
+  assert.equal(view.find('textarea').props.value, 'owner draft');
+  assert.equal(view.find('ChatJobSources').props.value, selection);
+  assert.equal(nodes(view.render(), (node) => node.type === 'span' && node.props.children === 'facts.txt').length, 1);
+  assert.equal(view.find('ChatJobSources').props.disabled, false);
 });

@@ -224,7 +224,9 @@ for (const ruleVersion of ['v1', '01', '1'])
     await collector.service.collectPage(collector.service.preparePage(context(claim, { job: { ...job, ruleVersion } })));
     const before = counts(journal);
     let allowed = true,
-      invokes = 0;
+      invokes = 0,
+      activeDispatch = false,
+      gitCurrent = true;
     const project = { projectId: 'logical-project', version: 1, members: [{ root: projectId }] };
     const source = {
       id: 'source-version',
@@ -291,7 +293,10 @@ for (const ruleVersion of ['v1', '01', '1'])
           listProjectMembers: () => [project],
           getMembers: () => project,
           getProjectAccess: () => ({ memberVersion: 1, accessVersion: 1 }),
-          verifyMember: assertCurrent,
+          verifyMember: () => {
+            assertCurrent();
+            if (!gitCurrent) throw Error('Registered Git association changed');
+          },
           verifyMemberPhysical: assertCurrent,
         }) as never,
       workspace: () =>
@@ -322,13 +327,17 @@ for (const ruleVersion of ['v1', '01', '1'])
             throw Error('Owner submit is forbidden');
           },
           submitJobAgentRead: async (root: string, principal: string, call: { intent: string; input: unknown }, admit: () => void) => {
+            if (activeDispatch) throw Error('The facade admits one active association per principal');
+            activeDispatch = true;
             admit();
             assert.equal(root, projectId);
             assert.match(principal, /^jobs:chat:answer$/);
             assert.deepEqual(call.input, snapshot.binding.input);
-            invokes++;
+            const invocation = ++invokes;
+            await new Promise<void>((done) => setImmediate(done));
+            activeDispatch = false;
             return {
-              key: 'agent-operation',
+              key: `agent-operation-${invocation}`,
               seq: 1,
               state: 'succeeded',
               context: { project: project.projectId, source: 'agent', principalId: principal },
@@ -352,6 +361,9 @@ for (const ruleVersion of ['v1', '01', '1'])
     assert.throws(preparedCatalog.assertCurrent, 'A changed persisted proof cannot publish an earlier catalog');
     authority.qualification.checkedAt = originalCheckedAt;
     preparedCatalog.assertCurrent();
+    gitCurrent = false;
+    assert.throws(() => preparedCatalog.assertCurrent(true), 'Final publication must check Git association, not only physical directories');
+    gitCurrent = true;
     const turns = new JobAgentTurns({ endpoint: () => 'http://127.0.0.1:1234/mcp/jobs', capture: (request) => host.capture(request) });
     const turn = await turns.begin({
       chatId: 'chat',
@@ -383,10 +395,12 @@ for (const ruleVersion of ['v1', '01', '1'])
     assert.equal(exactRule.rows[0].ruleVersion, ruleVersion);
     const note = JSON.parse(turn.instructions.slice(turn.instructions.indexOf('{'))) as { operations: { operationRef: string }[] };
     const args = { action: 'adapter-read', operationRef: note.operations[0].operationRef, intent: 'same-intent' };
-    const [a, b] = await Promise.all([read(args), read(args)]);
+    const [a, b, distinct] = await Promise.all([read(args), read(args), read({ ...args, intent: 'another-intent' })]);
     assert.ok(a.ok && 'operation' in a && a.operation.state === 'succeeded');
     assert.deepEqual(a, b);
-    assert.equal(invokes, 1);
+    assert.ok(distinct.ok && 'operation' in distinct && distinct.operation.state === 'succeeded');
+    assert.notEqual(a.operation.key, distinct.operation.key);
+    assert.equal(invokes, 2, 'Same intent coalesces, distinct permitted intents each dispatch once');
     assert.deepEqual(counts(journal), before, 'Direct agent read never publishes/imports a page or checkpoint');
     const late = read({ action: 'get', ref: first.rows[0].ref });
     allowed = false;
