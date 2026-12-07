@@ -7,10 +7,10 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { EventEmitter } from 'node:events';
 
-const source = '220ad98a2572d930902a478d1299c98727f7db1f';
-const product = 'D:/CodexAcceptance/h06-api-hidden-build-220ad98/product';
-const sealSha256 = 'a947b45574082fb522a1df619a5fead4813605cb50709cff20ee7357ea4ebe22';
-const artifactsSha256 = '9438495951c0b44df2ce607916b6429d080b18e866e847adca8647d876acd1e7';
+const source = 'bd2d9f4e6f40ae574003cdea23611f2ee36c475d';
+const product = 'D:/CodexAcceptance/h06-h09-build-bd2d9f4/product';
+const sealSha256 = '6962b473d53f39f7fac431844257cbc701a95a96328766800d75b70028e90c06';
+const artifactsSha256 = 'b0f6b817fc5c2c1548703b2a393763ed69d3052d867989b516ff950e87a92af8';
 const git = { path: 'C:/Program Files/Git/cmd/git.exe', sha256: '055d45062709673dae69f5de1e46b8279aa77a5807c07171d70aa54f9c8cb0d3' };
 const stateTitles = {
   succeeded: 'Получен проверенный результат',
@@ -92,6 +92,7 @@ function launchEnvironment(root, runtimeTemp, nodePath) {
     PURPLEFLOW_USER_DATA: path.join(root, 'profile'),
     PURPLEFLOW_HIDDEN: '1',
     PURPLEFLOW_E2E_NATIVE_BACKGROUND: '1',
+    PURPLEFLOW_E2E_OFFSCREEN: '1',
     PURPLEFLOW_MUTE: '1',
     PURPLEFLOW_CHAT_BROWSER: 'off',
     ELECTRON_DISABLE_SECURITY_WARNINGS: '1',
@@ -325,13 +326,20 @@ async function capturePng(app, page, file) {
   try {
     const shot = await handle.evaluate(async (win) => {
       if (win.isVisible() || win.isFocused()) throw new Error('VISIBLE_OR_FOCUSED');
+      if (!win.webContents.isOffscreen()) throw new Error('OFFSCREEN_REQUIRED');
       const image = await win.webContents.capturePage({ x: 0, y: 0, width: 0, height: 0 }, { stayHidden: true, stayAwake: true });
       if (image.isEmpty()) throw new Error('EMPTY_CAPTURE');
       if (win.isVisible() || win.isFocused()) throw new Error('VISIBLE_OR_FOCUSED');
-      return { png: image.toPNG().toString('base64'), size: image.getSize() };
+      return { png: image.toPNG().toString('base64'), size: image.getSize(), offscreen: win.webContents.isOffscreen() };
     });
     fs.writeFileSync(file, Buffer.from(shot.png, 'base64'), { flag: 'wx' });
-    return { ...artifact(file), method: 'webContents.capturePage', options: { stayHidden: true, stayAwake: true }, size: shot.size };
+    return {
+      ...artifact(file),
+      method: 'webContents.capturePage',
+      options: { stayHidden: true, stayAwake: true },
+      size: shot.size,
+      offscreen: shot.offscreen,
+    };
   } finally {
     await handle.dispose();
   }
@@ -616,6 +624,7 @@ async function selfTest() {
   assert.equal(env.USERPROFILE, path.join('D:/fixture', 'home'));
   assert.equal(env.APPDATA, env.USERPROFILE);
   assert.equal(env.PURPLEFLOW_USER_DATA, path.join('D:/fixture', 'profile'));
+  assert.equal(env.PURPLEFLOW_E2E_OFFSCREEN, '1');
   assert.equal(env.PATH, [path.dirname('C:/tools/node.exe'), path.dirname(git.path), 'C:\\Windows\\System32'].join(';'));
   const initial = { handoff: { sha256: 'a' }, rows: { sha256: 'b' }, connections: { sha256: 'c' } };
   unchangedEvidence(initial, structuredClone(initial));
@@ -660,12 +669,14 @@ async function selfTest() {
   const fakePage = { screenshot: () => assert.fail('Playwright page screenshot must not be used') };
   let visible = false,
     empty = false,
+    offscreen = true,
     disposed = 0;
   const nativeBytes = Buffer.from('pure fixture: not an image');
   const fakeWindow = {
     isVisible: () => visible,
     isFocused: () => false,
     webContents: {
+      isOffscreen: () => offscreen,
       async capturePage(...args) {
         captureCalls.push(args);
         return { isEmpty: () => empty, toPNG: () => nativeBytes, getSize: () => ({ width: 800, height: 600 }) };
@@ -703,6 +714,7 @@ async function selfTest() {
     const frame = await captureFrame(fakeCaptureApp, fakePage, fakeArticle, path.join(regular, 'capture-pure.bin'), 'start');
     assert.equal(frame.fullTargetVisible, true);
     assert.equal(frame.method, 'webContents.capturePage');
+    assert.equal(frame.offscreen, true);
     assert.deepEqual(captureCalls[0], { block: 'start', inline: 'nearest', behavior: 'instant' });
     assert.deepEqual(captureCalls[1], [
       { x: 0, y: 0, width: 0, height: 0 },
@@ -738,6 +750,9 @@ async function selfTest() {
     visible = false;
     empty = true;
     await assert.rejects(capturePng(fakeCaptureApp, fakePage, path.join(regular, 'empty-native-pure.bin')), /EMPTY_CAPTURE/);
+    empty = false;
+    offscreen = false;
+    await assert.rejects(capturePng(fakeCaptureApp, fakePage, path.join(regular, 'onscreen-pure.bin')), /OFFSCREEN_REQUIRED/);
   } finally {
     for (const [key, descriptor] of dimensions) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
