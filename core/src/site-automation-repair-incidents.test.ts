@@ -10,7 +10,7 @@ import type { SiteTaskClaim, SiteTaskTerminalPorts } from './model/site-automati
 import { SiteAutomationWizard } from './sites/automation-wizard.js';
 import { SiteTaskClaims } from './sites/automation-task-claims.js';
 import { SiteRepairIncidents } from './sites/automation-repair-incidents.js';
-import { SiteTaskError } from './sites/automation-task-plan.js';
+import { SiteTaskError, hashSiteTaskValue } from './sites/automation-task-plan.js';
 const dirs: string[] = [],
   resources = new Set<{ close(): void }>();
 const auth = 'a'.repeat(64),
@@ -97,6 +97,68 @@ async function observe(f: Awaited<ReturnType<typeof fixture>>) {
   if (value.state !== 'drift') throw Error('not drift');
   return value.incident;
 }
+
+test('assigned observation reads the issued A after later B and reopen without changing retained rows', async () => {
+  const f = await fixture(),
+    incident = await observe(f);
+  const absent = { incidentId: incident.id, cycle: 1, requestKey: 'not-assigned' };
+  assert.equal(f.incidents.readAssignedObservation('project-a', absent), null);
+  const assigned = await f.incidents.reserveRepair('project-a', incident.id, 1);
+  assert.equal(assigned.state, 'assigned');
+  if (assigned.state !== 'assigned') return;
+  const key = { ...absent, requestKey: assigned.claim.identity.requestKey };
+  const original = f.incidents.readAssignedObservation('project-a', key);
+  assert.ok(original);
+  assert.deepEqual(original.observation, f.observation(f.ref));
+  assert.equal(original.eventKey, hashSiteTaskValue(original.observation));
+  await f.incidents.observeDrift('project-a', { ...f.ref, link: { ...f.ref.link, executionId: 'later-b' } });
+  assert.equal(f.incidents.read('project-a', incident.id).observations.at(-1)?.link.executionId, 'later-b');
+  const snapshot = () => ({
+    cycle: f.db.prepare('SELECT * FROM site_repair_cycles').all(),
+    claims: f.db.prepare('SELECT * FROM site_task_claims').all(),
+    events: f.db.prepare('SELECT * FROM site_repair_events ORDER BY rowid').all(),
+  });
+  const before = snapshot();
+  assert.deepEqual(f.incidents.readAssignedObservation('project-a', key), original);
+  const reopened = new SiteRepairIncidents(f.dir, { assertProject: f.guard });
+  resources.add(reopened);
+  assert.deepEqual(reopened.readAssignedObservation('project-a', key), original);
+  assert.deepEqual(snapshot(), before);
+  assert.ok(Object.isFrozen(original));
+  assert.ok(Object.isFrozen(original.observation));
+  assert.ok(Object.isFrozen(original.observation.link));
+  assert.ok(Object.isFrozen(original.observation.base));
+});
+
+test('assigned observation refuses foreign project/request/event and validates the exact cycle and current access', async () => {
+  const f = await fixture(),
+    incident = await observe(f);
+  const assigned = await f.incidents.reserveRepair('project-a', incident.id, 1);
+  assert.equal(assigned.state, 'assigned');
+  if (assigned.state !== 'assigned') return;
+  const key = { incidentId: incident.id, cycle: 1, requestKey: assigned.claim.identity.requestKey };
+  const original = f.incidents.readAssignedObservation('project-a', key);
+  assert.ok(original);
+  assert.throws(() => f.incidents.readAssignedObservation('project-b', key), code('STALE'));
+  assert.throws(() => f.incidents.readAssignedObservation('project-a', { ...key, incidentId: 'foreign' }), code('STALE'));
+  assert.throws(() => f.incidents.readAssignedObservation('project-a', { ...key, requestKey: 'foreign' }), code('STALE'));
+  assert.equal(f.incidents.readAssignedObservation('project-a', { ...key, cycle: 2 }), null);
+  assert.throws(() => f.incidents.readAssignedObservation('project-a', { ...key, cycle: 0 }), code('INVALID'));
+  assert.throws(() => f.incidents.readAssignedObservation('project-a', { ...key, eventKey: original.eventKey } as never), code('INVALID'));
+  const other = await f.wizard.saveSiteAutomation('project-a', input(), 0);
+  const otherRef = { ...f.ref, automationId: other.id, link: { ...f.ref.link, executionId: 'foreign-event' } };
+  const foreignObservation = { ...f.observation(otherRef), automationId: other.id };
+  f.drift.inspectDrift = async () => foreignObservation;
+  const observed = await f.incidents.observeDrift('project-a', otherRef);
+  assert.equal(observed.state, 'drift');
+  if (observed.state !== 'drift') return;
+  f.db.prepare('UPDATE site_repair_cycles SET event_key=? WHERE incident_id=?').run(hashSiteTaskValue(foreignObservation), incident.id);
+  assert.throws(() => f.incidents.readAssignedObservation('project-a', key), code('CORRUPT'));
+  f.db.prepare('UPDATE site_repair_cycles SET event_key=? WHERE incident_id=?').run(original.eventKey, incident.id);
+  assert.deepEqual(f.incidents.readAssignedObservation('project-a', key), original);
+  f.allowed.delete('project-a');
+  assert.throws(() => f.incidents.readAssignedObservation('project-a', key), code('ACCESS'));
+});
 test('parallel drift polls retain one incident and history while a changed installed base cannot replace it', async () => {
   const f = await fixture(),
     other = new SiteRepairIncidents(f.dir, { assertProject: f.guard, drift: f.drift });

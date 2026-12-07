@@ -37,6 +37,8 @@ export interface SiteRepairIncident {
 }
 
 export type SiteRepairCycleRef = Readonly<{ incidentId: string; cycle: number; requestKey: string }>;
+/** Exact observation retained by the issued cycle, independent of later poll selection. */
+export type SiteAssignedRepairObservation = Readonly<{ eventKey: string; observation: SiteDriftObservation }>;
 export interface SiteRepairCycleBinding {
   readonly projectId: string;
   readonly key: SiteRepairCycleRef;
