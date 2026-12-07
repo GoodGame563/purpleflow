@@ -235,7 +235,9 @@ test('migration on a copied populated profile preserves original bytes and histo
   const filename = path.join(source.dir, 'site-automations.sqlite');
   // Remove only this test's earlier empty claim schema to represent the delivered pre-task profile.
   const before = new DatabaseSync(filename);
-  before.exec('DROP TABLE site_task_claims; DROP TABLE site_task_schema');
+  before.exec(
+    'DROP TABLE site_task_claims; DROP TABLE site_task_schema; DROP TABLE site_repair_cycles; DROP TABLE site_repair_events; DROP TABLE site_repair_incidents;',
+  );
   before.close();
   const bytes = hash(fs.readFileSync(filename)),
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'site-task-copy-'));
@@ -287,13 +289,13 @@ test('copied task schemas missing real identity constraints, types or required v
   close(f.claims);
   close(f.wizard);
   const columns =
-    'project TEXT NOT NULL,automation TEXT NOT NULL,brief_revision INTEGER NOT NULL,request_key TEXT NOT NULL,run_id TEXT NOT NULL,payload TEXT NOT NULL,terminal TEXT';
-  const constraints = ',PRIMARY KEY(project,request_key),UNIQUE(run_id),UNIQUE(project,automation,brief_revision)';
+    'project TEXT NOT NULL,automation TEXT NOT NULL,brief_revision INTEGER NOT NULL,request_key TEXT NOT NULL,run_id TEXT NOT NULL,payload TEXT NOT NULL,terminal TEXT,purpose TEXT NOT NULL,incident_id TEXT,cycle INTEGER,base_hash TEXT';
+  const constraints = ',PRIMARY KEY(project,request_key),UNIQUE(run_id)';
   const schemas = [
     columns, // Same names and marker, without any real constraints.
     columns + constraints.replace(',PRIMARY KEY(project,request_key)', ''),
     columns + constraints.replace(',UNIQUE(run_id)', ''),
-    columns + constraints.replace(',UNIQUE(project,automation,brief_revision)', ''),
+    columns.replace('purpose TEXT NOT NULL', 'purpose TEXT') + constraints,
     columns.replace('run_id TEXT', 'run_id BLOB') + constraints,
     columns.replace('project TEXT NOT NULL', 'project TEXT') + constraints,
     columns + constraints.replace('PRIMARY KEY(project,request_key)', 'PRIMARY KEY(request_key,project)'),
@@ -306,9 +308,11 @@ test('copied task schemas missing real identity constraints, types or required v
     const db = new DatabaseSync(filename);
     try {
       db.exec(
-        `ALTER TABLE site_task_claims RENAME TO prior_claims; DROP INDEX site_task_one_active;
+        `ALTER TABLE site_task_claims RENAME TO prior_claims; DROP INDEX site_task_one_active; DROP INDEX site_task_one_create; DROP INDEX site_task_one_repair;
          CREATE TABLE site_task_claims(${schema}); INSERT INTO site_task_claims SELECT * FROM prior_claims;
-         CREATE UNIQUE INDEX site_task_one_active ON site_task_claims(project,automation) WHERE terminal IS NULL;`,
+         CREATE UNIQUE INDEX site_task_one_active ON site_task_claims(project,automation) WHERE terminal IS NULL;
+         CREATE UNIQUE INDEX site_task_one_create ON site_task_claims(project,automation,brief_revision) WHERE purpose='create';
+         CREATE UNIQUE INDEX site_task_one_repair ON site_task_claims(project,automation,incident_id,cycle) WHERE purpose='repair';`,
       );
     } finally {
       db.close();

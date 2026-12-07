@@ -353,7 +353,7 @@ export class Orchestrator implements CoreApi {
   private siteBriefView(projectId: string, brief: SiteBrief): SiteBrief {
     const matches = this.siteServices()
       .claims.history(projectId, brief.id)
-      .filter((entry) => entry.claim.input.briefRevision === brief.revision);
+      .filter((entry) => entry.claim.identity.purpose === 'create' && entry.claim.input.briefRevision === brief.revision);
     if (matches.length > 1) throw new Error('SITE_AUTOMATION_UNAVAILABLE');
     const claim = matches[0]?.claim;
     if (!claim) return { ...brief, task: null, package: null };

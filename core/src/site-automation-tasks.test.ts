@@ -17,8 +17,10 @@ import { SiteAutomationTasks } from './services/site-automation-tasks.js';
 import { sourcePackageProjectAuthority } from './services/job-source-run.js';
 import { SiteAutomationWizard } from './sites/automation-wizard.js';
 import { SiteTaskClaims } from './sites/automation-task-claims.js';
+import { SiteRepairIncidents } from './sites/automation-repair-incidents.js';
 import { compileSiteTask } from './sites/automation-task-plan.js';
 import type { SiteTaskClaim } from './model/site-automation-tasks.js';
+import type { SiteDriftPorts } from './model/site-automation-repair.js';
 
 const request = () => ({
   url: 'https://fixture.example/items',
@@ -452,5 +454,108 @@ test('identity/root substitution, malformed refs and revoked initial launch neve
   assert.throws(() => f.host.assertCurrent(value.run));
   await f.prepare();
   assert.equal(f.launches(), 1);
+  assert.equal(f.models(), 0);
+});
+
+async function repair(f: Fixture) {
+  const project = f.project.projectId,
+    authority = sourcePackageProjectAuthority(f.members, project).authorityHash;
+  const drift: SiteDriftPorts = {
+    async inspectDrift(_project, requested) {
+      return {
+        state: 'drift',
+        projectId: project,
+        automationId: requested.automationId,
+        link: requested.link,
+        briefRevision: 1,
+        connectionId: 'fixture-connection',
+        operationId: 'collect',
+        base: {
+          revision: '1.0.0',
+          digest: '1'.repeat(64),
+          manifestHash: '2'.repeat(64),
+          runtimeHash: '3'.repeat(64),
+          gitSha: '4'.repeat(40),
+        },
+        evidenceRef: 'retained-fixture-error',
+        authorityHash: authority,
+      };
+    },
+    assertDriftCurrent(value) {
+      assert.equal(value.authorityHash, sourcePackageProjectAuthority(f.members, project).authorityHash);
+    },
+  };
+  const incidents = new SiteRepairIncidents(f.dataDir, {
+    assertProject(id) {
+      assert.equal(id, project);
+    },
+    drift,
+  });
+  try {
+    const observed = await incidents.observeDrift(project, {
+      automationId: f.brief.id,
+      link: { runId: 'retained-run', stageId: 'collect', executionId: 'fixture-error', cycle: 1, attempt: 1 },
+    });
+    assert.equal(observed.state, 'drift');
+    if (observed.state !== 'drift') assert.fail();
+    const assigned = await incidents.reserveRepair(project, observed.incident.id, 1);
+    assert.equal(assigned.state, 'assigned');
+    if (assigned.state !== 'assigned') assert.fail();
+    return assigned.claim;
+  } finally {
+    incidents.close();
+  }
+}
+const failedTerminal = {
+  async inspectTerminal(claim: SiteTaskClaim) {
+    return {
+      state: 'terminal' as const,
+      assignedRunId: claim.assignedRunId,
+      identity: claim.identity,
+      inputHash: claim.inputHash,
+      runRecordHash: '9'.repeat(64),
+      outcome: { kind: 'ended-without-package' as const, reason: 'failed' as const },
+    };
+  },
+  assertTerminalCurrent() {},
+};
+
+test('repair-only retained history is rejected before missing-profile create projection and cannot dispatch through prepare', async (t) => {
+  const f = await fixture(t),
+    claim = await repair(f);
+  assert.equal(claim.identity.purpose, 'repair');
+  assert.deepEqual(f.claims.read(f.project.projectId, ref(claim)), claim);
+  assert.equal(f.kernel.store.readProfileRun(claim.assignedRunId).state, 'missing');
+  assert.equal((await f.host.lookup(f.project.projectId, ref(claim))).state, 'unknown');
+  assert.equal((await f.prepare()).state, 'unavailable');
+  assert.equal(f.launches(), 0);
+  assert.equal(f.models(), 0);
+  f.reopen();
+  assert.equal((await f.host.lookup(f.project.projectId, ref(claim))).state, 'unknown');
+  assert.equal(f.launches(), 0);
+  assert.equal(f.models(), 0);
+});
+
+test('same-revision mixed history retains exact create replay and never projects repair as the create task', async (t) => {
+  const f = await fixture(t),
+    scope = sourcePackageProjectAuthority(f.members, f.project.projectId);
+  const create = f.claims.reserve(f.project.projectId, f.brief.id, 1, scope.authorityHash).claim;
+  await f.claims.refreshTerminal(f.project.projectId, ref(create), failedTerminal);
+  const held = await repair(f);
+  assert.deepEqual(
+    f.claims
+      .history(f.project.projectId, f.brief.id)
+      .map((value) => value.claim.identity.purpose)
+      .sort(),
+    ['create', 'repair'],
+  );
+  const replay = f.claims.reserve(f.project.projectId, f.brief.id, 1, scope.authorityHash);
+  assert.equal(replay.dispatch, false);
+  assert.deepEqual(replay.claim, create);
+  const result = await f.prepare();
+  assert.equal(result.state, 'linked');
+  if (result.state === 'linked') assert.equal(result.task.runId, create.assignedRunId);
+  assert.equal((await f.host.lookup(f.project.projectId, ref(held))).state, 'unknown');
+  assert.equal(f.launches(), 0);
   assert.equal(f.models(), 0);
 });

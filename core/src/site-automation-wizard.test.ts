@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { afterEach, test } from 'node:test';
 import { parseSiteBrief, SiteAutomationError, SiteAutomationWizard } from './sites/automation-wizard.js';
 import { SiteTaskClaims } from './sites/automation-task-claims.js';
+import { SiteRepairIncidents } from './sites/automation-repair-incidents.js';
 
 const dirs: string[] = [];
 const services: SiteAutomationWizard[] = [];
@@ -474,4 +475,76 @@ test('two actual processes serialize owner save against assignment on the same S
   assert.equal(Number(save.ok) + Number(claim.ok), 1);
   assert.equal(save.ok ? claim.code : save.code, save.ok ? 'STALE' : 'CONFLICT');
   assert.equal((await service.listSiteAutomations('project-a'))[0].revision, save.ok ? 2 : 1);
+});
+
+test('the locked owner save reads all repair purposes through the known schema4 guard without bootstrapping or weakening terminal validation', async () => {
+  const { dir, service, ports } = fixture(),
+    brief = await service.saveSiteAutomation('project-a', input(), 0);
+  const claims = new SiteTaskClaims(dir, ports),
+    incidents = new SiteRepairIncidents(dir, {
+      ...ports,
+      drift: {
+        async inspectDrift(project, requested) {
+          return {
+            state: 'drift',
+            projectId: project,
+            automationId: requested.automationId,
+            link: requested.link,
+            briefRevision: 1,
+            connectionId: 'fixture-connection',
+            operationId: 'collect',
+            base: {
+              revision: '1.0.0',
+              digest: '1'.repeat(64),
+              manifestHash: '2'.repeat(64),
+              runtimeHash: '3'.repeat(64),
+              gitSha: '4'.repeat(40),
+            },
+            evidenceRef: 'retained-error',
+            authorityHash: 'a'.repeat(64),
+          };
+        },
+        assertDriftCurrent() {},
+      },
+    });
+  const db = new DatabaseSync(path.join(dir, 'site-automations.sqlite'));
+  try {
+    const observed = await incidents.observeDrift('project-a', {
+      automationId: brief.id,
+      link: { runId: 'retained-run', stageId: 'collect', executionId: 'retained-error', cycle: 1, attempt: 1 },
+    });
+    assert.equal(observed.state, 'drift');
+    if (observed.state !== 'drift') assert.fail();
+    const assigned = await incidents.reserveRepair('project-a', observed.incident.id, 1);
+    assert.equal(assigned.state, 'assigned');
+    if (assigned.state !== 'assigned') assert.fail();
+    const owner = new SiteAutomationWizard(dir, { ...ports, holdOpenAssignments: true });
+    services.push(owner);
+    await assert.rejects(owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1), /CONFLICT/);
+    db.prepare('UPDATE site_task_claims SET terminal=? WHERE request_key=?').run('{}', assigned.claim.identity.requestKey);
+    await assert.rejects(owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1), /CORRUPT/);
+    db.prepare('UPDATE site_task_claims SET terminal=NULL WHERE request_key=?').run(assigned.claim.identity.requestKey);
+    const ref = { automationId: brief.id, briefRevision: 1, requestKey: assigned.claim.identity.requestKey };
+    await claims.refreshTerminal('project-a', ref, {
+      async inspectTerminal(claim) {
+        return {
+          state: 'terminal',
+          assignedRunId: claim.assignedRunId,
+          identity: claim.identity,
+          inputHash: claim.inputHash,
+          runRecordHash: '9'.repeat(64),
+          outcome: { kind: 'ended-without-package', reason: 'failed' },
+        };
+      },
+      assertTerminalCurrent() {},
+    });
+    assert.equal((await owner.saveSiteAutomation('project-a', { ...input(), id: brief.id }, 1)).revision, 2);
+    assert.equal(db.prepare('SELECT version FROM site_task_schema').get()?.version, 4);
+    assert.throws(() => claims.reserve('project-a', brief.id, 2, 'a'.repeat(64)), /HELD/);
+    assert.deepEqual(claims.read('project-a', ref), assigned.claim);
+  } finally {
+    db.close();
+    incidents.close();
+    claims.close();
+  }
 });

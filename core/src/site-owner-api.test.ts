@@ -17,6 +17,11 @@ import { drive } from './engine.js';
 import type { SiteTaskClaims } from './sites/automation-task-claims.js';
 import { waitGate } from './gates.js';
 import net from 'node:net';
+import { SiteRepairIncidents } from './sites/automation-repair-incidents.js';
+import { sourcePackageProjectAuthority } from './services/job-source-run.js';
+import type { ProjectMembersService } from './services/project-members.js';
+import type { SiteBrief } from './model/site-automation.js';
+import type { SourcePackageRunIdentity } from './model/source-package-run.js';
 
 const input = () => ({
   url: 'https://fixture.example/items',
@@ -720,4 +725,89 @@ test('a retired source assignment cannot issue another preview before port reser
   assert.equal(ports.mock.callCount(), 0);
   assert.equal(value.f.core.kernel.previewLaunches.has(value.run.id), false);
   assert.equal(value.f.models(), 0);
+});
+
+/** Synthetic trusted drift ports exercise real schema4 rows, never installed-adapter or repair execution authority. */
+async function retainRepair(f: Awaited<ReturnType<typeof fixture>>, brief: SiteBrief) {
+  const members = (Reflect.get(f.core, 'projectMembersService') as () => ProjectMembersService).call(f.core),
+    current = () => sourcePackageProjectAuthority(members, f.project.projectId).authorityHash,
+    base = { revision: '1.0.0', digest: 'b'.repeat(64), manifestHash: 'c'.repeat(64), runtimeHash: 'd'.repeat(64), gitSha: 'e'.repeat(40) };
+  const incidents = new SiteRepairIncidents(f.dataDir, {
+    assertProject: (project) => {
+      assert.equal(project, f.project.projectId);
+      current();
+    },
+    drift: {
+      inspectDrift: async (project, ref) => ({
+        state: 'drift',
+        projectId: project,
+        automationId: brief.id,
+        briefRevision: brief.revision,
+        link: { ...ref.link },
+        connectionId: 'control-connection',
+        operationId: 'collect',
+        base,
+        evidenceRef: 'control-saved-error',
+        authorityHash: current(),
+      }),
+      assertDriftCurrent: (observation) => {
+        assert.equal(observation.authorityHash, current());
+        assert.deepEqual(observation.base, base);
+      },
+    },
+  });
+  try {
+    const observed = await incidents.observeDrift(f.project.projectId, {
+      automationId: brief.id,
+      link: { runId: 'control-execution', cycle: 0, stageId: 'collect', executionId: 'control-attempt', attempt: 0 },
+    });
+    assert.equal(observed.state, 'drift');
+    if (observed.state !== 'drift') assert.fail();
+    const retained = await incidents.reserveRepair(f.project.projectId, observed.incident.id, 1);
+    assert.equal(retained.state, 'assigned');
+    if (retained.state !== 'assigned') assert.fail();
+    assert.equal(retained.claim.identity.purpose, 'repair');
+    return retained.claim;
+  } finally {
+    incidents.close();
+  }
+}
+
+test('schema4 create and repair of the same revision project only the original create task', async (t) => {
+  const value = await checkedSiteFixture(t);
+  assert.ok((await naturalFinish(value)).terminal);
+  const repair = await retainRepair(value.f, value.brief),
+    claims = (Reflect.get(value.f.core, 'sites') as { claims: SiteTaskClaims }).claims;
+  assert.equal(claims.history(value.f.project.projectId, value.brief.id).length, 2);
+  const shown = (await value.f.core.listSiteAutomations(value.f.project.projectId))[0];
+  assert.equal(shown.task?.requestKey, value.assigned.ref.requestKey);
+  assert.equal(shown.task?.runId, value.assigned.task.runId);
+  assert.notEqual(shown.task?.runId, repair.assignedRunId);
+  assert.equal(shown.package, null);
+  assert.equal(value.f.core.kernel.store.readProfileRun(repair.assignedRunId).state, 'missing');
+  assert.equal(value.f.models(), 0);
+});
+
+test('schema4 repair-only history cannot project, look up or dispatch a create task', async (t) => {
+  const f = await fixture(t),
+    brief = await f.core.saveSiteAutomation(f.project.projectId, input(), 0),
+    repair = await retainRepair(f, brief),
+    ref = { automationId: brief.id, briefRevision: brief.revision, requestKey: repair.identity.requestKey };
+  assert.equal((await f.core.listSiteAutomations(f.project.projectId))[0].task, null);
+  const read = f.core.kernel.store.readProfileRun;
+  let repairProfileReads = 0;
+  f.core.kernel.store.readProfileRun = function (id) {
+    if (id === repair.assignedRunId) repairProfileReads++;
+    return read.call(this, id);
+  };
+  assert.notEqual((await f.core.lookupSiteAutomationTask(f.project.projectId, ref)).state, 'linked');
+  assert.equal(repairProfileReads, 0);
+  assert.equal((await f.core.prepareSiteAutomation(f.project.projectId, brief.id, brief.revision)).state, 'unavailable');
+  assert.equal(repairProfileReads, 0);
+  assert.equal((Reflect.get(f.core, 'sites') as { claims: SiteTaskClaims }).claims.history(f.project.projectId, brief.id).length, 1);
+  assert.equal(read.call(f.core.kernel.store, repair.assignedRunId).state, 'missing');
+  // @ts-expect-error A retained repair identity is not an executable SourcePackageRunIdentity.
+  const notAnAssignedRun: SourcePackageRunIdentity = repair.identity;
+  void notAnAssignedRun;
+  assert.equal(f.models(), 0);
 });
