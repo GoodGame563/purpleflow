@@ -45,7 +45,7 @@ export function parseSiteTaskInput(value: unknown): SiteTaskInput {
   if (brief.url !== row.url || brief.goal !== row.goal) return siteTaskFail('INVALID');
   if (!Array.isArray(row.operations) || !row.operations.length || row.operations.length > 32) return siteTaskFail('INVALID');
   const used = new Set<string>();
-  const operations = row.operations.map((value) => {
+  const operations = Array.from(row.operations, (value) => {
     const operation = siteTaskObject(value, ['id', 'title', 'access']);
     if (
       typeof operation.id !== 'string' ||

@@ -61,6 +61,7 @@ test('ambiguous, noncanonical or authority-bearing inputs are rejected before co
     { goal: ' padded ' },
     { password: 'hidden' },
     { authorityHash: 'invented' },
+    { operations: new Array(1) },
     { operations: [{ id: '../escape', title: 'Bad', access: 'read' }] },
     {
       operations: [

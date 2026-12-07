@@ -5,7 +5,6 @@ import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { spawn, spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
 import { afterEach, test } from 'node:test';
 import { SiteAutomationWizard } from './sites/automation-wizard.js';
 import { SiteHandoffCheckpoints } from './sites/automation-handoff.js';
@@ -16,6 +15,8 @@ const dirs: string[] = [],
   resources = new Set<{ close(): void }>();
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const authority = hash('trusted project scope');
+const claimModule = new URL('./sites/automation-task-claims.ts', import.meta.url).href;
+const tsxLoader = import.meta.resolve('tsx');
 const input = () => ({
   url: 'https://control.example/',
   goal: 'Collect items',
@@ -76,20 +77,10 @@ test('durable assignment precedes dispatch and lost acknowledgement/reopen canno
 });
 test('two actual Node processes contend on the same SQLite claim and only one receives dispatch', async () => {
   const f = await fixture();
-  const module = pathToFileURL(path.resolve('core/src/sites/automation-task-claims.ts')).href;
-  const script = `import {SiteTaskClaims} from ${JSON.stringify(module)};const s=new SiteTaskClaims(process.argv[1],{assertProject(){}});try{const r=s.reserve('project-a',process.argv[2],1,process.argv[3]);process.stdout.write(JSON.stringify(r));}finally{s.close()}`;
+  const script = `import {SiteTaskClaims} from ${JSON.stringify(claimModule)};const s=new SiteTaskClaims(process.argv[1],{assertProject(){}});try{const r=s.reserve('project-a',process.argv[2],1,process.argv[3]);process.stdout.write(JSON.stringify(r));}finally{s.close()}`;
   const run = () =>
     new Promise<{ dispatch: boolean; claim: { assignedRunId: string } }>((resolve, reject) => {
-      const child = spawn(process.execPath, [
-        '--import',
-        './node_modules/tsx/dist/loader.mjs',
-        '--input-type=module',
-        '-e',
-        script,
-        f.dir,
-        f.brief.id,
-        authority,
-      ]);
+      const child = spawn(process.execPath, ['--import', tsxLoader, '--input-type=module', '-e', script, f.dir, f.brief.id, authority]);
       let stdout = '',
         stderr = '';
       child.stdout.on('data', (v) => (stdout += String(v)));
@@ -159,21 +150,10 @@ test('revocation before commit rolls back; revocation before publication keeps t
 });
 test('rejected async and predicate guards deny without unhandled rejections on strict Node', async () => {
   const f = await fixture();
-  const module = pathToFileURL(path.resolve('core/src/sites/automation-task-claims.ts')).href;
-  const script = `import {SiteTaskClaims} from ${JSON.stringify(module)};for(const guard of [()=>false,async()=>{throw new Error('private raw path')}]){const s=new SiteTaskClaims(process.argv[1],{assertProject:guard});try{s.reserve('project-a',process.argv[2],1,process.argv[3]);process.exitCode=2}catch(e){if(e.code!=='ACCESS'||e.message!=='ACCESS')process.exitCode=3}finally{s.close()}}await new Promise(r=>setImmediate(r));`;
+  const script = `import {SiteTaskClaims} from ${JSON.stringify(claimModule)};for(const guard of [()=>false,async()=>{throw new Error('private raw path')}]){const s=new SiteTaskClaims(process.argv[1],{assertProject:guard});try{s.reserve('project-a',process.argv[2],1,process.argv[3]);process.exitCode=2}catch(e){if(e.code!=='ACCESS'||e.message!=='ACCESS')process.exitCode=3}finally{s.close()}}await new Promise(r=>setImmediate(r));`;
   const child = spawnSync(
     process.execPath,
-    [
-      '--unhandled-rejections=strict',
-      '--import',
-      './node_modules/tsx/dist/loader.mjs',
-      '--input-type=module',
-      '-e',
-      script,
-      f.dir,
-      f.brief.id,
-      authority,
-    ],
+    ['--unhandled-rejections=strict', '--import', tsxLoader, '--input-type=module', '-e', script, f.dir, f.brief.id, authority],
     { encoding: 'utf8' },
   );
   assert.equal(child.status, 0, child.stderr);
@@ -270,4 +250,38 @@ test('corrupt persisted input/identity and unknown task schema fail closed witho
   assert.throws(() => f.claims.reserve('project-a', f.brief.id, 1, authority), code('CORRUPT'));
   db.exec('UPDATE site_task_schema SET version=999');
   assert.throws(() => new SiteTaskClaims(f.dir, { assertProject: f.guard }), code('CORRUPT'));
+});
+
+test('copied task schemas missing real identity constraints, types or required values are rejected', async () => {
+  const f = await fixture();
+  f.claims.reserve('project-a', f.brief.id, 1, authority);
+  close(f.claims);
+  close(f.wizard);
+  const columns =
+    'project TEXT NOT NULL,automation TEXT NOT NULL,brief_revision INTEGER NOT NULL,request_key TEXT NOT NULL,run_id TEXT NOT NULL,payload TEXT NOT NULL';
+  const constraints = ',PRIMARY KEY(project,automation),UNIQUE(run_id),UNIQUE(project,request_key)';
+  const schemas = [
+    columns, // Same names and marker, without any real constraints.
+    columns + constraints.replace(',PRIMARY KEY(project,automation)', ''),
+    columns + constraints.replace(',UNIQUE(run_id)', ''),
+    columns + constraints.replace(',UNIQUE(project,request_key)', ''),
+    columns.replace('run_id TEXT', 'run_id BLOB') + constraints,
+    columns.replace('project TEXT NOT NULL', 'project TEXT') + constraints,
+    columns + constraints.replace('PRIMARY KEY(project,automation)', 'PRIMARY KEY(automation,project)'),
+  ];
+  for (const schema of schemas) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'site-task-schema-'));
+    dirs.push(dir);
+    const filename = path.join(dir, 'site-automations.sqlite');
+    fs.copyFileSync(path.join(f.dir, 'site-automations.sqlite'), filename);
+    const db = new DatabaseSync(filename);
+    try {
+      db.exec(
+        `ALTER TABLE site_task_claims RENAME TO prior_claims; CREATE TABLE site_task_claims(${schema}); INSERT INTO site_task_claims SELECT * FROM prior_claims;`,
+      );
+    } finally {
+      db.close();
+    }
+    assert.throws(() => new SiteTaskClaims(dir, { assertProject: f.guard }), code('CORRUPT'));
+  }
 });

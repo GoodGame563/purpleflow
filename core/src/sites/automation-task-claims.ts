@@ -109,12 +109,41 @@ export class SiteTaskClaims {
             PRIMARY KEY(project,automation),UNIQUE(project,request_key));`);
         const versions = this.db.prepare('SELECT version FROM site_task_schema').all();
         if (versions.length !== 1 || versions[0].version !== 1) fail('CORRUPT');
-        const columns = this.db
-          .prepare('PRAGMA table_info(site_task_claims)')
-          .all()
-          .map((row) => row.name);
-        if (JSON.stringify(columns) !== JSON.stringify(['project', 'automation', 'brief_revision', 'request_key', 'run_id', 'payload']))
+        const columns = this.db.prepare('PRAGMA table_info(site_task_claims)').all();
+        const expected = [
+          ['project', 'TEXT', 1],
+          ['automation', 'TEXT', 2],
+          ['brief_revision', 'INTEGER', 0],
+          ['request_key', 'TEXT', 0],
+          ['run_id', 'TEXT', 0],
+          ['payload', 'TEXT', 0],
+        ];
+        if (
+          columns.length !== expected.length ||
+          columns.some((column, index) => {
+            const [name, type, pk] = expected[index];
+            return (
+              column.name !== name ||
+              String(column.type).toUpperCase() !== type ||
+              column.notnull !== 1 ||
+              column.pk !== pk ||
+              column.dflt_value !== null
+            );
+          })
+        )
           fail('CORRUPT');
+        const unique = this.db
+          .prepare('PRAGMA index_list(site_task_claims)')
+          .all()
+          .filter((index) => index.unique === 1 && index.partial === 0)
+          .map((index) =>
+            this.db
+              .prepare('SELECT name FROM pragma_index_info(?) ORDER BY seqno')
+              .all(index.name)
+              .map((column) => column.name),
+          );
+        for (const required of [['project', 'automation'], ['run_id'], ['project', 'request_key']])
+          if (!unique.some((columns) => JSON.stringify(columns) === JSON.stringify(required))) fail('CORRUPT');
         this.db.exec('COMMIT');
       } catch (error) {
         this.db.exec('ROLLBACK');
