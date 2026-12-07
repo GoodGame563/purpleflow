@@ -28,6 +28,7 @@ import type { AdapterSecretHostMessage, AdapterSecretHostRequest } from '../shar
 import type { HarnessOwnerHostRequest, HarnessWindowsHostMessage } from '../shared/ipc';
 import type { HarnessArtifactProof, HarnessNotificationTarget, HarnessOwnerCommand } from '@purpleflow/core';
 import { revealHarnessArtifact, showHarnessNotification } from './harness-owner-ui';
+import { HarnessNavigation } from './harness-navigation';
 import { randomUUID } from 'node:crypto';
 import { AdapterSecretBindings, AdapterSecretError } from './adapter-secret-bindings';
 import type { BackgroundDesktopStatus, CoreMethod, HostMessage, HostRequest, SettingsPatch } from '../shared/ipc';
@@ -73,6 +74,24 @@ let win: BrowserWindow | null = null;
 let host: CoreHost | null = null;
 let startupError: Error | null = null;
 let seq = 0;
+let harnessRendererEpoch = 0;
+function currentHarnessRenderer() {
+  return win && !win.isDestroyed() && !win.webContents.isDestroyed() ? { token: win.webContents, epoch: harnessRendererEpoch } : null;
+}
+const harnessNavigation = new HarnessNavigation<HarnessNotificationTarget>({
+  currentHost: () => (host && !host.stopping && !quitting ? host : null),
+  currentRenderer: currentHarnessRenderer,
+  resolve: async (request, capturedHost) =>
+    (await callHarnessOwner({ action: 'notification', ...request }, capturedHost as CoreHost)) as HarnessNotificationTarget,
+  deliver: (renderer, subscription, message) => {
+    if (renderer.token !== win?.webContents || renderer.epoch !== harnessRendererEpoch) throw new Error('DELIVERY_FAILED');
+    win.webContents.send('harness:go', { ...message, epoch: renderer.epoch, subscription });
+  },
+  failed: (code) => console.error('[harness-navigation]', code),
+});
+function advertiseHarnessNavigation() {
+  if (currentHarnessRenderer()) win?.webContents.send('harness:navigation-need-ready');
+}
 
 /** Сквозные тесты: окно не показывается, не берёт фокус, без значка в доке и системных уведомлений. */
 const HIDDEN = Boolean(process.env.PURPLEFLOW_HIDDEN);
@@ -293,15 +312,10 @@ function startHost(): CoreHost {
             result = await showHarnessNotification(m.input, {
               supported: () => !HIDDEN && host === current && !current.stopping && !quitting && Notification.isSupported(),
               create: (options) => new Notification(options),
-              onClick: async (requestId, requestVersion) => {
+              onClick: (requestId, requestVersion) => {
                 if (host !== current || current.stopping || quitting) return;
                 focusWindow();
-                const target = (await callHarnessOwner(
-                  { action: 'notification', requestId, requestVersion },
-                  current,
-                )) as HarnessNotificationTarget;
-                if (host !== current || current.stopping || quitting) return;
-                win?.webContents.send('harness:go', target);
+                harnessNavigation.enqueue({ requestId, requestVersion }, current);
               },
             });
         } catch {
@@ -358,6 +372,7 @@ function startHost(): CoreHost {
       if (!finishStartup()) return;
       restartDelay = 0;
       markReady();
+      advertiseHarnessNavigation();
       void loadBadge();
     } else if (m.kind === 'background-status') {
       backgroundError = m.error;
@@ -594,6 +609,10 @@ function createWindow() {
     else win?.show();
   });
   const { webContents } = win;
+  harnessRendererEpoch++;
+  webContents.on('did-start-navigation', (details) => {
+    if (details.isMainFrame && !details.isSameDocument) harnessRendererEpoch++;
+  });
   webContents.setWindowOpenHandler(({ url }) => {
     if (isWebUrl(url)) void shell.openExternal(url);
     return { action: 'deny' };
@@ -625,6 +644,19 @@ const handle = (channel: string, fn: (e: IpcMainInvokeEvent, ...args: never[]) =
   });
 
 handle('core:call', (_e, method: CoreMethod, args: unknown[]) => callHost(method, args));
+handle('harness:navigation-state', () => harnessRendererEpoch);
+handle('harness:ready', (_e, epoch: number, subscription: number) => {
+  const renderer = currentHarnessRenderer();
+  if (renderer && renderer.epoch === epoch) harnessNavigation.ready(renderer, subscription);
+});
+handle('harness:unready', (_e, epoch: number, subscription: number) => {
+  const renderer = currentHarnessRenderer();
+  if (renderer && renderer.epoch === epoch) harnessNavigation.unready(renderer, subscription);
+});
+handle('harness:consumed', (_e, epoch: number, subscription: number, nonce: number) => {
+  const renderer = currentHarnessRenderer();
+  if (renderer && renderer.epoch === epoch) harnessNavigation.consumed(renderer, subscription, nonce);
+});
 handle('harness:artifact', async (_e, runId: string, cycle: number, executionId: string, artifactIndex: number) => {
   const proof = await callHarnessOwner({ action: 'artifact', runId, cycle, executionId, artifactIndex });
   revealHarnessArtifact(proof as HarnessArtifactProof, { reveal: (file) => shell.showItemInFolder(file) });
