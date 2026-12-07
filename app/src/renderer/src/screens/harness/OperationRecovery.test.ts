@@ -85,7 +85,10 @@ test('reconciliation action matches the saved connection and status facts', () =
   assert.equal(operationReconciliationAvailability(row, { ...connection, record: { ...connection.record, revoked: true } }), 'revoked');
   assert.equal(operationReconciliationAvailability(row, { ...connection, record: { ...connection.record, trusted: false } }), 'revoked');
   assert.equal(
-    operationReconciliationAvailability(row, { ...connection, manifest: { operations: [{ id: 'reply', status: false }] } }),
+    operationReconciliationAvailability(row, {
+      ...connection,
+      manifest: { ...connection.manifest, operations: connection.manifest.operations.map((operation) => ({ ...operation, status: false })) },
+    }),
     'status-unavailable',
   );
   assert.equal(operationReconciliationAvailability({ ...row, code: 'STATUS_UNAVAILABLE' }, connection), 'status-unavailable');
