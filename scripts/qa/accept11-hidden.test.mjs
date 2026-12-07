@@ -16,9 +16,11 @@ import {
   assertRequestNavigation,
   requestTargetGeometry,
   closeOwnedApplication,
+  assertObservedClose,
+  capturePng,
 } from './accept11-hidden.mjs';
 
-const root = 'D:/CodexAcceptance/h11-hidden-220ad98-24b80130-c51a-4388-aa7b-fc0117b3f58b';
+const root = 'D:/CodexAcceptance/h11-hidden-bd2d9f4-24b80130-c51a-4388-aa7b-fc0117b3f58b';
 const original = 'D:/CodexAcceptance/h11-gui-0acf0fc/trial-1';
 
 test('default CLI and module import have no SDK/product/profile effects; run requires the exact explicit source GO', () => {
@@ -83,6 +85,7 @@ test('launch environment is a closed H11 whitelist, with no inherited model, pro
   assert.equal(env.HOME, p.home);
   assert.equal(env.PURPLEFLOW_HIDDEN, '1');
   assert.equal(env.PURPLEFLOW_E2E_NATIVE_BACKGROUND, '1');
+  assert.equal(env.PURPLEFLOW_E2E_OFFSCREEN, '1');
   assert.equal(env.GIT_CONFIG_NOSYSTEM, '1');
   assert.equal(env.GIT_CONFIG_GLOBAL, path.join(p.temp, 'empty.gitconfig'));
 });
@@ -198,9 +201,11 @@ test('all three exported times are independently checked, including positive wai
     attempts: [
       {
         stages: [
-          { observation: { intervals: [{ status: 'running', from: at(0), to: at(10) }] } },
-          { observation: { intervals: [{ status: 'running', from: at(5), to: at(15) }] } },
+          { stageId: 'gate', executionId: 'gate-A', observation: { intervals: [{ status: 'running', from: at(0), to: at(10) }] } },
+          { stageId: 'left', executionId: 'left-A', observation: { intervals: [{ status: 'running', from: at(5), to: at(15) }] } },
           {
+            stageId: 'external-report',
+            executionId: 'external-A',
             observation: {
               intervals: [
                 { status: 'pending', from: at(0), to: at(3) },
@@ -213,11 +218,36 @@ test('all three exported times are independently checked, including positive wai
     ],
   };
   const value = { activeMs: 15, waitOnlyMs: 15, elapsedMs: 40 };
-  assert.doesNotThrow(() => assertTiming(value, run));
-  for (const field of Object.keys(value)) assert.throws(() => assertTiming({ ...value, [field]: value[field] + 1 }, run), field);
+  assert.doesNotThrow(() => assertTiming(value, run, 'external-A'));
+  for (const field of Object.keys(value))
+    assert.throws(() => assertTiming({ ...value, [field]: value[field] + 1 }, run, 'external-A'), field);
   const noWait = structuredClone(run);
   noWait.attempts[0].stages[2].observation.intervals.pop();
-  assert.throws(() => assertTiming({ ...value, waitOnlyMs: 0 }, noWait));
+  assert.throws(() => assertTiming({ ...value, waitOnlyMs: 0 }, noWait, 'external-A'));
+  assert.throws(() => assertTiming(value, run, 'different-external'));
+  const gateOnly = {
+    status: 'passed',
+    createdAt: at(0),
+    updatedAt: at(40),
+    attempts: [
+      {
+        stages: [
+          {
+            stageId: 'gate',
+            executionId: 'gate-A',
+            observation: {
+              intervals: [
+                { status: 'pending', from: at(0), to: at(8) },
+                { status: 'running', from: at(10), to: at(20) },
+              ],
+            },
+          },
+          { stageId: 'external-report', executionId: 'external-A', observation: { intervals: [] } },
+        ],
+      },
+    ],
+  };
+  assert.throws(() => assertTiming({ activeMs: 10, waitOnlyMs: 8, elapsedMs: 40 }, gateOnly, 'external-A'), /no observed waiting/);
 });
 
 test('restart capture obtains the current page locator and refuses a disposed first generation', async () => {
@@ -287,24 +317,20 @@ test('navigation geometry reads both ancestor clip axes without scrolling the ta
 
 function ownedApplication(close) {
   const child = Object.assign(new EventEmitter(), { pid: 12345, exitCode: null, signalCode: null });
-  let closeCalls = 0,
-    kills = 0;
+  let closeCalls = 0;
   const exit = (code, signal = null) => {
     child.exitCode = code;
     child.signalCode = signal;
     child.emit('exit', code, signal);
   };
-  child.kill = () => {
-    kills++;
-    exit(null, 'SIGTERM');
-    return true;
-  };
+  child.kill = () => assert.fail('Neither main nor wrapper may be killed');
   return {
     child,
     exit,
-    counts: () => ({ closeCalls, kills }),
+    count: () => closeCalls,
     app: {
       process: () => child,
+      evaluate: async () => 22222, // Actual main and Windows cmd-wrapper are distinct.
       async close() {
         closeCalls++;
         return close?.(exit);
@@ -312,7 +338,10 @@ function ownedApplication(close) {
     },
   };
 }
-test('SOURCE hidden failure still closes the owned process and retains the original visibility error', async () => {
+const absent = () => {
+  throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+};
+test('SOURCE hidden failure still attempts qualified main/wrapper close and retains the inspection error', async () => {
   const f = ownedApplication((exit) => exit(0));
   const proof = await closeOwnedApplication(
     f.app,
@@ -320,46 +349,105 @@ test('SOURCE hidden failure still closes the owned process and retains the origi
       throw new Error('visibility failed');
     },
     30,
-    10,
+    absent,
   );
-  assert.deepEqual(f.counts(), { closeCalls: 1, kills: 0 });
-  assert.equal(proof.exitObserved, true);
-  assert.equal(proof.exitCode, 0);
+  assert.equal(f.count(), 1);
+  assert.equal(proof.wrapper.pid, 12345);
+  assert.equal(proof.wrapper.code, 0);
+  assert.equal(proof.main.pid, 22222);
+  assert.equal(proof.main.state, 'not-running-observed');
+  assert.equal(proof.main.exitCode, null);
   assert.equal(proof.inspectionError, 'Error: visibility failed');
-  assert.equal(proof.forcedKill, false);
-  assert.equal(proof.timedOut, false);
+  assert.throws(() => assertObservedClose(proof));
 });
-test('a hanging app.close is bounded and forced owned cleanup is recorded as failure, never normal exit0', { timeout: 1000 }, async () => {
+test('a hanging app.close remains bounded and STOP without killing either process', { timeout: 1000 }, async () => {
   const f = ownedApplication(() => new Promise(() => {}));
-  const proof = await closeOwnedApplication(f.app, async () => {}, 5, 10);
-  assert.deepEqual(f.counts(), { closeCalls: 1, kills: 1 });
-  assert.equal(proof.timedOut, true);
-  assert.equal(proof.forcedKill, true);
-  assert.equal(proof.wrapperClosed, false);
-  assert.equal(proof.exitObserved, true);
-  assert.equal(proof.exitCode, null);
-  assert.equal(proof.signalCode, 'SIGTERM');
+  const proof = await closeOwnedApplication(
+    f.app,
+    async () => {},
+    5,
+    () => true,
+  );
+  assert.equal(f.count(), 1);
+  assert.equal(proof.close, 'pending');
+  assert.equal(proof.main.state, 'running-observed');
+  assert.equal(proof.main.exitCode, null);
+  assert.throws(() => assertObservedClose(proof));
 });
-test('a hanging inspection cannot prevent the already bounded owned close attempt', { timeout: 1000 }, async () => {
+test('a hanging inspection cannot prevent the already bounded normal close attempt', { timeout: 1000 }, async () => {
   const f = ownedApplication((exit) => exit(0));
-  const proof = await closeOwnedApplication(f.app, () => new Promise(() => {}), 5, 10);
-  assert.equal(f.counts().closeCalls, 1);
-  assert.equal(proof.exitObserved, true);
-  assert.equal(proof.timedOut, true);
+  const proof = await closeOwnedApplication(f.app, () => new Promise(() => {}), 5, absent);
+  assert.equal(f.count(), 1);
+  assert.equal(proof.inspectionTimedOut, true);
+  assert.throws(() => assertObservedClose(proof));
 });
-test('an already signalled exit and an exit emitted inside close preserve their actual reasons without extra kill', async () => {
-  const prior = ownedApplication();
-  prior.child.signalCode = 'SIGKILL';
-  const dead = await closeOwnedApplication(prior.app, () => assert.fail('already exited'), 30, 10);
-  assert.equal(dead.preExited, true);
-  assert.equal(dead.exitCode, null);
-  assert.equal(dead.signalCode, 'SIGKILL');
-  assert.equal(prior.counts().kills, 0);
-  const live = ownedApplication((exit) => exit(0));
-  const normal = await closeOwnedApplication(live.app, async () => {}, 30, 10);
-  assert.equal(normal.preExited, false);
-  assert.equal(normal.wrapperClosed, true);
-  assert.equal(normal.exitObserved, true);
-  assert.equal(normal.exitCode, 0);
-  assert.equal(live.counts().kills, 0);
+test('ESRCH proves only main absence; live, reused, EPERM and unknown main never pass on wrapper exit0', async () => {
+  const f = ownedApplication((exit) => exit(0));
+  const normal = await closeOwnedApplication(f.app, async () => {}, 30, absent);
+  assert.doesNotThrow(() => assertObservedClose(normal));
+  assert.equal(normal.main.exitCode, null);
+  assert.equal(normal.wrapper.code, 0);
+  for (const exists of [
+    () => true,
+    () => {
+      throw Object.assign(new Error('denied'), { code: 'EPERM' });
+    },
+    () => undefined,
+  ]) {
+    const other = ownedApplication((exit) => exit(0));
+    const proof = await closeOwnedApplication(other.app, async () => {}, 5, exists);
+    assert.equal(proof.wrapper.code, 0);
+    assert.notEqual(proof.main.state, 'not-running-observed');
+    assert.throws(() => assertObservedClose(proof));
+    assert.equal(other.count(), 1);
+  }
+});
+test('already signalled wrapper exit is recorded separately and cannot be relabelled main exit0', async () => {
+  const f = ownedApplication();
+  f.child.signalCode = 'SIGKILL';
+  const proof = await closeOwnedApplication(f.app, async () => {}, 30, absent);
+  assert.equal(proof.wrapper.signal, 'SIGKILL');
+  assert.equal(proof.wrapper.code, null);
+  assert.equal(proof.main.exitCode, null);
+  assert.throws(() => assertObservedClose(proof));
+});
+test('copied H6 R6 capture rejects visible, non-offscreen and empty image without writing any PNG', async () => {
+  const page = {},
+    file = path.join(root, 'not-created.png');
+  let visible = true,
+    offscreen = false,
+    disposed = 0,
+    captures = 0;
+  const win = {
+    isVisible: () => visible,
+    isFocused: () => false,
+    webContents: {
+      isOffscreen: () => offscreen,
+      async capturePage(rect, options) {
+        captures++;
+        assert.deepEqual(rect, { x: 0, y: 0, width: 0, height: 0 });
+        assert.deepEqual(options, { stayHidden: true, stayAwake: true });
+        return { isEmpty: () => true };
+      },
+    },
+  };
+  const app = {
+    async browserWindow(selected) {
+      assert.equal(selected, page);
+      return {
+        evaluate: async (fn) => fn(win),
+        dispose: async () => {
+          disposed++;
+        },
+      };
+    },
+  };
+  await assert.rejects(capturePng(app, page, file), /VISIBLE_OR_FOCUSED/);
+  visible = false;
+  await assert.rejects(capturePng(app, page, file), /OFFSCREEN_REQUIRED/);
+  offscreen = true;
+  await assert.rejects(capturePng(app, page, file), /EMPTY_CAPTURE/);
+  assert.equal(disposed, 3);
+  assert.equal(captures, 1);
+  assert.equal(fs.existsSync(file), false);
 });

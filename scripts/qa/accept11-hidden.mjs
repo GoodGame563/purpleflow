@@ -6,9 +6,10 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
+import { closeObserved } from './accept09-selected-run.mjs';
 
-export const SOURCE = '220ad98a2572d930902a478d1299c98727f7db1f';
-const PRODUCT = 'D:/CodexAcceptance/h06-api-hidden-build-220ad98/product';
+export const SOURCE = 'bd2d9f4e6f40ae574003cdea23611f2ee36c475d';
+const PRODUCT = 'D:/CodexAcceptance/h06-h09-build-bd2d9f4/product';
 const ORIGINAL = 'D:/CodexAcceptance/h11-gui-0acf0fc/trial-1';
 const OLD_PRODUCT = 'D:/CodexAcceptance/h11-build-0acf0fc/product';
 const NODE = 'C:/Users/radio/.codex/tools/node-v22.23.5-win-x64/node.exe';
@@ -17,8 +18,8 @@ const PYTHON = 'C:/Python312/python.exe';
 const marker = 'H11_PRIVATE_REQUEST_MARKER_NEVER_EXPORT';
 const expectedCounts = { left: 1, right: 1, join: 2, 'after-report': 0 };
 const hashes = {
-  seal: 'a947b45574082fb522a1df619a5fead4813605cb50709cff20ee7357ea4ebe22',
-  artifacts: '9438495951c0b44df2ce607916b6429d080b18e866e847adca8647d876acd1e7',
+  seal: '6962b473d53f39f7fac431844257cbc701a95a96328766800d75b70028e90c06',
+  artifacts: 'b0f6b817fc5c2c1548703b2a393763ed69d3052d867989b516ff950e87a92af8',
   node: '247e9693d316da9857e44990e5e11709f596f18112251b8026ec6eed80bdf38a',
   git: '055d45062709673dae69f5de1e46b8279aa77a5807c07171d70aa54f9c8cb0d3',
   python: 'ca60cf785b2314a6d6599eced15bdf094e6db171bec996b97a70b995942c3c37',
@@ -56,6 +57,10 @@ const blobs = {
   'app/src/main/background-timer.ts': '9d74ab162e384b3c2b1a812e029f8cb1761caf34',
 };
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const artifact = (file) => {
+  const bytes = fs.readFileSync(file);
+  return { path: file, bytes: bytes.length, sha256: sha(bytes) };
+};
 const samePath = (a, b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
 const read = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const physical = (directory) => {
@@ -90,7 +95,7 @@ export function options(args) {
 export function paths(root) {
   assert.match(
     root.replaceAll('\\', '/'),
-    /^D:\/CodexAcceptance\/h11-hidden-220ad98-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/,
+    /^D:\/CodexAcceptance\/h11-hidden-bd2d9f4-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/,
   );
   return Object.fromEntries(['project', 'profile', 'home', 'temp', 'evidence'].map((name) => [name, path.join(root, name)]));
 }
@@ -119,6 +124,7 @@ export function environment(root) {
     PURPLEFLOW_USER_DATA: p.profile,
     PURPLEFLOW_HIDDEN: '1',
     PURPLEFLOW_E2E_NATIVE_BACKGROUND: '1',
+    PURPLEFLOW_E2E_OFFSCREEN: '1',
     PURPLEFLOW_MUTE: '1',
     PURPLEFLOW_CHAT_BROWSER: 'off',
   };
@@ -203,13 +209,26 @@ const observedIntervals = (run, statuses) =>
         .map((interval) => [Date.parse(interval.from), Date.parse(interval.to)]),
     ),
   );
-export function assertTiming(value, run) {
+export function assertTiming(value, run, externalExecutionId) {
   assert.equal(run.status, 'passed');
+  assert.ok(typeof externalExecutionId === 'string' && externalExecutionId.length > 0);
   const active = unionMs(observedIntervals(run, ['running']));
   const waitOnly = unionMs(observedIntervals(run, ['running', 'waiting', 'pending'])) - active;
   assert.equal(value.activeMs, active);
   assert.equal(value.waitOnlyMs, waitOnly);
   assert.ok(waitOnly > 0, 'Actual external waiting must be positive');
+  const external = run.attempts
+    .flatMap((attempt) => attempt.stages)
+    .filter((row) => row.stageId === 'external-report' && row.executionId === externalExecutionId);
+  assert.equal(external.length, 1, 'Expected one exact external execution');
+  assert.ok(
+    unionMs(
+      external[0].observation.intervals
+        .filter((interval) => interval.status === 'waiting')
+        .map((interval) => [Date.parse(interval.from), Date.parse(interval.to)]),
+    ) > 0,
+    'Exact external execution has no observed waiting',
+  );
   assert.equal(value.elapsedMs, Date.parse(run.updatedAt) - Date.parse(run.createdAt));
 }
 export async function captureCurrentCenter(page, capture, name) {
@@ -246,81 +265,65 @@ export function requestTargetGeometry(node) {
     rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom },
   };
 }
-/** Local cleanup of the exact SDK-owned child only; no PID enumeration, relaunch or supervisor. */
-export async function closeOwnedApplication(application, inspectHidden, timeoutMs = 15_000, killGraceMs = 2000) {
-  const child = application.process();
-  let exitObserved = child.exitCode !== null || child.signalCode !== null;
-  let exitCode = child.exitCode,
-    signalCode = child.signalCode;
-  const state = {
-    pid: child.pid,
-    preExited: exitObserved,
-    wrapperClosed: false,
-    inspectionError: null,
-    closeError: null,
-    timedOut: false,
-    forcedKill: false,
-    killError: null,
-  };
-  let exited;
-  const exit = new Promise((resolve) => {
-    exited = resolve;
-  });
-  const onExit = (code, signal) => {
-    exitObserved = true;
-    exitCode = code;
-    signalCode = signal;
-    exited();
-  };
-  child.once('exit', onExit); // Attached before inspection or close can settle the process.
-  if (exitObserved) exited();
-  let deadlineTimer, graceTimer;
-  const deadline = new Promise((resolve) => {
-    deadlineTimer = setTimeout(() => {
-      state.timedOut = true;
-      resolve();
-    }, timeoutMs);
-  });
+/** Inspection cannot prevent bounded normal close; the qualified observer never kills main or wrapper. */
+export async function closeOwnedApplication(application, inspectHidden, waitMs = 30_000, exists) {
+  const started = globalThis.performance.now();
+  let inspectionError = null,
+    inspectionTimedOut = false,
+    timer;
   try {
-    if (!exitObserved)
-      await Promise.race([
-        Promise.resolve()
-          .then(inspectHidden)
-          .catch((error) => {
-            state.inspectionError = String(error);
-          }),
-        deadline,
-      ]);
-    const closing = Promise.resolve()
-      .then(() => application.close())
-      .then(
-        () => {
-          state.wrapperClosed = true;
-        },
-        (error) => {
-          state.closeError = String(error);
-        },
-      );
-    await Promise.race([Promise.all([closing, exit]), deadline]);
-    if (!exitObserved) {
-      state.forcedKill = true;
-      try {
-        child.kill();
-      } catch (error) {
-        state.killError = String(error);
-      }
-      await Promise.race([
-        exit,
-        new Promise((resolve) => {
-          graceTimer = setTimeout(resolve, killGraceMs);
+    await Promise.race([
+      Promise.resolve()
+        .then(inspectHidden)
+        .catch((error) => {
+          inspectionError = String(error);
         }),
-      ]);
-    }
-    return { ...state, exitObserved, exitCode, signalCode, shutdownWindowsAfterLastSnapshotObserved: false };
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          inspectionTimedOut = true;
+          resolve();
+        }, waitMs);
+      }),
+    ]);
   } finally {
-    clearTimeout(deadlineTimer);
-    clearTimeout(graceTimer);
-    child.off('exit', onExit);
+    clearTimeout(timer);
+  }
+  const observed = await closeObserved(application, Math.max(1, waitMs - (globalThis.performance.now() - started)), exists);
+  return { ...observed, inspectionError, inspectionTimedOut, shutdownWindowsAfterLastSnapshotObserved: false };
+}
+export function assertObservedClose(proof) {
+  assert.equal(proof.inspectionError, null);
+  assert.equal(proof.inspectionTimedOut, false);
+  assert.equal(proof.close, 'fulfilled');
+  assert.ok(Number.isSafeInteger(proof.main.pid) && proof.main.pid > 0);
+  assert.equal(proof.main.state, 'not-running-observed', 'Live/reused/EPERM/unverified main PID requires STOP');
+  assert.equal(proof.main.exitCode, null, 'Signal0/ESRCH observes absence, not main exit code');
+  assert.equal(proof.wrapper.state, 'observed');
+  assert.equal(proof.wrapper.code, 0);
+  assert.equal(proof.wrapper.signal, null);
+}
+// Capture transport copied from H6 R6 02184bfe. No renderer/paint framework; original native PNG bytes.
+export async function capturePng(app, page, file) {
+  const handle = await app.browserWindow(page);
+  try {
+    const shot = await handle.evaluate(async (win) => {
+      if (win.isVisible() || win.isFocused()) throw new Error('VISIBLE_OR_FOCUSED');
+      if (!win.webContents.isOffscreen()) throw new Error('OFFSCREEN_REQUIRED');
+      const image = await win.webContents.capturePage({ x: 0, y: 0, width: 0, height: 0 }, { stayHidden: true, stayAwake: true });
+      if (image.isEmpty()) throw new Error('EMPTY_CAPTURE');
+      if (win.isVisible() || win.isFocused()) throw new Error('VISIBLE_OR_FOCUSED');
+      return { png: image.toPNG().toString('base64'), size: image.getSize(), offscreen: win.webContents.isOffscreen() };
+    });
+    fs.writeFileSync(file, Buffer.from(shot.png, 'base64'), { flag: 'wx' });
+    return {
+      ...artifact(file),
+      method: 'webContents.capturePage',
+      options: { stayHidden: true, stayAwake: true },
+      size: shot.size,
+      offscreen: shot.offscreen,
+    };
+  } finally {
+    await handle.dispose();
   }
 }
 export function preflight(root) {
@@ -412,7 +415,7 @@ async function run(input, checked) {
       windowsToastClick: false,
       osArtifactReveal: false,
       visualAcceptance: false,
-      pixelCorrespondence: 'Pending Terra; R4 geometry does not qualify pixels',
+      pixelCorrespondence: 'H11 pending Terra; uses bd2 offscreen + H6 R6 native capture, not the stale hidden-page transport',
       attemptFilterAcrossCycles: false,
       attemptFilterBoundary: 'Fixture A has one cycle; control activation is observed, cross-cycle filtering is not qualified here',
     },
@@ -461,16 +464,24 @@ async function run(input, checked) {
   const hidden = async () => {
     const state = await app.evaluate(({ app, BrowserWindow }) => ({
       profile: app.getPath('userData'),
+      packaged: app.isPackaged,
       hidden: process.env.PURPLEFLOW_HIDDEN,
       native: process.env.PURPLEFLOW_E2E_NATIVE_BACKGROUND,
-      windows: BrowserWindow.getAllWindows().map((w) => ({ visible: w.isVisible(), focused: w.isFocused() })),
+      offscreen: process.env.PURPLEFLOW_E2E_OFFSCREEN,
+      windows: BrowserWindow.getAllWindows().map((w) => ({
+        visible: w.isVisible(),
+        focused: w.isFocused(),
+        offscreen: w.webContents.isOffscreen(),
+      })),
       observation: globalThis.__h11Windows,
     }));
     assert.ok(samePath(state.profile, p.profile));
     assert.equal(state.hidden, '1');
+    assert.equal(state.packaged, false);
     assert.equal(state.native, '1');
-    assert.ok(state.windows.length > 0 && state.windows.every((w) => !w.visible && !w.focused));
-    assert.ok(state.observation.attached.every((w) => !w.visible && !w.focused));
+    assert.equal(state.offscreen, '1');
+    assert.ok(state.windows.length > 0 && state.windows.every((w) => !w.visible && !w.focused && w.offscreen));
+    assert.ok(state.observation.attached.every((w) => !w.visible && !w.focused && w.offscreen));
     assert.deepEqual(state.observation.events, []);
     return state;
   };
@@ -488,7 +499,7 @@ async function run(input, checked) {
       const state = { attached: [], events: [], startupBeforeObserverObserved: false };
       globalThis.__h11Windows = state;
       const attach = (w) => {
-        state.attached.push({ id: w.id, visible: w.isVisible(), focused: w.isFocused() });
+        state.attached.push({ id: w.id, visible: w.isVisible(), focused: w.isFocused(), offscreen: w.webContents.isOffscreen() });
         for (const kind of ['show', 'focus']) w.on(kind, () => state.events.push({ id: w.id, kind }));
       };
       app.on('browser-window-created', (_e, w) => attach(w));
@@ -502,16 +513,9 @@ async function run(input, checked) {
   };
   const close = async () => {
     const proof = await closeOwnedApplication(app, hidden);
-    if (proof.exitObserved) app = undefined;
+    app = undefined; // Bounded close was attempted. Any unverified process chain is reported to Root, never killed/restarted.
     result.exits.push(proof);
-    assert.equal(proof.inspectionError, null, 'Visibility inspection failed; owned cleanup was still attempted');
-    assert.equal(proof.closeError, null);
-    assert.equal(proof.timedOut, false);
-    assert.equal(proof.forcedKill, false, 'Forced cleanup is not scenario success');
-    assert.equal(proof.preExited, false, 'The main process exited before the requested normal close');
-    assert.equal(proof.wrapperClosed, true);
-    assert.equal(proof.exitObserved, true);
-    assert.equal(proof.exitCode, 0, 'Main process did not prove a normal exit; preserve actual code/signal');
+    assertObservedClose(proof);
     return proof;
   };
   const navigate = async () => {
@@ -559,8 +563,8 @@ async function run(input, checked) {
       }, block);
       assert.ok(geometry.intersectionArea > 0, 'No target pixels');
       const file = path.join(p.evidence, `${name}-${block}.png`);
-      await page.screenshot({ path: file, animations: 'disabled' });
-      frames.push({ file, sha256: sha(fs.readFileSync(file)), block, ...geometry });
+      const shot = await capturePng(app, page, file);
+      frames.push({ ...shot, file, block, ...geometry });
       if (geometry.fullTargetVisible) break;
     }
     save(`${name}.dom.json`, {
@@ -731,7 +735,7 @@ async function run(input, checked) {
       assert.ok(Number.isFinite(row.tools[0].durationMs) && row.tools[0].durationMs >= 0);
     }
     const intervals = runningIntervals(passed);
-    assertTiming(exported, passed);
+    assertTiming(exported, passed, external.executionId);
     assert.ok(exported.activeMs < intervals.reduce((n, [a, b]) => n + b - a, 0));
     const summary = page.getByRole('region', { name: 'Сводка и маршрут прогона', exact: true });
     const select = async (label, value) =>
