@@ -76,6 +76,77 @@ test('private owner diagnostics reject unknown fields and enums while legacy att
   assert.equal(journal.list().length, 1);
 });
 
+test('owner diagnostics attach only to the same reserved active attempt at failure settlement', (t) => {
+  let journal = new AdapterJournal(temp(t), true);
+  t.after(() => journal.close());
+  const diagnostic = { version: 1, phase: 'ready', startSent: false, failure: 'OWNER_UNAVAILABLE' } as const;
+  const supplied = pendingRecord(randomUUID());
+  supplied.attempts[0].ownerDiagnostic = diagnostic;
+  assert.throws(() => journal.create(supplied), { code: 'JOURNAL_CORRUPT' });
+  for (const mode of [
+    'active',
+    'finished',
+    'no-active',
+    'append',
+    'changed-id',
+    'changed-method',
+    'changed-start',
+    'new-result',
+    'not-ended',
+  ] as const) {
+    const record = pendingRecord(randomUUID()),
+      id = randomUUID();
+    record.row.call.intent = record.row.key;
+    record.attempts[0].id = id;
+    record.activeAttemptId = id;
+    if (mode === 'finished') {
+      record.attempts[0].endedAt = new Date().toISOString();
+      record.attempts[0].code = 'EXIT';
+      delete record.activeAttemptId;
+    }
+    if (mode === 'no-active') delete record.activeAttemptId;
+    journal.create(record);
+    const current = journal.get(record.row.key),
+      attempt = current.attempts[0];
+    if (mode === 'append')
+      current.attempts.push({
+        id: randomUUID(),
+        method: 'status',
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        code: 'EXIT',
+        ownerDiagnostic: diagnostic,
+      });
+    else {
+      attempt.ownerDiagnostic = diagnostic;
+      attempt.endedAt = new Date().toISOString();
+      attempt.code = 'OWNER_UNAVAILABLE';
+      delete current.activeAttemptId;
+      if (mode === 'changed-id') attempt.id = randomUUID();
+      if (mode === 'changed-method') attempt.method = 'status';
+      if (mode === 'changed-start') attempt.startedAt = 'changed';
+      if (mode === 'new-result') attempt.result = 'unknown';
+      if (mode === 'not-ended') delete attempt.endedAt;
+    }
+    if (mode === 'active') {
+      journal.save(current);
+      assert.deepEqual(journal.get(record.row.key).attempts[0].ownerDiagnostic, diagnostic);
+      for (const field of ['id', 'method', 'startedAt', 'endedAt', 'code', 'result'] as const) {
+        const changed = journal.get(record.row.key);
+        Object.assign(changed.attempts[0], { [field]: field === 'method' ? 'status' : field === 'id' ? randomUUID() : 'changed' });
+        assert.throws(() => journal.save(changed), { code: 'JOURNAL_CORRUPT' }, field);
+      }
+    } else assert.throws(() => journal.save(current), { code: 'JOURNAL_CORRUPT' }, mode);
+  }
+  const root = journal.root;
+  journal.close();
+  journal = new AdapterJournal(path.dirname(root), true);
+  assert.ok(
+    journal.list().some((record) => record.attempts[0].ownerDiagnostic !== undefined),
+    'valid historical metadata remains readable',
+  );
+});
+
 test('native WRITE ref can be attached only to a currently active explicitly unissued write attempt', (t) => {
   const dir = temp(t),
     journal = new AdapterJournal(dir, true);

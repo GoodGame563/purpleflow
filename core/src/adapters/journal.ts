@@ -364,7 +364,8 @@ export class AdapterJournal {
     const checked = parseRecord(JSON.parse(contents), full.row.key);
     // The ref must be observed only after an active unissued attempt was durably reserved.
     // Startup parsing intentionally still accepts correctly attached historical refs.
-    if (checked.attempts.some((attempt) => attempt.nativeWriteRef !== undefined)) throw new AdapterJournalError('JOURNAL_CORRUPT');
+    if (checked.attempts.some((attempt) => attempt.nativeWriteRef !== undefined || attempt.ownerDiagnostic !== undefined))
+      throw new AdapterJournalError('JOURNAL_CORRUPT');
     if (fs.existsSync(file)) throw new AdapterJournalError('JOURNAL_CORRUPT');
     const intent = intentIndexKey(full.row.context, full.row.call.intent);
     if ([...this.scan().values()].some((record) => intentIndexKey(record.row.context, record.row.call.intent) === intent))
@@ -376,7 +377,11 @@ export class AdapterJournal {
   save(record: AdapterJournalRecord): void {
     this.assertOpen();
     const previous = this.get(record.row.key);
-    if (record.attempts.slice(previous.attempts.length).some((attempt) => attempt.nativeWriteRef !== undefined))
+    if (
+      record.attempts
+        .slice(previous.attempts.length)
+        .some((attempt) => attempt.nativeWriteRef !== undefined || attempt.ownerDiagnostic !== undefined)
+    )
       throw new AdapterJournalError('JOURNAL_CORRUPT');
     if (previous.domainTargetKey !== record.domainTargetKey) throw new AdapterJournalError('JOURNAL_CORRUPT');
     if (canonical((previous.controlProbe ?? null) as never) !== canonical((record.controlProbe ?? null) as never))
@@ -394,9 +399,34 @@ export class AdapterJournal {
         throw new AdapterJournalError('JOURNAL_CORRUPT');
       if (
         old.ownerDiagnostic !== undefined &&
-        canonical(old.ownerDiagnostic as never) !== canonical((next.ownerDiagnostic ?? null) as never)
+        (old.id !== next.id ||
+          old.method !== next.method ||
+          old.startedAt !== next.startedAt ||
+          old.endedAt !== next.endedAt ||
+          old.code !== next.code ||
+          old.result !== next.result ||
+          canonical(old.ownerDiagnostic as never) !== canonical((next.ownerDiagnostic ?? null) as never))
       )
         throw new AdapterJournalError('JOURNAL_CORRUPT');
+      if (old.ownerDiagnostic === undefined && next.ownerDiagnostic !== undefined) {
+        const failureSettlement =
+          typeof old.id === 'string' &&
+          old.id.length > 0 &&
+          previous.activeAttemptId === old.id &&
+          record.activeAttemptId === undefined &&
+          next.id === old.id &&
+          next.method === old.method &&
+          next.startedAt === old.startedAt &&
+          old.endedAt === undefined &&
+          old.code === undefined &&
+          old.result === undefined &&
+          typeof next.endedAt === 'string' &&
+          next.endedAt.length > 0 &&
+          typeof next.code === 'string' &&
+          next.code.length > 0 &&
+          next.result === undefined;
+        if (!failureSettlement) throw new AdapterJournalError('JOURNAL_CORRUPT');
+      }
       if (canonical((old.nativeWriteRef ?? null) as never) !== canonical((next.nativeWriteRef ?? null) as never)) {
         const preparing =
           previous.access === 'write' &&

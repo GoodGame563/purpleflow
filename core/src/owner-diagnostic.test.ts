@@ -11,6 +11,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import ts from 'typescript';
 import path from 'node:path';
+import os from 'node:os';
 
 /** Execute actual owner/proc source with only the OS-spawn boundary replaced; no helper or adapter process is created. */
 function modules(spawn: () => unknown) {
@@ -299,9 +300,9 @@ test('actual proc preserves a closed diagnostic and the existing unknown/unverif
 });
 
 test('actual transport retains the safe owner cause despite its existing unavailable code mapping', async (t) => {
-  const dir = fs.mkdtempSync('D:/CodexTemp/owner-diagnostic-');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'owner-diagnostic-'));
   t.after(() => {
-    assert.equal(path.resolve(path.dirname(dir)), path.resolve('D:/CodexTemp'));
+    assert.equal(path.resolve(path.dirname(dir)), path.resolve(os.tmpdir()));
     assert.ok(path.basename(dir).startsWith('owner-diagnostic-'));
     fs.rmSync(dir, { recursive: true, force: true });
   });
