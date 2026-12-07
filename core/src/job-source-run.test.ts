@@ -233,7 +233,7 @@ test('site capture uses compiler directory and site descriptor with exact binary
       title: 'Site',
       runtime: 'node',
       entry: 'main.cjs',
-      files: ['main.cjs', 'site-automation.json', 'data.bin'],
+      files: ['main.cjs', 'site-automation.json', 'data.bin', 'nested/declared.cjs'],
       args: [],
       dependencies: [],
       secretNames: [],
@@ -262,6 +262,8 @@ test('site capture uses compiler directory and site descriptor with exact binary
   fs.writeFileSync(path.join(directory, 'source.test.cjs'), '// Not executed\n');
   fs.writeFileSync(path.join(directory, 'site-automation.json'), JSON.stringify({ version: 1, inputHash: plan.inputHash, operations: [] }));
   fs.writeFileSync(path.join(directory, 'data.bin'), Buffer.from([0, 255, 254, 1]));
+  fs.mkdirSync(path.join(directory, 'nested'));
+  fs.writeFileSync(path.join(directory, 'nested', 'declared.cjs'), '// Declared nested input\n');
   const run = { ...dummyRun(f), sourcePackage: identity, worktreePath, testCommand: plan.testCommand };
   const proof = captureSourcePackageCheck(run, plan.testCommand);
   assert.ok(proof);
@@ -273,6 +275,13 @@ test('site capture uses compiler directory and site descriptor with exact binary
     proof.files.some((file) => file.path === 'site-automation.json'),
     true,
   );
+  assert.deepEqual(captureSourcePackageCheck(run, plan.testCommand), proof);
+  fs.writeFileSync(path.join(directory, 'unlisted-worktree.txt'), 'An extra test input outside the declared set');
+  assert.equal(captureSourcePackageCheck(run, plan.testCommand), null, 'Physical capture cannot hide an extra test input');
+  fs.rmSync(path.join(directory, 'unlisted-worktree.txt'));
+  fs.mkdirSync(path.join(directory, 'unlisted-empty-directory'));
+  assert.equal(captureSourcePackageCheck(run, plan.testCommand), null, 'Undeclared directories are not captured test inputs');
+  fs.rmdirSync(path.join(directory, 'unlisted-empty-directory'));
   assert.deepEqual(captureSourcePackageCheck(run, plan.testCommand), proof);
   const git = (...args: string[]) =>
     execFileSync('git', ['-C', f.repo, ...args], { env: f.k.opts.env, windowsHide: true, encoding: 'utf8' }).trim();
@@ -292,6 +301,27 @@ test('site capture uses compiler directory and site descriptor with exact binary
   const committed = await readCommittedSourcePackage(f.k, run, () => undefined);
   assert.ok(committed, 'A legitimate aggregate pipeline still uses its exact successful test check');
   assert.deepEqual(Buffer.from(committed.files.find((file) => file.path === 'data.bin')!.bytes), Buffer.from([0, 255, 254, 1]));
+  for (const kind of ['file', 'symlink', 'gitlink']) {
+    const extra = `${plan.directory}/unlisted-${kind}`;
+    if (kind === 'file') {
+      fs.writeFileSync(path.join(f.repo, extra), 'Extra committed bytes absent from the tested manifest');
+      git('add', '--', extra);
+    } else {
+      const oid = kind === 'symlink' ? git('rev-parse', `${originalSha}:${plan.directory}/main.cjs`) : originalSha;
+      git('update-index', '--add', '--cacheinfo', `${kind === 'symlink' ? '120000' : '160000'},${oid},${extra}`);
+    }
+    git('commit', '-qm', `Add untested ${kind} inside site package`);
+    run.commit = git('rev-parse', 'HEAD');
+    assert.equal(
+      await readCommittedSourcePackage(f.k, run, () => undefined),
+      null,
+      `Unlisted ${kind} cannot disappear from the site proof`,
+    );
+    git('update-index', '--force-remove', '--', extra);
+    if (kind === 'file') fs.rmSync(path.join(f.repo, extra));
+    git('commit', '-qm', `Remove untested ${kind}`);
+    run.commit = originalSha;
+  }
   fs.writeFileSync(path.join(directory, 'data.bin'), Buffer.from([0, 255, 254, 2]));
   assert.notDeepEqual(captureSourcePackageCheck(run, plan.testCommand), proof);
   git('add', '.');

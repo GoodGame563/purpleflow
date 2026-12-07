@@ -91,15 +91,18 @@ export async function readCommittedSourcePackage(
     const tree = new TextDecoder('utf-8', { fatal: true }).decode(
       await read(['ls-tree', '-r', '-z', sha, '--', `:(literal)${directory}`], 1024 * 1024),
     );
-    const tracked = new Map(
-      tree
-        .split('\0')
-        .filter(Boolean)
-        .map((line) => {
-          const row = /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t(.+)$/.exec(line);
-          return row ? [row[3], row[2]] : ['', ''];
-        }),
-    );
+    const entries = tree
+      .split('\0')
+      .filter(Boolean)
+      .map((line) => /^(100644|100755) blob ([a-f0-9]{40}|[a-f0-9]{64})\t(.+)$/.exec(line));
+    const tracked = new Map(entries.map((row) => (row ? [row[3], row[2]] : ['', ''])));
+    if (run.sourcePackage.version === 2) {
+      // The site checker requires the entire package subtree. Never hide an extra tracked
+      // file, symlink or gitlink by projecting only the manifest's declared paths.
+      const expected = new Set(paths.map((relative) => `${directory}/${relative}`));
+      if (entries.length !== expected.size || entries.some((row) => !row || !expected.has(row[3])) || tracked.size !== expected.size)
+        return null;
+    }
     const files: { path: string; bytes: Uint8Array }[] = [];
     let total = 0;
     for (const relative of paths) {
