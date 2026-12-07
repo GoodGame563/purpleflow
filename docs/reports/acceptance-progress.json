@@ -742,44 +742,72 @@
         "itemCount": 180,
         "nearestEndToEndOutcome": "04 accepted: 59/180 items, 4/19 parents. Next: 05 GUI adapter registration/configuration/invocation/history on the qualified combined candidate; 09 profile/vacancy/CV workspace continues in parallel. Live account access remains separate."
       }
+    },
+    {
+      "assessedAt": "2026-12-06T18:56:06.148Z",
+      "assessedRevision": "380a821543fe28ef4be2ae41b8735b90cc6fd3e1",
+      "codeRevision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
+      "scope": "incremental-final-acceptance",
+      "decision": "ACCEPT-05 independent final audit PASS after Terra whole-stage GUI",
+      "updatedItems": [
+        "ACCEPT-05.02",
+        "ACCEPT-05.03",
+        "ACCEPT-05.05",
+        "ACCEPT-05.06",
+        "ACCEPT-05.07",
+        "ACCEPT-05.08",
+        "ACCEPT-05.09",
+        "ACCEPT-05.10"
+      ],
+      "updatedParents": ["ACCEPT-05"],
+      "statusReconciliation": "Приняты .05.02/.03/.05–.10 и весь ACCEPT-05 по отдельному итоговому аудиту 10/10 и original joint. 172 остальные строки, включая ранее принятые .05.01/.04, сохранены; 09 открыт, этап19 не изменён.",
+      "carriedForward": {
+        "fromRegistryRevision": "380a821543fe28ef4be2ae41b8735b90cc6fd3e1",
+        "fromRegistrySha256": "f86e32f394d3a4cc0dec38302d8bf969f5d1a39c86e75201472e1a745a2d9252",
+        "itemCount": 172,
+        "unchanged": true
+      },
+      "counts": {
+        "unverified": 6,
+        "planned": 36,
+        "in_progress": 66,
+        "in_review": 0,
+        "accepted": 67,
+        "blocked": 5
+      },
+      "acceptedParents": 5,
+      "parentCount": 19,
+      "itemCount": 180,
+      "nearestEndToEndOutcome": "05 accepted: 67/180 items and 5/19 parents. Continue expanded09: qualified source read/draft, actual coding-task package handoff, agent entry and governed applications on existing PurpleFlow runtime. Live hh.ru/mail credentials and actual external sending remain separate."
     }
   ],
   "lastAssessment": {
-    "assessedAt": "2026-12-06T18:56:06.148Z",
-    "assessedRevision": "380a821543fe28ef4be2ae41b8735b90cc6fd3e1",
-    "codeRevision": "6735b4e9b81c80f4b0ec9207ef0cb9dcc15ed1cf",
-    "scope": "incremental-final-acceptance",
-    "decision": "ACCEPT-05 independent final audit PASS after Terra whole-stage GUI",
-    "updatedItems": [
-      "ACCEPT-05.02",
-      "ACCEPT-05.03",
-      "ACCEPT-05.05",
-      "ACCEPT-05.06",
-      "ACCEPT-05.07",
-      "ACCEPT-05.08",
-      "ACCEPT-05.09",
-      "ACCEPT-05.10"
-    ],
-    "updatedParents": ["ACCEPT-05"],
-    "statusReconciliation": "Приняты .05.02/.03/.05–.10 и весь ACCEPT-05 по отдельному итоговому аудиту 10/10 и original joint. 172 остальные строки, включая ранее принятые .05.01/.04, сохранены; 09 открыт, этап19 не изменён.",
+    "assessedAt": "2026-12-07T00:31:17.901Z",
+    "assessedRevision": "0acf0fc600554c8b9662c3df4166e13dcb49785b",
+    "codeRevision": "0acf0fc600554c8b9662c3df4166e13dcb49785b",
+    "scope": "incremental-progress-only",
+    "decision": "Семь planned/unverified строк переведены в in_progress по существующей реализации; новых accepted нет.",
+    "updatedItems": ["ACCEPT-09.04", "ACCEPT-11.04", "ACCEPT-11.07", "ACCEPT-11.08", "ACCEPT-17.01", "ACCEPT-17.07", "ACCEPT-17.09"],
+    "updatedParents": [],
+    "statusReconciliation": "67/180 accepted и 5/19 родителей сохраняются. Новые SOURCE свидетельства частичные; реальные GUI, живые подключения и итоговые аудиты не подменены. ACCEPT-15 отложен по D-24, другие этапы не возобновлены.",
     "carriedForward": {
-      "fromRegistryRevision": "380a821543fe28ef4be2ae41b8735b90cc6fd3e1",
-      "fromRegistrySha256": "f86e32f394d3a4cc0dec38302d8bf969f5d1a39c86e75201472e1a745a2d9252",
-      "itemCount": 172,
+      "fromRegistryRevision": "0acf0fc600554c8b9662c3df4166e13dcb49785b",
+      "fromRegistrySha256": "68218dae1c1eff1acac73d676b566db15b287dc878a02dbd33756b02a321a6f5",
+      "itemCount": 173,
       "unchanged": true
     },
     "counts": {
-      "unverified": 6,
-      "planned": 36,
-      "in_progress": 66,
-      "in_review": 0,
       "accepted": 67,
+      "in_progress": 73,
+      "in_review": 0,
+      "unverified": 4,
+      "planned": 31,
       "blocked": 5
     },
     "acceptedParents": 5,
     "parentCount": 19,
     "itemCount": 180,
-    "nearestEndToEndOutcome": "05 accepted: 67/180 items and 5/19 parents. Continue expanded09: qualified source read/draft, actual coding-task package handoff, agent entry and governed applications on existing PurpleFlow runtime. Live hh.ru/mail credentials and actual external sending remain separate."
+    "nearestEndToEndOutcome": "11 SOURCE PASS объединён в Root и собирается для финальной GUI. 06 ожидает ручного выбора папки. 09 завершил локальную кодовую задачу, Native отправка остановлена с unknown; 17 доводит пакет/исполнение. Новая приёмка не объявлена."
   },
   "allowedItemStatuses": ["unverified", "planned", "in_progress", "in_review", "accepted", "blocked"],
   "criteria": [
@@ -3603,10 +3631,22 @@
           "id": "ACCEPT-09.04",
           "requirement": "Агент обращается к данным через инструмент CLI/JSON или MCP.",
           "expectedEvidence": "Фактический программный вызов и структурированный ответ.",
-          "status": "unverified",
-          "evidence": [],
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "b5e3cf832d2a41658c580cf083a30fc78231c200",
+              "scope": "Промежуточная реализация/SOURCE; не финальная приёмка этапа",
+              "result": "SOURCE PASS закрытого DTO/lease модуля; реальный agent grant, scoped SQL, MCP и сквозной вызов ещё не подключены.",
+              "checks": ["D:/codex-evidence/accept09-agent-read-astra-b5e3cf8/source-review.md"],
+              "review": ["D:/codex-evidence/accept09-agent-read-astra-b5e3cf8/source-review.md"],
+              "audit": [],
+              "visual": [],
+              "partial": true,
+              "relationToAssessment": "Точная отдельная ревизия параллельного потока; сквозной пользовательский сценарий остаётся открытым."
+            }
+          ],
           "blocker": null,
-          "assessmentNote": "Программный вызов CLI/JSON или MCP агентом для данных вакансий/почты не подтверждён."
+          "assessmentNote": "Программный вызов CLI/JSON или MCP агентом для данных вакансий/почты не подтверждён.\n07.12.2026: SOURCE PASS закрытого DTO/lease модуля; реальный agent grant, scoped SQL, MCP и сквозной вызов ещё не подключены."
         },
         {
           "id": "ACCEPT-09.05",
@@ -4123,7 +4163,7 @@
           "id": "ACCEPT-11.04",
           "requirement": "Неизвестные внутренние инструменты и стоимость обозначены как неизвестные.",
           "expectedEvidence": "Непрозрачный исполнитель без выдуманных вызовов и чисел.",
-          "status": "unverified",
+          "status": "in_progress",
           "evidence": [
             {
               "revision": "649a1cd129b24aa7ce7e697e6bf23072b23cef62",
@@ -4137,10 +4177,21 @@
               "visual": [],
               "partial": true,
               "relationToAssessment": "Ограниченная проверка на указанной ревизии; совместный пользовательский сценарий остаётся открытым."
+            },
+            {
+              "revision": "a5021c65586041206cf9f91a9a1b76529225106d",
+              "scope": "Промежуточная реализация/SOURCE; не финальная приёмка этапа",
+              "result": "SOURCE PASS общей композиции наблюдаемости; неизвестные внутренние данные не выдаются за известные. Реальная GUI-приёмка и отдельный итоговый аудит впереди.",
+              "checks": ["D:/codex-evidence/accept11-shared-astra-a5021c6/source-review.md"],
+              "review": ["D:/codex-evidence/accept11-shared-astra-a5021c6/source-review.md"],
+              "audit": [],
+              "visual": [],
+              "partial": true,
+              "relationToAssessment": "Точная отдельная ревизия параллельного потока; сквозной пользовательский сценарий остаётся открытым."
             }
           ],
           "blocker": null,
-          "assessmentNote": "Есть метка отсутствия зарегистрированных событий. Отдельный контроль неизвестной стоимости и непрозрачного CLI не найден."
+          "assessmentNote": "Есть метка отсутствия зарегистрированных событий. Отдельный контроль неизвестной стоимости и непрозрачного CLI не найден.\n07.12.2026: SOURCE PASS общей композиции наблюдаемости; неизвестные внутренние данные не выдаются за известные. Реальная GUI-приёмка и отдельный итоговый аудит впереди."
         },
         {
           "id": "ACCEPT-11.05",
@@ -4220,19 +4271,43 @@
           "id": "ACCEPT-11.07",
           "requirement": "Каналы уведомлений включаются, отключаются и настраиваются в GUI.",
           "expectedEvidence": "Сохранение выбора и проверка конфигурации выбранных каналов.",
-          "status": "planned",
-          "evidence": [],
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "a5021c65586041206cf9f91a9a1b76529225106d",
+              "scope": "Промежуточная реализация/SOURCE; не финальная приёмка этапа",
+              "result": "Форма каналов и IPC реализованы, SOURCE общей композиции PASS. Изменение каналов в настоящем интерфейсе ещё не принято.",
+              "checks": ["D:/codex-evidence/accept11-shared-astra-a5021c6/source-review.md"],
+              "review": ["D:/codex-evidence/accept11-shared-astra-a5021c6/source-review.md"],
+              "audit": [],
+              "visual": [],
+              "partial": true,
+              "relationToAssessment": "Точная отдельная ревизия параллельного потока; сквозной пользовательский сценарий остаётся открытым."
+            }
+          ],
           "blocker": null,
-          "assessmentNote": "Настройка каналов через GUI включена в план P6 и D-12."
+          "assessmentNote": "Настройка каналов через GUI включена в план P6 и D-12.\n07.12.2026: Форма каналов и IPC реализованы, SOURCE общей композиции PASS. Изменение каналов в настоящем интерфейсе ещё не принято."
         },
         {
           "id": "ACCEPT-11.08",
           "requirement": "Работающий выбранный канал доставляет запрос нужного участия.",
           "expectedEvidence": "Контроль доставки и переход к точному запросу/этапу.",
-          "status": "planned",
-          "evidence": [],
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "a5021c65586041206cf9f91a9a1b76529225106d",
+              "scope": "Промежуточная реализация/SOURCE; не финальная приёмка этапа",
+              "result": "SOURCE подтвердило доставку через тестовые порты и готовность renderer; реальные Windows/Telegram и переход из системного уведомления этим не подтверждены.",
+              "checks": ["D:/codex-evidence/accept11-shared-astra-a5021c6/source-review.md"],
+              "review": ["D:/codex-evidence/accept11-shared-astra-a5021c6/source-review.md"],
+              "audit": [],
+              "visual": [],
+              "partial": true,
+              "relationToAssessment": "Точная отдельная ревизия параллельного потока; сквозной пользовательский сценарий остаётся открытым."
+            }
+          ],
           "blocker": null,
-          "assessmentNote": "Доставка с переходом к конкретному запросу включена в план P6."
+          "assessmentNote": "Доставка с переходом к конкретному запросу включена в план P6.\n07.12.2026: SOURCE подтвердило доставку через тестовые порты и готовность renderer; реальные Windows/Telegram и переход из системного уведомления этим не подтверждены."
         },
         {
           "id": "ACCEPT-11.09",
@@ -5731,10 +5806,22 @@
           "id": "ACCEPT-17.01",
           "requirement": "В GUI вводятся URL и задача, создаётся программный адаптер.",
           "expectedEvidence": "Реальные действия мастера и созданный исполняемый результат.",
-          "status": "planned",
-          "evidence": [],
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "55533fd660a526cef6945a27e62ff8dc7fde5fcc",
+              "scope": "Промежуточная реализация/SOURCE; не финальная приёмка этапа",
+              "result": "Мастер/сохранение brief и компилятор/назначение реализованы. SOURCE первоначального CAS назначения PASS; общий engine dispatch и созданный исполняемый пакет ещё не подтверждены.",
+              "checks": ["D:/codex-evidence/accept17-task-leaf-review-55533fd/source-review.md"],
+              "review": ["D:/codex-evidence/accept17-task-leaf-review-55533fd/source-review.md"],
+              "audit": [],
+              "visual": [],
+              "partial": true,
+              "relationToAssessment": "Точная отдельная ревизия параллельного потока; сквозной пользовательский сценарий остаётся открытым."
+            }
+          ],
           "blocker": null,
-          "assessmentNote": "Мастер GUI, builder и site-builder E2E перечислены в задаче 3 плана 2026-12-02-site-and-mail-runtime; соответствующие entry points отсутствуют на 649a1cd."
+          "assessmentNote": "Мастер GUI, builder и site-builder E2E перечислены в задаче 3 плана 2026-12-02-site-and-mail-runtime; соответствующие entry points отсутствуют на 649a1cd.\n07.12.2026: Мастер/сохранение brief и компилятор/назначение реализованы. SOURCE первоначального CAS назначения PASS; общий engine dispatch и созданный исполняемый пакет ещё не подтверждены."
         },
         {
           "id": "ACCEPT-17.02",
@@ -5898,10 +5985,22 @@
           "id": "ACCEPT-17.07",
           "requirement": "Вход или CAPTCHA переводят исполнение в «Нужно участие» и передают управление.",
           "expectedEvidence": "Контрольный ручной шаг в настоящем интерфейсе.",
-          "status": "planned",
-          "evidence": [],
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "c31287b6f7e2c39f9992c99a107f92e7ee656118",
+              "scope": "Промежуточная реализация/SOURCE; не финальная приёмка этапа",
+              "result": "Сохранённый handoff и main leaf ручного окна прошли SOURCE; настоящий GUI вход/CAPTCHA и передача управления ещё не предъявлены.",
+              "checks": ["D:/codex-evidence/accept17-main-c31287b/source-review.md"],
+              "review": ["D:/codex-evidence/accept17-main-c31287b/source-review.md"],
+              "audit": [],
+              "visual": [],
+              "partial": true,
+              "relationToAssessment": "Точная отдельная ревизия параллельного потока; сквозной пользовательский сценарий остаётся открытым."
+            }
+          ],
           "blocker": null,
-          "assessmentNote": "План site-and-mail-runtime, задача 2: ручное управление окном. Фактический контроль входа/CAPTCHA ещё не предъявлен."
+          "assessmentNote": "План site-and-mail-runtime, задача 2: ручное управление окном. Фактический контроль входа/CAPTCHA ещё не предъявлен.\n07.12.2026: Сохранённый handoff и main leaf ручного окна прошли SOURCE; настоящий GUI вход/CAPTCHA и передача управления ещё не предъявлены."
         },
         {
           "id": "ACCEPT-17.08",
@@ -5947,10 +6046,22 @@
           "id": "ACCEPT-17.09",
           "requirement": "Разрыв сессии, изменение страницы и неподдерживаемый сайт дают честные статусы.",
           "expectedEvidence": "Три отрицательных контроля; единый инцидент ремонта, проверка кандидата, сохранение прежней версии при отказе и продолжение после рестарта по D-13.",
-          "status": "planned",
-          "evidence": [],
+          "status": "in_progress",
+          "evidence": [
+            {
+              "revision": "fe03dd0ab3c8e43dceab6576e9089fdf91ce95d1",
+              "scope": "Промежуточная реализация/SOURCE; не финальная приёмка этапа",
+              "result": "SOURCE локального provider подтвердило отказ после истечения входа и сохранение действующей сессии. Ремонт изменения страницы и весь совместный отрицательный сценарий ещё не завершены.",
+              "checks": ["D:/codex-evidence/accept17-provider-review-fe03dd0/source-review.md"],
+              "review": ["D:/codex-evidence/accept17-provider-review-fe03dd0/source-review.md"],
+              "audit": [],
+              "visual": [],
+              "partial": true,
+              "relationToAssessment": "Точная отдельная ревизия параллельного потока; сквозной пользовательский сценарий остаётся открытым."
+            }
+          ],
           "blocker": null,
-          "assessmentNote": "Диагностика разрыва сессии, ремонта страницы и неподдерживаемой операции входит в задачи 1–3 плана site-and-mail-runtime. Три пользовательских исхода не проверены."
+          "assessmentNote": "Диагностика разрыва сессии, ремонта страницы и неподдерживаемой операции входит в задачи 1–3 плана site-and-mail-runtime. Три пользовательских исхода не проверены.\n07.12.2026: SOURCE локального provider подтвердило отказ после истечения входа и сохранение действующей сессии. Ремонт изменения страницы и весь совместный отрицательный сценарий ещё не завершены."
         },
         {
           "id": "ACCEPT-17.10",
